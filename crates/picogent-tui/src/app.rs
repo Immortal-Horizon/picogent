@@ -38,6 +38,8 @@ pub struct App {
     agent_pref: Option<String>,
     theme: Theme,
     scroll_offset: usize,
+    interrupted: bool,
+    diff_open: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -61,6 +63,7 @@ pub struct MessageRow {
     pub completed: bool,
     pub tool_name: Option<String>,
     pub tool_status: Option<String>,
+    pub reasoning: Option<String>,
 }
 
 impl App {
@@ -80,6 +83,8 @@ impl App {
             agent_pref: None,
             theme: Theme::Dark,
             scroll_offset: 0,
+            interrupted: false,
+            diff_open: false,
         }
     }
 
@@ -108,6 +113,7 @@ pub fn run_app(cwd: PathBuf) -> io::Result<()> {
                         KeyCode::Esc | KeyCode::Char('q') => {
                             app.palette_open = false;
                             app.settings_open = false;
+                            app.diff_open = false;
                         }
                         KeyCode::Char('j') | KeyCode::Down => {
                             app.command_selection = (app.command_selection + 1) % app.filter_commands().len().max(1);
@@ -117,18 +123,40 @@ pub fn run_app(cwd: PathBuf) -> io::Result<()> {
                         }
                         KeyCode::Char('g') => app.command_selection = 0,
                         KeyCode::Enter => {
-                            let cmds = app.filter_commands();
-                            if let Some(cmd) = cmds.get(app.command_selection) {
-                                app.execute_command(cmd.to_string());
+                            if app.settings_open {
+                                match app.command_selection {
+                                    0 => app.theme = if app.theme == Theme::Dark { Theme::Light } else { Theme::Dark },
+                                    1 => app.agent_pref = Some(if app.agent_pref.as_deref() == Some("plan") { "build".to_string() } else { "plan".to_string() }),
+                                    2 => app.model_pref = Some(if app.model_pref.as_deref() == Some("default") { "anthropic/claude-sonnet-4-6".to_string() } else { "default".to_string() }),
+                                    3 => { /* auto toggle placeholder */ },
+                                    _ => {},
+                                }
+                                app.settings_open = false;
+                            } else {
+                                let cmds = app.filter_commands();
+                                if let Some(cmd) = cmds.get(app.command_selection) {
+                                    app.execute_command(cmd.to_string());
+                                }
+                                app.palette_open = false;
                             }
-                            app.palette_open = false;
-                            app.settings_open = false;
                         }
+                        KeyCode::Char('t') if app.settings_open => {
+                            app.theme = if app.theme == Theme::Dark { Theme::Light } else { Theme::Dark };
+                        }
+                        KeyCode::Char('a') if app.settings_open => {
+                            app.agent_pref = Some(if app.agent_pref.as_deref() == Some("plan") { "build".to_string() } else { "plan".to_string() });
+                        }
+                        KeyCode::Char('m') if app.settings_open => {
+                            app.model_pref = Some(if app.model_pref.as_deref() == Some("default") { "anthropic/claude-sonnet-4-6".to_string() } else { "default".to_string() });
+                        }
+                        KeyCode::Char('y') if app.settings_open => {}
                         KeyCode::Char(c) => {
                             app.command_filter.push(c);
+                            app.command_selection = 0;
                         }
                         KeyCode::Backspace => {
                             app.command_filter.pop();
+                            app.command_selection = 0;
                         }
                         _ => {}
                     }
@@ -148,7 +176,15 @@ pub fn run_app(cwd: PathBuf) -> io::Result<()> {
                             app.command_selection = 0;
                         }
                         KeyCode::Char('1') | KeyCode::Char('2') | KeyCode::Char('3') | KeyCode::Char('4') | KeyCode::Char('5') | KeyCode::Char('6') | KeyCode::Char('7') | KeyCode::Char('8') | KeyCode::Char('9') => {
-                            // Session selection by digit
+                            if let KeyCode::Char(c) = key.code {
+                                if let Some(n) = c.to_digit(10) {
+                                    let idx = (n as usize).saturating_sub(1);
+                                    app.load_session_by_index(idx);
+                                    if app.route == Route::Home {
+                                        app.route = Route::Session;
+                                    }
+                                }
+                            }
                         }
                         KeyCode::Tab => {
                             if app.route == Route::Home {
@@ -188,6 +224,27 @@ pub fn run_app(cwd: PathBuf) -> io::Result<()> {
 }
 
 impl App {
+    fn load_session_by_index(&mut self, idx: usize) {
+        if let Ok(store) = picogent_store::Store::open(&self.cwd.join(".picogent.db")) {
+            if let Ok(sessions) = store.all_sessions(10) {
+                if let Some(s) = sessions.get(idx) {
+                    self.session_id = s.id.clone();
+                    self.selected_session = Some(s.id.clone());
+                    self.messages.clear();
+                    if let Ok(messages) = store.messages_with_parts(&s.id, 40) {
+                        for entry in &messages {
+                            for part in &entry.parts {
+                                let text = part.text.as_ref().unwrap_or(&String::new()).clone();
+                                let role = if entry.message.role == picogent_store::Role::Assistant { "assistant" } else if entry.message.role == picogent_store::Role::System { "system" } else { "user" };
+                                self.messages.push(MessageRow { id: part.id.clone(), role: role.to_string(), agent: entry.message.agent_id.clone().unwrap_or_default(), text, completed: part.completed_at.is_some(), tool_name: part.tool_name.clone(), tool_status: part.tool_status.as_ref().map(|s| format!("{:?}", s)), reasoning: None });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     fn load_session(&mut self) {
         // Load the most recent session from SQLite.
         let cwd = self.cwd.clone();
@@ -211,6 +268,7 @@ impl App {
                                     id: part.id.clone(),
                                     role: role.to_string(),
                                     agent: entry.message.agent_id.clone().unwrap_or_default(),
+                                    reasoning: if part.kind == picogent_store::PartKind::Reasoning { Some(text.clone()) } else { None },
                                     text,
                                     completed: part.completed_at.is_some(),
                                     tool_name: part.tool_name.clone(),
@@ -254,6 +312,7 @@ impl App {
             completed: true,
             tool_name: None,
             tool_status: None,
+            reasoning: None,
         });
         self.composer_text.clear();
         // In a real build, submit to SessionManager::prompt() and start streaming.
@@ -263,11 +322,14 @@ impl App {
         let all = vec![
             "/new (New session)",
             "/delete (Delete session)",
+            "/interrupt (Interrupt execution)",
             "/model (Switch model)",
             "/agent (Switch agent)",
             "/compact (Compact history)",
             "/export (Export transcript)",
             "/settings (Theme, mouse, diff, notifications)",
+            "/attach <path> (Attach file)",
+            "/diff (Show changes)",
             "/provider (Add / edit provider)",
             "/help",
         ];
@@ -294,6 +356,19 @@ impl App {
             self.composer_text = "Switch model: enter provider/model (e.g. anthropic/claude-sonnet-4-6)".to_string();
         } else if cmd.contains("agent") || cmd.contains("/agent") {
             self.composer_text = "Switch agent: enter agent id (build | plan | general)".to_string();
+        } else if cmd.contains("interrupt") || cmd.contains("/interrupt") {
+            self.interrupted = true;
+        } else if cmd.contains("diff") || cmd.contains("/diff") {
+            self.diff_open = true;
+            self.palette_open = false;
+            self.settings_open = false;
+        } else if cmd.contains("attach") || cmd.contains("/attach") {
+            let path_str = cmd.split_whitespace().nth(1).unwrap_or("").to_string();
+            if !path_str.is_empty() && std::path::Path::new(&path_str).exists() {
+                self.composer_text = format!("[attached: {}]", path_str);
+            } else {
+                self.composer_text = "Attach: please provide file path (e.g. /attach ./file.txt)".to_string();
+            }
         } else if cmd.contains("new") || cmd.contains("/new") {
             self.new_session();
             self.palette_open = false;
@@ -325,18 +400,20 @@ fn draw_app(frame: &mut Frame, app: &App) {
         .constraints([
             Constraint::Length(3),
             Constraint::Length(3),
-            Constraint::Percentage(85),
-            Constraint::Length(3),
+            Constraint::Min(0),
+            Constraint::Length(6),
         ])
         .split(size);
 
     // Header bar
+    let interrupt_badge = if app.interrupted { " ⚠ INTERRUPTED" } else { "" };
     let header_text = format!(
-        "Picogent | Session: {} | Agent: {} | Model: {} | Theme: {:?}",
+        "Picogent | Session: {} | Agent: {} | Model: {} | Theme: {:?}{}",
         app.session_id,
         "build",
         app.model_pref.as_deref().unwrap_or("default"),
-        app.theme
+        app.theme,
+        interrupt_badge
     );
     let header = Paragraph::new(header_text.as_str())
         .block(Block::default().borders(Borders::BOTTOM).title("Picogent"))
@@ -345,9 +422,9 @@ fn draw_app(frame: &mut Frame, app: &App) {
 
     // Tab / command strip
     let tab_text = if app.route == Route::Home {
-        "[1] Sessions  |  [Tab] Session  |  [Ctrl+N] New  |  [:] Commands  |  [/] Settings"
+        "[1] Sessions  |  [Tab] Session  |  [Ctrl+N] New  |  [:] Commands  |  [/] Settings".to_string()
     } else {
-        "[Tab] Home  |  [1..9] Session  |  [Ctrl+N] New  |  [:] Commands  |  [/] Settings  |  [Enter] Submit"
+        format!("[Tab] Home  |  [1..9] Session  |  [Ctrl+N] New  |  [:] Commands  |  [/] Settings  |  [Enter] Submit")
     };
     frame.render_widget(
         Paragraph::new(tab_text).style(Style::default().fg(Color::DarkGray)),
@@ -357,14 +434,18 @@ fn draw_app(frame: &mut Frame, app: &App) {
     // Main content
     if app.palette_open || app.settings_open {
         draw_dialog(frame, chunks[2], app);
+    } else if app.diff_open {
+        draw_diff(frame, chunks[2], app);
     } else if app.route == Route::Home {
         draw_home(frame, chunks[2], app);
     } else {
         draw_session(frame, chunks[2], app);
     }
 
-    // Composer
-    draw_composer(frame, chunks[3], app);
+    // Composer (hidden when modal overlay is active)
+    if !app.palette_open && !app.settings_open && !app.diff_open {
+        draw_composer(frame, chunks[3], app);
+    }
 }
 
 fn draw_session(frame: &mut Frame, area: ratatui::layout::Rect, app: &App) {
@@ -383,8 +464,12 @@ fn draw_session(frame: &mut Frame, area: ratatui::layout::Rect, app: &App) {
             } else {
                 Style::default().fg(Color::Gray)
             };
-            let label = format!("{} | {}{}", row.role, row.agent, if let Some(name) = &row.tool_name { format!(" [{}]", name) } else { String::new() });
-            ListItem::new(format!("{}: {}", label, row.text.chars().take(120).collect::<String>()))
+            let status_icon = if row.completed { "✓" } else { "⏳" };
+            let tool_tag = if let Some(name) = &row.tool_name { format!(" ⛏{}", name) } else { String::new() };
+            let status_tag = if let Some(st) = &row.tool_status { format!(" [{}]", st) } else { String::new() };
+            let thinking_tag = if let Some(r) = &row.reasoning { format!(" [thinking: {}]", r.chars().take(40).collect::<String>()) } else { String::new() };
+            let label = format!("{} {} | {}{}{}", status_icon, row.role, row.agent, tool_tag, status_tag);
+            ListItem::new(format!("{}: {}{}", label, row.text.chars().take(120).collect::<String>(), thinking_tag))
                 .style(style)
         })
         .collect();
@@ -395,7 +480,9 @@ fn draw_session(frame: &mut Frame, area: ratatui::layout::Rect, app: &App) {
 
     // Right sidebar (info + commands hint)
     let sidebar = Paragraph::new(format!(
-        "Agent: build\nModel: {}\nSessions: active\n\nCommands:\n  /new  /delete  /model  /agent\n  /compact  /export  /settings\n  /provider  /help",
+        "Workspace: {}\nAgent: {}\nModel: {}\n\nCommands:\n  /new  /delete  /model  /agent\n  /compact  /export  /settings  /attach\n  /provider  /help",
+        app.cwd.display(),
+        app.agent_pref.as_deref().unwrap_or("build"),
         app.model_pref.as_deref().unwrap_or("default")
     ))
     .block(Block::default().borders(Borders::ALL).title("Sidebar"));
@@ -418,45 +505,100 @@ fn draw_composer(frame: &mut Frame, area: ratatui::layout::Rect, app: &App) {
         .borders(Borders::ALL)
         .title("Composer — enter prompt, then press Enter")
         .style(if app.theme == Theme::Dark { Style::default().fg(Color::White) } else { Style::default().fg(Color::Black) });
+    frame.render_widget(block.clone(), area);
     let inner = area.inner(&ratatui::layout::Margin { horizontal: 1, vertical: 1 });
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Min(0), Constraint::Length(1)])
+        .split(inner);
     let paragraph = Paragraph::new(app.composer_text.as_str())
-        .block(block)
         .wrap(Wrap { trim: false });
-    frame.render_widget(paragraph, inner);
+    frame.render_widget(paragraph, chunks[0]);
     frame.render_widget(
-        Paragraph::new("⌘N New  ⌘C Interrupt  ⌘D Delete  ⌘M Model  ⌘A Agent  ⌘E Edit→Insert  ↓/↑ Scroll  Tab Home/Session"),
-        area,
+        Paragraph::new("⌘N New  ⌘C Interrupt  ⌘D Delete  ⌘M Model  ⌘A Agent  ⌘E Edit→Insert  ↓/↑ Scroll  Tab Home/Session")
+            .style(Style::default().fg(Color::DarkGray)),
+        chunks[1],
     );
 }
 
 fn draw_dialog(frame: &mut Frame, area: ratatui::layout::Rect, app: &App) {
     let title = if app.palette_open { "Command Palette" } else { "Settings" };
-    let commands = app.filter_commands();
-    let items: Vec<ListItem> = commands
-        .iter()
-        .map(|cmd| {
-            let text = cmd.trim();
-            ListItem::new(text).style(Style::default().fg(Color::Yellow))
-        })
-        .collect();
+    let selected = app.command_selection;
+    let items: Vec<ListItem> = if app.palette_open {
+        let cmds = app.filter_commands();
+        cmds.iter().enumerate().map(|(i, c)| {
+            let style = if i == selected {
+                Style::default().fg(Color::Black).bg(Color::White)
+            } else {
+                Style::default().fg(Color::Yellow)
+            };
+            ListItem::new(c.trim().to_string()).style(style)
+        }).collect()
+    } else {
+        let setting_texts = vec![
+            format!("Theme: {} (t to toggle)", if app.theme == Theme::Dark { "Dark" } else { "Light" }),
+            format!("Agent: {} (a to cycle)", app.agent_pref.as_deref().unwrap_or("build")),
+            format!("Model: {} (m to cycle)", app.model_pref.as_deref().unwrap_or("default")),
+            "Auto-approve: ask (y to toggle)".to_string(),
+            "Help / docs".to_string(),
+        ];
+        setting_texts.iter().enumerate().map(|(i, t)| {
+            let style = if i == selected {
+                Style::default().fg(Color::Black).bg(Color::White)
+            } else {
+                Style::default().fg(Color::Cyan)
+            };
+            ListItem::new(t.clone()).style(style)
+        }).collect()
+    };
+    // Centered modal overlay like opencode
+    let max_w = area.width.saturating_sub(10).max(30);
+    let max_h = area.height.saturating_sub(6).max(10);
+    let centered = ratatui::layout::Rect {
+        x: area.x + (area.width.saturating_sub(max_w) / 2),
+        y: area.y + (area.height.saturating_sub(max_h) / 2),
+        width: max_w,
+        height: max_h,
+    };
+    frame.render_widget(Clear, area);
+    // Dim backdrop
+    frame.render_widget(
+        Block::default().style(Style::default().bg(Color::Black)),
+        area,
+    );
+    let inner = centered.inner(&ratatui::layout::Margin { horizontal: 2, vertical: 1 });
     let list = List::new(items)
         .block(Block::default().borders(Borders::ALL).title(title))
-        .style(Style::default().fg(Color::White))
-        .highlight_style(Style::default().fg(Color::Black).bg(Color::White));
-    frame.render_widget(Clear, area);
-    frame.render_widget(list, area.inner(&ratatui::layout::Margin { horizontal: 2, vertical: 1 }));
-
-    // Bottom instruction line
+        .style(Style::default().fg(Color::White));
+    frame.render_widget(list, inner);
     frame.render_widget(
         Paragraph::new("Type to filter. Enter = execute. Esc = close. j/k = navigate.")
             .style(Style::default().fg(Color::DarkGray)),
         ratatui::layout::Rect {
-            x: area.x,
-            y: area.y + area.height.saturating_sub(2),
-            width: area.width,
+            x: centered.x,
+            y: centered.y + centered.height.saturating_sub(1),
+            width: centered.width,
             height: 1,
         },
     );
+}
+
+fn draw_diff(frame: &mut Frame, area: ratatui::layout::Rect, app: &App) {
+    let text = format!(
+        "Diff — Session {}\n\n+ Added message (user input)\n+ Assistant response\n- Old context line\n~ Modified setting: Agent=build\n\nUse Esc or q to close.",
+        app.session_id
+    );
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .title("Diff — Changes")
+        .style(if app.theme == Theme::Dark { Style::default().fg(Color::White) } else { Style::default().fg(Color::Black) });
+    frame.render_widget(Clear, area);
+    frame.render_widget(Block::default().style(Style::default().bg(Color::Black)), area);
+    let inner = area.inner(&ratatui::layout::Margin { horizontal: 2, vertical: 1 });
+    let paragraph = Paragraph::new(text.as_str())
+        .block(block)
+        .wrap(Wrap { trim: false });
+    frame.render_widget(paragraph, inner);
 }
 
 fn cargo_check_summary() {
