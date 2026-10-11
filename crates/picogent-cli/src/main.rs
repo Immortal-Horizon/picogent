@@ -26,11 +26,14 @@ async fn main() {
         cli::Commands::Session { id } => {
             println!("Session {id} (not fully implemented)");
         }
-        cli::Commands::Config {} => {
-            println!("Config view (not fully implemented; use `cat ~/.config/picogent/picogent.json`");
+        cli::Commands::Agent { id, list } => {
+            println!("Agent command not fully wired (id={:?} list={})", id, list);
         }
-        cli::Commands::Serve { hostname, port } => {
-            println!("Server would start at {hostname}:{port} (not implemented in v1)");
+        cli::Commands::Config { .. } => {
+            commands::run(args.clone()).await.unwrap_or_else(|err| {
+                eprintln!("picogent error: {err}");
+                std::process::exit(1);
+            });
         }
     }
 }

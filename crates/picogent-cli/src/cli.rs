@@ -48,14 +48,25 @@ pub enum Commands {
     },
     /// View a session's messages/export
     Session { id: String },
+    /// Inspect / update agent settings
+    Agent {
+        /// Agent id (build | plan | general)
+        id: Option<String>,
+        /// List available agents
+        #[arg(long)]
+        list: bool,
+    },
     /// Inspect / update configuration
-    Config {},
-    /// Start the HTTP server (optional)
-    Serve {
-        #[arg(long, default_value = "127.0.0.1")]
-        hostname: String,
-        #[arg(long, default_value_t = 4096)]
-        port: u16,
+    Config {
+        /// Set default agent id
+        #[arg(long)]
+        agent: Option<String>,
+        /// Set default model reference
+        #[arg(long)]
+        model: Option<String>,
+        /// Print current configuration (default)
+        #[arg(long, default_value_t = true)]
+        show: bool,
     },
     /// Open the TUI
     Tui {},
