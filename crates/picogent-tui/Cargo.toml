@@ -1,0 +1,23 @@
+[package]
+name = "picogent-tui"
+description = "Rich terminal UI for Picogent (ratatui)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "picogent-tui"
+path = "src/main.rs"
+
+[dependencies]
+picogent-core = { path = "../picogent-core" }
+picogent-store = { path = "../picogent-store" }
+ratatui = { version = "0.26", features = ["all-widgets"] }
+crossterm = "0.27"
+tokio = { version = "1", features = ["full"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[dev-dependencies]
