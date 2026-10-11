@@ -1,0 +1,83 @@
+//! CLI command tree.
+
+use clap::{Parser, Subcommand};
+
+#[derive(Parser, Debug, Clone)]
+#[command(name = "picogent", version = env!("CARGO_PKG_VERSION"), about = "Picogent: a tiny agentic harness")]
+pub struct Cli {
+    #[command(subcommand)]
+    pub command: Commands,
+    #[arg(long, global = true, default_value = ".")]
+    pub directory: String,
+}
+
+#[derive(Subcommand, Debug, Clone)]
+pub enum Commands {
+    /// Run a session (interactive TUI or headless)
+    Run {
+        /// Prompt text
+        message: Vec<String>,
+        /// Resume a session
+        #[arg(short, long)]
+        session: Option<String>,
+        /// Continue from the latest session
+        #[arg(short, long)]
+        r#continue: bool,
+        /// Model reference (provider/model#variant)
+        #[arg(long)]
+        model: Option<String>,
+        /// Agent id
+        #[arg(long)]
+        agent: Option<String>,
+        /// Output format: default | json | silent
+        #[arg(long, value_enum, default_value_t = Format::Default)]
+        format: Format,
+        /// Auto-approve all permission requests
+        #[arg(long)]
+        auto: bool,
+        /// Skip all permission checks
+        #[arg(long)]
+        yolo: bool,
+    },
+    /// List sessions
+    Sessions {
+        #[arg(long, default_value = "10")]
+        limit: usize,
+        #[arg(long, default_value_t = Format::Table)]
+        format: Format,
+    },
+    /// View a session's messages/export
+    Session { id: String },
+    /// Inspect / update configuration
+    Config {},
+    /// Start the HTTP server (optional)
+    Serve {
+        #[arg(long, default_value = "127.0.0.1")]
+        hostname: String,
+        #[arg(long, default_value_t = 4096)]
+        port: u16,
+    },
+    /// Open the TUI
+    Tui {},
+    /// Show version
+    Version {},
+}
+
+impl std::fmt::Display for Format {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Format::Default => write!(f, "default"),
+            Format::Table => write!(f, "table"),
+            Format::Json => write!(f, "json"),
+            Format::Silent => write!(f, "silent"),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum Format {
+    Default,
+    Table,
+    Json,
+    Silent,
+}
