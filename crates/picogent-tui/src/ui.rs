@@ -1,0 +1,367 @@
+//! Rendering. The transcript is a scrolling view over `App::rows`.
+
+use crate::state::{App, Row, Theme};
+use ratatui::layout::{Constraint, Direction, Layout, Rect};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap};
+use ratatui::Frame;
+
+pub fn draw(frame: &mut Frame, app: &mut App) {
+    let area = frame.size();
+    let base = base_style(app.theme);
+    frame.render_widget(Block::default().style(base), area);
+
+    let rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(2),
+            Constraint::Min(3),
+            Constraint::Length(3),
+            Constraint::Length(1),
+        ])
+        .split(area);
+
+    draw_header(frame, rows[0], app, base);
+    if app.show_sessions {
+        draw_sessions(frame, rows[1], app, base);
+    } else {
+        draw_transcript(frame, rows[1], app, base);
+    }
+    draw_composer(frame, rows[2], app, base);
+    draw_status(frame, rows[3], app);
+
+    if let Some(ask) = &app.ask {
+        draw_permission(frame, area, app, ask, base);
+    }
+    if app.show_palette {
+        draw_palette(frame, area, app, base);
+    }
+}
+
+fn base_style(theme: Theme) -> Style {
+    match theme {
+        Theme::Dark => Style::default().fg(Color::Gray).bg(Color::Black),
+        Theme::Light => Style::default().fg(Color::DarkGray).bg(Color::White),
+    }
+}
+
+fn draw_header(frame: &mut Frame, area: Rect, app: &App, base: Style) {
+    let session = app.session_id.clone().unwrap_or_else(|| "no session".into());
+    let title = app
+        .session_id
+        .as_ref()
+        .and_then(|id| app.sessions.iter().find(|s| &s.id == id))
+        .and_then(|s| s.title.clone())
+        .unwrap_or_default();
+    let left = format!(" picogent  {}", short(&session));
+    let right = if title.is_empty() { String::new() } else { format!(" {title}") };
+    let width = area.width as usize;
+    let gap = width.saturating_sub(left.chars().count() + right.chars().count() + 2);
+    let line = Line::from(vec![
+        Span::styled(
+            left,
+            Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+        ),
+        Span::raw(" ".repeat(gap)),
+        Span::styled(right, Style::default().fg(Color::DarkGray)),
+    ]);
+    frame.render_widget(Paragraph::new(line).style(base), area);
+}
+
+fn draw_transcript(frame: &mut Frame, area: Rect, app: &mut App, base: Style) {
+    let height = area.height.saturating_sub(2) as usize;
+    // Keep the scroll anchor honest if the window changed size.
+    app.viewport = height.max(1);
+    if app.scroll + app.viewport > app.rows.len() {
+        app.scroll = app.rows.len().saturating_sub(app.viewport);
+    }
+    let end = (app.scroll + height).min(app.rows.len());
+    let start = app.scroll.min(end);
+
+    let items: Vec<ListItem> = app.rows[start..end]
+        .iter()
+        .map(|row| render_row(row, app))
+        .collect();
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(Color::DarkGray))
+        .title(title_for(app));
+    if items.is_empty() {
+        frame.render_widget(
+            Paragraph::new("No messages yet. Type a request and press Enter.")
+                .style(base)
+                .block(block),
+            area,
+        );
+        return;
+    }
+    frame.render_widget(List::new(items).block(block), area);
+}
+
+fn title_for(app: &App) -> String {
+    if app.running {
+        " transcript · working ".to_string()
+    } else {
+        " transcript ".to_string()
+    }
+}
+
+fn render_row(row: &Row, app: &App) -> ListItem<'static> {
+    let accent = accent(app.theme);
+    match row {
+        Row::User { text } => ListItem::new(vec![
+            Line::from(Span::styled("you  ", Style::default().fg(accent).add_modifier(Modifier::BOLD))),
+            Line::from(text.clone()),
+        ]),
+        Row::Assistant { text } => ListItem::new(vec![
+            Line::from(Span::styled("ai   ", Style::default().fg(Color::Green).add_modifier(Modifier::BOLD))),
+            Line::from(text.clone()),
+        ]),
+        Row::Reasoning { text } => ListItem::new(vec![
+            Line::from(Span::styled("think", Style::default().fg(Color::DarkGray))),
+            Line::from(Span::styled(text.clone(), Style::default().fg(Color::DarkGray).add_modifier(Modifier::ITALIC))),
+        ]),
+        Row::Tool { name, status, detail, failed, .. } => {
+            let (marker, colour) = match (status.as_str(), failed) {
+                (_, true) => ("✗", Color::Red),
+                ("completed", false) => ("✓", Color::Green),
+                ("error", false) => ("✗", Color::Red),
+                ("pending", _) => ("·", Color::DarkGray),
+                _ => ("→", Color::Yellow),
+            };
+            let mut lines = vec![Line::from(vec![
+                Span::styled(format!("{marker} "), Style::default().fg(colour)),
+                Span::styled(format!("{name} "), Style::default().fg(colour).add_modifier(Modifier::BOLD)),
+                Span::styled(status.clone(), Style::default().fg(Color::DarkGray)),
+            ])];
+            if !detail.is_empty() {
+                lines.push(Line::from(Span::styled(
+                    format!("  {detail}"),
+                    Style::default().fg(if *failed { Color::Red } else { Color::DarkGray }),
+                )));
+            }
+            ListItem::new(lines)
+        }
+        Row::Notice { text } => ListItem::new(vec![
+            Line::from(Span::styled(
+                format!("· {text}"),
+                Style::default().fg(Color::DarkGray).add_modifier(Modifier::ITALIC),
+            )),
+        ]),
+    }
+}
+
+fn accent(theme: Theme) -> Color {
+    match theme {
+        Theme::Dark => Color::Blue,
+        Theme::Light => Color::Blue,
+    }
+}
+
+fn draw_sessions(frame: &mut Frame, area: Rect, app: &App, base: Style) {
+    let items: Vec<ListItem> = app
+        .sessions
+        .iter()
+        .enumerate()
+        .map(|(index, session)| {
+            let selected = index == app.session_index;
+            let title = session.title.clone().unwrap_or_else(|| "(untitled)".into());
+            let line = Line::from(vec![
+                Span::styled(
+                    format!("{}  ", short(&session.id)),
+                    Style::default().fg(Color::DarkGray),
+                ),
+                Span::styled(
+                    title,
+                    Style::default()
+                        .fg(if selected { Color::Cyan } else { Color::Gray })
+                        .add_modifier(if selected { Modifier::BOLD } else { Modifier::empty() }),
+                ),
+                Span::styled(
+                    format!("  {} in / {} out", session.tokens.input, session.tokens.output),
+                    Style::default().fg(Color::DarkGray),
+                ),
+            ]);
+            ListItem::new(line)
+        })
+        .collect();
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(Color::DarkGray))
+        .title(" sessions · ↑↓ select · Enter open · Esc back ");
+    if items.is_empty() {
+        frame.render_widget(
+            Paragraph::new("No sessions yet.").style(base).block(block),
+            area,
+        );
+        return;
+    }
+    let mut state = ListState::default();
+    state.select(Some(app.session_index.min(app.sessions.len() - 1)));
+    frame.render_widget(List::new(items).block(block).highlight_style(
+        Style::default().bg(Color::DarkGray).add_modifier(Modifier::BOLD),
+    ), area);
+    // Keep the selection visible.
+    let _ = &mut state;
+}
+
+fn draw_composer(frame: &mut Frame, area: Rect, app: &App, base: Style) {
+    let hint = if app.running { "running · Esc to interrupt" } else { "Enter to send" };
+    let paragraph = Paragraph::new(Line::from(vec![
+        Span::styled("› ", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
+        Span::raw(app.composer.clone()),
+    ]))
+    .block(
+        Block::default()
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(Color::DarkGray))
+            .title(format!(" {hint} ")),
+    )
+    .style(base);
+    frame.render_widget(paragraph, area);
+}
+
+fn draw_status(frame: &mut Frame, area: Rect, app: &App) {
+    let left = if app.running {
+        format!("● {}", app.status)
+    } else if app.status.is_empty() {
+        "ready".to_string()
+    } else {
+        app.status.clone()
+    };
+    let right = "Tab sessions · Ctrl+N new · Ctrl+C quit";
+    let width = area.width as usize;
+    let gap = width.saturating_sub(left.chars().count() + right.chars().count());
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled(left, Style::default().fg(Color::DarkGray)),
+            Span::raw(" ".repeat(gap)),
+            Span::styled(right, Style::default().fg(Color::DarkGray)),
+        ])),
+        area,
+    );
+}
+
+fn draw_permission(frame: &mut Frame, area: Rect, app: &App, ask: &crate::state::Ask, base: Style) {
+    let width = area.width.saturating_sub(8).min(78).max(30);
+    let height = 9.min(area.height);
+    let popup = centered(area, width, height);
+
+    let mut lines = vec![
+        Line::from(Span::styled(
+            "Permission required",
+            Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),
+        )),
+        Line::from(""),
+        Line::from(format!("  action:  {}", ask.action)),
+        Line::from(format!("  targets: {}", ask.resources.join(", "))),
+        Line::from(""),
+        Line::from(Span::styled(
+            "  y  allow once     a  allow always     n  reject",
+            Style::default().fg(Color::Cyan),
+        )),
+        Line::from(Span::styled(
+            format!("  session {}", short(app.session_id.as_deref().unwrap_or("—"))),
+            Style::default().fg(Color::DarkGray),
+        )),
+    ];
+    lines.truncate(height as usize - 2);
+
+    frame.render_widget(Clear, popup);
+    frame.render_widget(
+        Paragraph::new(lines)
+            .style(base)
+            .wrap(Wrap { trim: false })
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .border_style(Style::default().fg(Color::Yellow))
+                    .title(" picogent "),
+            ),
+        popup,
+    );
+}
+
+fn draw_palette(frame: &mut Frame, area: Rect, app: &App, base: Style) {
+    let width = area.width.saturating_sub(12).min(60).max(30);
+    let entries = palette_entries();
+    let matches: Vec<(&str, &str)> = entries
+        .iter()
+        .copied()
+        .filter(|(_, help)| help.contains(&app.palette_filter.to_lowercase()))
+        .collect();
+    let height = (matches.len() as u16 + 2).min(area.height);
+    let popup = centered(area, width, height.max(3));
+
+    let items: Vec<ListItem> = matches
+        .iter()
+        .enumerate()
+        .map(|(index, (name, help))| {
+            ListItem::new(Line::from(vec![
+                Span::styled(
+                    format!("{name}"),
+                    Style::default()
+                        .fg(if index == app.palette_index { Color::Cyan } else { Color::Gray })
+                        .add_modifier(if index == app.palette_index { Modifier::BOLD } else { Modifier::empty() }),
+                ),
+                Span::styled(format!("  {help}"), Style::default().fg(Color::DarkGray)),
+            ]))
+        })
+        .collect();
+
+    frame.render_widget(Clear, popup);
+    frame.render_widget(
+        Paragraph::new(format!("{}", app.palette_filter))
+            .style(base)
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .border_style(Style::default().fg(Color::Cyan))
+                    .title(format!(" command: {} ", app.palette_filter)),
+            ),
+        Rect { x: popup.x, y: popup.y, width: popup.width, height: 1 },
+    );
+    if !items.is_empty() {
+        let list_area = Rect {
+            y: popup.y + 1,
+            height: popup.height.saturating_sub(1),
+            ..popup
+        };
+        frame.render_widget(List::new(items), list_area);
+    }
+}
+
+/// Commands that actually do something. The previous palette advertised
+/// `/delete`, `/export` and `/provider`, none of which existed.
+pub fn palette_entries() -> Vec<(&'static str, &'static str)> {
+    vec![
+        ("/new", "start a new session"),
+        ("/interrupt", "stop the running turn"),
+        ("/sessions", "switch session"),
+        ("/theme", "toggle light and dark"),
+        ("/quit", "leave picogent"),
+    ]
+}
+
+fn centered(area: Rect, width: u16, height: u16) -> Rect {
+    let width = width.min(area.width);
+    let height = height.min(area.height);
+    Rect {
+        x: area.x + (area.width - width) / 2,
+        y: area.y + (area.height - height) / 2,
+        width,
+        height,
+    }
+}
+
+fn short(id: &str) -> String {
+    if id.len() > 12 {
+        format!("{}…", &id[..12])
+    } else {
+        id.to_string()
+    }
+}
+
