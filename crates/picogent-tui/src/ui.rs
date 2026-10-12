@@ -341,6 +341,7 @@ pub fn palette_entries() -> Vec<(&'static str, &'static str)> {
         ("/new", "start a new session"),
         ("/interrupt", "stop the running turn"),
         ("/sessions", "switch session"),
+        ("/reload", "re-read config and reconnect MCP servers"),
         ("/theme", "toggle light and dark"),
         ("/quit", "leave picogent"),
     ]

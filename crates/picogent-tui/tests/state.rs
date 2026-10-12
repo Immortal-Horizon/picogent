@@ -175,7 +175,7 @@ fn every_palette_command_is_implemented() {
     for (command, _) in picogent_tui::ui::palette_entries() {
         let known = matches!(
             command,
-            "/new" | "/interrupt" | "/sessions" | "/theme" | "/quit"
+            "/new" | "/interrupt" | "/sessions" | "/reload" | "/theme" | "/quit"
         );
         assert!(known, "palette entry `{command}` is not implemented");
     }
