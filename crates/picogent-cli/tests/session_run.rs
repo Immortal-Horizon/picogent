@@ -127,7 +127,13 @@ impl Fixture {
             .current_dir(&self.config)
             .env("PICOGENT_DATA", &self.config)
             .env("PICOGENT_CONFIG", &self.config)
+            // Set explicitly so an ambient value cannot redirect the test at
+            // whatever database the developer happens to have open.
+            .env("PICOGENT_DB", self.config.join("picogent.db"))
             .env("PICOGENT_LOG", "")
+            .env_remove("ANTHROPIC_API_KEY")
+            .env_remove("OPENAI_API_KEY")
+            .env_remove("GEMINI_API_KEY")
             .output()
             .expect("failed to run picogent")
     }
