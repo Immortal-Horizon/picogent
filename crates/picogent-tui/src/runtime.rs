@@ -16,17 +16,19 @@ pub struct Runtime {
     pub bus: Bus,
     pub manager: SessionManager,
     pub permissions: Arc<Permissions>,
+    /// Tools offered by configured MCP servers.
+    pub mcp: Arc<picogent_core::mcp::McpRegistry>,
 }
 
 impl Runtime {
-    pub fn new(cwd: PathBuf) -> Result<Self, String> {
+    pub async fn new(cwd: PathBuf) -> Result<Self, String> {
         let store = picogent_store::Store::open(picogent_core::paths::database())
             .map_err(|err| err.to_string())?;
-        Self::with_store(cwd, store)
+        Self::with_store(cwd, store).await
     }
 
     /// Builds a runtime over an existing store, so tests can inject one.
-    pub fn with_store(cwd: PathBuf, store: picogent_store::Store) -> Result<Self, String> {
+    pub async fn with_store(cwd: PathBuf, store: picogent_store::Store) -> Result<Self, String> {
         let config = Config::load(&cwd)?;
         let store = Arc::new(store);
         let bus = Bus::with_store(4096, Arc::clone(&store));
@@ -42,17 +44,18 @@ impl Runtime {
             bus.clone(),
             Arc::clone(&store),
         ));
+        let mcp = Arc::new(picogent_core::mcp::McpRegistry::connect_all(&config.mcp).await);
         let manager = SessionManager::new(
             Arc::new(config.clone()),
             Arc::clone(&store),
             bus.clone(),
             Arc::new(Registry::build(&config, Catalog::bundled())),
-            Arc::new(ToolRegistry::builtin()),
+            Arc::new(ToolRegistry::builtin().with_mcp(&mcp)),
             Arc::clone(&permissions),
             cwd.clone(),
             cwd.clone(),
         );
-        Ok(Runtime { cwd, store, bus, manager, permissions })
+        Ok(Runtime { cwd, store, bus, manager, permissions, mcp })
     }
 
     /// Reopens sessions whose execution a previous process left mid-turn.

@@ -23,6 +23,12 @@ pub fn harness() -> Harness {
     )
     .expect("config");
     let store = picogent_store::Store::memory().expect("store");
-    let runtime = Runtime::with_store(root, store).expect("runtime");
+    // Building a runtime contacts MCP servers, so it needs a runtime of its own.
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("tokio")
+        .block_on(Runtime::with_store(root, store))
+        .expect("runtime");
     Harness { _dir: dir, runtime }
 }

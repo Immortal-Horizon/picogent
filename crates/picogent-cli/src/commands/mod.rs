@@ -14,7 +14,14 @@ use serde_json::json;
 pub async fn run(args: Cli) -> Result<(), String> {
     let cwd = std::env::current_dir()
         .map_err(|err| format!("cannot read the working directory: {err}"))?;
-    let runtime = Runtime::new(cwd)?;
+    let runtime = Runtime::new(cwd).await?;
+
+    // A server that could not be reached is reported before any turn starts.
+    // Silently continuing would leave the model advertising a capability that
+    // does nothing — the exact failure Phase 5 was opened to undo.
+    for failure in runtime.mcp_failures() {
+        eprintln!("warning: MCP server unavailable — {failure}");
+    }
 
     match args.command {
         Commands::Run { message, session, r#continue, model, agent, format, auto, yolo } => {

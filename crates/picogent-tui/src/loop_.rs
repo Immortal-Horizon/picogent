@@ -20,11 +20,14 @@ use std::time::{Duration, Instant};
 const TICK: Duration = Duration::from_millis(40);
 
 pub fn run(cwd: std::path::PathBuf) -> std::io::Result<()> {
-    let runtime = Runtime::new(cwd).map_err(std::io::Error::other)?;
     let tokio = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
         .build()
+        .map_err(std::io::Error::other)?;
+    // MCP servers are contacted here, so the runtime has to exist first.
+    let runtime = tokio
+        .block_on(Runtime::new(cwd))
         .map_err(std::io::Error::other)?;
 
     enable_raw_mode()?;
