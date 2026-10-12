@@ -229,6 +229,34 @@ fn run_command(
             }
         }
         "/sessions" => app.show_sessions = true,
+        "/reload" => {
+            // Re-registers config and MCP servers. Without this a server that
+            // failed to start stays broken for the whole process, and editing
+            // config means restarting.
+            match tokio.block_on(runtime.reload()) {
+                Ok(report) => {
+                    let mut lines = Vec::new();
+                    if !report.reconnected.is_empty() {
+                        lines.push(format!("reconnected {}", report.reconnected.join(", ")));
+                    }
+                    if !report.removed.is_empty() {
+                        lines.push(format!("removed {}", report.removed.join(", ")));
+                    }
+                    for (server, reason) in &report.failed {
+                        lines.push(format!("{server}: {reason}"));
+                    }
+                    if lines.is_empty() {
+                        lines.push(format!("{} tools, unchanged", report.tools.len()));
+                    }
+                    for line in lines {
+                        app.rows.push(Row::Notice { text: line });
+                    }
+                }
+                Err(err) => {
+                    app.rows.push(Row::Notice { text: format!("reload failed: {err}") });
+                }
+            }
+        }
         "/theme" => {
             app.theme = match app.theme {
                 Theme::Dark => Theme::Light,

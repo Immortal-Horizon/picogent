@@ -70,12 +70,13 @@ impl Runtime {
             self.bus.clone(),
             Arc::clone(&self.store),
         ));
+        let tools = register_mcp_tools(&self.mcp);
         SessionManager::new(
             Arc::new(self.config.clone()),
             Arc::clone(&self.store),
             self.bus.clone(),
             Arc::new(Registry::build(&self.config, Catalog::bundled())),
-            Arc::new(ToolRegistry::builtin().with_mcp(&self.mcp)),
+            tools,
             permissions,
             self.cwd.clone(),
             self.cwd.clone(),
@@ -99,6 +100,16 @@ impl Runtime {
             })
             .unwrap_or_else(|| "none configured (set `model` or export a provider API key)".to_string())
     }
+}
 
+/// Registers every tool a connected MCP server offers into a fresh registry.
+///
+/// Not a constructor argument: tools arrive after startup, and a later reload
+/// must be able to add and remove them without a new registry.
+fn register_mcp_tools(mcp: &picogent_core::mcp::McpRegistry) -> Arc<ToolRegistry> {
+    let tools = Arc::new(ToolRegistry::builtin());
+    for tool in mcp.tools() {
+        tools.register(picogent_core::registry::ToolEdit::add(tool));
     }
-
+    tools
+}
