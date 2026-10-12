@@ -55,6 +55,15 @@ impl Runtime {
         Ok(Runtime { cwd, store, bus, manager, permissions })
     }
 
+    /// Reopens sessions whose execution a previous process left mid-turn.
+    ///
+    /// Called once at startup. The caller decides how to surface each outcome —
+    /// recovery's limits (it does not replay the interrupted model call) belong
+    /// where the user can see them.
+    pub async fn recover(&self) -> Result<Vec<picogent_core::session::Recovery>, String> {
+        self.manager.recover().await.map_err(|err| err.to_string())
+    }
+
     pub fn project_id(&self) -> Result<String, String> {
         self.store
             .ensure_project(&self.cwd.to_string_lossy())

@@ -24,6 +24,17 @@ pub async fn execute(
         return Err("nothing to do: pass a prompt, or --session <id>".to_string());
     }
 
+    // Anything a previous process left mid-turn is resolved before this run
+    // starts one of its own.
+    for recovery in runtime.recover(options.mode).await? {
+        if options.format == Format::Default {
+            eprintln!(
+                "recovered session {}: {}",
+                recovery.session, recovery.reason
+            );
+        }
+    }
+
     // Subscribe before prompting so the first event cannot be missed.
     let mut events = runtime.bus.subscribe();
 
@@ -62,12 +73,7 @@ pub async fn execute(
     manager
         .prompt(
             &session.id,
-            PromptInput {
-                id: None,
-                text: options.text.clone(),
-                attachments: Vec::new(),
-                agent: options.agent.clone(),
-            },
+            PromptInput { text: options.text.clone(), agent: options.agent.clone(), ..Default::default() },
         )
         .await
         .map_err(|err| err.to_string())?;
