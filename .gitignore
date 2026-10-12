@@ -2,3 +2,11 @@
 *.pdb
 .env
 .DS_Store
+
+# The TypeScript reference checkout used for development. Never commit it.
+/opencode/
+
+# Scratch output from ad-hoc audits and diffs.
+*.txt
+!scripts/*.txt
+/diff_parts/
