@@ -19,20 +19,26 @@ pub struct Runtime {
     pub config: Config,
     pub store: Arc<picogent_store::Store>,
     pub bus: Bus,
+    /// Tools offered by configured MCP servers. Empty when none are configured.
+    pub mcp: Arc<picogent_core::mcp::McpRegistry>,
 }
 
 impl Runtime {
-    /// Loads configuration and opens the on-disk database.
+    /// Loads configuration, opens the on-disk database, and connects to any
+    /// configured MCP servers.
     ///
     /// Configuration errors are fatal rather than silently defaulted: running
     /// with a different ruleset than the user wrote is worse than not starting.
-    pub fn new(cwd: PathBuf) -> Result<Self, String> {
+    /// A server that will not start is *not* fatal — but it is reported, so a
+    /// capability the model can see is never one that quietly does nothing.
+    pub async fn new(cwd: PathBuf) -> Result<Self, String> {
         let config = Config::load(&cwd)?;
         let path = picogent_core::paths::database();
         let store = Arc::new(picogent_store::Store::open(&path).map_err(|err| err.to_string())?);
         // One store handle shared by the bus and the session manager.
         let bus = Bus::with_store(4096, Arc::clone(&store));
-        Ok(Runtime { cwd, config, store, bus })
+        let mcp = Arc::new(picogent_core::mcp::McpRegistry::connect_all(&config.mcp).await);
+        Ok(Runtime { cwd, config, store, bus, mcp })
     }
 
     pub fn project_id(&self) -> Result<String, String> {
@@ -69,11 +75,16 @@ impl Runtime {
             Arc::clone(&self.store),
             self.bus.clone(),
             Arc::new(Registry::build(&self.config, Catalog::bundled())),
-            Arc::new(ToolRegistry::builtin()),
+            Arc::new(ToolRegistry::builtin().with_mcp(&self.mcp)),
             permissions,
             self.cwd.clone(),
             self.cwd.clone(),
         )
+    }
+
+    /// Servers that could not be reached, as one line each.
+    pub fn mcp_failures(&self) -> Vec<String> {
+        self.mcp.failures().iter().map(|failure| failure.to_string()).collect()
     }
 
     /// The model a run will use, for display purposes.
