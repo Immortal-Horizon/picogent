@@ -45,7 +45,7 @@ pub async fn execute(
                 title: None,
                 agent: options.agent.clone(),
                 model: options.model.clone(),
-                parent_id: None,
+                ..Default::default()
             })
             .await
             .map_err(|err| err.to_string())?,
