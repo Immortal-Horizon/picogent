@@ -19,8 +19,15 @@ fn binary() -> std::path::PathBuf {
 }
 
 /// Runs the CLI with an isolated config + data directory.
+///
+/// Every path override is set explicitly, including `PICOGENT_DB`: inheriting
+/// an ambient value would point the test at whatever database the developer
+/// happens to have open.
 fn run(args: &[&str]) -> Output {
-    let dir = tempfile::tempdir().expect("tempdir");
+    invoke(&tempfile::tempdir().expect("tempdir"), args)
+}
+
+fn invoke(dir: &tempfile::TempDir, args: &[&str]) -> Output {
     let data = dir.path().join("data");
     let config = dir.path().join("config");
     std::fs::create_dir_all(&data).unwrap();
@@ -29,11 +36,13 @@ fn run(args: &[&str]) -> Output {
         .args(args)
         .env("PICOGENT_DATA", &data)
         .env("PICOGENT_CONFIG", &config)
+        .env("PICOGENT_DB", dir.path().join("picogent.db"))
         .env("PICOGENT_LOG", "")
         // Never inherit a real provider key: these tests must not call a model.
         .env_remove("ANTHROPIC_API_KEY")
         .env_remove("OPENAI_API_KEY")
         .env_remove("GEMINI_API_KEY")
+        .current_dir(dir.path())
         .output()
         .expect("failed to run picogent")
 }
@@ -123,23 +132,9 @@ fn replay_of_an_unknown_session_is_empty_not_an_error() {
 #[test]
 fn sessions_persist_between_invocations() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let data = dir.path().join("data");
-    let config = dir.path().join("config");
-    std::fs::create_dir_all(&data).unwrap();
-    std::fs::create_dir_all(&config).unwrap();
-    let invoke = |args: &[&str]| -> Output {
-        Command::new(binary())
-            .args(args)
-            .env("PICOGENT_DATA", &data)
-            .env("PICOGENT_CONFIG", &config)
-            .env("PICOGENT_LOG", "")
-            .output()
-            .expect("failed to run picogent")
-    };
-
-    assert!(invoke(&["sessions"]).status.success());
+    assert!(invoke(&dir, &["sessions"]).status.success());
     // Nothing has created a session, so the list stays empty but must not error.
-    let first = invoke(&["sessions", "--format", "json"]);
+    let first = invoke(&dir, &["sessions", "--format", "json"]);
     assert!(first.status.success(), "{}", stderr(&first));
     assert!(serde_json::from_str::<serde_json::Value>(&stdout(&first)).is_ok());
 }
