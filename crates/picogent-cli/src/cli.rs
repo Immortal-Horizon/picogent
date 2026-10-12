@@ -46,8 +46,23 @@ pub enum Commands {
         #[arg(long, default_value_t = Format::Table)]
         format: Format,
     },
-    /// View a session's messages/export
-    Session { id: String },
+    /// Show a session's transcript
+    Session {
+        id: String,
+        /// Output format: default | json
+        #[arg(long, value_enum, default_value_t = Format::Table)]
+        format: Format,
+    },
+    /// Print a session's durable event log
+    Replay {
+        id: String,
+        /// Resume after this sequence number
+        #[arg(long, default_value_t = 0)]
+        after: i64,
+        /// Output format: default | json
+        #[arg(long, value_enum, default_value_t = Format::Table)]
+        format: Format,
+    },
     /// Inspect / update agent settings
     Agent {
         /// Agent id (build | plan | general)

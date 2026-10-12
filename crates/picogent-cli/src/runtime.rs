@@ -1,0 +1,80 @@
+//! Process-wide wiring shared by every CLI command.
+//!
+//! One config, one store handle, one event bus. Commands must not open their
+//! own database: two handles mean two databases, and saved permissions or
+//! sessions written through one are invisible to the other.
+
+use picogent_core::bus::Bus;
+use picogent_core::catalog::Catalog;
+use picogent_core::config::Config;
+use picogent_core::permission::{Mode, Permissions};
+use picogent_core::provider::registry::Registry;
+use picogent_core::session::SessionManager;
+use picogent_core::tool::ToolRegistry;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+pub struct Runtime {
+    pub cwd: PathBuf,
+    pub config: Config,
+    pub store: Arc<picogent_store::Store>,
+    pub bus: Bus,
+}
+
+impl Runtime {
+    /// Loads configuration and opens the on-disk database.
+    ///
+    /// Configuration errors are fatal rather than silently defaulted: running
+    /// with a different ruleset than the user wrote is worse than not starting.
+    pub fn new(cwd: PathBuf) -> Result<Self, String> {
+        let config = Config::load(&cwd)?;
+        let path = picogent_core::paths::database();
+        let store = Arc::new(picogent_store::Store::open(&path).map_err(|err| err.to_string())?);
+        // One store handle shared by the bus and the session manager.
+        let bus = Bus::with_store(4096, Arc::clone(&store));
+        Ok(Runtime { cwd, config, store, bus })
+    }
+
+    pub fn project_id(&self) -> Result<String, String> {
+        self.store
+            .ensure_project(&self.cwd.to_string_lossy())
+            .map_err(|err| err.to_string())
+    }
+
+    /// Builds a session manager that shares this runtime's store and bus.
+    pub fn session_manager(&self, mode: Mode) -> SessionManager {
+        let permissions = Arc::new(Permissions::new(
+            &self.config,
+            &self.project_id().unwrap_or_else(|_| "prj_cli".to_string()),
+            &self.cwd.to_string_lossy(),
+            mode,
+            self.bus.clone(),
+            Arc::clone(&self.store),
+        ));
+        SessionManager::new(
+            Arc::new(self.config.clone()),
+            Arc::clone(&self.store),
+            self.bus.clone(),
+            Arc::new(Registry::build(&self.config, Catalog::bundled())),
+            Arc::new(ToolRegistry::builtin()),
+            permissions,
+            self.cwd.clone(),
+            self.cwd.clone(),
+        )
+    }
+
+    /// The model a run will use, for display purposes.
+    pub fn describe_model(&self, options: &crate::commands::run::RunOptions) -> String {
+        options
+            .model
+            .clone()
+            .or_else(|| self.config.model.clone())
+            .or_else(|| {
+                picogent_core::provider::registry::default_model(&self.config, Catalog::bundled())
+                    .map(|model| model.to_string_ref())
+            })
+            .unwrap_or_else(|| "none configured (set `model` or export a provider API key)".to_string())
+    }
+
+    }
+
