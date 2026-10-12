@@ -335,12 +335,7 @@ impl App {
             }
         }
         let Some(session_id) = self.session_id.clone() else { return };
-        let input = PromptInput {
-            id: None,
-            text: text.clone(),
-            attachments: Vec::new(),
-            agent: None,
-        };
+        let input = PromptInput::new(text.clone());
         if let Err(err) = tokio.block_on(runtime.manager.prompt(&session_id, input)) {
             self.status = format!("could not send the prompt: {err}");
             return;

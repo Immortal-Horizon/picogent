@@ -41,6 +41,19 @@ impl Runtime {
             .map_err(|err| err.to_string())
     }
 
+    /// Reopens sessions whose execution was cut off by a crash or shutdown.
+    ///
+    /// Run once per process before anything can start a turn. Recovery is
+    /// honest about its limits: it resolves the indeterminate state and reopens
+    /// the session, but it does not replay the interrupted model call, because
+    /// that request was never recorded.
+    pub async fn recover(&self, mode: Mode) -> Result<Vec<picogent_core::session::Recovery>, String> {
+        self.session_manager(mode)
+            .recover()
+            .await
+            .map_err(|err| err.to_string())
+    }
+
     /// Builds a session manager that shares this runtime's store and bus.
     pub fn session_manager(&self, mode: Mode) -> SessionManager {
         let permissions = Arc::new(Permissions::new(
