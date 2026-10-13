@@ -338,7 +338,7 @@ impl Tool for BrowserTool {
 }
 
 fn find_title(dom: &str) -> Option<String> {
-    super::webfetch::find_title(dom)
+    super::webfetch::html::title_of(dom)
 }
 
 #[cfg(test)]
