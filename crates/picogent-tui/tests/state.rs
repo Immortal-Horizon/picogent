@@ -268,3 +268,213 @@ fn event_with_session(
         durable: false,
     }
 }
+
+
+#[test]
+fn a_step_reports_tokens_time_and_cost() {
+    let harness = harness();
+    let mut app = harness.app();
+    // `on_event` drops anything not addressed to the open session, and a fresh
+    // harness has none — without this the guard under test would silently pass.
+    app.session_id = Some("ses_test".to_string());
+    app.on_event(
+        &harness.runtime,
+        &event(
+            "session.step.ended",
+            serde_json::json!({
+                "assistantMessageID": "msg_1",
+                "tokens": {"input": 1200, "output": 300, "reasoning": 50, "cacheRead": 900},
+                "cost": 0.0175,
+                "durationMs": 4200,
+            }),
+        ),
+    );
+
+    let row = app.rows.last().expect("a step row");
+    let picogent_tui::state::Row::Step { text, tokens, cost, duration_ms } = row else {
+        panic!("expected a Step row, got {row:?}");
+    };
+    assert_eq!(*tokens, 1550);
+    assert_eq!(*duration_ms, 4200);
+    assert!((*cost - 0.0175).abs() < 1e-9);
+    assert!(text.contains("1550 tokens"), "{text}");
+    assert!(text.contains("4.2s"), "{text}");
+    assert!(text.contains("900 cached"), "{text}");
+    assert!(text.contains("50 reasoning"), "{text}");
+    assert!(text.contains("$0.0175"), "{text}");
+}
+
+/// The totals on screen fold the per-step numbers. A status bar that has to be
+/// re-derived by hand is a number nobody checks.
+#[test]
+fn step_totals_accumulate() {
+    let harness = harness();
+    let mut app = harness.app();
+    app.session_id = Some("ses_test".to_string());
+    for _ in 0..3 {
+        app.on_event(
+            &harness.runtime,
+            &event(
+                "session.step.ended",
+                serde_json::json!({
+                    "assistantMessageID": "msg_1",
+                    "tokens": {"input": 100, "output": 50, "reasoning": 0, "cacheRead": 10},
+                    "cost": 0.01,
+                    "durationMs": 1000,
+                }),
+            ),
+        );
+    }
+    assert_eq!(app.spent.steps, 3);
+    assert_eq!(app.spent.tokens, 450);
+    assert_eq!(app.spent.cached, 30);
+    assert!((app.spent.cost - 0.03).abs() < 1e-9);
+    let summary = app.spent.summary();
+    assert!(summary.contains("3 steps"), "{summary}");
+    assert!(summary.contains("450 tokens"), "{summary}");
+}
+
+/// A step that reported no usage must not print a row of zeroes. It is noise that
+/// makes the rows carrying real numbers harder to see.
+#[test]
+fn a_step_with_no_usage_prints_nothing() {
+    let harness = harness();
+    let mut app = harness.app();
+    app.session_id = Some("ses_test".to_string());
+    app.rows.clear();
+    app.on_event(
+        &harness.runtime,
+        &event("session.step.ended", serde_json::json!({"assistantMessageID": "msg_1"})),
+    );
+    assert!(app.rows.is_empty(), "a zero step produced a row: {:?}", app.rows);
+    assert_eq!(app.spent.steps, 0);
+}
+
+/// The number on screen and the number in `picogent sessions` are the same
+/// number, and this is the test that says so.
+///
+/// The TUI folds `step.ended` events; the session row is written by the
+/// projector from the *same* event. If those two drift, the user is shown a cost
+/// that does not match the bill — and neither number would be obviously wrong on
+/// its own.
+#[test]
+fn the_view_total_matches_the_session_row() {
+    let harness = harness();
+    let store = &harness.runtime.store;
+    store
+        .exec(|connection| {
+            connection.execute(
+                "INSERT INTO project (id, directory, created_at) VALUES ('prj_x', '/w', 0)",
+                [],
+            )?;
+            connection.execute(
+                "INSERT INTO session (id, project_id, created_at, updated_at)
+                 VALUES ('ses_cost', 'prj_x', 0, 0)",
+                [],
+            )?;
+            Ok(())
+        })
+        .expect("seed");
+
+    let message = picogent_store::Message {
+        id: "msg_a1".to_string(),
+        session_id: "ses_cost".to_string(),
+        role: picogent_store::Role::Assistant,
+        created_at: 1,
+        completed_at: Some(1),
+        agent_id: None,
+        model_ref: None,
+        finish: Some("stop".to_string()),
+        error: None,
+        tokens: picogent_store::TokenUsage::default(),
+        cost: 0.0,
+    };
+    store.insert_message(&message).expect("message");
+    store
+        .append_event_and_project(
+            "ses_cost",
+            "session.step.ended",
+            "{\"assistantMessageID\":\"msg_a1\",\"sessionID\":\"ses_cost\",\"finish\":\"stop\",\"cost\":0.25,\"tokens\":{\"input\":1000,\"output\":500,\"reasoning\":100,\"cacheRead\":200}}",
+            picogent_store::project::project,
+        )
+        .expect("step");
+
+    let mut app = harness.app();
+    app.session_id = Some("ses_cost".to_string());
+    app.on_event(
+        &harness.runtime,
+        &event_with_session(
+            "ses_cost",
+            "session.step.ended",
+            serde_json::json!({
+                "assistantMessageID": "msg_a1",
+                "tokens": {"input": 1000, "output": 500, "reasoning": 100, "cacheRead": 200},
+                "cost": 0.25,
+                "durationMs": 1500,
+            }),
+        ),
+    );
+
+    let row = store.session("ses_cost").unwrap().unwrap();
+    assert_eq!(row.tokens.input, 1000, "the projection did not roll the step up");
+    assert_eq!(app.spent.tokens, row.tokens.input + row.tokens.output + row.tokens.reasoning);
+    assert_eq!(app.spent.cached, row.tokens.cache_read);
+    assert!((app.spent.cost - row.cost).abs() < 1e-9, "view {} vs session {}", app.spent.cost, row.cost);
+}
+
+/// Reopening a session rebuilds its totals from the transcript, rather than
+/// showing nothing until the next step — and never showing the *previous*
+/// session's numbers under the new one.
+#[test]
+fn reopening_a_session_restores_its_totals() {
+    let harness = harness();
+    let store = &harness.runtime.store;
+    store
+        .exec(|connection| {
+            connection.execute(
+                "INSERT INTO project (id, directory, created_at) VALUES ('prj_y', '/w', 0)",
+                [],
+            )?;
+            // Sessions first: a message is foreign-keyed to one, so inserting it
+            // before the row exists fails — which is the constraint working.
+            for (id, _) in [("ses_a", 0.10), ("ses_b", 0.40)] {
+                connection.execute(
+                    "INSERT INTO session (id, project_id, created_at, updated_at) VALUES (?1, 'prj_y', 0, 0)",
+                    [id],
+                )?;
+            }
+
+            Ok(())
+        })
+        .expect("seed");
+
+    for (id, cost) in [("ses_a", 0.10), ("ses_b", 0.40)] {
+        let message = picogent_store::Message {
+            id: format!("msg_{id}"),
+            session_id: id.to_string(),
+            role: picogent_store::Role::Assistant,
+            created_at: 1,
+            completed_at: Some(1),
+            agent_id: None,
+            model_ref: None,
+            finish: Some("stop".to_string()),
+            error: None,
+            tokens: picogent_store::TokenUsage { input: 100, output: 50, reasoning: 0, cache_read: 5, cache_write: 0 },
+            cost,
+        };
+        store.insert_message(&message).expect("message");
+    }
+    let mut app = harness.app();
+    app.session_id = Some("ses_a".to_string());
+    app.load_current(&harness.runtime);
+    assert!((app.spent.cost - 0.10).abs() < 1e-9, "{:?}", app.spent);
+
+    app.session_id = Some("ses_b".to_string());
+    app.load_current(&harness.runtime);
+    assert!(
+        (app.spent.cost - 0.40).abs() < 1e-9,
+        "the previous session's total was left on screen: {:?}",
+        app.spent
+    );
+    assert_eq!(app.spent.tokens, 150);
+}

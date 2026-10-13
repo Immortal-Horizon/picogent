@@ -19,6 +19,19 @@ pub enum Row {
         detail: String,
         failed: bool,
     },
+    /// What one model call cost, in tokens, money and time.
+    ///
+    /// Rendered from `session.step.ended`, which is the same event the projector
+    /// rolls the session totals up from — so the number on screen and the number
+    /// in `picogent sessions` cannot disagree. Computing it anywhere else would be
+    /// a second source of truth for money, which is the thing this project has
+    /// the standing rule about.
+    Step {
+        text: String,
+        tokens: u64,
+        cost: f64,
+        duration_ms: u64,
+    },
     Notice { text: String },
 }
 
@@ -66,6 +79,51 @@ pub struct App {
     streaming: String,
     /// The assistant message currently being streamed into.
     streaming_id: Option<String>,
+    /// What this view has spent, folded from `session.step.ended`.
+    ///
+    /// The *view's* total, not the session's: opening a session resets the
+    /// window, so what is on screen is what the user has watched happen. The
+    /// session row holds the lifetime figure.
+    pub spent: Spent,
+}
+
+/// Running totals for one view of a session.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Spent {
+    pub steps: u64,
+    pub tokens: u64,
+    pub cached: u64,
+    pub cost: f64,
+    pub duration_ms: u64,
+}
+
+impl Spent {
+    /// One line for the status bar.
+    ///
+    /// Cost is omitted below a cent: `$0.0001` on every turn is noise that
+    /// trains the eye to skip the number that matters.
+    pub fn summary(&self) -> String {
+        if self.steps == 0 {
+            return "no steps yet".to_string();
+        }
+        let mut text = format!("{} steps · {} tokens", self.steps, self.tokens);
+        if self.cached > 0 {
+            text.push_str(&format!(" · {} cached", self.cached));
+        }
+        if self.cost > 0.0 {
+            text.push_str(&format!(" · ${:.4}", self.cost));
+        }
+        text
+    }
+}
+
+/// Reads a number out of a nested JSON object, treating anything missing as zero.
+///
+/// Zero rather than an error: a provider that reports partial usage is normal,
+/// and a step that spent an unknown amount should still be shown at its known
+/// part rather than dropped from the transcript.
+fn number(value: &serde_json::Value, key: &str) -> u64 {
+    value.get(key).and_then(serde_json::Value::as_u64).unwrap_or(0)
 }
 
 pub struct Ask {
@@ -97,6 +155,7 @@ impl App {
             viewport: 20,
             streaming: String::new(),
             streaming_id: None,
+            spent: Spent::default(),
         };
         app.load_current(runtime);
         app
@@ -107,6 +166,9 @@ impl App {
         self.rows.clear();
         self.streaming.clear();
         self.streaming_id = None;
+        // Reset with the rows. Leaving the previous session's totals on screen
+        // under a new transcript is a number attached to the wrong thing.
+        self.spent = Spent::default();
         let Some(session_id) = self.session_id.clone() else {
             self.status = "no session".to_string();
             return;
@@ -115,6 +177,19 @@ impl App {
             self.status = "could not read the transcript".to_string();
             return;
         };
+        // Fold the totals from the same rows, so the cost shown on a reopened
+        // session matches what the session row reports.
+        for entry in &history {
+            if entry.message.role != Role::Assistant {
+                continue;
+            }
+            self.spent.steps += 1;
+            self.spent.tokens += entry.message.tokens.input
+                + entry.message.tokens.output
+                + entry.message.tokens.reasoning;
+            self.spent.cached += entry.message.tokens.cache_read;
+            self.spent.cost += entry.message.cost;
+        }
         for entry in &history {
             for part in &entry.parts {
                 match part.kind {
@@ -171,6 +246,7 @@ impl App {
             kind::STEP_STARTED => {
                 self.begin_step(&event.data);
             }
+            kind::STEP_ENDED => self.end_step(&event.data),
             kind::TEXT_DELTA => {
                 if let Some(delta) = event.data.get("delta").and_then(|value| value.as_str()) {
                     self.push_text(delta);
@@ -222,6 +298,51 @@ impl App {
             .to_string();
         self.streaming_id = Some(id);
         self.streaming.clear();
+    }
+
+    /// Records what one model call cost.
+    ///
+    /// Attached to the assistant message's own id, so a step whose text never
+    /// arrived — a failed call, a tool-only turn — still gets a row instead of
+    /// its numbers disappearing. A cost line that appears only when there was
+    /// also an answer is a cost line you cannot reconcile against the bill.
+    fn end_step(&mut self, data: &serde_json::Value) {
+        let tokens = data.get("tokens").cloned().unwrap_or(serde_json::Value::Null);
+        let input = number(&tokens, "input");
+        let output = number(&tokens, "output");
+        let reasoning = number(&tokens, "reasoning");
+        let cached = number(&tokens, "cacheRead");
+        let cost = data.get("cost").and_then(serde_json::Value::as_f64).unwrap_or(0.0);
+        let duration_ms = data
+            .get("durationMs")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0);
+
+        let total = input + output + reasoning;
+        if total == 0 && cost == 0.0 && duration_ms == 0 {
+            return;
+        }
+        self.spent.tokens += total;
+        self.spent.cached += cached;
+        self.spent.cost += cost;
+        self.spent.duration_ms += duration_ms;
+        self.spent.steps += 1;
+
+        let mut text = format!(
+            "{total} tokens in {:.1}s",
+            duration_ms as f64 / 1000.0
+        );
+        if cached > 0 {
+            text.push_str(&format!(" · {cached} cached"));
+        }
+        if reasoning > 0 {
+            text.push_str(&format!(" · {reasoning} reasoning"));
+        }
+        if cost > 0.0 {
+            text.push_str(&format!(" · ${cost:.4}"));
+        }
+        self.rows.push(Row::Step { text, tokens: total, cost, duration_ms });
+        self.scroll_to_end();
     }
 
     fn push_text(&mut self, delta: &str) {

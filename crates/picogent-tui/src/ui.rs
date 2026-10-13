@@ -144,6 +144,14 @@ fn render_row(row: &Row, app: &App) -> ListItem<'static> {
             }
             ListItem::new(lines)
         }
+        Row::Step { text, cost, .. } => ListItem::new(vec![Line::from(Span::styled(
+            format!("  {text}"),
+            // Cost is the part worth noticing, so it gets the only colour on the
+            // row. Everything else about a step is bookkeeping.
+            Style::default()
+                .fg(if *cost > 0.0 { Color::Yellow } else { Color::DarkGray })
+                .add_modifier(Modifier::ITALIC),
+        ))]),
         Row::Notice { text } => ListItem::new(vec![
             Line::from(Span::styled(
                 format!("· {text}"),
@@ -225,7 +233,7 @@ fn draw_composer(frame: &mut Frame, area: Rect, app: &App, base: Style) {
 }
 
 fn draw_status(frame: &mut Frame, area: Rect, app: &App) {
-    let left = if app.running {
+    let mut left = if app.running {
         format!("● {}", app.status)
     } else if app.status.is_empty() {
         "ready".to_string()
@@ -234,7 +242,29 @@ fn draw_status(frame: &mut Frame, area: Rect, app: &App) {
     };
     let right = "Tab sessions · Ctrl+N new · Ctrl+C quit";
     let width = area.width as usize;
-    let gap = width.saturating_sub(left.chars().count() + right.chars().count());
+    let right_len = right.chars().count();
+
+    // The hints are how you get out, so they are laid down first and the spend
+    // summary only takes what is left. Sizing the fit against the status alone
+    // pushed the hints off a narrow terminal — the user loses "Ctrl+C quit" on
+    // exactly the screen where they most need it.
+    let spent = app.spent.summary();
+    let left_len = left.chars().count();
+    let fits = spent != "no steps yet" && left_len + spent.chars().count() + 3 + right_len <= width;
+    if fits {
+        left = format!("{left}  ·  {spent}");
+    } else if left_len + right_len > width {
+        // Not even the status fits. Truncate it rather than the hints.
+        let keep = width.saturating_sub(right_len + 1);
+        let truncated: String = left.chars().take(keep).collect();
+        left = if truncated.chars().count() < left_len {
+            format!("{truncated}…")
+        } else {
+            truncated
+        };
+    }
+
+    let gap = width.saturating_sub(left.chars().count() + right_len);
     frame.render_widget(
         Paragraph::new(Line::from(vec![
             Span::styled(left, Style::default().fg(Color::DarkGray)),
