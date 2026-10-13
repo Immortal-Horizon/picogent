@@ -8,6 +8,15 @@ use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragra
 use ratatui::Frame;
 
 pub fn draw(frame: &mut Frame, app: &mut App) {
+    draw_with(frame, app, None)
+}
+
+/// Draws with everything the status bar needs.
+///
+/// The runtime is optional so the view can be rendered in a test with no store
+/// behind it; without it the undo hint is simply absent, which is a less
+/// informative status line rather than a wrong one.
+pub fn draw_with(frame: &mut Frame, app: &mut App, runtime: Option<&crate::runtime::Runtime>) {
     let area = frame.size();
     let base = base_style(app.theme);
     frame.render_widget(Block::default().style(base), area);
@@ -29,13 +38,16 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         draw_transcript(frame, rows[1], app, base);
     }
     draw_composer(frame, rows[2], app, base);
-    draw_status(frame, rows[3], app);
+    draw_status(frame, rows[3], app, runtime);
 
     if let Some(ask) = &app.ask {
         draw_permission(frame, area, app, ask, base);
     }
     if app.show_palette {
         draw_palette(frame, area, app, base);
+    }
+    if let Some(menu) = &app.menu {
+        draw_message_menu(frame, area, app, menu, base);
     }
 }
 
@@ -81,12 +93,13 @@ fn draw_transcript(frame: &mut Frame, area: Rect, app: &mut App, base: Style) {
 
     let items: Vec<ListItem> = app.rows[start..end]
         .iter()
-        .map(|row| render_row(row, app))
+        .enumerate()
+        .map(|(offset, row)| render_row(row, app, app.picking && start + offset == app.pick))
         .collect();
 
     let block = Block::default()
         .borders(Borders::ALL)
-        .border_style(Style::default().fg(Color::DarkGray))
+        .border_style(Style::default().fg(if app.picking { Color::Cyan } else { Color::DarkGray }))
         .title(title_for(app));
     if items.is_empty() {
         frame.render_widget(
@@ -97,7 +110,70 @@ fn draw_transcript(frame: &mut Frame, area: Rect, app: &mut App, base: Style) {
         );
         return;
     }
+    // While picking, say so in the transcript's own title bar rather than only in
+    // the status line — it is the panel the user's eyes are on.
+    let block = if app.picking {
+        block.title(format!(" {} · ↑↓ pick a message · Enter to choose · Esc to cancel ", title_for(app).trim()))
+    } else {
+        block
+    };
     frame.render_widget(List::new(items).block(block), area);
+}
+
+/// The fork/revert menu, anchored on the transcript.
+///
+/// Two actions and a preview of the message they act on. The preview matters:
+/// without it, confirming a revert that deletes most of a conversation is a leap
+/// of faith.
+fn draw_message_menu(
+    frame: &mut Frame,
+    area: Rect,
+    app: &App,
+    menu: &crate::state::MessageMenu,
+    base: Style,
+) {
+    let width = area.width.saturating_sub(10).min(64).max(32);
+    let height = 8.min(area.height);
+    let popup = centered(area, width, height);
+
+    let mut lines = vec![
+        Line::from(Span::styled(
+            format!(" on: {}", menu.preview),
+            Style::default().fg(Color::DarkGray).add_modifier(Modifier::ITALIC),
+        )),
+        Line::from(Span::raw("")),
+    ];
+    for (index, (label, help)) in crate::state::MessageAction::entries().iter().enumerate() {
+        let selected = index == menu.choice;
+        lines.push(Line::from(vec![
+            Span::styled(
+                format!(" {} ", if selected { "›" } else { " " }),
+                Style::default().fg(Color::Cyan),
+            ),
+            Span::styled(
+                (*label).to_string(),
+                Style::default()
+                    .fg(if selected { Color::Cyan } else { Color::Gray })
+                    .add_modifier(if selected { Modifier::BOLD } else { Modifier::empty() }),
+            ),
+        ]));
+        lines.push(Line::from(Span::styled(
+            format!("   {help}"),
+            Style::default().fg(Color::DarkGray),
+        )));
+    }
+    lines.push(Line::from(Span::raw("")));
+    lines.push(Line::from(Span::styled(
+        " ↑↓ choose · Enter confirm · Esc cancel",
+        Style::default().fg(Color::DarkGray),
+    )));
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(Color::Cyan))
+        .title(" message ");
+    let _ = app;
+    frame.render_widget(Paragraph::new(lines).style(base).block(block), popup);
 }
 
 fn title_for(app: &App) -> String {
@@ -108,17 +184,62 @@ fn title_for(app: &App) -> String {
     }
 }
 
-fn render_row(row: &Row, app: &App) -> ListItem<'static> {
+/// Marks the row the picker is on.
+///
+/// A `▌` gutter plus reversed text. The gutter matters: a picked row that only
+/// changes colour is invisible on a transcript where four other rows are already
+/// coloured, and a selection you cannot see is a selection you cannot trust.
+fn picked_row(lines: Vec<Line<'static>>, picked: bool) -> ListItem<'static> {
+    if !picked {
+        return ListItem::new(lines);
+    }
+    let marked: Vec<Line<'static>> = lines
+        .into_iter()
+        .map(|line| {
+            let mut spans = vec![Span::styled("▌", Style::default().fg(Color::Cyan))];
+            spans.extend(line.spans);
+            Line::from(spans)
+        })
+        .collect();
+    ListItem::new(marked).style(Style::default().bg(Color::DarkGray))
+}
+
+/// One line of a message, for the menu's preview.
+///
+/// Collapses whitespace so a multi-line paste does not blow the popup open, and
+/// cuts on a word boundary — a preview ending mid-word reads as a truncation
+/// bug rather than a design decision.
+pub fn preview(text: &str) -> String {
+    const LIMIT: usize = 56;
+    let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.chars().count() <= LIMIT {
+        return collapsed;
+    }
+    let cut: String = collapsed.chars().take(LIMIT).collect();
+    let cut = match cut.rfind(' ') {
+        Some(at) if at > LIMIT / 2 => cut[..at].to_string(),
+        _ => cut,
+    };
+    format!("{cut}…")
+}
+
+fn render_row(row: &Row, app: &App, picked: bool) -> ListItem<'static> {
     let accent = accent(app.theme);
     match row {
-        Row::User { text } => ListItem::new(vec![
-            Line::from(Span::styled("you  ", Style::default().fg(accent).add_modifier(Modifier::BOLD))),
-            Line::from(text.clone()),
-        ]),
-        Row::Assistant { text } => ListItem::new(vec![
-            Line::from(Span::styled("ai   ", Style::default().fg(Color::Green).add_modifier(Modifier::BOLD))),
-            Line::from(text.clone()),
-        ]),
+        Row::User { text, .. } => picked_row(
+            vec![
+                Line::from(Span::styled("you  ", Style::default().fg(accent).add_modifier(Modifier::BOLD))),
+                Line::from(text.clone()),
+            ],
+            picked,
+        ),
+        Row::Assistant { text, .. } => picked_row(
+            vec![
+                Line::from(Span::styled("ai   ", Style::default().fg(Color::Green).add_modifier(Modifier::BOLD))),
+                Line::from(text.clone()),
+            ],
+            picked,
+        ),
         Row::Reasoning { text } => ListItem::new(vec![
             Line::from(Span::styled("think", Style::default().fg(Color::DarkGray))),
             Line::from(Span::styled(text.clone(), Style::default().fg(Color::DarkGray).add_modifier(Modifier::ITALIC))),
@@ -232,8 +353,13 @@ fn draw_composer(frame: &mut Frame, area: Rect, app: &App, base: Style) {
     frame.render_widget(paragraph, area);
 }
 
-fn draw_status(frame: &mut Frame, area: Rect, app: &App) {
-    let mut left = if app.running {
+fn draw_status(
+    frame: &mut Frame,
+    area: Rect,
+    app: &App,
+    runtime: Option<&crate::runtime::Runtime>,
+) {
+    let left = if app.running {
         format!("● {}", app.status)
     } else if app.status.is_empty() {
         "ready".to_string()
@@ -250,7 +376,16 @@ fn draw_status(frame: &mut Frame, area: Rect, app: &App) {
     // exactly the screen where they most need it.
     let spent = app.spent.summary();
     let left_len = left.chars().count();
-    let fits = spent != "no steps yet" && left_len + spent.chars().count() + 3 + right_len <= width;
+    // An open undo window is time-limited and silently expires, so it is
+    // advertised rather than left for the user to discover it has gone.
+    let undo = if runtime.is_some_and(|runtime| app.can_undo(runtime)) {
+        " · /undo available"
+    } else {
+        ""
+    };
+    let mut left = format!("{left}{undo}");
+    let fits = spent != "no steps yet"
+        && left.chars().count() + spent.chars().count() + 3 + right_len <= width;
     if fits {
         left = format!("{left}  ·  {spent}");
     } else if left_len + right_len > width {
@@ -374,6 +509,7 @@ pub fn palette_entries() -> Vec<(&'static str, &'static str)> {
         ("/rename", "rename this session"),
         ("/fork", "copy this session and switch to the copy"),
         ("/revert", "empty this session's transcript"),
+        ("/undo", "take back the last revert"),
         ("/stats", "show token and cost usage"),
         ("/reload", "re-read config and reconnect MCP servers"),
         ("/theme", "toggle light and dark"),

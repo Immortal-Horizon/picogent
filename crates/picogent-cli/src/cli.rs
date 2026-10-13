@@ -57,17 +57,22 @@ pub enum Commands {
     Fork {
         /// Session to fork
         id: String,
-        /// Stop after this message; omit to copy the whole transcript
+        /// Copy up to and including this message; omit to copy everything
         #[arg(long)]
         at: Option<String>,
     },
-    /// Truncate a session's transcript back to a message
+    /// Truncate a session's transcript from a message onward
     Revert {
         /// Session to revert
         id: String,
-        /// Keep up to this message; omit to empty the session
+        /// Delete this message and everything after it; omit to empty the session
         #[arg(long)]
-        at: Option<String>,
+        from: Option<String>,
+    },
+    /// Take back the last revert, if nothing has been said since
+    Undo {
+        /// Session to undo in
+        id: String,
     },
     /// Rename a session
     Rename {

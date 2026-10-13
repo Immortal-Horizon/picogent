@@ -27,7 +27,7 @@ fn text_deltas_accumulate_into_one_row() {
         .rows
         .iter()
         .filter_map(|row| match row {
-            picogent_tui::state::Row::Assistant { text } => Some(text.clone()),
+            picogent_tui::state::Row::Assistant { text, .. } => Some(text.clone()),
             _ => None,
         })
         .collect();
@@ -118,7 +118,7 @@ fn other_sessions_events_are_ignored() {
         .rows
         .iter()
         .filter_map(|row| match row {
-            picogent_tui::state::Row::Assistant { text } => Some(text.clone()),
+            picogent_tui::state::Row::Assistant { text, .. } => Some(text.clone()),
             _ => None,
         })
         .collect();

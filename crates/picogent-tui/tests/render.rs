@@ -136,8 +136,8 @@ fn every_row_type_renders() {
     app.session_id = Some("ses_test".to_string());
     app.viewport = 20;
     app.rows = vec![
-        Row::User { text: "a question".into() },
-        Row::Assistant { text: "an answer".into() },
+        Row::User { id: "msg_u1".into(), text: "a question".into() },
+        Row::Assistant { id: "msg_a1".into(), text: "an answer".into() },
         Row::Reasoning { text: "thinking".into() },
         Row::Tool {
             id: "call_1".into(),
