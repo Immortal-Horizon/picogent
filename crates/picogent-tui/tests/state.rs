@@ -133,10 +133,10 @@ fn terminal_events_finish_the_turn() {
     app.session_id = Some("ses_test".into());
 
     app.on_event(&harness.runtime, &event("session.execution.started", json!({})));
-    assert!(app.running, "the turn should be marked running");
+    assert!(app.running(), "the turn should be marked running");
 
     app.on_event(&harness.runtime, &event("session.execution.failed", json!({"error": "nope"})));
-    assert!(!app.running, "a terminal event must clear running");
+    assert!(!app.running(), "a terminal event must clear running");
     assert!(app.rows.iter().any(|row| matches!(
         row,
         picogent_tui::state::Row::Notice { text } if text == "nope"

@@ -186,7 +186,7 @@ fn handle_key(
             // Esc is the way *out* of the app's modes and the way *in* to
             // picking. Interrupting is what it means when a turn is running,
             // because that is the only thing worth stopping right then.
-            if app.running {
+            if app.running() {
                 app.interrupt(runtime, tokio);
             } else if let Err(err) = app.begin_pick() {
                 app.rows.push(crate::state::Row::Notice { text: err });

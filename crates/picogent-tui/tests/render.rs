@@ -155,3 +155,254 @@ fn every_row_type_renders() {
         assert!(screen.contains(expected), "`{expected}` did not render:\n{screen}");
     }
 }
+
+// ---------------------------------------------------------------------------
+// Session tabs
+// ---------------------------------------------------------------------------
+
+/// Builds a view over titled sessions, with the one at `open` current.
+///
+/// The list is built by hand rather than through `runtime.sessions()`, which
+/// filters by a project id derived from the working directory — so anything
+/// seeded here under a made-up project id would come back empty, and the fixture
+/// would quietly test an app with no sessions at all.
+fn with_sessions(app: &mut App, titles: &[String], open: usize) {
+    app.sessions = titles
+        .iter()
+        .enumerate()
+        .map(|(index, title)| picogent_store::Session {
+            id: format!("ses_{index}"),
+            parent_id: None,
+            forked_from: None,
+            project_id: "prj_r".to_string(),
+            title: Some(title.clone()),
+            agent_id: None,
+            model_ref: None,
+            created_at: index as i64,
+            updated_at: index as i64,
+            archived_at: None,
+            tokens: Default::default(),
+            cost: 0.0,
+        })
+        .collect();
+    app.session_id = Some(format!("ses_{open}"));
+    app.session_index = app.sessions.iter().position(|s| Some(&s.id) == app.session_id.as_ref()).unwrap_or(0);
+    app.rows = vec![Row::Notice { text: "body".into() }];
+}
+
+/// One session is not a tab bar. The title alone already says which session you
+/// are in, and a strip of one is the chrome with nothing to do.
+#[test]
+fn a_single_session_gets_no_tab_bar() {
+    let harness = support::harness();
+    let mut app = harness.app();
+    with_sessions(&mut app, &["only one".to_string()], 0);
+
+    let screen = render(&mut app, 100, 24).join("\n");
+    assert!(
+        screen.contains("only one"),
+        "the session title is not on screen:\n{screen}"
+    );
+    assert!(
+        !screen.contains('▎') && !screen.contains('▌'),
+        "a single session got a tab bar"
+    );
+}
+
+/// With several sessions you cannot see the others at all, and the switcher is
+/// modal — you have to enter it, move, and guess. The strip answers "what else
+/// is there" without leaving the transcript.
+#[test]
+fn several_sessions_are_all_visible_without_opening_the_switcher() {
+    let harness = support::harness();
+    let mut app = harness.app();
+    with_sessions(
+        &mut app,
+        &["alpha work".into(), "beta work".into(), "gamma work".into()],
+        1,
+    );
+
+    let screen = render(&mut app, 110, 24).join("\n");
+    for title in ["alpha work", "beta work", "gamma work"] {
+        assert!(screen.contains(title), "{title:?} is not on screen:\n{screen}");
+    }
+}
+
+/// A session you left working has to be visible as working. This is the reason
+/// the strip exists at all: the event filter drops every event for a session you
+/// are not in, so without this there was no way to know one was still running.
+#[test]
+fn a_session_left_running_is_marked_as_running() {
+    let harness = support::harness();
+    let mut app = harness.app();
+    with_sessions(&mut app, &["busy one".to_string(), "idle one".to_string()], 0);
+
+    let before = render(&mut app, 110, 24).join("\n");
+    app.on_event(
+        &harness.runtime,
+        &picogent_core::bus::Event {
+            id: "evt".into(),
+            created: 0,
+            kind: picogent_core::bus::kind::SESSION_EXECUTION_STARTED.into(),
+            session_id: Some("ses_1".into()),
+            data: json!({}),
+            seq: None,
+            durable: false,
+        },
+    );
+    let after = render(&mut app, 110, 24);
+
+    assert_ne!(
+        before, after.join("\n"),
+        "starting a turn in another session changed nothing on screen"
+    );
+    // The marker sits next to the session that is running, not on the open one.
+    let running_line = after
+        .iter()
+        .find(|line| line.contains("idle one"))
+        .expect("the running session is not on screen at all");
+    assert!(
+        running_line.contains('●'),
+        "the session with a turn in flight is not marked: {running_line}"
+    );
+}
+
+/// The strip must never be the reason something important is pushed off. A
+/// narrow terminal loses tabs, not the session you are in.
+/// The strip must never be the reason something important is pushed off. A
+/// narrow terminal loses tabs, not the session you are in.
+///
+/// 46 is the floor the hint line already sets by itself — the hints are 38
+/// columns and no arrangement shows them in fewer. This asserts the strip adds
+/// no cost on top of that floor, not that the floor moves.
+#[test]
+fn a_narrow_terminal_keeps_the_session_you_are_in() {
+    let harness = support::harness();
+    let mut app = harness.app();
+    with_sessions(
+        &mut app,
+        &["a very long session title indeed".into(), "another long one".into(), "third".into()],
+        2,
+    );
+
+    for width in [46u16, 50, 60, 110] {
+        let screen = render(&mut app, width, 24).join("\n");
+        assert!(
+            screen.contains("third"),
+            "at width {width} the open session is not on screen:\n{screen}"
+        );
+        assert!(
+            screen.contains("Ctrl+C quit"),
+            "at width {width} the way out was pushed off:\n{screen}"
+        );
+    }
+}
+
+/// At that floor the *other* sessions are what gives way — counted, not dropped
+/// in silence. A strip that quietly shows two of nine is lying about how many.
+#[test]
+fn a_narrow_terminal_admits_what_it_dropped() {
+    let harness = support::harness();
+    let mut app = harness.app();
+    with_sessions(
+        &mut app,
+        &["a very long session title indeed".into(), "another long one".into(), "third".into()],
+        2,
+    );
+
+    let screen = render(&mut app, 46, 24).join("\n");
+    assert!(
+        screen.contains("more"),
+        "tabs were dropped without saying how many:\n{screen}"
+    );
+    assert!(
+        screen.contains("third"),
+        "and the session you are in was among them:\n{screen}"
+    );
+}
+
+/// Short titles are the harder case, not the easy one.
+///
+/// With long titles so few fit that the "+N more" notice has room left over.
+/// With short titles they all nearly fit — and the layout used to add the
+/// notice only if it happened to still fit, so a terminal wide enough for the
+/// tabs but not the notice dropped them in silence. Caught by rendering the
+/// strip and reading it.
+#[test]
+fn short_titles_are_still_counted_when_they_do_not_fit() {
+    let harness = support::harness();
+    let mut app = harness.app();
+    with_sessions(&mut app, &["a".into(), "b".into(), "c".into(), "d".into(), "e".into()], 0);
+
+    for width in [20u16, 30, 40, 46, 60] {
+        let screen = render(&mut app, width, 24).join("\n");
+        let shown = ["a", "b", "c", "d", "e"]
+            .iter()
+            .filter(|t| screen.contains(&format!(" {t} ")))
+            .count();
+        // The invariant is conditional, and deliberately so: the notice is owed
+        // only when something was actually left out. Asserting it
+        // unconditionally would be asserting a lie at the widths where
+        // everything fits.
+        assert_eq!(
+            screen.contains("more"),
+            shown < 5,
+            "at width {width}, {shown} of 5 sessions are shown but the `+N more` \
+             notice says the opposite:\n{screen}"
+        );
+        assert!(
+            screen.contains(" a "),
+            "at width {width} the open session was dropped:\n{screen}"
+        );
+    }
+}
+
+/// Hidden tabs are counted rather than silently dropped. A strip that quietly
+/// shows four of nine sessions is lying about how many there are.
+#[test]
+fn hidden_tabs_are_counted() {
+    let harness = support::harness();
+    let mut app = harness.app();
+    let titles: Vec<String> = (0..9).map(|i| format!("session number {i}")).collect();
+    let borrowed: Vec<&str> = titles.iter().map(String::as_str).collect();
+    with_sessions(&mut app, &titles, 0);
+
+    let wide = render(&mut app, 200, 24).join("\n");
+    assert!(
+        borrowed.iter().all(|t| wide.contains(t)),
+        "a wide terminal should show every session:\n{wide}"
+    );
+    assert!(!wide.contains("more"), "nothing is hidden at width 200: {wide}");
+
+    let narrow = render(&mut app, 40, 24).join("\n");
+    assert!(
+        narrow.contains("more"),
+        "a narrow terminal hid sessions without saying so:\n{narrow}"
+    );
+}
+
+/// The strip replaces the old single-session header rather than being drawn
+/// above it, so a wide terminal does not carry both.
+#[test]
+fn the_strip_replaces_the_old_header() {
+    let harness = support::harness();
+    let mut app = harness.app();
+    with_sessions(&mut app, &["one".to_string(), "two".to_string()], 0);
+
+    let screen = render(&mut app, 110, 24);
+    let header = &screen[0];
+    assert!(
+        header.contains("one") && header.contains("two"),
+        "the header does not carry both sessions: {header}"
+    );
+    assert!(
+        !header.contains("ses_"),
+        "the header still shows a raw session id: {header}"
+    );
+    // And the transcript below it is untouched.
+    assert!(
+        screen.iter().any(|line| line.contains("body")),
+        "the transcript did not survive the header change:\n{}",
+        screen.join("\n")
+    );
+}

@@ -5,6 +5,7 @@ use crate::runtime::Runtime;
 use picogent_core::bus::{kind, Event};
 use picogent_core::session::{CreateOptions, PromptInput};
 use picogent_store::{PartKind, Role};
+use std::collections::HashSet;
 
 /// One renderable line of the transcript.
 ///
@@ -55,7 +56,7 @@ impl Row {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Theme {
     Dark,
     Light,
@@ -69,7 +70,13 @@ pub struct App {
     pub session_id: Option<String>,
     pub rows: Vec<Row>,
     pub composer: String,
-    pub running: bool,
+    /// Sessions with a turn in flight.
+    ///
+    /// This was one `running: bool`, which is only ever a true statement about
+    /// whichever session happens to be open. It could not answer "is anything
+    /// still going?", and switching sessions carried one session's status onto
+    /// another. A set of ids is the thing the question is actually about.
+    running: HashSet<String>,
     pub status: String,
     /// The permission request currently awaiting an answer.
     pub ask: Option<Ask>,
@@ -289,7 +296,7 @@ impl App {
             session_id,
             rows: Vec::new(),
             composer: String::new(),
-            running: false,
+            running: HashSet::new(),
             status: String::new(),
             ask: None,
             show_sessions: false,
@@ -309,6 +316,54 @@ impl App {
         };
         app.load_current(runtime);
         app
+    }
+
+    /// Whether the open session has a turn in flight.
+    ///
+    /// What most of the chrome wants: the composer is disabled, `Esc` interrupts.
+    /// Scoped to the open session on purpose — another session working is not a
+    /// reason to lock up the one you are typing into.
+    pub fn running(&self) -> bool {
+        self.session_id
+            .as_deref()
+            .is_some_and(|id| self.running.contains(id))
+    }
+
+    /// Whether this session has a turn in flight, whether or not it is open.
+    pub fn is_running(&self, session: &str) -> bool {
+        self.running.contains(session)
+    }
+
+    /// Whether any session has a turn in flight.
+    ///
+    /// The question a single flag could not answer. Sessions work
+    /// independently, so leaving one and starting another is ordinary, and "did
+    /// I leave something burning?" is a question this program should be able to
+    /// answer rather than making the user go and look.
+    pub fn any_running(&self) -> bool {
+        !self.running.is_empty()
+    }
+
+    /// Records a turn starting or ending, for whichever session it belongs to.
+    ///
+    /// An event with no session is taken as the open one, which is what it has
+    /// always meant here.
+    fn track_execution(&mut self, event: &Event) {
+        let Some(session) = event.session_id.as_deref().or(self.session_id.as_deref()) else {
+            return;
+        };
+        let session = session.to_string();
+        match event.kind.as_str() {
+            kind::SESSION_EXECUTION_STARTED => {
+                self.running.insert(session);
+            }
+            kind::SESSION_EXECUTION_SUCCEEDED
+            | kind::SESSION_EXECUTION_FAILED
+            | kind::SESSION_EXECUTION_INTERRUPTED => {
+                self.running.remove(&session);
+            }
+            _ => {}
+        }
     }
 
     /// Rebuilds the transcript from the store. Called on open and on switch.
@@ -390,6 +445,12 @@ impl App {
 
     /// Folds one bus event into the view.
     pub fn on_event(&mut self, runtime: &Runtime, event: &Event) {
+        // Before the filter below, not after. Everything else in this function is
+        // about the session on screen, but whether a turn is in flight is the one
+        // fact that must survive switching away — a turn you left running is
+        // exactly the turn you need to know is still running.
+        self.track_execution(event);
+
         // Only the open session's events reach the transcript.
         if event.session_id.as_deref() != self.session_id.as_deref() {
             return;
@@ -421,7 +482,8 @@ impl App {
             }
             kind::PERMISSION_ASKED => self.on_permission_ask(&event.data),
             kind::SESSION_EXECUTION_STARTED => {
-                self.running = true;
+                // Already recorded by 	rack_execution, for whichever session it
+                // belongs to rather than only the open one.
                 self.status = "working".to_string();
             }
             kind::SESSION_EXECUTION_SUCCEEDED => self.finish("done", true),
@@ -600,7 +662,6 @@ fn begin_step(&mut self, data: &serde_json::Value) {
     }
 
     fn finish(&mut self, message: &str, ok: bool) {
-        self.running = false;
         self.streaming.clear();
         self.streaming_id = None;
         self.status = message.to_string();
@@ -612,7 +673,7 @@ fn begin_step(&mut self, data: &serde_json::Value) {
 
     pub fn submit(&mut self, runtime: &Runtime, tokio: &tokio::runtime::Handle) {
         let text = self.composer.trim().to_string();
-        if text.is_empty() || self.running {
+        if text.is_empty() || self.running() {
             return;
         }
         if self.session_id.is_none() {
@@ -635,7 +696,7 @@ fn begin_step(&mut self, data: &serde_json::Value) {
         }
         self.rows.push(Row::User { id: String::new(), text });
         self.composer.clear();
-        self.running = true;
+        self.running.insert(session_id);
         self.status = "working".to_string();
         self.scroll_to_end();
     }
@@ -714,7 +775,7 @@ fn begin_step(&mut self, data: &serde_json::Value) {
         match command.as_str() {
             "/new" => self.new_session(runtime, tokio),
             "/interrupt" => {
-                if !self.running {
+                if !self.running() {
                     self.rows.push(Row::Notice { text: "nothing is running".into() });
                 } else {
                     self.interrupt(runtime, tokio);
@@ -814,7 +875,7 @@ fn begin_step(&mut self, data: &serde_json::Value) {
     }
 
     pub fn open_menu(&mut self) -> Result<(), String> {
-        if self.running {
+        if self.running() {
             return Err("interrupt the turn before changing the transcript".to_string());
         }
         let Some((message, preview)) = self.picked() else {
@@ -903,6 +964,13 @@ fn begin_step(&mut self, data: &serde_json::Value) {
         message: &str,
     ) -> Result<(), String> {
         let session = self.current()?;
+        // A fork takes you somewhere else, and the event filter drops every
+        // later event for this session. Forking mid-turn would leave it running
+        // with nothing on screen and no way back to it — so, like reverting,
+        // this refuses while a turn is in flight.
+        if self.is_running(&session) {
+            return Err("interrupt the turn before forking".to_string());
+        }
         let fork = tokio
             .block_on(runtime.manager.fork(&session, Some(message)))
             .map_err(|err| format!("fork failed: {err}"))?;
@@ -923,7 +991,7 @@ fn begin_step(&mut self, data: &serde_json::Value) {
         session: &str,
         message: &str,
     ) -> Result<(), String> {
-        if self.running {
+        if self.is_running(session) {
             return Err("interrupt the turn before reverting".to_string());
         }
         let report = tokio
@@ -965,7 +1033,7 @@ fn begin_step(&mut self, data: &serde_json::Value) {
             });
             return;
         };
-        if self.running {
+        if self.is_running(&session) {
             self.rows.push(Row::Notice { text: "interrupt the turn before undoing".into() });
             return;
         }
@@ -1053,7 +1121,7 @@ fn begin_step(&mut self, data: &serde_json::Value) {
                 return;
             }
         };
-        if self.running {
+        if self.is_running(&session) {
             // A live step is reading the transcript. Cutting it out from under
             // one leaves a conversation with a hole in it.
             self.rows.push(Row::Notice { text: "interrupt the turn before reverting".into() });
