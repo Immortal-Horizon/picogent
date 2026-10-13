@@ -70,7 +70,7 @@ impl Runtime {
             self.bus.clone(),
             Arc::clone(&self.store),
         ));
-        let tools = register_mcp_tools(&self.mcp);
+        let tools = register_mcp_tools(&self.mcp, &self.config);
         SessionManager::new(
             Arc::new(self.config.clone()),
             Arc::clone(&self.store),
@@ -106,8 +106,11 @@ impl Runtime {
 ///
 /// Not a constructor argument: tools arrive after startup, and a later reload
 /// must be able to add and remove them without a new registry.
-fn register_mcp_tools(mcp: &picogent_core::mcp::McpRegistry) -> Arc<ToolRegistry> {
-    let tools = Arc::new(ToolRegistry::builtin());
+fn register_mcp_tools(
+    mcp: &picogent_core::mcp::McpRegistry,
+    config: &picogent_core::Config,
+) -> Arc<ToolRegistry> {
+    let tools = Arc::new(ToolRegistry::from_config(config));
     for tool in mcp.tools() {
         tools.register(picogent_core::registry::ToolEdit::add(tool));
     }
