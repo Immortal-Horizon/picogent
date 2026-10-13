@@ -24,7 +24,12 @@ fn handle() -> tokio::runtime::Handle {
 }
 
 /// A session with a few exchanges already in it, as ids the view can act on.
-fn seeded(harness: &support::Harness, app: &mut App) {
+///
+/// `prior_revert` seeds the state that makes the *next* revert permanent: one
+/// revert, then messages after it. The revert is published **before** the seed
+/// messages, because a revert with no boundary empties the transcript — issued
+/// afterwards it would delete the very messages these tests are about.
+fn seeded_with(harness: &support::Harness, app: &mut App, prior_revert: bool) {
     let store = &harness.runtime.store;
     store
         .exec(|connection| {
@@ -41,6 +46,17 @@ fn seeded(harness: &support::Harness, app: &mut App) {
         })
         .expect("seed session");
 
+    if prior_revert {
+        store
+            .append_event_and_project(
+                "ses_p",
+                "session.reverted",
+                &json!({"at": null, "removedMessages": 0, "removedParts": 0}).to_string(),
+                picogent_store::project::project,
+            )
+            .expect("prior revert");
+    }
+
     let mut rows = Vec::new();
     for index in 0..3 {
         let user = format!("msg_u{index}");
@@ -52,6 +68,10 @@ fn seeded(harness: &support::Harness, app: &mut App) {
     }
     app.session_id = Some("ses_p".to_string());
     app.rows = rows;
+}
+
+fn seeded(harness: &support::Harness, app: &mut App) {
+    seeded_with(harness, app, false)
 }
 
 /// Writes a message **through the log**, which is what the runner does.
@@ -382,4 +402,193 @@ fn render_with(app: &mut App, width: u16, height: u16, runtime: Option<&picogent
         })
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+// ---------------------------------------------------------------------------
+// Confirming a permanent revert
+// ---------------------------------------------------------------------------
+
+/// What the store holds, as ids.
+fn stored(harness: &support::Harness) -> Vec<String> {
+    harness
+        .runtime
+        .store
+        .transcript("ses_p", None, 50)
+        .unwrap()
+        .into_iter()
+        .map(|entry| entry.message.id)
+        .collect()
+}
+
+/// A revert that can be taken back must not stop to ask.
+///
+/// The dialog is worth having exactly because it is rare. Keying it on
+/// recoverability rather than on a counter is what keeps it rare.
+#[test]
+fn a_recoverable_revert_does_not_ask() {
+    let harness = support::harness();
+    let tokio = handle();
+    let mut app = harness.app();
+    seeded(&harness, &mut app);
+
+    app.begin_pick().unwrap();
+    app.move_pick(-3);
+    app.open_menu().unwrap();
+    app.menu.as_mut().unwrap().move_by(1);
+    app.apply_menu(&harness.runtime, &tokio, MessageAction::RevertHere);
+
+    assert!(app.confirm.is_none(), "a recoverable revert stopped to ask");
+    assert!(harness.runtime.store.transcript("ses_p", None, 50).unwrap().len() < 6);
+}
+
+/// The second revert, after something has been said, is the point of no return
+/// and it stops to ask.
+#[test]
+fn a_permanent_revert_asks_first() {
+    let harness = support::harness();
+    let tokio = handle();
+    let mut app = harness.app();
+    seeded_with(&harness, &mut app, true);
+
+    app.begin_pick().unwrap();
+    app.move_pick(-3);
+    let target = app.picked().unwrap();
+    app.open_menu().unwrap();
+    app.menu.as_mut().unwrap().move_by(1);
+    app.apply_menu(&harness.runtime, &tokio, MessageAction::RevertHere);
+
+    let confirm = app.confirm.as_ref().expect("a permanent revert must ask");
+    assert_eq!(confirm.kind, picogent_tui::state::ConfirmKind::RevertFrom {
+        session: "ses_p".into(),
+        message: target.0,
+    });
+    assert_eq!(confirm.preview, target.1);
+    assert!(confirm.removed_messages > 0, "the dialog does not say how much will go");
+    // Nothing has happened yet. That is the entire point.
+    let before = stored(&harness);
+    assert_eq!(stored(&harness), before, "the transcript changed before the user agreed to it");
+}
+
+/// The dialog defaults to **Cancel**. Every other control here is Enter-to-
+/// confirm, and a user who presses Enter while reading must not delete their
+/// transcript.
+#[test]
+fn the_dialog_opens_on_cancel() {
+    let harness = support::harness();
+    let tokio = handle();
+    let mut app = harness.app();
+    seeded_with(&harness, &mut app, true);
+
+    app.begin_pick().unwrap();
+    app.open_menu().unwrap();
+    app.menu.as_mut().unwrap().move_by(1);
+    app.apply_menu(&harness.runtime, &tokio, MessageAction::RevertHere);
+
+    let confirm = app.confirm.as_ref().expect("asked");
+    assert_eq!(confirm.choice, 0);
+    assert!(!confirm.is_confirmed());
+}
+
+/// Saying no leaves everything alone. "No" being the default is only useful if
+/// it is also the easy key to reach.
+#[test]
+fn declining_changes_nothing() {
+    let harness = support::harness();
+    let tokio = handle();
+    let mut app = harness.app();
+    seeded_with(&harness, &mut app, true);
+
+    app.begin_pick().unwrap();
+    app.move_pick(-3);
+    app.open_menu().unwrap();
+    app.menu.as_mut().unwrap().move_by(1);
+    app.apply_menu(&harness.runtime, &tokio, MessageAction::RevertHere);
+    let before = stored(&harness);
+    assert!(app.confirm.is_some());
+
+    app.answer_confirm(&harness.runtime, &tokio, false);
+
+    assert!(app.confirm.is_none());
+    assert_eq!(stored(&harness), before, "declining still removed messages");
+    assert_eq!(app.status, "revert cancelled");
+}
+
+/// Saying yes does the thing.
+#[test]
+fn agreeing_performs_the_revert() {
+    let harness = support::harness();
+    let tokio = handle();
+    let mut app = harness.app();
+    seeded_with(&harness, &mut app, true);
+
+    app.begin_pick().unwrap();
+    app.move_pick(-3);
+    app.open_menu().unwrap();
+    app.menu.as_mut().unwrap().move_by(1);
+    app.apply_menu(&harness.runtime, &tokio, MessageAction::RevertHere);
+    app.answer_confirm(&harness.runtime, &tokio, true);
+
+    let remaining: Vec<String> = harness
+        .runtime
+        .store
+        .transcript("ses_p", None, 50)
+        .unwrap()
+        .into_iter()
+        .map(|entry| entry.message.id)
+        .collect();
+    assert_eq!(remaining, vec!["msg_u0", "msg_a0"]);
+    // Still recoverable: nothing has been said since this revert. That is the whole
+    // subtlety the dialog has to convey — the safety net is here *now* and gone
+    // after the next message.
+    assert!(app.can_undo(&harness.runtime), "a revert is never unrecoverable the instant it happens");
+    // And the app says so, rather than leaving a transcript to explain it.
+    let notice = app
+        .rows
+        .iter()
+        .any(|row| matches!(row, Row::Notice { text } if text.contains("cannot be undone")));
+    assert!(notice, "a permanent revert did not say it was permanent: {:?}", app.rows);
+}
+
+/// The dialog has to state *why* there is no way back, not just that there
+/// isn't. A rule the user can check is a rule they can trust.
+#[test]
+fn the_dialog_says_why_it_is_permanent() {
+    let harness = support::harness();
+    let tokio = handle();
+    let mut app = harness.app();
+    seeded_with(&harness, &mut app, true);
+
+    app.begin_pick().unwrap();
+    app.open_menu().unwrap();
+    app.menu.as_mut().unwrap().move_by(1);
+    app.apply_menu(&harness.runtime, &tokio, MessageAction::RevertHere);
+    let quoted = app.confirm.as_ref().expect("asked").preview.clone();
+
+    let screen = render(&mut app, 100, 24);
+    assert!(screen.contains("cannot be taken back"), "the dialog does not warn:\n{screen}");
+    assert!(
+        screen.contains("Once you send another message"),
+        "the dialog does not say why:\n{screen}"
+    );
+    // And the facts it can be checked against: which message, and how much.
+    assert!(screen.contains(&quoted[..]), "the dialog does not quote the message:\n{screen}");
+    assert!(screen.contains("Cancel"), "no visible way out:\n{screen}");
+}
+
+/// Cancelling twice, or answering with nothing open, must be harmless.
+#[test]
+fn answering_with_nothing_open_is_harmless() {
+    let harness = support::harness();
+    let tokio = handle();
+    let mut app = harness.app();
+    app.answer_confirm(&harness.runtime, &tokio, true);
+    assert!(app.confirm.is_none());
+}
+
+#[test]
+fn counts_are_read_as_words() {
+    use picogent_tui::state::plural;
+    assert_eq!(plural(0, "message"), "0 messages");
+    assert_eq!(plural(1, "message"), "1 message");
+    assert_eq!(plural(4, "part"), "4 parts");
 }

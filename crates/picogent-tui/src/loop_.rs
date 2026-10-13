@@ -115,6 +115,14 @@ fn handle_key(
         return;
     }
 
+    // A confirm is a decision about irreversible work, so it sits above every
+    // other mode: a prompt about deleting history must not be answered by a key
+    // handler that was written for scrolling.
+    if app.confirm.is_some() {
+        handle_confirm_key(app, runtime, tokio, key);
+        return;
+    }
+
     if app.show_palette {
         handle_palette_key(app, runtime, tokio, key);
         return;
@@ -196,6 +204,42 @@ fn handle_key(
             app.palette_index = 0;
         }
         KeyCode::Char(c) => app.composer.push(c),
+        _ => {}
+    }
+}
+
+/// Keys for the confirm dialog.
+///
+/// `y` and `n` are the short paths, because a two-button dialog that makes you
+/// arrow across and press Enter to say "yes, delete this" is a dialog people
+/// answer wrong.
+fn handle_confirm_key(
+    app: &mut App,
+    runtime: &Runtime,
+    tokio: &tokio::runtime::Handle,
+    key: KeyEvent,
+) {
+    match key.code {
+        // Cancel is the default and the easy key. There is no key that deletes
+        // history which is also the key you press while reading.
+        KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N') => {
+            app.answer_confirm(runtime, tokio, false)
+        }
+        KeyCode::Char('y') | KeyCode::Char('Y') => app.answer_confirm(runtime, tokio, true),
+        KeyCode::Up | KeyCode::Left | KeyCode::Char('k') | KeyCode::Char('h') => {
+            if let Some(confirm) = app.confirm.as_mut() {
+                confirm.move_by(-1);
+            }
+        }
+        KeyCode::Down | KeyCode::Right | KeyCode::Char('j') | KeyCode::Char('l') => {
+            if let Some(confirm) = app.confirm.as_mut() {
+                confirm.move_by(1);
+            }
+        }
+        KeyCode::Enter => {
+            let confirmed = app.confirm.as_ref().is_some_and(|confirm| confirm.is_confirmed());
+            app.answer_confirm(runtime, tokio, confirmed);
+        }
         _ => {}
     }
 }
