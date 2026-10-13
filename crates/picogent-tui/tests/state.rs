@@ -168,17 +168,85 @@ fn scrolling_is_clamped_to_the_transcript() {
 }
 
 /// The palette previously advertised `/delete`, `/export`, `/attach`,
-/// `/provider` and `/diff`, none of which did anything. Every entry must be
-/// handled by the command dispatcher.
+/// `/provider` and `/diff`, none of which did anything.
+///
+/// Checked by *running* each command rather than by comparing against a list of
+/// names: a second list drifts from the dispatcher the moment someone adds a
+/// command and forgets the list, which is the same failure in a harder-to-spot
+/// form. An unimplemented command says so, and that is what is asserted.
 #[test]
 fn every_palette_command_is_implemented() {
+    let harness = harness();
+    let tokio = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("tokio");
+    let handle = tokio.handle().clone();
+    let mut app = harness.app();
+
     for (command, _) in picogent_tui::ui::palette_entries() {
-        let known = matches!(
-            command,
-            "/new" | "/interrupt" | "/sessions" | "/reload" | "/theme" | "/quit"
+        // Clear first rather than slicing: `/new` and `/revert` *remove* rows,
+        // so "the rows this command appended" is not a range.
+        app.rows.clear();
+        app.command(&harness.runtime, &handle, command);
+        let said: Vec<String> = app
+            .rows
+            .iter()
+            .filter_map(|row| match row {
+                picogent_tui::state::Row::Notice { text } => Some(text.clone()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            !said.iter().any(|text| text.contains("unknown command")),
+            "palette entry `{command}` is not implemented: {said:?}"
         );
-        assert!(known, "palette entry `{command}` is not implemented");
     }
+}
+
+/// `/rename` takes an argument, so the bare palette entry exercises only the
+/// usage message. This is the one that proves the rename actually lands.
+#[test]
+fn rename_from_the_palette_actually_renames() {
+    let harness = harness();
+    let tokio = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("tokio");
+    let handle = tokio.handle().clone();
+    let mut app = harness.app();
+    // A fresh store has no sessions, and the app opens on the newest one.
+    app.new_session(&harness.runtime, &handle);
+    let session = app.session_id.clone().expect("a session was just created");
+
+    app.command(&harness.runtime, &handle, "/rename the name I typed");
+
+    let stored = harness.runtime.store.session(&session).expect("read").expect("a session");
+    assert_eq!(
+        stored.title.as_deref(),
+        Some("the name I typed"),
+        "the palette rename did not land"
+    );
+}
+
+/// Every palette command must tolerate having no session open. A command that
+/// panics because `session_id` is `None` turns a fresh window into a crash.
+#[test]
+fn palette_commands_survive_an_empty_app() {
+    let harness = harness();
+    let tokio = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("tokio");
+    let handle = tokio.handle().clone();
+    let mut app = harness.app();
+    app.session_id = None;
+    app.rows.clear();
+
+    for (command, _) in picogent_tui::ui::palette_entries() {
+        app.command(&harness.runtime, &handle, command);
+    }
+    assert!(app.should_quit, "/quit should still work with no session open");
 }
 
 fn event(kind: &str, data: serde_json::Value) -> picogent_core::bus::Event {

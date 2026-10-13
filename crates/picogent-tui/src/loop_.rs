@@ -4,7 +4,7 @@
 //! output appears while the turn is still running.
 
 use crate::runtime::Runtime;
-use crate::state::{App, Row, Theme};
+use crate::state::App;
 use crate::ui;
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use crossterm::execute;
@@ -140,7 +140,7 @@ fn handle_key(
             let text = app.composer.trim().to_string();
             if text.starts_with('/') {
                 app.composer.clear();
-                run_command(app, runtime, tokio, &text);
+                app.command(runtime, tokio, &text);
             } else {
                 app.submit(runtime, tokio);
             }
@@ -200,7 +200,7 @@ fn handle_palette_key(
                 let command = command.to_string();
                 app.show_palette = false;
                 app.palette_filter.clear();
-                run_command(app, runtime, tokio, &command);
+                app.command(runtime, tokio, &command);
             }
         }
         KeyCode::Char(c) => {
@@ -211,62 +211,5 @@ fn handle_palette_key(
     }
 }
 
-/// Commands are real: every one of these does what it says.
-fn run_command(
-    app: &mut App,
-    runtime: &Runtime,
-    tokio: &tokio::runtime::Handle,
-    text: &str,
-) {
-    let command = text.split_whitespace().next().unwrap_or_default().to_lowercase();
-    match command.as_str() {
-        "/new" => app.new_session(runtime, tokio),
-        "/interrupt" => {
-            if !app.running {
-                app.rows.push(Row::Notice { text: "nothing is running".into() });
-            } else {
-                app.interrupt(runtime, tokio);
-            }
-        }
-        "/sessions" => app.show_sessions = true,
-        "/reload" => {
-            // Re-registers config and MCP servers. Without this a server that
-            // failed to start stays broken for the whole process, and editing
-            // config means restarting.
-            match tokio.block_on(runtime.reload()) {
-                Ok(report) => {
-                    let mut lines = Vec::new();
-                    if !report.reconnected.is_empty() {
-                        lines.push(format!("reconnected {}", report.reconnected.join(", ")));
-                    }
-                    if !report.removed.is_empty() {
-                        lines.push(format!("removed {}", report.removed.join(", ")));
-                    }
-                    for (server, reason) in &report.failed {
-                        lines.push(format!("{server}: {reason}"));
-                    }
-                    if lines.is_empty() {
-                        lines.push(format!("{} tools, unchanged", report.tools.len()));
-                    }
-                    for line in lines {
-                        app.rows.push(Row::Notice { text: line });
-                    }
-                }
-                Err(err) => {
-                    app.rows.push(Row::Notice { text: format!("reload failed: {err}") });
-                }
-            }
-        }
-        "/theme" => {
-            app.theme = match app.theme {
-                Theme::Dark => Theme::Light,
-                Theme::Light => Theme::Dark,
-            }
-        }
-        "/quit" | "/exit" => app.should_quit = true,
-        "" => {}
-        other => {
-            app.rows.push(Row::Notice { text: format!("unknown command `{other}`") });
-        }
-    }
-}
+// Commands live on `App::command`, so the palette's honesty test can compare
+// the palette against the one dispatcher that actually implements it.

@@ -53,6 +53,46 @@ pub enum Commands {
         #[arg(long, value_enum, default_value_t = Format::Table)]
         format: Format,
     },
+    /// Fork a session at a message boundary and print the new session's id
+    Fork {
+        /// Session to fork
+        id: String,
+        /// Stop after this message; omit to copy the whole transcript
+        #[arg(long)]
+        at: Option<String>,
+    },
+    /// Truncate a session's transcript back to a message
+    Revert {
+        /// Session to revert
+        id: String,
+        /// Keep up to this message; omit to empty the session
+        #[arg(long)]
+        at: Option<String>,
+    },
+    /// Rename a session
+    Rename {
+        /// Session to rename
+        id: String,
+        /// New title
+        title: String,
+    },
+    /// Show token and cost usage
+    Stats {
+        /// Days back to include; 0 means everything
+        #[arg(long, default_value = "30")]
+        days: u32,
+        /// Across every project rather than just this one
+        #[arg(long)]
+        all: bool,
+        /// Output format: default | json
+        #[arg(long, value_enum, default_value_t = Format::Table)]
+        format: Format,
+    },
+    /// List the subagent sessions a session delegated to
+    Tasks {
+        /// Parent session
+        id: String,
+    },
     /// Print a session's durable event log
     Replay {
         id: String,
