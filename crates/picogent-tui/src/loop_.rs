@@ -102,6 +102,15 @@ fn handle_key(
         return;
     }
 
+    // A question the model asked takes the composer. It sits below the confirm
+    // dialog and above the permission prompt, because a question is the model
+    // waiting on *you* while a permission is the model waiting on a decision
+    // you were already asked to make.
+    if app.question.is_some() {
+        handle_question_key(app, runtime, tokio, key);
+        return;
+    }
+
     // A pending permission prompt takes every key until it is answered.
     if app.ask.is_some() {
         match key.code {
@@ -206,6 +215,74 @@ fn handle_key(
         KeyCode::Char(c) => app.composer.push(c),
         _ => {}
     }
+}
+
+/// Keys for a question the model asked.
+///
+/// Two modes, because the model may offer suggestions *or* ask something open.
+/// `Tab` moves between them rather than making the user guess: a list you can
+/// only pick from is not a question, and a text box that hides the options
+/// discards the recommendation the model made.
+///
+/// Typing goes to the text field unless a modifier says otherwise, because the
+/// overwhelmingly common action is to type an answer and a `y` keystroke eaten
+/// as a character would be indefensible.
+fn handle_question_key(
+    app: &mut App,
+    runtime: &Runtime,
+    tokio: &tokio::runtime::Handle,
+    key: KeyEvent,
+) {
+    let Some(form) = app.question.as_ref() else { return };
+    let typing = form.typing;
+    let has_options = form
+        .questions
+        .get(form.current)
+        .is_some_and(|field| !field.options.is_empty());
+    let multiple = form
+        .questions
+        .get(form.current)
+        .is_some_and(|field| field.multiple);
+
+    match key.code {
+        // Ctrl+C is handled before this point, so it quits rather than typing a
+        // control character. Esc closes the form without answering.
+        KeyCode::Esc => app.cancel_question(runtime, tokio),
+
+        KeyCode::Enter => app.submit_question(runtime, tokio),
+
+        // Moving between options, or between options and the text field. Both
+        // directions work whichever mode is active, so the user never has to
+        // know which one they are in to get where they want to go.
+        KeyCode::Tab | KeyCode::BackTab if has_options => app.toggle_question_typing(),
+        KeyCode::Up => app.move_question_choice(-1),
+        KeyCode::Down => app.move_question_choice(1),
+        KeyCode::Char('j') if !typing && has_options => app.move_question_choice(1),
+        KeyCode::Char('k') if !typing && has_options => app.move_question_choice(-1),
+
+        // Space and Enter both take the highlighted option. Space because it is
+        // the muscle memory for a list, Enter because it is the muscle memory
+        // for a form.
+        KeyCode::Char(' ') => app.toggle_question_choice(),
+        KeyCode::Char('c') if ctrl(key) => app.toggle_question_choice(),
+
+        KeyCode::Backspace if typing => {
+            if let Some(form) = app.question.as_mut() {
+                form.typed.pop();
+            }
+        }
+        KeyCode::Char(c) if typing && !ctrl(key) => app.question_typed(&c.to_string()),
+        KeyCode::Char(c) if !typing && !ctrl(key) => app.question_typed(&c.to_string()),
+
+        _ => {}
+    }
+    // `multiple` is read to keep the decision visible at the call site: an
+    // option on a multiple question toggles rather than replacing.
+    let _ = multiple;
+}
+
+fn ctrl(key: KeyEvent) -> bool {
+    key.modifiers.contains(KeyModifiers::CONTROL)
 }
 
 /// Keys for the confirm dialog.

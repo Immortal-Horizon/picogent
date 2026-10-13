@@ -68,6 +68,11 @@ impl Runtime {
             cwd.clone(),
             cwd.clone(),
         );
+        // The TUI is the front end that can answer a `question`, so it opts in.
+        // The channel starts unanswerable and every front end has to say it can
+        // take questions, because the failure for forgetting is a headless run
+        // parked on a prompt nobody will ever read.
+        manager.interaction.set_answerable(true);
         Ok(Runtime { cwd, store, bus, manager, permissions, mcp, tools })
     }
 

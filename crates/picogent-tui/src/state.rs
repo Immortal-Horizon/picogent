@@ -80,6 +80,12 @@ pub struct App {
     pub status: String,
     /// The permission request currently awaiting an answer.
     pub ask: Option<Ask>,
+    /// A `question` the model asked, with the form state for answering it.
+    ///
+    /// Above `ask` in the key handler. A permission and a question can both be
+    /// open, and whichever is answered first should be the one the model is
+    /// actually blocked on.
+    pub question: Option<QuestionForm>,
     pub show_sessions: bool,
     pub show_palette: bool,
     pub palette_filter: String,
@@ -155,6 +161,76 @@ pub struct Ask {
     pub id: String,
     pub action: String,
     pub resources: Vec<String>,
+}
+
+/// A question the model asked, waiting to be answered.
+///
+/// Separate from [`Ask`] because the two are answered differently: a permission
+/// is three keys, a question is a form with options and free text. Reusing the
+/// permission prompt would have meant either a menu with no way to type, or a
+/// text box with no way to pick — and both are worse than showing what the model
+/// actually asked.
+#[derive(Clone, Debug)]
+pub struct QuestionForm {
+    pub id: String,
+    /// One entry per question the model asked in this call.
+    pub questions: Vec<QuestionField>,
+    /// Which question this is. The model may ask several at once and they are
+    /// answered one at a time, because two forms stacked on one screen is how
+    /// one of them gets missed.
+    pub current: usize,
+    /// Option rows for the current question. Empty when the model offered none.
+    pub choice: usize,
+    /// What the user typed, when they are typing rather than picking.
+    pub typed: String,
+    pub typing: bool,
+}
+
+/// One question, with whatever the user has done to it so far.
+#[derive(Clone, Debug)]
+pub struct QuestionField {
+    pub question: String,
+    pub header: Option<String>,
+    pub options: Vec<String>,
+    pub multiple: bool,
+    /// Options ticked, for a `multiple` question.
+    pub picked: Vec<usize>,
+}
+
+impl QuestionField {
+    pub fn new(prompt: &picogent_core::interaction::Prompt) -> Self {
+        QuestionField {
+            question: prompt.question.clone(),
+            header: prompt.header.clone(),
+            options: prompt.options.iter().map(|option| option.label.clone()).collect(),
+            multiple: prompt.multiple,
+            picked: Vec::new(),
+        }
+    }
+
+    /// What the user chose, or typed.
+    ///
+    /// Precedence matters and is not arbitrary. Something typed beats something
+    /// merely *highlighted*: the highlight is wherever the arrow keys were left,
+    /// and answering with that instead of what the user wrote would silently
+    /// discard their words in favour of a cursor position. And on a
+    /// single-choice question the highlight does count, because otherwise the
+    /// whole option list is decorative and the arrow keys do nothing.
+    pub fn answer(&self, typed: &str, choice: usize) -> Option<String> {
+        if !typed.trim().is_empty() {
+            return Some(typed.trim().to_string());
+        }
+        if self.multiple {
+            let picked: Vec<&str> =
+                self.picked.iter().filter_map(|i| self.options.get(*i)).map(String::as_str).collect();
+            if !picked.is_empty() {
+                return Some(picked.join(", "));
+            }
+        } else if let Some(option) = self.options.get(choice) {
+            return Some(option.clone());
+        }
+        None
+    }
 }
 
 /// What you can do with a message you picked from the transcript.
@@ -299,6 +375,7 @@ impl App {
             running: HashSet::new(),
             status: String::new(),
             ask: None,
+            question: None,
             show_sessions: false,
             show_palette: false,
             palette_filter: String::new(),
@@ -481,6 +558,7 @@ impl App {
                 }
             }
             kind::PERMISSION_ASKED => self.on_permission_ask(&event.data),
+            kind::QUESTION_ASKED => self.on_question_asked(&event.data),
             kind::SESSION_EXECUTION_STARTED => {
                 // Already recorded by 	rack_execution, for whichever session it
                 // belongs to rather than only the open one.
@@ -639,6 +717,163 @@ fn begin_step(&mut self, data: &serde_json::Value) {
             failed,
         });
         self.scroll_to_end();
+    }
+
+    /// A `question` arrived. Build the form from it.
+    ///
+    /// A malformed question is ignored rather than shown as an empty box: a
+    /// blank form looks like a hung app, and the turn has already moved on.
+    fn on_question_asked(&mut self, data: &serde_json::Value) {
+        let id = data.get("id").and_then(|value| value.as_str()).unwrap_or_default().to_string();
+        if id.is_empty() {
+            return;
+        }
+        let Ok(questions) = serde_json::from_value::<Vec<picogent_core::interaction::Prompt>>(
+            data.get("questions").cloned().unwrap_or(serde_json::Value::Null),
+        ) else {
+            self.rows.push(Row::Notice { text: "a question arrived malformed and was ignored".into() });
+            return;
+        };
+        let fields: Vec<QuestionField> = questions
+            .iter()
+            .filter(|prompt| !prompt.question.trim().is_empty())
+            .map(QuestionField::new)
+            .collect();
+        if fields.is_empty() {
+            return;
+        }
+        self.question = Some(QuestionForm {
+            id,
+            questions: fields,
+            current: 0,
+            choice: 0,
+            typed: String::new(),
+            typing: true,
+        });
+    }
+
+    /// The question currently on screen.
+    pub fn question_field(&self) -> Option<&QuestionField> {
+        self.question
+            .as_ref()
+            .and_then(|form| form.questions.get(form.current))
+    }
+
+    /// Moves the option highlight.
+    pub fn move_question_choice(&mut self, delta: isize) {
+        let Some(form) = self.question.as_mut() else { return };
+        let Some(field) = form.questions.get(form.current) else { return };
+        if field.options.is_empty() {
+            return;
+        }
+        let last = field.options.len() as isize - 1;
+        form.choice = (form.choice as isize + delta).clamp(0, last) as usize;
+    }
+
+    /// Toggles the highlighted option, for a question that takes more than one.
+    pub fn toggle_question_choice(&mut self) {
+        let Some(form) = self.question.as_mut() else { return };
+        let Some(field) = form.questions.get_mut(form.current) else { return };
+        if !field.multiple {
+            form.typing = false;
+            return;
+        }
+        match field.picked.iter().position(|p| *p == form.choice) {
+            Some(at) => {
+                field.picked.remove(at);
+            }
+            None => field.picked.push(form.choice),
+        }
+        form.typing = false;
+    }
+
+    /// Switches between picking an option and typing.
+    pub fn toggle_question_typing(&mut self) {
+        let Some(form) = self.question.as_mut() else { return };
+        form.typing = !form.typing;
+        if form.typing {
+            form.typed.clear();
+        }
+    }
+
+    /// Records what the user typed.
+    pub fn question_typed(&mut self, text: &str) {
+        if let Some(form) = self.question.as_mut() {
+            form.typed.push_str(text);
+        }
+    }
+
+    /// Commits the current question's answer and moves to the next, or sends them
+    /// all when this was the last one.
+    pub fn submit_question(&mut self, runtime: &Runtime, tokio: &tokio::runtime::Handle) {
+        let Some(form) = self.question.as_ref() else { return };
+        let Some(field) = form.questions.get(form.current) else { return };
+        let answered = field.answer(&form.typed, form.choice).is_some();
+        if !answered {
+            // Nothing chosen and nothing typed. Stating that beats silently
+            // advancing, which would leave the user on the next question with
+            // the first one skipped and no idea why.
+            self.status = "pick an option or type an answer first".to_string();
+            return;
+        }
+        let answers = self.answers_so_far();
+        let is_last = form.current + 1 >= form.questions.len();
+        let id = form.id.clone();
+        if is_last {
+            self.question = None;
+            let outcome = picogent_core::interaction::Outcome::Answered(answers);
+            tokio.block_on(async move { runtime.manager.interaction.answer(&id, outcome).await });
+            self.status = "answered".to_string();
+        } else {
+            let next = form.current + 1;
+            let total = form.questions.len();
+            let form = self.question.as_mut().expect("checked above");
+            form.current = next;
+            form.choice = 0;
+            form.typed.clear();
+            form.typing = true;
+            self.status = format!("{next} of {total} answered");
+        }
+    }
+
+    /// Every answer collected so far, with the current one folded in.
+    fn answers_so_far(&self) -> Vec<String> {
+        let Some(form) = self.question.as_ref() else { return Vec::new() };
+        let mut answers = Vec::new();
+        for (index, field) in form.questions.iter().enumerate() {
+            if index < form.current {
+                if let Some(answer) = field.answer("", 0) {
+                    answers.push(answer);
+                }
+                continue;
+            }
+            if index == form.current {
+                if let Some(answer) = field.answer(&form.typed, form.choice) {
+                    answers.push(answer);
+                }
+                continue;
+            }
+            // A later question not yet reached: answer for it now, so the model
+            // is told what was asked rather than handed a short list.
+            if !field.options.is_empty() {
+                answers.push(field.options[0].clone());
+            } else {
+                answers.push("Unanswered".to_string());
+            }
+        }
+        answers
+    }
+
+    /// Dismisses the question without answering.
+    ///
+    /// Reported as a cancellation rather than a refusal, because the user did not
+    /// decline anything — they closed the form.
+    pub fn cancel_question(&mut self, runtime: &Runtime, tokio: &tokio::runtime::Handle) {
+        let Some(form) = self.question.take() else { return };
+        let id = form.id.clone();
+        let outcome = picogent_core::interaction::Outcome::Cancelled;
+        tokio.block_on(async move { runtime.manager.interaction.answer(&id, outcome).await });
+        self.status = "question dismissed — the model was told you did not answer".to_string();
     }
 
     fn on_permission_ask(&mut self, data: &serde_json::Value) {
