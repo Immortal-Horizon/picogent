@@ -98,6 +98,19 @@ pub struct App {
     /// never land on a tool line or a cost line and act on nothing.
     pub pick: usize,
     pub menu: Option<MessageMenu>,
+    /// Background commands started in this session, newest first.
+    ///
+    /// The model can read their output through the tool; the user could not see
+    /// them at all. A build that takes ten minutes and says nothing on screen is
+    /// indistinguishable from a hang.
+    pub jobs: Vec<picogent_core::shell::Job>,
+    pub jobs_index: usize,
+    pub show_jobs: bool,
+    /// The command whose output is on screen.
+    ///
+    /// Separate from `show_jobs` because the two are sequential, not competing:
+    /// the list is how you choose one, the view is what you chose.
+    pub output: Option<crate::jobs::OutputView>,
     /// A decision the user has to answer before something irreversible happens.
     ///
     /// Above every other mode in the key handler. A prompt about deleting history
@@ -384,6 +397,10 @@ impl App {
             picking: false,
             pick: 0,
             menu: None,
+            jobs: Vec::new(),
+            jobs_index: 0,
+            show_jobs: false,
+            output: None,
             confirm: None,
             scroll: 0,
             viewport: 20,
@@ -532,6 +549,15 @@ impl App {
         if event.session_id.as_deref() != self.session_id.as_deref() {
             return;
         }
+
+        // Background commands, folded in from the bus rather than read on demand.
+        // The status bar needs to know a build is running, and asking it to poll
+        // the registry on every frame would mean a filesystem walk to answer a
+        // question about something that announced itself.
+        if matches!(event.kind.as_str(), kind::SHELL_STARTED | kind::SHELL_FINISHED) {
+            self.remember_job(&event.data);
+        }
+
         match event.kind.as_str() {
             kind::STEP_STARTED => {
                 self.begin_step(&event.data);
@@ -1017,6 +1043,7 @@ fn begin_step(&mut self, data: &serde_json::Value) {
                 }
             }
             "/sessions" => self.show_sessions = true,
+            "/jobs" => self.begin_jobs(runtime, tokio),
             "/rename" => self.rename(runtime, tokio, argument),
             "/fork" => self.fork(runtime, tokio),
             "/revert" => self.revert(runtime, tokio),
@@ -1080,6 +1107,108 @@ fn begin_step(&mut self, data: &serde_json::Value) {
 
     pub fn cancel_pick(&mut self) {
         self.picking = false;
+    }
+
+    // -----------------------------------------------------------------------
+    // Background commands
+    // -----------------------------------------------------------------------
+
+    /// Opens the list of this session's background commands.
+    ///
+    /// Scoped to the open session. Another conversation's build is not this
+    /// screen's business, and listing it would invite the user to stop someone
+    /// else's work by pressing `k`.
+    pub fn begin_jobs(&mut self, runtime: &Runtime, tokio: &tokio::runtime::Handle) {
+        let session = self.session_id.clone().unwrap_or_default();
+        self.jobs = tokio.block_on(runtime.manager.shell.list(Some(&session)));
+        self.jobs_index = 0;
+        self.show_jobs = true;
+    }
+
+    pub fn close_jobs(&mut self) {
+        self.show_jobs = false;
+    }
+
+    /// Folds a `shell.started` / `shell.finished` payload into the list.
+    ///
+    /// The bus carries JSON, so this deserializes a type the same process just
+    /// serialized. A parse failure would mean `Job` and the view have drifted,
+    /// and it is ignored here rather than surfaced: a notice in the transcript
+    /// for every frame of a build would be worse than the drift, and the shell
+    /// tests fail first if the two stop agreeing.
+    fn remember_job(&mut self, data: &serde_json::Value) {
+        let Ok(job) = serde_json::from_value::<picogent_core::shell::Job>(data.clone()) else {
+            return;
+        };
+        match self.jobs.iter().position(|existing| existing.id == job.id) {
+            Some(at) => self.jobs[at] = job,
+            None => self.jobs.insert(0, job),
+        }
+    }
+
+    pub fn move_job(&mut self, delta: isize) {
+        if self.jobs.is_empty() {
+            return;
+        }
+        let next = (self.jobs_index as isize + delta)
+            .clamp(0, self.jobs.len().saturating_sub(1) as isize);
+        self.jobs_index = next as usize;
+    }
+
+    /// Opens the chosen command's output, already reading what it has written.
+    ///
+    /// The viewport is set by the renderer rather than here, because the screen
+    /// is the only thing that knows how many lines fit and it changes when the
+    /// terminal is resized.
+    pub fn open_job(&mut self, runtime: &Runtime, tokio: &tokio::runtime::Handle) {
+        let Some(job) = self.jobs.get(self.jobs_index).cloned() else { return };
+        let mut view = crate::jobs::OutputView::open(&job);
+        view.refresh(&runtime.manager.shell, tokio);
+        self.show_jobs = false;
+        self.output = Some(view);
+    }
+
+    pub fn close_output(&mut self) {
+        self.output = None;
+    }
+
+    /// Reads anything new. Called on a timer while the view is open, which is
+    /// what makes it live rather than a snapshot taken when it opened.
+    pub fn refresh_output(&mut self, runtime: &Runtime, tokio: &tokio::runtime::Handle) {
+        let Some(view) = self.output.as_mut() else { return };
+        view.refresh(&runtime.manager.shell, tokio);
+    }
+
+    /// Stops the command on screen.
+    ///
+    /// Reports what happened rather than assuming: a job that finished between
+    /// the keypress and the kill is not stopped, and saying so would be a lie
+    /// about the one thing the user just asked for.
+    pub fn stop_job(&mut self, runtime: &Runtime, tokio: &tokio::runtime::Handle) {
+        let Some(view) = self.output.as_ref() else { return };
+        let id = view.id.clone();
+        let stopped = tokio.block_on(runtime.manager.shell.kill(&id));
+        self.status = if stopped {
+            "stopping".to_string()
+        } else {
+            "it had already finished".to_string()
+        };
+        self.refresh_output(runtime, tokio);
+    }
+
+    /// What the status bar says about background work.
+    ///
+    /// Only while something is running. A finished job is in the transcript as
+    /// its completion notice, and repeating it in the status bar would be one
+    /// more number for the user to keep track of.
+    pub fn jobs_hint(&self) -> Option<String> {
+        let running = self.jobs.iter().filter(|job| job.running()).count();
+        match (running, self.jobs.len()) {
+            (0, 0) => None,
+            (1, 1) => Some("/jobs · 1 running".to_string()),
+            (0, _) => Some("/jobs".to_string()),
+            (running, _) => Some(format!("/jobs · {running} running")),
+        }
     }
 
     /// Moves the selection to the next or previous message.

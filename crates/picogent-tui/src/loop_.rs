@@ -52,6 +52,7 @@ fn event_loop(
     let mut app = App::new(runtime);
     let mut events = runtime.bus.subscribe();
     let mut last_redraw = Instant::now();
+    let mut last_poll = Instant::now();
     let mut dirty = true;
 
     while !app.should_quit {
@@ -79,6 +80,16 @@ fn event_loop(
             changed = true;
         }
         if changed {
+            dirty = true;
+        }
+
+        // While a command's output is on screen, read what it has written since
+        // last time. Polled rather than pushed, because the spool file is the
+        // only source and a file does not publish events. Kept off the frame
+        // tick so a screen of static text is not re-read 25 times a second.
+        if app.output.is_some() && last_poll.elapsed() >= crate::jobs::POLL {
+            app.refresh_output(runtime, tokio);
+            last_poll = Instant::now();
             dirty = true;
         }
     }
@@ -178,6 +189,25 @@ fn handle_key(
         return;
     }
 
+    // Watching a command's output takes every key. The arrows scroll here and
+    // mean nothing elsewhere, and a keystroke meant to scroll a log must not
+    // reach the composer behind it and type a character instead.
+    if app.output.is_some() {
+        handle_output_key(app, runtime, tokio, key);
+        return;
+    }
+
+    if app.show_jobs {
+        match key.code {
+            KeyCode::Up | KeyCode::Char('k') => app.move_job(-1),
+            KeyCode::Down | KeyCode::Char('j') => app.move_job(1),
+            KeyCode::Enter => app.open_job(runtime, tokio),
+            KeyCode::Esc => app.close_jobs(),
+            _ => {}
+        }
+        return;
+    }
+
     match key.code {
         KeyCode::Enter => {
             let text = app.composer.trim().to_string();
@@ -217,8 +247,36 @@ fn handle_key(
     }
 }
 
-/// Keys for a question the model asked.
+/// Keys while a command's output is on screen.
 ///
+/// Scrolling and stopping only. Nothing here types: the log is being read, not
+/// edited, and a viewer that swallowed half the alphabet would be surprising in
+/// the one place the user is trying to watch something work.
+fn handle_output_key(
+    app: &mut App,
+    runtime: &Runtime,
+    tokio: &tokio::runtime::Handle,
+    key: KeyEvent,
+) {
+    let Some(view) = app.output.as_mut() else { return };
+    match key.code {
+        KeyCode::Esc | KeyCode::Char('q') => app.close_output(),
+        KeyCode::Up | KeyCode::Char('k') => view.scroll_by(-1),
+        KeyCode::Down | KeyCode::Char('j') => view.scroll_by(1),
+        KeyCode::PageUp => view.scroll_by(-10),
+        KeyCode::PageDown => view.scroll_by(10),
+        // `End` reattaches, which is what a log viewer is expected to do and is
+        // the only way back to live output.
+        KeyCode::End => view.follow(),
+        // `s`, not `k`: the arrows and `j`/`k` are scroll everywhere else in the
+        // app, and taking `k` for stop would make one key mean two things
+        // depending on which mode is open.
+        KeyCode::Char('s') => app.stop_job(runtime, tokio),
+        _ => {}
+    }
+}
+
+/// Keys for a question the model asked.
 /// Two modes, because the model may offer suggestions *or* ask something open.
 /// `Tab` moves between them rather than making the user guess: a list you can
 /// only pick from is not a question, and a text box that hides the options
