@@ -120,6 +120,32 @@ fn handle_key(
         return;
     }
 
+    // The fork/revert menu takes every key until it is answered or dismissed —
+    // it is a decision, and a stray keystroke behind it should not scroll the
+    // transcript the user is deciding about.
+    if app.menu.is_some() {
+        handle_menu_key(app, runtime, tokio, key);
+        return;
+    }
+
+    // Picking a message from history: arrows move, Enter asks what to do with it,
+    // Esc backs out. Drawn before the picker runs, so nothing else sees a key
+    // that was meant to move the selection.
+    if app.picking {
+        match key.code {
+            KeyCode::Up | KeyCode::Char('k') => app.move_pick(-1),
+            KeyCode::Down | KeyCode::Char('j') => app.move_pick(1),
+            KeyCode::Enter => {
+                if let Err(err) = app.open_menu() {
+                    app.cancel_pick();
+                    app.rows.push(crate::state::Row::Notice { text: err });
+                }
+            }
+            _ => app.cancel_pick(),
+        }
+        return;
+    }
+
     if app.show_sessions {
         match key.code {
             KeyCode::Up | KeyCode::Char('k') => {
@@ -149,8 +175,13 @@ fn handle_key(
             app.composer.pop();
         }
         KeyCode::Esc => {
+            // Esc is the way *out* of the app's modes and the way *in* to
+            // picking. Interrupting is what it means when a turn is running,
+            // because that is the only thing worth stopping right then.
             if app.running {
                 app.interrupt(runtime, tokio);
+            } else if let Err(err) = app.begin_pick() {
+                app.rows.push(crate::state::Row::Notice { text: err });
             }
         }
         KeyCode::Tab => app.show_sessions = true,
@@ -165,6 +196,35 @@ fn handle_key(
             app.palette_index = 0;
         }
         KeyCode::Char(c) => app.composer.push(c),
+        _ => {}
+    }
+}
+
+/// Keys for the fork/revert menu.
+fn handle_menu_key(
+    app: &mut App,
+    runtime: &Runtime,
+    tokio: &tokio::runtime::Handle,
+    key: KeyEvent,
+) {
+    match key.code {
+        KeyCode::Esc => app.close_menu(),
+        KeyCode::Up | KeyCode::Char('k') => {
+            if let Some(menu) = app.menu.as_mut() {
+                menu.move_by(-1);
+            }
+        }
+        KeyCode::Down | KeyCode::Char('j') => {
+            if let Some(menu) = app.menu.as_mut() {
+                menu.move_by(1);
+            }
+        }
+        KeyCode::Enter => {
+            let action = app.menu.as_ref().map(|menu| menu.selected());
+            if let Some(action) = action {
+                app.apply_menu(runtime, tokio, action);
+            }
+        }
         _ => {}
     }
 }

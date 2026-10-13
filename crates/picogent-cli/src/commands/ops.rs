@@ -17,12 +17,12 @@ pub async fn fork(runtime: &Runtime, id: &str, at: Option<&str>) -> Result<(), S
     Ok(())
 }
 
-pub async fn revert(runtime: &Runtime, id: &str, at: Option<&str>) -> Result<(), String> {
+pub async fn revert(runtime: &Runtime, id: &str, from: Option<&str>) -> Result<(), String> {
     let manager = runtime.session_manager(Mode::DenyAll);
-    let report = manager.revert(id, at).await.map_err(|err| err.to_string())?;
+    let report = manager.revert(id, from).await.map_err(|err| err.to_string())?;
     match &report.at {
-        Some(at) => println!(
-            "reverted {} to {at}: {} message(s) and {} part(s) removed",
+        Some(from) => println!(
+            "reverted {} from {from}: {} message(s) and {} part(s) removed",
             report.session, report.removed_messages, report.removed_parts
         ),
         None => println!(
@@ -40,6 +40,36 @@ pub async fn revert(runtime: &Runtime, id: &str, at: Option<&str>) -> Result<(),
             report.pending_prompts
         );
     }
+    // Tell the user the window is open, rather than leaving them to discover it.
+    if manager.undoable_revert(&report.session).is_some() {
+        println!("this can be taken back with `picogent undo {}` until something else is sent", report.session);
+    }
+    Ok(())
+}
+
+/// Takes back the last revert.
+///
+/// The refusal message names *why* it cannot, because "nothing to undo" after a
+/// revert you just did looks like a broken command rather than a closed window.
+pub async fn undo(runtime: &Runtime, id: &str) -> Result<(), String> {
+    let manager = runtime.session_manager(Mode::DenyAll);
+    match manager.undoable_revert(id) {
+        None => {
+            return Err(format!(
+                "nothing to undo in `{id}`: there is no revert to take back, or something has been \
+                 sent since the last one"
+            ));
+        }
+        Some(undoable) => println!(
+            "about to restore {} message(s) and {} part(s) to {id}",
+            undoable.removed_messages, undoable.removed_parts
+        ),
+    }
+    let report = manager.undo_revert(id).await.map_err(|err| err.to_string())?;
+    println!(
+        "restored {id}: {} message(s) and {} part(s) back in the transcript",
+        report.restored_messages, report.restored_parts
+    );
     Ok(())
 }
 

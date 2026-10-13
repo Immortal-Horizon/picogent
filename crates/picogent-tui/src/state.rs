@@ -7,10 +7,16 @@ use picogent_core::session::{CreateOptions, PromptInput};
 use picogent_store::{PartKind, Role};
 
 /// One renderable line of the transcript.
-#[derive(Clone, Debug)]
+///
+/// `PartialEq` because "did this row change" is how the optimistic user row gets
+/// its id — but not `Eq`: a step's cost is an `f64`, and equality on money to
+/// claim identity is a mistake waiting to be made.
+#[derive(Clone, Debug, PartialEq)]
 pub enum Row {
-    User { text: String },
-    Assistant { text: String },
+    /// Carries its message id because `Esc` → pick a message needs to say *which*
+    /// message it acts on, and the row is what the selection points at.
+    User { id: String, text: String },
+    Assistant { id: String, text: String },
     Reasoning { text: String },
     Tool {
         id: String,
@@ -72,6 +78,13 @@ pub struct App {
     pub palette_filter: String,
     pub palette_index: usize,
     pub should_quit: bool,
+    /// `Esc` has entered message-picking mode: arrows move between messages and
+    /// `Enter` opens the fork/revert menu.
+    pub picking: bool,
+    /// Index into `rows`. Snapped to a message row whenever it moves, so it can
+    /// never land on a tool line or a cost line and act on nothing.
+    pub pick: usize,
+    pub menu: Option<MessageMenu>,
     pub scroll: usize,
     /// Rows that fit on screen; the renderer keeps this current.
     pub viewport: usize,
@@ -132,6 +145,56 @@ pub struct Ask {
     pub resources: Vec<String>,
 }
 
+/// What you can do with a message you picked from the transcript.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MessageAction {
+    /// Copy the conversation up to and including this message into a new session.
+    ForkHere,
+    /// Delete this message and everything after it.
+    RevertHere,
+}
+
+impl MessageAction {
+    /// `(label, what it does)` in menu order.
+    pub fn entries() -> [(&'static str, &'static str); 2] {
+        [
+            ("Fork from here", "copy this conversation up to here into a new session"),
+            ("Revert until here", "delete this message and everything after it"),
+        ]
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            MessageAction::ForkHere => "Fork from here",
+            MessageAction::RevertHere => "Revert until here",
+        }
+    }
+}
+
+/// The fork/revert menu, opened on a picked message.
+#[derive(Clone, Debug)]
+pub struct MessageMenu {
+    /// The message the action applies to.
+    pub message: String,
+    /// A short quote of it, so the user can see what they aimed at.
+    pub preview: String,
+    pub choice: usize,
+}
+
+impl MessageMenu {
+    pub fn actions(&self) -> [MessageAction; 2] {
+        [MessageAction::ForkHere, MessageAction::RevertHere]
+    }
+
+    pub fn selected(&self) -> MessageAction {
+        self.actions()[self.choice.min(1)]
+    }
+
+    pub fn move_by(&mut self, delta: isize) {
+        self.choice = (self.choice as isize + delta).clamp(0, self.actions().len() as isize - 1) as usize;
+    }
+}
+
 impl App {
     pub fn new(runtime: &Runtime) -> Self {
         let sessions = runtime.sessions(20);
@@ -151,6 +214,9 @@ impl App {
             palette_filter: String::new(),
             palette_index: 0,
             should_quit: false,
+            picking: false,
+            pick: 0,
+            menu: None,
             scroll: 0,
             viewport: 20,
             streaming: String::new(),
@@ -199,8 +265,10 @@ impl App {
                             continue;
                         }
                         match entry.message.role {
-                            Role::User => self.rows.push(Row::User { text }),
-                            Role::Assistant => self.rows.push(Row::Assistant { text }),
+                            Role::User => self.rows.push(Row::User { id: entry.message.id.clone(), text }),
+                            Role::Assistant => {
+                                self.rows.push(Row::Assistant { id: entry.message.id.clone(), text })
+                            }
                             Role::System => self.rows.push(Row::Notice { text }),
                         }
                     }
@@ -257,6 +325,7 @@ impl App {
                     self.push_reasoning(delta);
                 }
             }
+            kind::MESSAGE_UPDATED => self.adopt_message(&event.data),
             kind::MESSAGE_PART_UPDATED => self.on_part(&event.data),
             kind::TOOL_CALLED => {
                 if let (Some(id), Some(name)) = (
@@ -290,7 +359,26 @@ impl App {
         }
     }
 
-    fn begin_step(&mut self, data: &serde_json::Value) {
+    /// Gives the optimistic user row the id the store assigned it.
+///
+/// `submit` pushes a user row the instant you press Enter, before the prompt has
+/// been admitted and given an id. Without this the row stays un-selectable until
+/// the app is reopened — so "revert from here" would be missing on the very
+/// message you just asked, which is the one you are most likely to aim at.
+fn adopt_message(&mut self, data: &serde_json::Value) {
+    let Some(info) = data.get("info") else { return };
+    if info.get("role").and_then(serde_json::Value::as_str) != Some("user") {
+        return;
+    }
+    let Some(id) = info.get("id").and_then(serde_json::Value::as_str) else { return };
+    if let Some(Row::User { id: row_id, .. }) = self.rows.last_mut() {
+        if row_id.is_empty() {
+            *row_id = id.to_string();
+        }
+    }
+}
+
+fn begin_step(&mut self, data: &serde_json::Value) {
         let id = data
             .get("assistantMessageID")
             .and_then(|value| value.as_str())
@@ -347,13 +435,13 @@ impl App {
 
     fn push_text(&mut self, delta: &str) {
         self.streaming.push_str(delta);
-        if let Some(Row::Assistant { text }) = self.rows.last_mut() {
+        if let Some(Row::Assistant { text, .. }) = self.rows.last_mut() {
             text.push_str(delta);
             self.scroll_to_end();
             return;
         }
-        if self.streaming_id.is_some() {
-            self.rows.push(Row::Assistant { text: self.streaming.clone() });
+        if let Some(id) = self.streaming_id.clone() {
+            self.rows.push(Row::Assistant { id, text: self.streaming.clone() });
             self.scroll_to_end();
         }
     }
@@ -461,7 +549,7 @@ impl App {
             self.status = format!("could not send the prompt: {err}");
             return;
         }
-        self.rows.push(Row::User { text });
+        self.rows.push(Row::User { id: String::new(), text });
         self.composer.clear();
         self.running = true;
         self.status = "working".to_string();
@@ -552,6 +640,7 @@ impl App {
             "/rename" => self.rename(runtime, tokio, argument),
             "/fork" => self.fork(runtime, tokio),
             "/revert" => self.revert(runtime, tokio),
+            "/undo" => self.undo(runtime, tokio),
             "/stats" => self.stats(runtime),
             "/reload" => self.reload(runtime, tokio),
             "/theme" => {
@@ -573,6 +662,194 @@ impl App {
         self.session_id
             .clone()
             .ok_or_else(|| "no session is open".to_string())
+    }
+
+    // -----------------------------------------------------------------------
+    // Picking a message out of the transcript
+    // -----------------------------------------------------------------------
+
+    /// Row indices a pick can land on.
+    ///
+    /// Only user and assistant rows. A tool row or a cost line has no message to
+    /// revert to, and letting the cursor stop there would mean aiming at
+    /// something and having nothing happen.
+    fn message_rows(&self) -> Vec<usize> {
+        self.rows
+            .iter()
+            .enumerate()
+            .filter_map(|(index, row)| match row {
+                Row::User { id, .. } | Row::Assistant { id, .. } if !id.is_empty() => Some(index),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Starts picking, landing on the last message.
+    ///
+    /// Returns false with a reason when there is nothing to pick, because
+    /// entering a mode where `↑`/`↓` do nothing is worse than saying so.
+    pub fn begin_pick(&mut self) -> Result<(), String> {
+        let rows = self.message_rows();
+        let Some(&last) = rows.last() else {
+            return Err("this session has no messages yet".to_string());
+        };
+        self.picking = true;
+        self.pick = last;
+        Ok(())
+    }
+
+    pub fn cancel_pick(&mut self) {
+        self.picking = false;
+    }
+
+    /// Moves the selection to the next or previous message.
+    ///
+    /// Clamps rather than wraps. Wrapping silently jumps from the oldest message
+    /// to the newest, and a cursor that leaps is a cursor that lands somewhere
+    /// you did not look.
+    pub fn move_pick(&mut self, delta: isize) {
+        let rows = self.message_rows();
+        if rows.is_empty() {
+            return;
+        }
+        let current = rows.iter().position(|index| *index == self.pick).unwrap_or(0) as isize;
+        let next = (current + delta).clamp(0, rows.len() as isize - 1) as usize;
+        self.pick = rows[next];
+    }
+
+    /// The picked message, with a short quote of it.
+    pub fn picked(&self) -> Option<(String, String)> {
+        let row = self.rows.get(self.pick)?;
+        match row {
+            Row::User { id, text } | Row::Assistant { id, text } if !id.is_empty() => {
+                let preview = crate::ui::preview(text);
+                Some((id.clone(), preview))
+            }
+            _ => None,
+        }
+    }
+
+    pub fn open_menu(&mut self) -> Result<(), String> {
+        if self.running {
+            return Err("interrupt the turn before changing the transcript".to_string());
+        }
+        let Some((message, preview)) = self.picked() else {
+            return Err("select a message first".to_string());
+        };
+        self.menu = Some(MessageMenu { message, preview, choice: 0 });
+        self.picking = false;
+        Ok(())
+    }
+
+    pub fn close_menu(&mut self) {
+        self.menu = None;
+    }
+
+    /// Applies the menu's choice.
+    pub fn apply_menu(
+        &mut self,
+        runtime: &Runtime,
+        tokio: &tokio::runtime::Handle,
+        action: MessageAction,
+    ) {
+        let Some(menu) = self.menu.take() else { return };
+        let result = match action {
+            MessageAction::ForkHere => self.fork_at(runtime, tokio, &menu.message),
+            MessageAction::RevertHere => self.revert_from(runtime, tokio, &menu.message),
+        };
+        if let Err(err) = result {
+            self.rows.push(Row::Notice { text: err });
+        }
+    }
+
+    fn fork_at(
+        &mut self,
+        runtime: &Runtime,
+        tokio: &tokio::runtime::Handle,
+        message: &str,
+    ) -> Result<(), String> {
+        let session = self.current()?;
+        let fork = tokio
+            .block_on(runtime.manager.fork(&session, Some(message)))
+            .map_err(|err| format!("fork failed: {err}"))?;
+        self.session_id = Some(fork.id.clone());
+        self.pick = 0;
+        self.rows.clear();
+        self.load_current(runtime);
+        self.sessions = runtime.sessions(20);
+        self.session_index = self.sessions.iter().position(|s| s.id == fork.id).unwrap_or(0);
+        self.status = format!("forked into {}", fork.id);
+        Ok(())
+    }
+
+    fn revert_from(
+        &mut self,
+        runtime: &Runtime,
+        tokio: &tokio::runtime::Handle,
+        message: &str,
+    ) -> Result<(), String> {
+        let session = self.current()?;
+        if self.running {
+            return Err("interrupt the turn before reverting".to_string());
+        }
+        let report = tokio
+            .block_on(runtime.manager.revert(&session, Some(message)))
+            .map_err(|err| format!("revert failed: {err}"))?;
+        self.pick = 0;
+        self.rows.clear();
+        self.load_current(runtime);
+        self.status = format!("reverted — {} message(s) removed", report.removed_messages);
+        if report.pending_prompts > 0 {
+            self.rows.push(Row::Notice {
+                text: format!(
+                    "{} queued prompt(s) were composed for the removed transcript",
+                    report.pending_prompts
+                ),
+            });
+        }
+        Ok(())
+    }
+
+    /// Takes back the last revert, if the window is still open.
+    fn undo(&mut self, runtime: &Runtime, tokio: &tokio::runtime::Handle) {
+        let session = match self.current() {
+            Ok(session) => session,
+            Err(err) => {
+                self.rows.push(Row::Notice { text: err });
+                return;
+            }
+        };
+        let Some(undoable) = runtime.store.undoable_revert(&session).ok().flatten() else {
+            // The two reasons are different problems, so name both rather than
+            // leaving the user to guess which one they hit.
+            self.rows.push(Row::Notice {
+                text: "nothing to undo: no revert, or something has been sent since the last one"
+                    .to_string(),
+            });
+            return;
+        };
+        if self.running {
+            self.rows.push(Row::Notice { text: "interrupt the turn before undoing".into() });
+            return;
+        }
+        match tokio.block_on(runtime.manager.undo_revert(&session)) {
+            Ok(report) => {
+                self.pick = 0;
+                self.rows.clear();
+                self.load_current(runtime);
+                self.status = format!("restored {} message(s)", report.restored_messages);
+                let _ = undoable;
+            }
+            Err(err) => self.rows.push(Row::Notice { text: format!("undo failed: {err}") }),
+        }
+    }
+
+    /// Whether `/undo` would do anything, read fresh from the log.
+    pub fn can_undo(&self, runtime: &Runtime) -> bool {
+        self.session_id
+            .as_ref()
+            .and_then(|id| runtime.store.undoable_revert(id).ok().flatten())
+            .is_some()
     }
 
     fn rename(&mut self, runtime: &Runtime, tokio: &tokio::runtime::Handle, title: &str) {

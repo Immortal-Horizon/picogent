@@ -10,3 +10,8 @@
 *.txt
 !scripts/*.txt
 /diff_parts/
+
+# Agent tooling that installs itself into the working directory. Not part of the
+# project: it changes under us, and a commit should only ever be our own work.
+.agents/
+skills-lock.json
