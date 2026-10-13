@@ -41,8 +41,17 @@ pub fn draw_with(frame: &mut Frame, app: &mut App, runtime: Option<&crate::runti
     draw_composer(frame, rows[2], app, &palette);
     draw_status(frame, rows[3], app, runtime, &palette);
 
-    if let Some(ask) = &app.ask {
-        draw_permission(frame, area, app, ask, &palette);
+    // Overlays are drawn least-blocking first, so whatever blocks the turn hardest
+    // is the thing on top. The order is the key handler's, read backwards: the
+    // question and the permission are what the turn is waiting *for*, and an
+    // overlay drawn over either is a hang with no cause on screen.
+    if app.show_jobs {
+        draw_jobs(frame, area, app, &palette);
+    }
+    // Full screen, and `Clear`ed inside: a half-covered transcript behind a log
+    // invites the reader to think the log ends where the panel does.
+    if app.output.is_some() {
+        draw_output(frame, area, app, &palette);
     }
     if app.show_palette {
         draw_palette(frame, area, app, &palette);
@@ -52,6 +61,9 @@ pub fn draw_with(frame: &mut Frame, app: &mut App, runtime: Option<&crate::runti
     }
     if let Some(confirm) = &app.confirm {
         draw_confirm(frame, area, confirm, &palette);
+    }
+    if let Some(ask) = &app.ask {
+        draw_permission(frame, area, app, ask, &palette);
     }
     if let Some(question) = &app.question {
         draw_question(frame, area, question, &palette);
@@ -663,6 +675,124 @@ fn draw_composer(frame: &mut Frame, area: Rect, app: &App, palette: &Palette) {
     frame.render_widget(paragraph, area);
 }
 
+/// The list of background commands.
+///
+/// Says how each one is doing, because a list that only showed the commands
+/// would make the user open each in turn to find out which finished — and the
+/// answer to "is my build still going" is the thing being looked for.
+fn draw_jobs(frame: &mut Frame, area: Rect, app: &App, palette: &Palette) {
+    let items: Vec<ListItem> = app
+        .jobs
+        .iter()
+        .enumerate()
+        .map(|(index, job)| {
+            let selected = index == app.jobs_index;
+            let (state, colour) = match job.outcome {
+                picogent_core::shell::Outcome::Running => ("running", palette.accent),
+                picogent_core::shell::Outcome::Exited(0) => ("ok", palette.ok),
+                picogent_core::shell::Outcome::Exited(_) => ("failed", palette.danger),
+                picogent_core::shell::Outcome::Killed => ("stopped", palette.warn),
+            };
+            ListItem::new(Line::from(vec![
+                Span::styled(
+                    format!("{}  ", short(&job.id)),
+                    Style::default().fg(palette.muted),
+                ),
+                Span::styled(
+                    job.command.clone(),
+                    Style::default()
+                        .fg(if selected { palette.accent } else { palette.text })
+                        .add_modifier(if selected { Modifier::BOLD } else { Modifier::empty() }),
+                ),
+                Span::styled(format!("  {state}"), Style::default().fg(colour)),
+            ]))
+        })
+        .collect();
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(palette.border))
+        .title_style(Style::default().fg(palette.muted))
+        .title(" background commands · ↑↓ select · Enter watch · Esc back ");
+    if items.is_empty() {
+        frame.render_widget(
+            Paragraph::new("Nothing running in the background.")
+                .style(palette.base())
+                .block(block),
+            area,
+        );
+        return;
+    }
+    frame.render_widget(
+        List::new(items).block(block).highlight_style(
+            Style::default().bg(palette.muted).add_modifier(Modifier::BOLD),
+        ),
+        area,
+    );
+}
+
+/// One command's output, live.
+///
+/// Full-screen, because a build log is longer than any panel and reading a
+/// truncated one is the whole problem. The header carries the state, so the
+/// answer to "is it done" is not something you have to scroll to the bottom to
+/// find.
+fn draw_output(frame: &mut Frame, area: Rect, app: &mut App, palette: &Palette) {
+    let Some(view) = app.output.as_mut() else { return };
+    // Two rows of border, one of which is the footer.
+    view.viewport = area.height.saturating_sub(3).max(1) as usize;
+
+    let outcome = match view.outcome {
+        None => "running".to_string(),
+        Some(picogent_core::shell::Outcome::Exited(0)) => "finished".to_string(),
+        Some(picogent_core::shell::Outcome::Exited(code)) => format!("exit {code}"),
+        Some(picogent_core::shell::Outcome::Killed) => "stopped".to_string(),
+        Some(picogent_core::shell::Outcome::Running) => "running".to_string(),
+    };
+
+    let mut title = format!(" {} · {} · {outcome} ", view.command, short(&view.id));
+    if view.dropped() > 0 {
+        // Said out loud, because a log missing its start looks complete.
+        title.push_str(&format!("· {} earlier lines dropped ", view.dropped()));
+    }
+    if view.behind > 0 {
+        title.push_str(&format!("· {} unread ", view.behind));
+    }
+
+    let lines: Vec<Line> = view
+        .visible()
+        .iter()
+        .map(|line| Line::from(Span::styled(line.clone(), Style::default().fg(palette.text))))
+        .collect();
+    let footer = if view.following() {
+        " ↓ following · s stop · Esc back "
+    } else {
+        " ↑↓ scroll · End follow · s stop · Esc back "
+    };
+
+    // `Clear` first. A block's style paints its borders, not its interior, so
+    // without this the transcript shows through the middle of the log and a
+    // short piece of output reads as if that were all of it.
+    frame.render_widget(Clear, area);
+    frame.render_widget(
+        Paragraph::new(lines)
+            .style(palette.base())
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .border_style(Style::default().fg(palette.border))
+                    .title_style(Style::default().fg(palette.muted))
+                    .title(title)
+                    .title_bottom(Line::from(Span::styled(
+                        footer,
+                        Style::default().fg(palette.muted),
+                    ))),
+            )
+            .wrap(Wrap { trim: false }),
+        area,
+    );
+}
+
 fn draw_status(
     frame: &mut Frame,
     area: Rect,
@@ -694,7 +824,11 @@ fn draw_status(
     } else {
         ""
     };
-    let mut left = format!("{left}{undo}");
+    // Background work is only advertised while it is running. A build that says
+    // nothing for ten minutes is indistinguishable from a hang, and the fix is
+    // one keystroke away from being unknown.
+    let jobs = app.jobs_hint().map(|hint| format!(" · {hint}")).unwrap_or_default();
+    let mut left = format!("{left}{undo}{jobs}");
     let fits = spent != "no steps yet"
         && left.chars().count() + spent.chars().count() + 3 + right_len <= width;
     if fits {
@@ -818,6 +952,7 @@ pub fn palette_entries() -> Vec<(&'static str, &'static str)> {
     vec![
         ("/new", "start a new session"),
         ("/interrupt", "stop the running turn"),
+        ("/jobs", "watch a background command's output"),
         ("/sessions", "switch session"),
         ("/rename", "rename this session"),
         ("/fork", "copy this session and switch to the copy"),
