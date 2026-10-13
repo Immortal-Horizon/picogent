@@ -49,6 +49,84 @@ pub fn draw_with(frame: &mut Frame, app: &mut App, runtime: Option<&crate::runti
     if let Some(menu) = &app.menu {
         draw_message_menu(frame, area, app, menu, base);
     }
+    if let Some(confirm) = &app.confirm {
+        draw_confirm(frame, area, confirm, base);
+    }
+}
+
+/// Rows in the confirm dialog, plus its two borders. Counted from the drawing
+/// below rather than guessed — see [`draw_confirm`].
+const CONFIRM_LINES: u16 = 13;
+
+/// The confirmation for a revert that cannot be undone.
+///
+/// Red, because this is the one dialog in the app where the answer is not
+/// recoverable. Everything it says is a fact the user can check: which message,
+/// how much, and *why* there is no way back — the last one matters most, since a
+/// rule the user cannot verify is a rule they cannot trust.
+fn draw_confirm(frame: &mut Frame, area: Rect, confirm: &crate::state::Confirm, base: Style) {
+    let width = area.width.saturating_sub(8).min(72).max(40);
+    // Sized to the content, not guessed: a dialog whose Cancel button is clipped
+    // off the bottom is not a dialog, it is a trapdoor.
+    let height = CONFIRM_LINES.min(area.height);
+    let popup = centered(area, width, height);
+
+    let mut lines = vec![
+        Line::from(Span::styled(
+            confirm.headline(),
+            Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+        )),
+        Line::from(Span::raw("")),
+        Line::from(Span::styled(
+            format!("on: {}", confirm.preview),
+            Style::default().fg(Color::DarkGray).add_modifier(Modifier::ITALIC),
+        )),
+        Line::from(Span::styled(
+            format!(
+                "{} and {} will be deleted",
+                crate::state::plural(confirm.removed_messages, "message"),
+                crate::state::plural(confirm.removed_parts, "part")
+            ),
+            Style::default().fg(Color::DarkGray),
+        )),
+        Line::from(Span::raw("")),
+        Line::from(Span::styled(
+            confirm.warning(),
+            Style::default().fg(Color::Yellow),
+        )),
+        Line::from(Span::styled(
+            confirm.footnote(),
+            Style::default().fg(Color::DarkGray),
+        )),
+        Line::from(Span::raw("")),
+    ];
+
+    // Cancel first, so the highlighted option is the safe one on open.
+    for (index, label) in ["Cancel", "Revert anyway"].iter().enumerate() {
+        let selected = index == confirm.choice;
+        lines.push(Line::from(vec![
+            Span::styled(
+                format!(" {} ", if selected { "›" } else { " " }),
+                Style::default().fg(if selected { Color::Cyan } else { Color::DarkGray }),
+            ),
+            Span::styled(
+                (*label).to_string(),
+                Style::default()
+                    .fg(if selected { Color::Cyan } else { Color::Gray })
+                    .add_modifier(if selected { Modifier::BOLD } else { Modifier::empty() }),
+            ),
+        ]));
+    }
+    lines.push(Line::from(Span::styled(
+        " ↑↓ choose · y revert · n cancel",
+        Style::default().fg(Color::DarkGray),
+    )));
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(Color::Red))
+        .title(" permanent ");
+    frame.render_widget(Paragraph::new(lines).style(base).block(block), popup);
 }
 
 fn base_style(theme: Theme) -> Style {

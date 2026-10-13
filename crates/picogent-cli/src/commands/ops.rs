@@ -40,9 +40,17 @@ pub async fn revert(runtime: &Runtime, id: &str, from: Option<&str>) -> Result<(
             report.pending_prompts
         );
     }
-    // Tell the user the window is open, rather than leaving them to discover it.
-    if manager.undoable_revert(&report.session).is_some() {
+    // Tell the user where they stand. A headless command cannot ask permission,
+    // so the honest move is to state what just became irreversible.
+    if report.undoable {
         println!("this can be taken back with `picogent undo {}` until something else is sent", report.session);
+    } else {
+        // Not "this cannot be undone": right now it can. What is true is that the
+        // *next* message closes the window, and a headless run cannot ask first.
+        println!(
+            "warning: once you send anything else, this cannot be taken back — \
+             right now you can still run `picogent undo {}`"
+        , report.session);
     }
     Ok(())
 }

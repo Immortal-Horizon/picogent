@@ -85,6 +85,11 @@ pub struct App {
     /// never land on a tool line or a cost line and act on nothing.
     pub pick: usize,
     pub menu: Option<MessageMenu>,
+    /// A decision the user has to answer before something irreversible happens.
+    ///
+    /// Above every other mode in the key handler. A prompt about deleting history
+    /// must not be behind a mode that can also delete history.
+    pub confirm: Option<Confirm>,
     pub scroll: usize,
     /// Rows that fit on screen; the renderer keeps this current.
     pub viewport: usize,
@@ -195,6 +200,84 @@ impl MessageMenu {
     }
 }
 
+/// What the confirm is asking about, so answering it can actually do the thing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ConfirmKind {
+    /// Revert this session from this message, with no way back.
+    RevertFrom { session: String, message: String },
+}
+
+/// A yes/no that defaults to **no**.
+///
+/// Defaulting to no is the whole point. Every other control here is Enter-to-
+/// confirm, and a user who reflexively presses Enter while reading should not
+/// delete their transcript. `y` is one keypress away for the ones who meant it.
+#[derive(Clone, Debug)]
+pub struct Confirm {
+    pub kind: ConfirmKind,
+    /// A short quote of what is about to go.
+    pub preview: String,
+    /// How much, in the user's terms: messages and parts.
+    pub removed_messages: usize,
+    pub removed_parts: usize,
+    /// 0 is Cancel, 1 is Do it.
+    pub choice: usize,
+}
+
+impl Confirm {
+    pub fn move_by(&mut self, delta: isize) {
+        self.choice = (self.choice as isize + delta).clamp(0, 1) as usize;
+    }
+
+    pub fn is_confirmed(&self) -> bool {
+        self.choice == 1
+    }
+
+    /// What is about to happen, and what it will cost to get back.
+    ///
+    /// States *why* there is no way back rather than just asserting it: "you
+    /// have sent something since the last revert" is something the user can
+    /// check, and a rule they can check is a rule they can trust.
+    pub fn headline(&self) -> String {
+        match &self.kind {
+            ConfirmKind::RevertFrom { .. } => {
+                format!(
+                    "Revert {} of this conversation?",
+                    plural(self.removed_messages, "message")
+                )
+            }
+        }
+    }
+
+    pub fn warning(&self) -> String {
+        match &self.kind {
+            ConfirmKind::RevertFrom { .. } => {
+                // Deliberately *not* "this cannot be undone". Right now it can —
+                // nothing has been said since this revert, so /undo still works.
+                // What the dialog is really warning about is the next message,
+                // and saying "this cannot be undone" would be a false claim
+                // about a control that is one keystroke away and does work.
+                "Once you send another message, this cannot be taken back.".to_string()
+            }
+        }
+    }
+
+    /// The reassurance, and the reason the dialog is worth reading: the undo
+    /// button is still there, and this is the last moment it will be.
+    pub fn footnote(&self) -> String {
+        "You can still /undo this right now.".to_string()
+    }
+}
+
+/// `1 message` / `3 messages`, so a count is never read as a bare number.
+pub fn plural(count: usize, noun: &str) -> String {
+    if count == 1 {
+        format!("{count} {noun}")
+    } else {
+        format!("{count} {noun}s")
+    }
+}
+
 impl App {
     pub fn new(runtime: &Runtime) -> Self {
         let sessions = runtime.sessions(20);
@@ -217,6 +300,7 @@ impl App {
             picking: false,
             pick: 0,
             menu: None,
+            confirm: None,
             scroll: 0,
             viewport: 20,
             streaming: String::new(),
@@ -746,6 +830,10 @@ fn begin_step(&mut self, data: &serde_json::Value) {
     }
 
     /// Applies the menu's choice.
+    ///
+    /// A revert that cannot be undone opens a confirm instead of happening. The
+    /// check is made *here*, before the menu closes, so the user still sees what
+    /// they aimed at in the dialog that asks about it.
     pub fn apply_menu(
         &mut self,
         runtime: &Runtime,
@@ -753,11 +841,57 @@ fn begin_step(&mut self, data: &serde_json::Value) {
         action: MessageAction,
     ) {
         let Some(menu) = self.menu.take() else { return };
-        let result = match action {
-            MessageAction::ForkHere => self.fork_at(runtime, tokio, &menu.message),
-            MessageAction::RevertHere => self.revert_from(runtime, tokio, &menu.message),
-        };
-        if let Err(err) = result {
+        match action {
+            MessageAction::ForkHere => {
+                if let Err(err) = self.fork_at(runtime, tokio, &menu.message) {
+                    self.rows.push(Row::Notice { text: err });
+                }
+            }
+            MessageAction::RevertHere => {
+                let session = match self.current() {
+                    Ok(session) => session,
+                    Err(err) => {
+                        self.rows.push(Row::Notice { text: err });
+                        return;
+                    }
+                };
+                let guard = runtime.manager.revert_guard(&session);
+                if guard.undoable {
+                    if let Err(err) = self.revert_from(runtime, tokio, &session, &menu.message) {
+                        self.rows.push(Row::Notice { text: err });
+                    }
+                    return;
+                }
+                // Counted now, while the messages are still there to count.
+                let removed = runtime
+                    .store
+                    .count_from(&session, Some(&menu.message))
+                    .unwrap_or((0, 0));
+                self.confirm = Some(Confirm {
+                    kind: ConfirmKind::RevertFrom { session, message: menu.message },
+                    preview: menu.preview,
+                    removed_messages: removed.0,
+                    removed_parts: removed.1,
+                    choice: 0,
+                });
+            }
+        }
+    }
+
+    /// Answers the confirm dialog. `None` means the dialog is not open.
+    pub fn answer_confirm(
+        &mut self,
+        runtime: &Runtime,
+        tokio: &tokio::runtime::Handle,
+        confirmed: bool,
+    ) {
+        let Some(confirm) = self.confirm.take() else { return };
+        if !confirmed {
+            self.status = "revert cancelled".to_string();
+            return;
+        }
+        let ConfirmKind::RevertFrom { session, message } = &confirm.kind;
+        if let Err(err) = self.revert_from(runtime, tokio, session, message) {
             self.rows.push(Row::Notice { text: err });
         }
     }
@@ -786,19 +920,22 @@ fn begin_step(&mut self, data: &serde_json::Value) {
         &mut self,
         runtime: &Runtime,
         tokio: &tokio::runtime::Handle,
+        session: &str,
         message: &str,
     ) -> Result<(), String> {
-        let session = self.current()?;
         if self.running {
             return Err("interrupt the turn before reverting".to_string());
         }
         let report = tokio
-            .block_on(runtime.manager.revert(&session, Some(message)))
+            .block_on(runtime.manager.revert(session, Some(message)))
             .map_err(|err| format!("revert failed: {err}"))?;
         self.pick = 0;
         self.rows.clear();
         self.load_current(runtime);
         self.status = format!("reverted — {} message(s) removed", report.removed_messages);
+        if !report.undoable {
+            self.rows.push(Row::Notice { text: "this revert cannot be undone".into() });
+        }
         if report.pending_prompts > 0 {
             self.rows.push(Row::Notice {
                 text: format!(
