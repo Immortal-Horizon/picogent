@@ -70,7 +70,7 @@ impl Runtime {
             self.bus.clone(),
             Arc::clone(&self.store),
         ));
-        let tools = register_mcp_tools(&self.mcp, &self.config);
+        let tools = register_mcp_tools(&self.mcp, &self.config, Some(self.consent_gate()));
         SessionManager::new(
             Arc::new(self.config.clone()),
             Arc::clone(&self.store),
@@ -81,6 +81,15 @@ impl Runtime {
             self.cwd.clone(),
             self.cwd.clone(),
         )
+    }
+
+    /// The gate that decides whether a query may leave the machine, and remembers
+    /// the answer across sessions.
+    pub fn consent_gate(&self) -> Arc<picogent_core::search::consent::ConsentGate> {
+        Arc::new(picogent_core::search::consent::ConsentGate::new(
+            Some(Arc::clone(&self.store)),
+            self.config.websearch.consent,
+        ))
     }
 
     /// Servers that could not be reached, as one line each.
@@ -109,8 +118,9 @@ impl Runtime {
 fn register_mcp_tools(
     mcp: &picogent_core::mcp::McpRegistry,
     config: &picogent_core::Config,
+    consent: Option<Arc<picogent_core::search::consent::ConsentGate>>,
 ) -> Arc<ToolRegistry> {
-    let tools = Arc::new(ToolRegistry::from_config(config));
+    let tools = Arc::new(ToolRegistry::from_config_with_consent(config, consent));
     for tool in mcp.tools() {
         tools.register(picogent_core::registry::ToolEdit::add(tool));
     }
