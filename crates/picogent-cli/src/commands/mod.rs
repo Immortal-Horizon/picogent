@@ -3,6 +3,7 @@
 //! `main` dispatches here and only here. Every subcommand is reachable; nothing
 //! is intercepted before its handler runs.
 
+pub mod ops;
 pub mod run;
 pub mod sessions;
 
@@ -42,6 +43,11 @@ pub async fn run(args: Cli) -> Result<(), String> {
         Commands::Sessions { limit, format } => sessions::list(&runtime, limit, format),
         Commands::Session { id, format } => sessions::show(&runtime, &id, format),
         Commands::Replay { id, after, format } => sessions::replay(&runtime, &id, after, format),
+        Commands::Fork { id, at } => ops::fork(&runtime, &id, at.as_deref()).await,
+        Commands::Revert { id, at } => ops::revert(&runtime, &id, at.as_deref()).await,
+        Commands::Rename { id, title } => ops::rename(&runtime, &id, &title).await,
+        Commands::Stats { days, all, format } => ops::stats(&runtime, days, all, format),
+        Commands::Tasks { id } => ops::tasks(&runtime, &id),
         Commands::Agent { id, list } => agents(&runtime, id, list),
         Commands::Config { agent, model, show } => config(&runtime, agent, model, show),
         Commands::Tui {} => tui(),

@@ -401,7 +401,204 @@ impl App {
         self.scroll = self.rows.len().saturating_sub(self.viewport);
     }
 
-    
+    /// Runs one palette command.
+    ///
+    /// On `App` rather than free-standing so every command reaches the same
+    /// session, the same status line and the same row list — and so the palette's
+    /// honesty test can compare the palette against this one match.
+    pub fn command(
+        &mut self,
+        runtime: &Runtime,
+        tokio: &tokio::runtime::Handle,
+        line: &str,
+    ) {
+        let mut parts = line.splitn(2, char::is_whitespace);
+        let command = parts.next().unwrap_or_default().to_lowercase();
+        // `/rename <title>` is one command with an argument, so the rest of the
+        // line is the argument and not a second word.
+        let argument = parts.next().unwrap_or_default().trim();
+
+        match command.as_str() {
+            "/new" => self.new_session(runtime, tokio),
+            "/interrupt" => {
+                if !self.running {
+                    self.rows.push(Row::Notice { text: "nothing is running".into() });
+                } else {
+                    self.interrupt(runtime, tokio);
+                }
+            }
+            "/sessions" => self.show_sessions = true,
+            "/rename" => self.rename(runtime, tokio, argument),
+            "/fork" => self.fork(runtime, tokio),
+            "/revert" => self.revert(runtime, tokio),
+            "/stats" => self.stats(runtime),
+            "/reload" => self.reload(runtime, tokio),
+            "/theme" => {
+                self.theme = match self.theme {
+                    Theme::Dark => Theme::Light,
+                    Theme::Light => Theme::Dark,
+                }
+            }
+            "/quit" | "/exit" => self.should_quit = true,
+            "" => {}
+            other => {
+                self.rows.push(Row::Notice { text: format!("unknown command `{other}`") });
+            }
+        }
+    }
+
+    /// The current session's id, or a complaint.
+    fn current(&self) -> Result<String, String> {
+        self.session_id
+            .clone()
+            .ok_or_else(|| "no session is open".to_string())
+    }
+
+    fn rename(&mut self, runtime: &Runtime, tokio: &tokio::runtime::Handle, title: &str) {
+        let title = title.trim();
+        if title.is_empty() {
+            self.rows.push(Row::Notice { text: "usage: /rename <title>".into() });
+            return;
+        }
+        let session = match self.current() {
+            Ok(session) => session,
+            Err(err) => {
+                self.rows.push(Row::Notice { text: err });
+                return;
+            }
+        };
+        match tokio.block_on(runtime.manager.rename(&session, title)) {
+            Ok(renamed) => {
+                self.status = format!("renamed to {}", renamed.title.as_deref().unwrap_or(""));
+                self.sessions = runtime.sessions(20);
+            }
+            Err(err) => self.rows.push(Row::Notice { text: format!("rename failed: {err}") }),
+        }
+    }
+
+    /// Forks the open session and switches to the fork.
+    ///
+    /// Switching rather than staying put: a fork exists to be worked in, and
+    /// leaving the user in the session they were already in would make `/fork`
+    /// look like it did nothing.
+    fn fork(&mut self, runtime: &Runtime, tokio: &tokio::runtime::Handle) {
+        let session = match self.current() {
+            Ok(session) => session,
+            Err(err) => {
+                self.rows.push(Row::Notice { text: err });
+                return;
+            }
+        };
+        match tokio.block_on(runtime.manager.fork(&session, None)) {
+            Ok(fork) => {
+                self.session_id = Some(fork.id.clone());
+                self.rows.clear();
+                self.scroll = 0;
+                self.load_current(runtime);
+                self.sessions = runtime.sessions(20);
+                self.session_index =
+                    self.sessions.iter().position(|s| s.id == fork.id).unwrap_or(0);
+                self.status = format!("forked into {}", fork.id);
+            }
+            Err(err) => self.rows.push(Row::Notice { text: format!("fork failed: {err}") }),
+        }
+    }
+
+    /// Empties the open session's transcript.
+    ///
+    /// The whole thing, with no confirmation and no message id to aim at: the TUI
+    /// does not surface message ids, so a "revert to message N" command here
+    /// would be a command the user cannot use. `/revert` therefore does the one
+    /// thing it can name exactly, and `picogent revert --at` is the precise one.
+    fn revert(&mut self, runtime: &Runtime, tokio: &tokio::runtime::Handle) {
+        let session = match self.current() {
+            Ok(session) => session,
+            Err(err) => {
+                self.rows.push(Row::Notice { text: err });
+                return;
+            }
+        };
+        if self.running {
+            // A live step is reading the transcript. Cutting it out from under
+            // one leaves a conversation with a hole in it.
+            self.rows.push(Row::Notice { text: "interrupt the turn before reverting".into() });
+            return;
+        }
+        match tokio.block_on(runtime.manager.revert(&session, None)) {
+            Ok(report) => {
+                self.rows.clear();
+                self.load_current(runtime);
+                self.status = format!(
+                    "reverted — {} message(s) removed",
+                    report.removed_messages
+                );
+                if report.pending_prompts > 0 {
+                    self.rows.push(Row::Notice {
+                        text: format!(
+                            "{} queued prompt(s) were composed for the removed transcript",
+                            report.pending_prompts
+                        ),
+                    });
+                }
+            }
+            Err(err) => self.rows.push(Row::Notice { text: format!("revert failed: {err}") }),
+        }
+    }
+
+    /// Spend for this project, pushed as a notice rather than a new screen.
+    fn stats(&mut self, runtime: &Runtime) {
+        let project = match runtime.project_id() {
+            Ok(project) => project,
+            Err(err) => {
+                self.rows.push(Row::Notice { text: format!("stats failed: {err}") });
+                return;
+            }
+        };
+        let report = match runtime.store.usage_report(Some(&project), 30) {
+            Ok(report) => report,
+            Err(err) => {
+                self.rows.push(Row::Notice { text: format!("stats failed: {err}") });
+                return;
+            }
+        };
+        let mut text = format!(
+            "last 30 days · {} in · {} out · ${:.4}",
+            report.input, report.output, report.cost
+        );
+        for row in report.by_model.iter().take(3) {
+            text.push_str(&format!("\n  {} · ${:.4}", row.key, row.cost));
+        }
+        self.rows.push(Row::Notice { text });
+    }
+
+    fn reload(&mut self, runtime: &Runtime, tokio: &tokio::runtime::Handle) {
+        // Re-reads config and reconnects MCP servers. Without this a server that
+        // failed to start stays broken for the whole process, and editing config
+        // means restarting.
+        match tokio.block_on(runtime.reload()) {
+            Ok(report) => {
+                let mut lines = Vec::new();
+                if !report.reconnected.is_empty() {
+                    lines.push(format!("reconnected {}", report.reconnected.join(", ")));
+                }
+                if !report.removed.is_empty() {
+                    lines.push(format!("removed {}", report.removed.join(", ")));
+                }
+                for (server, reason) in &report.failed {
+                    lines.push(format!("{server}: {reason}"));
+                }
+                if lines.is_empty() {
+                    lines.push(format!("{} tools, unchanged", report.tools.len()));
+                }
+                for line in lines {
+                    self.rows.push(Row::Notice { text: line });
+                }
+            }
+            Err(err) => {
+                self.rows.push(Row::Notice { text: format!("reload failed: {err}") });
+            }
+        }
+    }
 }
 
 fn status_text(status: Option<picogent_store::ToolStatus>) -> String {
