@@ -53,11 +53,115 @@ pub fn draw_with(frame: &mut Frame, app: &mut App, runtime: Option<&crate::runti
     if let Some(confirm) = &app.confirm {
         draw_confirm(frame, area, confirm, &palette);
     }
+    if let Some(question) = &app.question {
+        draw_question(frame, area, question, &palette);
+    }
 }
 
+/// The form for a question the model asked.
+///
+/// Laid out to make one thing obvious: what was asked, and what the model
+/// suggested. The recommendation stays marked, because the model was asked to
+/// put its own preference first and a list that hides which one that was throws
+/// away the reason the ordering mattered.
+///
+/// The free-text field is always shown, even when there are options. Options are
+/// suggestions — the tool description says so, and a form that only offers them
+/// would make the model's narrowing look like a decision the user already made.
+fn draw_question(
+    frame: &mut Frame,
+    area: Rect,
+    form: &crate::state::QuestionForm,
+    palette: &Palette,
+) {
+    let Some(field) = form.questions.get(form.current) else { return };
+    let width = area.width.saturating_sub(6).min(76).max(24);
+    // Measured from what is about to be drawn rather than guessed. A fixed
+    // height here was a clipping bug waiting for the next field to be added,
+    // and `CONFIRM_LINES` already showed that lesson twice.
+    let height = (3 + field.options.len() + 6).min(area.height as usize) as u16;
+    let popup = centered(area, width, height);
+
+    let mut lines = Vec::new();
+    if form.questions.len() > 1 {
+        lines.push(Line::from(Span::styled(
+            format!("question {} of {}", form.current + 1, form.questions.len()),
+            Style::default().fg(palette.muted),
+        )));
+    }
+    if let Some(header) = &field.header {
+        lines.push(Line::from(Span::styled(
+            header.clone(),
+            Style::default().fg(palette.accent).add_modifier(Modifier::BOLD),
+        )));
+    }
+    lines.push(Line::from(Span::styled(
+        field.question.clone(),
+        Style::default().add_modifier(Modifier::BOLD),
+    )));
+    lines.push(Line::from(""));
+
+    for (index, option) in field.options.iter().enumerate() {
+        let selected = index == form.choice;
+        let ticked = field.picked.contains(&index);
+        let marker = if field.multiple {
+            if ticked { "[x]" } else { "[ ]" }
+        } else if selected {
+            "\u{203A}"
+        } else {
+            " "
+        };
+        lines.push(Line::from(vec![
+            Span::styled(
+                format!(" {marker} "),
+                Style::default().fg(if selected || ticked { palette.accent } else { palette.muted }),
+            ),
+            Span::styled(
+                option.clone(),
+                Style::default()
+                    .fg(if selected { palette.accent } else { palette.text })
+                    .add_modifier(if selected { Modifier::BOLD } else { Modifier::empty() }),
+            ),
+        ]));
+    }
+
+    if !field.options.is_empty() {
+        lines.push(Line::from(""));
+    }
+    // The text field carries a cursor only while it is the one receiving keys.
+    // Two fields on one form with no focus indicator is a form you type an
+    // answer into and then wonder why nothing happened.
+    let caret = if form.typing { "\u{258F}" } else { " " };
+    let field_style = if form.typing {
+        Style::default().fg(palette.text)
+    } else {
+        Style::default().fg(palette.muted)
+    };
+    lines.push(Line::from(Span::styled(
+        format!(" {caret} {}", form.typed),
+        field_style,
+    )));
+    lines.push(Line::from(Span::styled(
+        if form.typing { "   typing - Tab to pick from the list" } else { "   picking - Tab to type instead" },
+        Style::default().fg(palette.muted),
+    )));
+    lines.push(Line::from(Span::styled(
+        " Enter answer · ↑↓ choose · Tab type · Esc dismiss",
+        Style::default().fg(palette.muted),
+    )));
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(palette.accent))
+        .title(" the model asked ");
+    frame.render_widget(Clear, popup);
+    frame.render_widget(Paragraph::new(lines).style(palette.base()).block(block), popup);
+}
 /// Rows in the confirm dialog, plus its two borders. Counted from the drawing
 /// below rather than guessed — see [`draw_confirm`].
 const CONFIRM_LINES: u16 = 13;
+
+
 
 /// The confirmation for a revert that cannot be undone.
 ///
