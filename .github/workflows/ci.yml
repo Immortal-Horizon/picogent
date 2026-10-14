@@ -17,8 +17,9 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Install the pinned toolchain
-        # `rust-toolchain.toml` is not present, so the version the workspace
-        # declares as its MSRV is the floor and CI exercises the current stable.
+        # `rust-toolchain.toml` is not present, so CI exercises current stable.
+        # The declared minimum is covered by the separate `msrv` job, which is
+        # where a raised floor would show up.
         run: |
           rustup toolchain install stable --profile minimal
           rustup default stable
@@ -49,6 +50,25 @@ jobs:
         run: cargo build --workspace --locked
 
       - name: Test
+        run: cargo test --workspace --locked
+
+  msrv:
+    # `rust-version = "1.98"` is declared in Cargo.toml and nothing tested it, so
+    # a dependency could raise the floor and the declaration would keep lying:
+    # `stable` stays green while the stated minimum stops building. The comment
+    # in the `check` job claimed CI exercises the MSRV "as the floor"; this job
+    # is what makes that true.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install the declared MSRV
+        run: |
+          rustup toolchain install 1.98 --profile minimal
+          rustup default 1.98
+      - uses: Swatinem/rust-cache@v2
+      - name: Build at the declared minimum
+        run: cargo build --workspace --locked
+      - name: Test at the declared minimum
         run: cargo test --workspace --locked
 
   no_unsafe:
