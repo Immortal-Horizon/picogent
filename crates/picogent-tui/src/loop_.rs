@@ -234,6 +234,24 @@ fn handle_key(app: &mut App, runtime: &Runtime, tokio: &tokio::runtime::Handle, 
         return;
     }
 
+    // A diff is read-only and closeable, and nothing else should happen while it
+    // is open -- a keystroke meant to close it must not reach the composer and
+    // type a character instead. Checked after the output panel so a diff opened
+    // from a job log closes first rather than swallowing the key.
+    if app.diff_view.is_some() {
+        match key.code {
+            KeyCode::Esc | KeyCode::Enter => app.diff_view = None,
+            KeyCode::Up | KeyCode::Char('k') => app.diff_scroll = app.diff_scroll.saturating_sub(1),
+            KeyCode::Down | KeyCode::Char('j') => {
+                app.diff_scroll = app.diff_scroll.saturating_add(1)
+            }
+            KeyCode::PageUp => app.diff_scroll = app.diff_scroll.saturating_sub(10),
+            KeyCode::PageDown => app.diff_scroll = app.diff_scroll.saturating_add(10),
+            _ => {}
+        }
+        return;
+    }
+
     if app.show_jobs {
         match key.code {
             KeyCode::Up | KeyCode::Char('k') => app.move_job(-1),

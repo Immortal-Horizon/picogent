@@ -147,6 +147,10 @@ fn the_pick_moves_between_messages_not_lines() {
             status: "completed".into(),
             detail: "output".into(),
             failed: false,
+            diff: None,
+            diff_path: None,
+            diff_before: None,
+            diff_after: None,
         },
     );
     app.rows.push(Row::Step { text: "10 tokens".into(), tokens: 10, cost: 0.0, duration_ms: 1 });

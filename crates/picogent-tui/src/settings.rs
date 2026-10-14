@@ -30,6 +30,101 @@ pub enum Sidebar {
     Hidden,
 }
 
+/// How a change is shown.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DiffView {
+    /// One column, with `-` and `+` gutters, chosen from the terminal's width.
+    Auto,
+    Unified,
+    /// Old on the left, new on the right, side by side.
+    Split,
+}
+
+impl DiffView {
+    /// Renders a change in this style, resolving `Auto` against the width.
+    pub fn render(self, before: &str, after: &str, width: u16) -> String {
+        self.resolve(width).render_fixed(before, after, width)
+    }
+
+    /// Whether this is the two-column layout, after resolving `Auto`.
+    ///
+    /// Named because a test needs to assert the decision `Auto` makes without a
+    /// terminal, and comparing against `DiffView::Split` is the clearest way to
+    /// say what was meant.
+    #[must_use]
+    pub fn is_split(self) -> bool {
+        matches!(self, DiffView::Split)
+    }
+
+    /// The style to use at a given terminal width.
+    ///
+    /// `Auto` is a decision about the terminal, not a third format: config
+    /// resolution cannot know the width, so it is decided here.
+    #[must_use]
+    pub fn resolve(self, width: u16) -> DiffView {
+        match self {
+            // A split view needs roughly 100 columns to show two 45-wide halves
+            // plus a gutter. Below that the reader gets two truncated stubs,
+            // which is less use than a unified diff.
+            DiffView::Auto if width < 100 => DiffView::Unified,
+            DiffView::Auto => DiffView::Split,
+            other => other,
+        }
+    }
+
+    fn render_fixed(self, before: &str, after: &str, width: u16) -> String {
+        match self {
+            DiffView::Unified => picogent_core::util::diff::unified_diff(before, after, 3),
+            _ => render_split(before, after, width),
+        }
+    }
+}
+
+/// Two columns: old on the left, new on the right.
+///
+/// A free function rather than a method because it needs no `self` once the
+/// choice is made, and `clip` is shared with nothing else.
+fn render_split(before: &str, after: &str, width: u16) -> String {
+    use picogent_core::util::diff::DiffOp;
+
+    let half = (width.saturating_sub(3) / 2).max(8) as usize;
+    let diff = picogent_core::util::diff::diff_lines(before, after);
+    let mut out = String::new();
+    for line in diff.lines {
+        // The old side shows deletions, the new side insertions; an equal line
+        // appears on both, which is what makes the columns readable across a
+        // block rather than as two unrelated lists.
+        let (old_text, new_text) = match line.op {
+            DiffOp::Equal => (line.text.clone(), line.text.clone()),
+            DiffOp::Delete => (line.text.clone(), String::new()),
+            DiffOp::Insert => (String::new(), line.text.clone()),
+        };
+        out.push_str(&format!(
+            "{:<width$} | {:<width$}\n",
+            clip(&old_text, half),
+            clip(&new_text, half),
+            width = half
+        ));
+    }
+    if out.trim().is_empty() {
+        out.push_str("(no change)\n");
+    }
+    out
+}
+
+/// Truncates to `width` columns, marking that it did.
+///
+/// Without the marker a truncated line reads as the whole line, which is worse
+/// than a long one: the reader would conclude the change ends there.
+fn clip(text: &str, width: usize) -> String {
+    if text.chars().count() <= width {
+        return text.to_string();
+    }
+    let mut out: String = text.chars().take(width.saturating_sub(1)).collect();
+    out.push('\u{2026}');
+    out
+}
+
 /// Settings resolved from config, in the shapes the UI actually uses.
 ///
 /// A struct rather than the config itself so a value like `sidebar` is one
@@ -40,6 +135,7 @@ pub struct Settings {
     pub theme: Theme,
     pub mouse: bool,
     pub sidebar: Sidebar,
+    pub diff_view: DiffView,
     pub show_thinking: bool,
     /// How many recent sessions the sidebar lists.
     pub sessions: usize,
@@ -51,6 +147,7 @@ impl Default for Settings {
             theme: Theme::Dark,
             mouse: true,
             sidebar: Sidebar::Auto,
+            diff_view: DiffView::Auto,
             show_thinking: true,
             sessions: 20,
         }
@@ -105,6 +202,19 @@ impl Settings {
                     "tui.sidebar: `{other}` is not a mode. Use \"auto\" or \"hidden\"; using auto."
                 ));
                 Sidebar::Auto
+            }
+        };
+
+        settings.diff_view = match tui.diff_view.trim().to_ascii_lowercase().as_str() {
+            "" | "auto" => DiffView::Auto,
+            "unified" => DiffView::Unified,
+            "split" => DiffView::Split,
+            other => {
+                problems.push(format!(
+                    "tui.diffView: `{other}` is not a mode. \
+                     Use \"auto\", \"unified\" or \"split\"; using auto."
+                ));
+                DiffView::Auto
             }
         };
 
