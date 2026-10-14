@@ -1,0 +1,79 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+  # Every warning is an error. The workspace lint table denies the correctness
+  # group outright; this promotes everything else it does not.
+  RUSTFLAGS: -D warnings
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install the pinned toolchain
+        # `rust-toolchain.toml` is not present, so the version the workspace
+        # declares as its MSRV is the floor and CI exercises the current stable.
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Formatting
+        run: cargo fmt --all --check
+
+      - name: Line endings
+        run: |
+          # `cargo fmt` does not descend into `include!`d files, so a tracked
+          # .rs file can hold CRLF among LF while every format gate above still
+          # passes -- which is how tests/support/contrast.rs came to carry ten
+          # CRLF endings unnoticed. `.gitattributes` normalises at checkout;
+          # this catches it being reintroduced by a later edit.
+          found=$(git ls-files '*.rs' | xargs grep -l $'\r' || true)
+          if [ -n "$found" ]; then
+            echo "CR byte in tracked .rs files, which must be LF:"
+            echo "$found"
+            exit 1
+          fi
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets
+
+      - name: Build
+        run: cargo build --workspace --locked
+
+      - name: Test
+        run: cargo test --workspace --locked
+
+  no_unsafe:
+    # There is no `unsafe` in the tree today, so this enforces the status quo
+    # rather than proving anything about existing code -- which is the point.
+    # The alternative, a miri job, was tried first and removed: miri cannot run
+    # the suite (it spawns processes and uses a threaded runtime), so it could
+    # only ever have been red, and a permanently failing job teaches people to
+    # ignore the red.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: No unsafe
+        run: |
+          # Match the keyword, not the word: `\bunsafe\b` alone fires on a doc
+          # comment saying set_var "is unsafe" and on an error message reading
+          # "produced an unsafe directory name", both of which exist in this
+          # tree. These are the forms an `unsafe` item can actually take.
+          found=$(git grep -nE '\bunsafe[[:space:]]+(fn|impl|trait|extern)\b|\bunsafe[[:space:]]*\{' -- 'crates/*/src/**/*.rs' || true)
+          if [ -n "$found" ]; then
+            echo "unsafe introduced:"
+            echo "$found"
+            echo
+            echo "This project has no unsafe today. If this is deliberate, add a"
+            echo "miri job that actually passes before merging -- do not just"
+            echo "delete this step."
+            exit 1
+          fi
