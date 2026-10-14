@@ -1,14 +1,17 @@
-/// Measuring what a reader would actually see.
-///
-/// Shared rather than copied. Two copies of the same colour maths is two things
-/// to be wrong, and the question form needed exactly the ruler `theme.rs` had
-/// built.
+// Measuring what a reader would actually see.
+//
+// Shared rather than copied. Two copies of the same colour maths is two things
+// to be wrong, and the question form needed exactly the ruler `theme.rs` had
+// built.
+//
+// Plain comments, not `///` or `//!`: this file is `include!`d inside a `mod`,
+// so neither form of doc comment is legal here.
 
 use picogent_tui::palette::Palette;
 use picogent_tui::state::App;
+use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use ratatui::style::Color;
-use ratatui::Terminal;
 
 /// The minimum for text a person is expected to read while working.
 pub const BODY: f64 = 4.5;
@@ -59,17 +62,15 @@ pub fn indexed_rgb(index: u16) -> (u8, u8, u8) {
 pub fn luminance(colour: Color) -> f64 {
     let channel = |value: u8| {
         let value = f64::from(value) / 255.0;
-        if value <= 0.03928 {
-            value / 12.92
-        } else {
-            ((value + 0.055) / 1.055).powf(2.4)
-        }
+        if value <= 0.03928 { value / 12.92 } else { ((value + 0.055) / 1.055).powf(2.4) }
     };
     let (r, g, b) = match colour {
         Color::Rgb(r, g, b) => (r, g, b),
         Color::Indexed(index) => indexed_rgb(u16::from(index)),
         other => {
-            panic!("{other:?} has no known luminance; a palette of named colours cannot be measured")
+            panic!(
+                "{other:?} has no known luminance; a palette of named colours cannot be measured"
+            )
         }
     };
     0.2126 * channel(r) + 0.7152 * channel(g) + 0.0722 * channel(b)
@@ -104,11 +105,7 @@ pub struct Pair {
 impl Pair {
     /// The threshold this pairing has to clear.
     pub fn needed(&self) -> f64 {
-        if self.text {
-            BODY
-        } else {
-            MARK
-        }
+        if self.text { BODY } else { MARK }
     }
 }
 
@@ -149,13 +146,7 @@ pub fn pairs(app: &mut App, width: u16, height: u16) -> Vec<Pair> {
                         existing.example = symbol.to_string();
                     }
                 }
-                None => found.push(Pair {
-                    fg,
-                    bg,
-                    ratio,
-                    text,
-                    example: symbol.to_string(),
-                }),
+                None => found.push(Pair { fg, bg, ratio, text, example: symbol.to_string() }),
             }
         }
     }

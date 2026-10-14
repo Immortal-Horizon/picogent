@@ -159,7 +159,7 @@ pub fn tasks(runtime: &Runtime, id: &str) -> Result<(), String> {
         println!("{id} has not delegated to any subagent");
         return Ok(());
     }
-    println!("{:<28} {:<10} {:>7} {:>7} {:>9}  {}", "ID", "AGENT", "IN", "OUT", "COST", "TASK");
+    println!("{:<28} {:<10} {:>7} {:>7} {:>9}  TASK", "ID", "AGENT", "IN", "OUT", "COST");
     for child in &children {
         println!(
             "{:<28} {:<10} {:>7} {:>7} {:>9.4}  {}",

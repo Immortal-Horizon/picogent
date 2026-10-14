@@ -72,9 +72,31 @@ fn event_loop(
         }
 
         // Drain everything the engine published since the last tick.
+        //
+        // `Lagged` is a real outcome and not an error to discard. It means the
+        // ring overwrote events this subscriber never read, so the view on
+        // screen has a hole in it — the durable log still has them, but the UI
+        // never replays, so "replayable" is a property of the log and not of
+        // what the user is looking at. The transcript is reloaded instead, which
+        // is the only way to close the gap: the dropped events were already
+        // recorded, so what is missing is on screen, not on disk.
         let mut changed = false;
-        while let Ok(event) = events.try_recv() {
-            app.on_event(runtime, &event);
+        let mut lagged = 0u64;
+        loop {
+            match events.try_recv() {
+                Ok(event) => {
+                    app.on_event(runtime, &event);
+                    changed = true;
+                }
+                Err(tokio::sync::broadcast::error::TryRecvError::Lagged(missed)) => {
+                    lagged = lagged.saturating_add(missed);
+                }
+                Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+                | Err(tokio::sync::broadcast::error::TryRecvError::Closed) => break,
+            }
+        }
+        if lagged > 0 {
+            app.reload_transcript(runtime);
             changed = true;
         }
         if changed {

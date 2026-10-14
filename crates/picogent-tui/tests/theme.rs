@@ -161,7 +161,6 @@ fn the_two_themes_actually_differ() {
     ]
     .into_iter()
     .filter(|(_, a, b)| a == b)
-    .map(|(name, a, b)| (name, a, b))
     .collect();
 
     assert!(

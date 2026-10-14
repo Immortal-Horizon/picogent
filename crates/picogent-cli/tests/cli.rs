@@ -12,11 +12,11 @@ fn binary() -> std::path::PathBuf {
     if path.ends_with("deps") {
         path.pop();
     }
-    path.join("picogent")
-        .join("picogent.exe")
-        .exists()
-        .then(|| path.join("picogent").join("picogent.exe"))
-        .unwrap_or_else(|| path.join("picogent.exe"))
+    if path.join("picogent").join("picogent.exe").exists() {
+        path.join("picogent").join("picogent.exe")
+    } else {
+        path.join("picogent.exe")
+    }
 }
 
 /// Runs the CLI with an isolated config + data directory.
