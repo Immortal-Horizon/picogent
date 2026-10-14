@@ -80,6 +80,11 @@ pub enum Theme {
 
 pub struct App {
     pub theme: Theme,
+    /// Interface preferences, resolved from config at startup.
+    ///
+    /// Held on the app rather than re-read from config per frame, so
+    /// `showThinking` is a field the render path can consult.
+    pub settings: crate::settings::Settings,
     /// Sessions available for switching, newest first.
     pub sessions: Vec<picogent_store::Session>,
     pub session_index: usize,
@@ -390,10 +395,12 @@ pub fn plural(count: usize, noun: &str) -> String {
 
 impl App {
     pub fn new(runtime: &Runtime) -> Self {
-        let sessions = runtime.sessions(20);
+        let settings = runtime.settings.clone();
+        let sessions = runtime.sessions(settings.sessions);
         let session_id = sessions.first().map(|session| session.id.clone());
         let mut app = App {
-            theme: Theme::Dark,
+            theme: settings.theme,
+            settings,
             sessions,
             session_index: 0,
             session_id,
@@ -543,7 +550,10 @@ impl App {
                     }
                     PartKind::Reasoning => {
                         let text = part.text.clone().unwrap_or_default();
-                        if !text.trim().is_empty() {
+                        // Dropped at ingest rather than at render, so the row
+                        // never exists to be drawn. `tui.showThinking` was
+                        // parsed and ignored for the life of the field.
+                        if self.settings.show_thinking && !text.trim().is_empty() {
                             self.rows.push(Row::Reasoning { text });
                         }
                     }
@@ -737,11 +747,25 @@ impl App {
     }
 
     fn push_reasoning(&mut self, delta: &str) {
+        // Same rule as the replay path: if reasoning is not being shown, no
+        // row is created for it, so a long reasoning trace costs nothing.
+        if !self.settings.show_thinking {
+            return;
+        }
         match self.rows.last_mut() {
             Some(Row::Reasoning { text }) => text.push_str(delta),
             _ => self.rows.push(Row::Reasoning { text: delta.to_string() }),
         }
         self.scroll_to_end();
+    }
+
+    /// Opens the session panel, unless `tui.sidebar` removed it.
+    pub fn show_sessions(&mut self) {
+        if self.settings.sidebar == crate::settings::Sidebar::Hidden {
+            self.status = "The session panel is hidden by `tui.sidebar`.".to_string();
+            return;
+        }
+        self.show_sessions = true;
     }
 
     fn on_part(&mut self, data: &serde_json::Value) {
@@ -1070,7 +1094,7 @@ impl App {
                     self.interrupt(runtime, tokio);
                 }
             }
-            "/sessions" => self.show_sessions = true,
+            "/sessions" => self.show_sessions(),
             "/jobs" => self.begin_jobs(runtime, tokio),
             "/rename" => self.rename(runtime, tokio, argument),
             "/fork" => self.fork(runtime, tokio),
