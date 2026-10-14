@@ -7,6 +7,12 @@ use picogent_core::session::{CreateOptions, PromptInput};
 use picogent_store::{PartKind, Role};
 use std::collections::HashSet;
 
+/// Messages loaded into the transcript when a session is opened.
+///
+/// A window, not the whole history. When it truncates, `load_current` says so on
+/// screen rather than leaving a short transcript to be read as a whole one.
+pub const TRANSCRIPT_LIMIT: usize = 500;
+
 /// One renderable line of the transcript.
 ///
 /// `PartialEq` because "did this row change" is how the optimistic user row gets
@@ -478,12 +484,15 @@ impl App {
             self.status = "no session".to_string();
             return;
         };
-        let Ok(history) = runtime.store.messages_with_parts(&session_id, 500) else {
+        let Ok(history) = runtime.store.messages_with_parts(&session_id, TRANSCRIPT_LIMIT) else {
             self.status = "could not read the transcript".to_string();
             return;
         };
-        // Fold the totals from the same rows, so the cost shown on a reopened
-        // session matches what the session row reports.
+        // Fold the totals from the rows actually on screen. This is the *view's*
+        // figure, not the session's: a long session's earlier messages are not
+        // loaded, so folding them would be impossible, and folding the session
+        // row's lifetime total would attribute spend the user cannot see here.
+        // The two legitimately differ, and `Tab` shows the lifetime one.
         for entry in &history {
             if entry.message.role != Role::Assistant {
                 continue;
@@ -494,6 +503,25 @@ impl App {
                 + entry.message.tokens.reasoning;
             self.spent.cached += entry.message.tokens.cache_read;
             self.spent.cost += entry.message.cost;
+        }
+        // A truncated transcript was silent: the view showed fewer steps, fewer
+        // tokens and less cost than the session list reported for the same
+        // session, with nothing on screen to explain why. The totals above and
+        // the lifetime figure it was compared against were both correct; the
+        // view just did not say it was showing a window.
+        let omitted = runtime
+            .store
+            .transcript_counts(&session_id)
+            .ok()
+            .map(|(messages, _)| messages.saturating_sub(history.len()))
+            .unwrap_or_default();
+        if omitted > 0 {
+            self.rows.push(Row::Notice {
+                text: format!(
+                    "{omitted} earlier message(s) are not loaded. This is the most recent \
+                     {TRANSCRIPT_LIMIT}; the totals below cover what is shown, not the whole session."
+                ),
+            });
         }
         for entry in &history {
             for part in &entry.parts {
@@ -540,6 +568,19 @@ impl App {
             }
         }
         self.scroll_to_end();
+    }
+
+    /// Rebuilds the transcript after the event stream lost events.
+    ///
+    /// The dropped events are all durable, so they were recorded — what is
+    /// missing is on screen, not on disk. Re-reading is the only way to close
+    /// the gap, because this view does not replay from the log.
+    ///
+    /// Rebuilding discards the scroll position and the live streaming state, so
+    /// it is worth doing only when something was actually missed.
+    pub fn reload_transcript(&mut self, runtime: &Runtime) {
+        self.load_current(runtime);
+        self.status = "some updates were dropped; transcript reloaded".to_string();
     }
 
     /// Folds one bus event into the view.
@@ -626,10 +667,10 @@ impl App {
             return;
         }
         let Some(id) = info.get("id").and_then(serde_json::Value::as_str) else { return };
-        if let Some(Row::User { id: row_id, .. }) = self.rows.last_mut() {
-            if row_id.is_empty() {
-                *row_id = id.to_string();
-            }
+        if let Some(Row::User { id: row_id, .. }) = self.rows.last_mut()
+            && row_id.is_empty()
+        {
+            *row_id = id.to_string();
         }
     }
 

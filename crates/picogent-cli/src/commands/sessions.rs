@@ -21,7 +21,7 @@ pub fn list(runtime: &Runtime, limit: usize, format: Format) -> Result<(), Strin
         return Ok(());
     }
 
-    println!("{:<28} {:<10} {:>7} {:>7} {:>9}  {}", "ID", "AGENT", "IN", "OUT", "COST", "TITLE");
+    println!("{:<28} {:<10} {:>7} {:>7} {:>9}  TITLE", "ID", "AGENT", "IN", "OUT", "COST");
     for session in &sessions {
         println!(
             "{:<28} {:<10} {:>7} {:>7} {:>9.4}  {}",
@@ -62,7 +62,7 @@ pub fn replay(runtime: &Runtime, id: &str, after: i64, format: Format) -> Result
         println!("no events after seq {after} (cursor {})", page.cursor);
         return Ok(());
     }
-    println!("{:<5} {:<34} {}", "SEQ", "EVENT", "PAYLOAD");
+    println!("{:<5} {:<34} PAYLOAD", "SEQ", "EVENT");
     for event in &page.events {
         println!("{:<5} {:<34} {}", event.seq, event.kind, summarise(&event.payload));
     }

@@ -87,7 +87,7 @@ fn draw_question(
     palette: &Palette,
 ) {
     let Some(field) = form.questions.get(form.current) else { return };
-    let width = area.width.saturating_sub(6).min(76).max(24);
+    let width = area.width.saturating_sub(6).clamp(24, 76);
     // Measured from what is about to be drawn rather than guessed. A fixed
     // height here was a clipping bug waiting for the next field to be added,
     // and `CONFIRM_LINES` already showed that lesson twice.
@@ -185,7 +185,7 @@ const CONFIRM_LINES: u16 = 13;
 /// how much, and *why* there is no way back — the last one matters most, since a
 /// rule the user cannot verify is a rule they cannot trust.
 fn draw_confirm(frame: &mut Frame, area: Rect, confirm: &crate::state::Confirm, palette: &Palette) {
-    let width = area.width.saturating_sub(8).min(72).max(40);
+    let width = area.width.saturating_sub(8).clamp(40, 72);
     // Sized to the content, not guessed: a dialog whose Cancel button is clipped
     // off the bottom is not a dialog, it is a trapdoor.
     let height = CONFIRM_LINES.min(area.height);
@@ -310,7 +310,7 @@ fn draw_header(frame: &mut Frame, area: Rect, app: &App, palette: &Palette) {
             continue;
         }
         let cell = tab_cell(session, app);
-        if used + cell.chars().count() + 1 <= room {
+        if used + cell.chars().count() < room {
             used += push_tab(&mut spans, &cell, false, palette) + 1;
         } else {
             hidden += 1;
@@ -423,7 +423,7 @@ fn draw_message_menu(
     menu: &crate::state::MessageMenu,
     palette: &Palette,
 ) {
-    let width = area.width.saturating_sub(10).min(64).max(32);
+    let width = area.width.saturating_sub(10).clamp(32, 64);
     let height = 8.min(area.height);
     let popup = centered(area, width, height);
 
@@ -854,7 +854,7 @@ fn draw_permission(
     ask: &crate::state::Ask,
     palette: &Palette,
 ) {
-    let width = area.width.saturating_sub(8).min(78).max(30);
+    let width = area.width.saturating_sub(8).clamp(30, 78);
     let height = 9.min(area.height);
     let popup = centered(area, width, height);
 
@@ -892,7 +892,7 @@ fn draw_permission(
 }
 
 fn draw_palette(frame: &mut Frame, area: Rect, app: &App, palette: &Palette) {
-    let width = area.width.saturating_sub(12).min(60).max(30);
+    let width = area.width.saturating_sub(12).clamp(30, 60);
     let entries = palette_entries();
     let matches: Vec<(&str, &str)> = entries
         .iter()
@@ -908,7 +908,7 @@ fn draw_palette(frame: &mut Frame, area: Rect, app: &App, palette: &Palette) {
         .map(|(index, (name, help))| {
             ListItem::new(Line::from(vec![
                 Span::styled(
-                    format!("{name}"),
+                    name.to_string(),
                     Style::default()
                         .fg(if index == app.palette_index { palette.accent } else { palette.text })
                         .add_modifier(if index == app.palette_index {
@@ -924,7 +924,7 @@ fn draw_palette(frame: &mut Frame, area: Rect, app: &App, palette: &Palette) {
 
     frame.render_widget(Clear, popup);
     frame.render_widget(
-        Paragraph::new(format!("{}", app.palette_filter)).style(palette.base()).block(
+        Paragraph::new(app.palette_filter.to_string()).style(palette.base()).block(
             Block::default()
                 .borders(Borders::ALL)
                 .border_style(Style::default().fg(palette.accent))

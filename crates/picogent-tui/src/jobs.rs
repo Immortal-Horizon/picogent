@@ -296,7 +296,20 @@ fn strip_escapes(text: &str) -> String {
                     at = bytes.len();
                 }
             }
-            _ => at += 2,
+            // A bare ESC begins a two-character escape sequence — `ESC c` (reset), `ESC =`,
+            // the charset selects — so ESC and the byte after it go together. That byte is
+            // always ASCII, which is what makes skipping it safe.
+            //
+            // A byte of 0x80 or above is not part of any escape sequence at all: it is the
+            // start of a multi-byte character. Stepping over it used to leave the cursor on
+            // a continuation byte, and the next slice panicked on the boundary. Only the
+            // ESC is consumed there, so the character survives.
+            _ => {
+                at += match bytes.get(at + 1) {
+                    Some(&byte) if byte < 0x80 => 2,
+                    _ => 1,
+                }
+            }
         }
     }
     out
