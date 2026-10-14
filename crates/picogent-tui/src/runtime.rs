@@ -19,6 +19,20 @@ pub struct Runtime {
     pub bus: Bus,
     pub manager: SessionManager,
     pub permissions: Arc<Permissions>,
+    /// Resolved interface preferences, kept rather than re-read.
+    ///
+    /// The config used to be loaded, used to wire the store and MCP servers,
+    /// and then dropped — which is why every `tui.*` field was dead. Holding
+    /// the resolved form means the event loop can enable or disable the mouse
+    /// before it enters the terminal, which is the only moment the choice
+    /// matters.
+    pub settings: crate::settings::Settings,
+    /// Settings values that were present but not understood.
+    ///
+    /// Surfaced rather than swallowed: a `"sidebar": "narrow"` that silently
+    /// became `"auto"` would leave the user hunting for a setting that reads as
+    /// set and does nothing.
+    pub settings_problems: Vec<String>,
     /// The live MCP connections.
     ///
     /// Behind a mutex rather than a plain field because a reload swaps it —
@@ -40,6 +54,10 @@ impl Runtime {
     /// Builds a runtime over an existing store, so tests can inject one.
     pub async fn with_store(cwd: PathBuf, store: picogent_store::Store) -> Result<Self, String> {
         let config = Config::load(&cwd)?;
+        let (settings, settings_problems) = crate::settings::Settings::from_config(&config);
+        for problem in &settings_problems {
+            tracing::warn!(target: "picogent::tui", "{problem}");
+        }
         let store = Arc::new(store);
         let bus = Bus::with_store(4096, Arc::clone(&store));
         let project =
@@ -72,7 +90,17 @@ impl Runtime {
         // take questions, because the failure for forgetting is a headless run
         // parked on a prompt nobody will ever read.
         manager.interaction.set_answerable(true);
-        Ok(Runtime { cwd, store, bus, manager, permissions, mcp, tools })
+        Ok(Runtime {
+            cwd,
+            store,
+            bus,
+            manager,
+            permissions,
+            settings,
+            settings_problems,
+            mcp,
+            tools,
+        })
     }
 
     pub fn project_id(&self) -> Result<String, String> {

@@ -25,13 +25,19 @@ impl Harness {
 }
 
 pub fn harness() -> Harness {
+    harness_with_config(r#"{"model":"anthropic/claude-sonnet-4-6"}"#)
+}
+
+/// A harness whose config file is exactly `config`.
+///
+/// `tui.*` was dead for the life of the field, and a test that set
+/// `app.settings` directly would have kept passing if the wiring were undone.
+/// These settings have to arrive the way a user's arrive: through a config file
+/// read at startup.
+pub fn harness_with_config(config: &str) -> Harness {
     let dir = tempfile::tempdir().expect("tempdir");
     let root = dir.path().to_path_buf();
-    std::fs::write(
-        root.join("picogent.json"),
-        r#"{"model":"anthropic/claude-sonnet-4-6"}"#,
-    )
-    .expect("config");
+    std::fs::write(root.join("picogent.json"), config).expect("config");
     let store = picogent_store::Store::memory().expect("store");
     // Building a runtime contacts MCP servers, so it needs a runtime of its own.
     let tokio = tokio::runtime::Builder::new_multi_thread()
@@ -39,12 +45,6 @@ pub fn harness() -> Harness {
         .enable_all()
         .build()
         .expect("tokio");
-    let runtime = tokio
-        .block_on(Runtime::with_store(root, store))
-        .expect("runtime");
-    Harness {
-        _dir: dir,
-        runtime,
-        tokio,
-    }
+    let runtime = tokio.block_on(Runtime::with_store(root, store)).expect("runtime");
+    Harness { _dir: dir, runtime, tokio }
 }

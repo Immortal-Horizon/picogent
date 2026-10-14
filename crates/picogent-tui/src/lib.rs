@@ -8,5 +8,6 @@ pub mod jobs;
 pub mod loop_;
 pub mod palette;
 pub mod runtime;
+pub mod settings;
 pub mod state;
 pub mod ui;

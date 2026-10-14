@@ -6,7 +6,10 @@
 use crate::runtime::Runtime;
 use crate::state::App;
 use crate::ui;
-use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::event::{
+    self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind,
+    KeyModifiers,
+};
 use crossterm::execute;
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
@@ -31,12 +34,28 @@ pub fn run(cwd: std::path::PathBuf) -> std::io::Result<()> {
     enable_raw_mode()?;
     let mut stdout = std::io::stdout();
     execute!(stdout, EnterAlternateScreen)?;
+    // Capture is a terminal mode, so this is the only moment `tui.mouse` can
+    // be honoured — which is why the resolved settings have to be kept on the
+    // runtime rather than re-read from a file mid-loop. Without capture the
+    // terminal swallows clicks for its own selection; with it, the app is
+    // responsible for what they mean.
+    //
+    // No view consumes clicks yet, so today this only affects whether the
+    // terminal's own mouse handling is disabled.
+    if runtime.settings.mouse {
+        execute!(stdout, EnableMouseCapture)?;
+    }
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
 
     let result = event_loop(&mut terminal, &runtime, tokio.handle());
 
     disable_raw_mode()?;
+    // Unconditional: a crash between the two would otherwise leave the user's
+    // terminal in a state where clicking does nothing they recognise.
+    if runtime.settings.mouse {
+        execute!(terminal.backend_mut(), DisableMouseCapture)?;
+    }
     execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
     terminal.show_cursor()?;
     result
@@ -249,7 +268,7 @@ fn handle_key(app: &mut App, runtime: &Runtime, tokio: &tokio::runtime::Handle, 
                 app.rows.push(crate::state::Row::Notice { text: err });
             }
         }
-        KeyCode::Tab => app.show_sessions = true,
+        KeyCode::Tab => app.show_sessions(),
         KeyCode::Up => app.scroll_by(-1),
         KeyCode::Down => app.scroll_by(1),
         KeyCode::PageUp => app.scroll_by(-10),
