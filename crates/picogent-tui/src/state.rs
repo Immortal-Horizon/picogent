@@ -39,6 +39,22 @@ pub enum Row {
         status: String,
         detail: String,
         failed: bool,
+        /// A diff of what this call changed, for `edit` and `write`.
+        ///
+        /// Both tools already record `before` and `after` in their metadata and
+        /// the part carries it durably, so the text was there and unread. Held
+        /// as a rendered diff rather than the raw pair so the view does not have
+        /// to know which format is in use.
+        diff: Option<String>,
+        /// The path this diff is about, for the header line.
+        diff_path: Option<String>,
+        /// The raw pair, kept so a resize can re-render at the new width.
+        ///
+        /// Both halves rather than the rendered text: `Auto` resolves against
+        /// the terminal, and re-deriving the halves from the store would be a
+        /// second code path for a fact the row already holds.
+        diff_before: Option<String>,
+        diff_after: Option<String>,
     },
     /// What one model call cost, in tokens, money and time.
     ///
@@ -59,12 +75,35 @@ pub enum Row {
 }
 
 impl Row {
-    fn set_tool_detail(&mut self, id: &str, status: &str, detail: &str, failed: bool) -> bool {
+    fn set_tool_detail(
+        &mut self,
+        id: &str,
+        status: &str,
+        detail: &str,
+        failed: bool,
+        diff: Option<String>,
+        diff_path: Option<String>,
+    ) -> bool {
         match self {
-            Row::Tool { id: tool_id, status: s, detail: d, failed: f, .. } if tool_id == id => {
+            Row::Tool {
+                id: tool_id,
+                status: s,
+                detail: d,
+                failed: f,
+                diff: rendered,
+                diff_path: path,
+                ..
+            } if tool_id == id => {
                 *s = status.to_string();
                 *d = detail.to_string();
                 *f = failed;
+                // Only set, never cleared: a live `running` event carries no
+                // diff, and blanking the one the completed event just installed
+                // would make the row flicker on every tool call.
+                if let Some(text) = diff {
+                    *rendered = Some(text);
+                    *path = diff_path;
+                }
                 true
             }
             _ => false,
@@ -72,10 +111,29 @@ impl Row {
     }
 }
 
+/// The `before`/`after` pair a tool recorded, if it recorded one.
+///
+/// `None` for every tool except `edit` and `write`. Guessing from a single half
+/// would show a diff of nothing against nothing, which reads as "no change"
+/// rather than as "not applicable".
+pub(crate) fn tool_diff_source(metadata: Option<&serde_json::Value>) -> Option<(String, String)> {
+    let metadata = metadata?;
+    let before = metadata.get("before").and_then(serde_json::Value::as_str)?;
+    let after = metadata.get("after").and_then(serde_json::Value::as_str)?;
+    Some((before.to_string(), after.to_string()))
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Theme {
     Dark,
     Light,
+}
+
+/// One file's change, as the open diff view shows it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiffOverlay {
+    pub path: String,
+    pub body: String,
 }
 
 pub struct App {
@@ -132,6 +190,15 @@ pub struct App {
     /// Separate from `show_jobs` because the two are sequential, not competing:
     /// the list is how you choose one, the view is what you chose.
     pub output: Option<crate::jobs::OutputView>,
+    /// The open diff view, when `/diff` is showing one.
+    ///
+    /// Separate from `output` because they are answers to different questions —
+    /// one is "what did this job print", the other "what did the session
+    /// change" — and a user with both open should be able to come back to
+    /// either.
+    pub diff_view: Option<DiffOverlay>,
+    /// How far the open diff is scrolled, in lines.
+    pub diff_scroll: usize,
     /// A decision the user has to answer before something irreversible happens.
     ///
     /// Above every other mode in the key handler. A prompt about deleting history
@@ -422,6 +489,8 @@ impl App {
             jobs_index: 0,
             show_jobs: false,
             output: None,
+            diff_view: None,
+            diff_scroll: 0,
             confirm: None,
             scroll: 0,
             viewport: 20,
@@ -566,12 +635,24 @@ impl App {
                             .unwrap_or_default();
                         // Key on the call id so live events update this row.
                         let key = part.tool_call_id.clone().unwrap_or_else(|| part.id.clone());
+                        let source = tool_diff_source(part.tool_metadata.as_ref());
                         self.rows.push(Row::Tool {
                             id: key,
                             name: part.tool_name.clone().unwrap_or_else(|| "tool".into()),
                             status: status_text(part.tool_status),
                             detail: first_line(&detail),
                             failed,
+                            diff: source.as_ref().map(|(before, after)| {
+                                self.settings.diff_view.render(before, after, 80)
+                            }),
+                            diff_path: part
+                                .tool_metadata
+                                .as_ref()
+                                .and_then(|m| m.get("path"))
+                                .and_then(serde_json::Value::as_str)
+                                .map(str::to_string),
+                            diff_before: source.as_ref().map(|(before, _)| before.clone()),
+                            diff_after: source.map(|(_, after)| after),
                         });
                     }
                 }
@@ -636,7 +717,7 @@ impl App {
                     event.data.get("id").and_then(|v| v.as_str()),
                     event.data.get("name").and_then(|v| v.as_str()),
                 ) {
-                    self.upsert_tool(id, name, "running", "", false);
+                    self.upsert_tool(id, name, "running", "", false, None);
                 }
             }
             kind::PERMISSION_ASKED => self.on_permission_ask(&event.data),
@@ -786,13 +867,46 @@ impl App {
         let output = data.get("tool_output").and_then(|value| value.as_str());
         let detail = first_line(error.or(output).unwrap_or_default());
         let failed = error.is_some();
-        self.upsert_tool(key, name, status, &detail, failed);
+        self.upsert_tool(key, name, status, &detail, failed, data.get("metadata"));
     }
 
-    fn upsert_tool(&mut self, id: &str, name: &str, status: &str, detail: &str, failed: bool) {
+    /// [`Self::upsert_tool`], for a test that drives the same path an event would.
+    ///
+    /// Not a shim: `upsert_tool` is private because nothing outside `state` has
+    /// business folding a tool result in by hand, and a test that went through
+    /// the event would need to know which bus event carries the metadata.
+    pub fn upsert_tool_public(
+        &mut self,
+        id: &str,
+        name: &str,
+        status: &str,
+        detail: &str,
+        failed: bool,
+        metadata: Option<&serde_json::Value>,
+    ) {
+        self.upsert_tool(id, name, status, detail, failed, metadata);
+    }
+
+    fn upsert_tool(
+        &mut self,
+        id: &str,
+        name: &str,
+        status: &str,
+        detail: &str,
+        failed: bool,
+        metadata: Option<&serde_json::Value>,
+    ) {
         let key = format!("tool:{id}");
+        let source = tool_diff_source(metadata);
+        let rendered = source
+            .as_ref()
+            .map(|(before, after)| self.settings.diff_view.render(before, after, 80));
+        let path = metadata
+            .and_then(|m| m.get("path"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string);
         for row in self.rows.iter_mut() {
-            if row.set_tool_detail(&key, status, detail, failed) {
+            if row.set_tool_detail(&key, status, detail, failed, rendered.clone(), path.clone()) {
                 return;
             }
         }
@@ -802,6 +916,10 @@ impl App {
             status: status.to_string(),
             detail: detail.to_string(),
             failed,
+            diff: rendered,
+            diff_path: path,
+            diff_before: source.as_ref().map(|(before, _)| before.clone()),
+            diff_after: source.map(|(_, after)| after),
         });
         self.scroll_to_end();
     }
@@ -1101,6 +1219,7 @@ impl App {
             "/revert" => self.revert(runtime, tokio),
             "/undo" => self.undo(runtime, tokio),
             "/stats" => self.stats(runtime),
+            "/diff" => self.show_diff(),
             "/reload" => self.reload(runtime, tokio),
             "/theme" => {
                 self.theme = match self.theme {
@@ -1220,6 +1339,53 @@ impl App {
 
     pub fn close_output(&mut self) {
         self.output = None;
+    }
+
+    /// Opens the newest file the session changed, in the configured style.
+    ///
+    /// `edit` and `write` both record `before` and `after` in their metadata, so
+    /// this reads what is already durable rather than reaching for the working
+    /// tree: the question is "what did *this session* change", and the working
+    /// tree has moved on since.
+    pub fn show_diff(&mut self) {
+        let Some(latest) = self.rows.iter().rev().find_map(|row| match row {
+            Row::Tool { diff: Some(body), diff_path: Some(path), .. } => {
+                Some((path.clone(), body.clone()))
+            }
+            _ => None,
+        }) else {
+            self.status = "no file changes in this session".to_string();
+            return;
+        };
+        self.diff_view = Some(DiffOverlay { path: latest.0, body: latest.1 });
+    }
+
+    /// Re-renders the open diff at the terminal's real width.
+    ///
+    /// Called on resize. `Auto` resolves against the width, so a diff rendered
+    /// for the old one would keep a layout that no longer fits — and a diff
+    /// clipped to a stale width is a diff the reader cannot trust.
+    pub fn rerender_diff(&mut self, width: u16) {
+        let Some(open) = self.diff_view.clone() else { return };
+        let Some(source) = self.diff_source_for(&open.path) else { return };
+        self.diff_view = Some(DiffOverlay {
+            path: open.path,
+            body: self.settings.diff_view.render(source.0, source.1, width),
+        });
+    }
+
+    /// The raw pair behind an open diff.
+    ///
+    /// Held on the row as well as the rendered form so a resize can re-render
+    /// without re-reading the transcript. `before`/`after` are what the tool
+    /// recorded; the rendered form is derived from them and is cheap to rebuild.
+    fn diff_source_for(&self, path: &str) -> Option<(&String, &String)> {
+        self.rows.iter().rev().find_map(|row| match row {
+            Row::Tool { diff_path: Some(p), diff_before, diff_after, .. } if p == path => {
+                Some((diff_before.as_ref()?, diff_after.as_ref()?))
+            }
+            _ => None,
+        })
     }
 
     /// Reads anything new. Called on a timer while the view is open, which is

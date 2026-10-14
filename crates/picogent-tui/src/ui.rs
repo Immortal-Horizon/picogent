@@ -53,6 +53,11 @@ pub fn draw_with(frame: &mut Frame, app: &mut App, runtime: Option<&crate::runti
     if app.output.is_some() {
         draw_output(frame, area, app, &palette);
     }
+    // Below the job output: a diff is what you open once you know which job to
+    // look at, so it must not cover the list you chose it from.
+    if app.diff_view.is_some() {
+        draw_diff(frame, area, app, &palette);
+    }
     if app.show_palette {
         draw_palette(frame, area, app, &palette);
     }
@@ -564,7 +569,7 @@ fn render_row(row: &Row, palette: &Palette, picked: bool) -> ListItem<'static> {
                 Style::default().fg(palette.muted).add_modifier(Modifier::ITALIC),
             )),
         ]),
-        Row::Tool { name, status, detail, failed, .. } => {
+        Row::Tool { name, status, detail, failed, diff, diff_path, .. } => {
             let (marker, colour) = match (status.as_str(), failed) {
                 (_, true) => ("✗", palette.danger),
                 ("completed", false) => ("✓", palette.ok),
@@ -586,6 +591,21 @@ fn render_row(row: &Row, palette: &Palette, picked: bool) -> ListItem<'static> {
                     Style::default().fg(if *failed { palette.danger } else { palette.muted }),
                 )));
             }
+            // What the call changed, for `edit` and `write`. Both record
+            // `before` and `after` in their metadata and the part carries it
+            // durably, so the transcript could always have shown this and did
+            // not: a file edit reported as "Updated src/main.rs (4 bytes)".
+            //
+            // Collapsed to a header line here; the full diff is what `/diff`
+            // opens. Inlining a full patch under every tool call would bury the
+            // conversation.
+            if let Some(diff) = diff {
+                let label = diff_path.as_deref().filter(|p| !p.is_empty()).unwrap_or("file");
+                lines.push(Line::from(Span::styled(
+                    format!("  {label} — {} changed, /diff to read", diff.lines().count()),
+                    Style::default().fg(palette.muted),
+                )));
+            }
             ListItem::new(lines)
         }
         Row::Step { text, cost, .. } => ListItem::new(vec![Line::from(Span::styled(
@@ -601,6 +621,54 @@ fn render_row(row: &Row, palette: &Palette, picked: bool) -> ListItem<'static> {
             Style::default().fg(palette.muted).add_modifier(Modifier::ITALIC),
         ))]),
     }
+}
+
+/// The open diff: what a file looked like before and after the session touched it.
+///
+/// `Clear`ed, and drawn last of the passive overlays, for the reason every other
+/// full-screen panel here is: a half-covered transcript invites the reader to
+/// think the panel ends where the window does.
+fn draw_diff(frame: &mut Frame, area: Rect, app: &App, palette: &Palette) {
+    let Some(open) = &app.diff_view else { return };
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(palette.accent))
+        .title(format!(" {} ", open.path));
+    let inner = block.inner(area);
+    frame.render_widget(Clear, area);
+    frame.render_widget(block, area);
+
+    let lines: Vec<Line> = open.body.lines().map(|line| diff_line(line, palette)).collect();
+    // Clamped to the content rather than trusted: `diff_scroll` survives a
+    // resize, and a taller diff on the next frame would otherwise start below
+    // its own end.
+    let max_scroll = lines.len().saturating_sub(inner.height as usize);
+    let scroll = app.diff_scroll.min(max_scroll);
+    let visible: Vec<Line> = lines.into_iter().skip(scroll).take(inner.height as usize).collect();
+    frame.render_widget(List::new(visible), inner);
+
+    // The close hint sits in the bottom border rather than taking a row from
+    // the diff, which is the content the user came to read.
+    frame.render_widget(
+        Paragraph::new(Span::styled(" esc to close", Style::default().fg(palette.muted))),
+        Rect { x: area.x, y: area.y + area.height.saturating_sub(1), width: area.width, height: 1 },
+    );
+}
+
+/// Colours a diff line by its gutter, and nothing else.
+///
+/// The colour has to come from the line's own first character rather than from
+/// the text: a deleted line of source can contain the word "error", and colouring
+/// by content would mark it as something it is not.
+fn diff_line(line: &str, palette: &Palette) -> Line<'static> {
+    let (style, body) = match line.get(..2) {
+        Some("+ ") | Some("++") => (Style::default().fg(palette.ok), line),
+        Some("- ") | Some("--") => (Style::default().fg(palette.danger), line),
+        Some("@@") => (Style::default().fg(palette.accent), line),
+        Some("| ") => (Style::default().fg(palette.muted), line),
+        _ => (Style::default().fg(palette.text), line),
+    };
+    Line::from(Span::styled(body.to_string(), style))
 }
 
 fn draw_sessions(frame: &mut Frame, area: Rect, app: &App, palette: &Palette) {
