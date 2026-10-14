@@ -17,30 +17,23 @@ mod support {
 mod contrast {
     include!("support/contrast.rs");
 }
-use contrast::{contrast, indexed_rgb, is_text, pairs, unreadable, BODY, MARK};
+use contrast::{BODY, MARK, contrast, indexed_rgb, is_text, pairs, unreadable};
 
 use picogent_tui::palette::Palette;
 use picogent_tui::state::{App, Row, Theme};
+use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use ratatui::style::Color;
-use ratatui::Terminal;
-
 
 /// The screen as plain text lines, for assertions that are about words rather
 /// than colours.
 fn render_lines(app: &mut App, width: u16, height: u16) -> Vec<String> {
-    let mut terminal = ratatui::Terminal::new(
-        ratatui::backend::TestBackend::new(width, height),
-    )
-    .expect("terminal");
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height))
+        .expect("terminal");
     terminal.draw(|frame| picogent_tui::ui::draw(frame, app)).expect("draw");
     let buffer = terminal.backend().buffer().clone();
     (0..buffer.area.height)
-        .map(|y| {
-            (0..buffer.area.width)
-                .map(|x| buffer.get(x, y).symbol())
-                .collect::<String>()
-        })
+        .map(|y| (0..buffer.area.width).map(|x| buffer.get(x, y).symbol()).collect::<String>())
         .collect()
 }
 
@@ -53,12 +46,39 @@ fn busy(theme: Theme) -> App {
     app.session_id = Some("ses_demo".to_string());
     app.rows = vec![
         Row::User { id: "m1".into(), text: "what does the revert guard do".into() },
-        Row::Assistant { id: "m2".into(), text: "it asks before a revert that cannot be taken back".into() },
+        Row::Assistant {
+            id: "m2".into(),
+            text: "it asks before a revert that cannot be taken back".into(),
+        },
         Row::Reasoning { text: "the user picked an old message".into() },
-        Row::Tool { id: "t1".into(), name: "read".into(), status: "completed".into(), detail: "store.rs".into(), failed: false },
-        Row::Tool { id: "t2".into(), name: "bash".into(), status: "running".into(), detail: String::new(), failed: false },
-        Row::Tool { id: "t3".into(), name: "patch".into(), status: "error".into(), detail: String::new(), failed: true },
-        Row::Tool { id: "t4".into(), name: "grep".into(), status: "pending".into(), detail: String::new(), failed: false },
+        Row::Tool {
+            id: "t1".into(),
+            name: "read".into(),
+            status: "completed".into(),
+            detail: "store.rs".into(),
+            failed: false,
+        },
+        Row::Tool {
+            id: "t2".into(),
+            name: "bash".into(),
+            status: "running".into(),
+            detail: String::new(),
+            failed: false,
+        },
+        Row::Tool {
+            id: "t3".into(),
+            name: "patch".into(),
+            status: "error".into(),
+            detail: String::new(),
+            failed: true,
+        },
+        Row::Tool {
+            id: "t4".into(),
+            name: "grep".into(),
+            status: "pending".into(),
+            detail: String::new(),
+            failed: false,
+        },
         Row::Step { text: "step".into(), tokens: 120, cost: 0.42, duration_ms: 900 },
         Row::Notice { text: "this revert cannot be undone".into() },
     ];
@@ -293,7 +313,9 @@ fn a_panel_has_one_title() {
             screen.join("\n")
         );
         assert!(
-            screen.iter().any(|line| line.contains("transcript") && line.contains("pick a message"))
+            screen
+                .iter()
+                .any(|line| line.contains("transcript") && line.contains("pick a message"))
                 == picking,
             "the picking hint {} in the title while picking={picking}",
             if picking { "is missing" } else { "should not be there" }
@@ -334,9 +356,7 @@ fn the_tab_strip_is_legible_in_both_themes() {
         app.session_id = Some("ses_1".into());
 
         let mut terminal = Terminal::new(TestBackend::new(110, 24)).expect("terminal");
-        terminal
-            .draw(|frame| picogent_tui::ui::draw(frame, &mut app))
-            .expect("draw");
+        terminal.draw(|frame| picogent_tui::ui::draw(frame, &mut app)).expect("draw");
         let buffer = terminal.backend().buffer().clone();
         let palette = Palette::of(theme);
 
@@ -364,6 +384,9 @@ fn the_tab_strip_is_legible_in_both_themes() {
             );
             checked += 1;
         }
-        assert!(checked > 10, "{theme:?}: the strip rendered {checked} cells, which is not a strip");
+        assert!(
+            checked > 10,
+            "{theme:?}: the strip rendered {checked} cells, which is not a strip"
+        );
     }
 }

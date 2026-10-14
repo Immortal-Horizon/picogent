@@ -42,9 +42,7 @@ impl Runtime {
     }
 
     pub fn project_id(&self) -> Result<String, String> {
-        self.store
-            .ensure_project(&self.cwd.to_string_lossy())
-            .map_err(|err| err.to_string())
+        self.store.ensure_project(&self.cwd.to_string_lossy()).map_err(|err| err.to_string())
     }
 
     /// Reopens sessions whose execution was cut off by a crash or shutdown.
@@ -53,11 +51,11 @@ impl Runtime {
     /// honest about its limits: it resolves the indeterminate state and reopens
     /// the session, but it does not replay the interrupted model call, because
     /// that request was never recorded.
-    pub async fn recover(&self, mode: Mode) -> Result<Vec<picogent_core::session::Recovery>, String> {
-        self.session_manager(mode)
-            .recover()
-            .await
-            .map_err(|err| err.to_string())
+    pub async fn recover(
+        &self,
+        mode: Mode,
+    ) -> Result<Vec<picogent_core::session::Recovery>, String> {
+        self.session_manager(mode).recover().await.map_err(|err| err.to_string())
     }
 
     /// Builds a session manager that shares this runtime's store and bus.
@@ -107,7 +105,9 @@ impl Runtime {
                 picogent_core::provider::registry::default_model(&self.config, Catalog::bundled())
                     .map(|model| model.to_string_ref())
             })
-            .unwrap_or_else(|| "none configured (set `model` or export a provider API key)".to_string())
+            .unwrap_or_else(|| {
+                "none configured (set `model` or export a provider API key)".to_string()
+            })
     }
 }
 

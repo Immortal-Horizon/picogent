@@ -10,7 +10,7 @@ mod support {
     include!("support/mod.rs");
 }
 
-use picogent_core::bus::{kind, Event};
+use picogent_core::bus::{Event, kind};
 use picogent_tui::state::{App, MessageAction, Row};
 use serde_json::json;
 
@@ -110,10 +110,7 @@ fn a_session_stays_running_after_you_switch_away() {
     assert!(!app.is_running("ses_b"), "an unrelated session was marked running");
 
     app.session_id = Some("ses_c".to_string());
-    assert!(
-        app.is_running("ses_a"),
-        "switching away cleared another session's running state"
-    );
+    assert!(app.is_running("ses_a"), "switching away cleared another session's running state");
     assert!(!app.is_running("ses_c"), "the new session inherited a status that was not its own");
 }
 
@@ -154,7 +151,10 @@ fn two_sessions_can_be_running_at_once() {
 
     app.on_event(&harness.runtime, &event(kind::SESSION_EXECUTION_STARTED, "ses_a"));
     app.on_event(&harness.runtime, &event(kind::SESSION_EXECUTION_STARTED, "ses_c"));
-    assert!(app.is_running("ses_a") && app.is_running("ses_c"), "one running session hid the other");
+    assert!(
+        app.is_running("ses_a") && app.is_running("ses_c"),
+        "one running session hid the other"
+    );
 
     app.on_event(&harness.runtime, &event(kind::SESSION_EXECUTION_SUCCEEDED, "ses_a"));
     assert!(app.is_running("ses_c"), "finishing one cleared the other");
@@ -184,19 +184,12 @@ fn forking_while_a_turn_is_running_is_refused() {
     app.on_event(&harness.runtime, &event(kind::SESSION_EXECUTION_STARTED, "ses_b"));
     app.apply_menu(&harness.runtime, &tokio, MessageAction::ForkHere);
 
-    assert_eq!(
-        app.session_id, before,
-        "a refused fork still moved the app to another session"
-    );
+    assert_eq!(app.session_id, before, "a refused fork still moved the app to another session");
     let notice = app
         .rows
         .iter()
         .any(|row| matches!(row, Row::Notice { text } if text.contains("interrupt")));
-    assert!(
-        notice,
-        "the refusal did not say what to do about it: {:?}",
-        app.rows
-    );
+    assert!(notice, "the refusal did not say what to do about it: {:?}", app.rows);
 }
 
 /// The menu will not even open on a live turn, so the mistake is caught before

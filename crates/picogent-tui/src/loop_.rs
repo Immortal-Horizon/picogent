@@ -9,10 +9,10 @@ use crate::ui;
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use crossterm::execute;
 use crossterm::terminal::{
-    disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
+    EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
-use ratatui::backend::CrosstermBackend;
 use ratatui::Terminal;
+use ratatui::backend::CrosstermBackend;
 use std::io::Stdout;
 use std::time::{Duration, Instant};
 
@@ -26,9 +26,7 @@ pub fn run(cwd: std::path::PathBuf) -> std::io::Result<()> {
         .build()
         .map_err(std::io::Error::other)?;
     // MCP servers are contacted here, so the runtime has to exist first.
-    let runtime = tokio
-        .block_on(Runtime::new(cwd))
-        .map_err(std::io::Error::other)?;
+    let runtime = tokio.block_on(Runtime::new(cwd)).map_err(std::io::Error::other)?;
 
     enable_raw_mode()?;
     let mut stdout = std::io::stdout();
@@ -99,12 +97,7 @@ fn event_loop(
     Ok(())
 }
 
-fn handle_key(
-    app: &mut App,
-    runtime: &Runtime,
-    tokio: &tokio::runtime::Handle,
-    key: KeyEvent,
-) {
+fn handle_key(app: &mut App, runtime: &Runtime, tokio: &tokio::runtime::Handle, key: KeyEvent) {
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
 
     // Ctrl+C always quits, whatever is open.
@@ -126,7 +119,9 @@ fn handle_key(
     if app.ask.is_some() {
         match key.code {
             KeyCode::Char('y') | KeyCode::Char('Y') => app.reply_permission(runtime, tokio, "once"),
-            KeyCode::Char('a') | KeyCode::Char('A') => app.reply_permission(runtime, tokio, "always"),
+            KeyCode::Char('a') | KeyCode::Char('A') => {
+                app.reply_permission(runtime, tokio, "always")
+            }
             KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
                 app.reply_permission(runtime, tokio, "reject")
             }
@@ -180,7 +175,8 @@ fn handle_key(
                 app.session_index = app.session_index.saturating_sub(1);
             }
             KeyCode::Down | KeyCode::Char('j') => {
-                app.session_index = (app.session_index + 1).min(app.sessions.len().saturating_sub(1));
+                app.session_index =
+                    (app.session_index + 1).min(app.sessions.len().saturating_sub(1));
             }
             KeyCode::Enter => app.open(runtime, app.session_index),
             KeyCode::Esc | KeyCode::Tab => app.show_sessions = false,
@@ -293,14 +289,9 @@ fn handle_question_key(
 ) {
     let Some(form) = app.question.as_ref() else { return };
     let typing = form.typing;
-    let has_options = form
-        .questions
-        .get(form.current)
-        .is_some_and(|field| !field.options.is_empty());
-    let multiple = form
-        .questions
-        .get(form.current)
-        .is_some_and(|field| field.multiple);
+    let has_options =
+        form.questions.get(form.current).is_some_and(|field| !field.options.is_empty());
+    let multiple = form.questions.get(form.current).is_some_and(|field| field.multiple);
 
     match key.code {
         // Ctrl+C is handled before this point, so it quits rather than typing a

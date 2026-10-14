@@ -2,11 +2,11 @@
 
 use crate::palette::Palette;
 use crate::state::{App, Row};
+use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap};
-use ratatui::Frame;
 
 pub fn draw(frame: &mut Frame, app: &mut App) {
     draw_with(frame, app, None)
@@ -126,7 +126,11 @@ fn draw_question(
         lines.push(Line::from(vec![
             Span::styled(
                 format!(" {marker} "),
-                Style::default().fg(if selected || ticked { palette.accent } else { palette.muted }),
+                Style::default().fg(if selected || ticked {
+                    palette.accent
+                } else {
+                    palette.muted
+                }),
             ),
             Span::styled(
                 option.clone(),
@@ -149,12 +153,13 @@ fn draw_question(
     } else {
         Style::default().fg(palette.muted)
     };
+    lines.push(Line::from(Span::styled(format!(" {caret} {}", form.typed), field_style)));
     lines.push(Line::from(Span::styled(
-        format!(" {caret} {}", form.typed),
-        field_style,
-    )));
-    lines.push(Line::from(Span::styled(
-        if form.typing { "   typing - Tab to pick from the list" } else { "   picking - Tab to type instead" },
+        if form.typing {
+            "   typing - Tab to pick from the list"
+        } else {
+            "   picking - Tab to type instead"
+        },
         Style::default().fg(palette.muted),
     )));
     lines.push(Line::from(Span::styled(
@@ -172,8 +177,6 @@ fn draw_question(
 /// Rows in the confirm dialog, plus its two borders. Counted from the drawing
 /// below rather than guessed — see [`draw_confirm`].
 const CONFIRM_LINES: u16 = 13;
-
-
 
 /// The confirmation for a revert that cannot be undone.
 ///
@@ -207,14 +210,8 @@ fn draw_confirm(frame: &mut Frame, area: Rect, confirm: &crate::state::Confirm, 
             Style::default().fg(palette.muted),
         )),
         Line::from(Span::raw("")),
-        Line::from(Span::styled(
-            confirm.warning(),
-            Style::default().fg(palette.warn),
-        )),
-        Line::from(Span::styled(
-            confirm.footnote(),
-            Style::default().fg(palette.muted),
-        )),
+        Line::from(Span::styled(confirm.warning(), Style::default().fg(palette.warn))),
+        Line::from(Span::styled(confirm.footnote(), Style::default().fg(palette.muted))),
         Line::from(Span::raw("")),
     ];
 
@@ -271,10 +268,7 @@ fn draw_header(frame: &mut Frame, area: Rect, app: &App, palette: &Palette) {
         let width = area.width as usize;
         let gap = width.saturating_sub(left.chars().count() + right.chars().count() + 2);
         let line = Line::from(vec![
-            Span::styled(
-                left,
-                Style::default().fg(palette.accent).add_modifier(Modifier::BOLD),
-            ),
+            Span::styled(left, Style::default().fg(palette.accent).add_modifier(Modifier::BOLD)),
             Span::raw(" ".repeat(gap)),
             Span::styled(right, Style::default().fg(palette.muted)),
         ]);
@@ -289,10 +283,7 @@ fn draw_header(frame: &mut Frame, area: Rect, app: &App, palette: &Palette) {
     let mut spans = vec![brand];
     let mut used = BRAND.chars().count();
 
-    let current = app
-        .session_id
-        .as_deref()
-        .and_then(|id| app.sessions.iter().find(|s| s.id == id));
+    let current = app.session_id.as_deref().and_then(|id| app.sessions.iter().find(|s| s.id == id));
 
     // The open session goes first and in full. It is the one you have to be able
     // to read at any width; the others are context, and context is what gets
@@ -327,10 +318,7 @@ fn draw_header(frame: &mut Frame, area: Rect, app: &App, palette: &Palette) {
     }
 
     if hidden > 0 {
-        spans.push(Span::styled(
-            format!("+{hidden} more "),
-            Style::default().fg(palette.border),
-        ));
+        spans.push(Span::styled(format!("+{hidden} more "), Style::default().fg(palette.border)));
     }
     frame.render_widget(Paragraph::new(Line::from(spans)).style(palette.base()), area);
 }
@@ -346,11 +334,7 @@ fn tab_cell(session: &picogent_store::Session, app: &App) -> String {
         .clone()
         .filter(|t| !t.trim().is_empty())
         .unwrap_or_else(|| short(&session.id));
-    if app.is_running(&session.id) {
-        format!(" {name} ● ")
-    } else {
-        format!(" {name} ")
-    }
+    if app.is_running(&session.id) { format!(" {name} ● ") } else { format!(" {name} ") }
 }
 
 /// Returns the width it used.
@@ -407,7 +391,11 @@ fn draw_transcript(frame: &mut Frame, area: Rect, app: &mut App, palette: &Palet
     };
     let block = Block::default()
         .borders(Borders::ALL)
-        .border_style(Style::default().fg(if app.picking { palette.accent } else { palette.border }))
+        .border_style(Style::default().fg(if app.picking {
+            palette.accent
+        } else {
+            palette.border
+        }))
         .title_style(Style::default().fg(palette.muted))
         .title(title);
 
@@ -481,11 +469,7 @@ fn draw_message_menu(
 }
 
 fn title_for(app: &App) -> String {
-    if app.running() {
-        " transcript · working ".to_string()
-    } else {
-        " transcript ".to_string()
-    }
+    if app.running() { " transcript · working ".to_string() } else { " transcript ".to_string() }
 }
 
 /// Marks the row the picker is on.
@@ -549,7 +533,10 @@ fn render_row(row: &Row, palette: &Palette, picked: bool) -> ListItem<'static> {
     match row {
         Row::User { text, .. } => picked_row(
             vec![
-                Line::from(Span::styled("you  ", Style::default().fg(palette.accent).add_modifier(Modifier::BOLD))),
+                Line::from(Span::styled(
+                    "you  ",
+                    Style::default().fg(palette.accent).add_modifier(Modifier::BOLD),
+                )),
                 Line::from(text.clone()),
             ],
             picked,
@@ -561,7 +548,10 @@ fn render_row(row: &Row, palette: &Palette, picked: bool) -> ListItem<'static> {
                 // both "the machine talking" and "this tool succeeded"; two
                 // meanings and one colour, so the reader had to guess which. The
                 // label already says `ai` in letters.
-                Line::from(Span::styled("ai   ", Style::default().fg(palette.muted).add_modifier(Modifier::BOLD))),
+                Line::from(Span::styled(
+                    "ai   ",
+                    Style::default().fg(palette.muted).add_modifier(Modifier::BOLD),
+                )),
                 Line::from(text.clone()),
             ],
             picked,
@@ -569,7 +559,10 @@ fn render_row(row: &Row, palette: &Palette, picked: bool) -> ListItem<'static> {
         ),
         Row::Reasoning { text } => ListItem::new(vec![
             Line::from(Span::styled("think", Style::default().fg(palette.muted))),
-            Line::from(Span::styled(text.clone(), Style::default().fg(palette.muted).add_modifier(Modifier::ITALIC))),
+            Line::from(Span::styled(
+                text.clone(),
+                Style::default().fg(palette.muted).add_modifier(Modifier::ITALIC),
+            )),
         ]),
         Row::Tool { name, status, detail, failed, .. } => {
             let (marker, colour) = match (status.as_str(), failed) {
@@ -581,7 +574,10 @@ fn render_row(row: &Row, palette: &Palette, picked: bool) -> ListItem<'static> {
             };
             let mut lines = vec![Line::from(vec![
                 Span::styled(format!("{marker} "), Style::default().fg(colour)),
-                Span::styled(format!("{name} "), Style::default().fg(colour).add_modifier(Modifier::BOLD)),
+                Span::styled(
+                    format!("{name} "),
+                    Style::default().fg(colour).add_modifier(Modifier::BOLD),
+                ),
                 Span::styled(status.clone(), Style::default().fg(palette.muted)),
             ])];
             if !detail.is_empty() {
@@ -600,12 +596,10 @@ fn render_row(row: &Row, palette: &Palette, picked: bool) -> ListItem<'static> {
                 .fg(if *cost > 0.0 { palette.warn } else { palette.muted })
                 .add_modifier(Modifier::ITALIC),
         ))]),
-        Row::Notice { text } => ListItem::new(vec![
-            Line::from(Span::styled(
-                format!("· {text}"),
-                Style::default().fg(palette.muted).add_modifier(Modifier::ITALIC),
-            )),
-        ]),
+        Row::Notice { text } => ListItem::new(vec![Line::from(Span::styled(
+            format!("· {text}"),
+            Style::default().fg(palette.muted).add_modifier(Modifier::ITALIC),
+        ))]),
     }
 }
 
@@ -651,9 +645,12 @@ fn draw_sessions(frame: &mut Frame, area: Rect, app: &App, palette: &Palette) {
     }
     let mut state = ListState::default();
     state.select(Some(app.session_index.min(app.sessions.len() - 1)));
-    frame.render_widget(List::new(items).block(block).highlight_style(
-        Style::default().bg(palette.muted).add_modifier(Modifier::BOLD),
-    ), area);
+    frame.render_widget(
+        List::new(items)
+            .block(block)
+            .highlight_style(Style::default().bg(palette.muted).add_modifier(Modifier::BOLD)),
+        area,
+    );
     // Keep the selection visible.
     let _ = &mut state;
 }
@@ -694,10 +691,7 @@ fn draw_jobs(frame: &mut Frame, area: Rect, app: &App, palette: &Palette) {
                 picogent_core::shell::Outcome::Killed => ("stopped", palette.warn),
             };
             ListItem::new(Line::from(vec![
-                Span::styled(
-                    format!("{}  ", short(&job.id)),
-                    Style::default().fg(palette.muted),
-                ),
+                Span::styled(format!("{}  ", short(&job.id)), Style::default().fg(palette.muted)),
                 Span::styled(
                     job.command.clone(),
                     Style::default()
@@ -716,17 +710,15 @@ fn draw_jobs(frame: &mut Frame, area: Rect, app: &App, palette: &Palette) {
         .title(" background commands · ↑↓ select · Enter watch · Esc back ");
     if items.is_empty() {
         frame.render_widget(
-            Paragraph::new("Nothing running in the background.")
-                .style(palette.base())
-                .block(block),
+            Paragraph::new("Nothing running in the background.").style(palette.base()).block(block),
             area,
         );
         return;
     }
     frame.render_widget(
-        List::new(items).block(block).highlight_style(
-            Style::default().bg(palette.muted).add_modifier(Modifier::BOLD),
-        ),
+        List::new(items)
+            .block(block)
+            .highlight_style(Style::default().bg(palette.muted).add_modifier(Modifier::BOLD)),
         area,
     );
 }
@@ -855,7 +847,13 @@ fn draw_status(
     );
 }
 
-fn draw_permission(frame: &mut Frame, area: Rect, app: &App, ask: &crate::state::Ask, palette: &Palette) {
+fn draw_permission(
+    frame: &mut Frame,
+    area: Rect,
+    app: &App,
+    ask: &crate::state::Ask,
+    palette: &Palette,
+) {
     let width = area.width.saturating_sub(8).min(78).max(30);
     let height = 9.min(area.height);
     let popup = centered(area, width, height);
@@ -882,16 +880,13 @@ fn draw_permission(frame: &mut Frame, area: Rect, app: &App, ask: &crate::state:
 
     frame.render_widget(Clear, popup);
     frame.render_widget(
-        Paragraph::new(lines)
-            .style(palette.base())
-            .wrap(Wrap { trim: false })
-            .block(
-                Block::default()
-                    .borders(Borders::ALL)
-                    .border_style(Style::default().fg(palette.warn))
-                    .title_style(Style::default().fg(palette.warn))
-                    .title(" picogent "),
-            ),
+        Paragraph::new(lines).style(palette.base()).wrap(Wrap { trim: false }).block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(palette.warn))
+                .title_style(Style::default().fg(palette.warn))
+                .title(" picogent "),
+        ),
         popup,
     );
 }
@@ -916,7 +911,11 @@ fn draw_palette(frame: &mut Frame, area: Rect, app: &App, palette: &Palette) {
                     format!("{name}"),
                     Style::default()
                         .fg(if index == app.palette_index { palette.accent } else { palette.text })
-                        .add_modifier(if index == app.palette_index { Modifier::BOLD } else { Modifier::empty() }),
+                        .add_modifier(if index == app.palette_index {
+                            Modifier::BOLD
+                        } else {
+                            Modifier::empty()
+                        }),
                 ),
                 Span::styled(format!("  {help}"), Style::default().fg(palette.muted)),
             ]))
@@ -925,23 +924,17 @@ fn draw_palette(frame: &mut Frame, area: Rect, app: &App, palette: &Palette) {
 
     frame.render_widget(Clear, popup);
     frame.render_widget(
-        Paragraph::new(format!("{}", app.palette_filter))
-            .style(palette.base())
-            .block(
-                Block::default()
-                    .borders(Borders::ALL)
-                    .border_style(Style::default().fg(palette.accent))
-                    .title_style(Style::default().fg(palette.muted))
-                    .title(format!(" command: {} ", app.palette_filter)),
-            ),
+        Paragraph::new(format!("{}", app.palette_filter)).style(palette.base()).block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(palette.accent))
+                .title_style(Style::default().fg(palette.muted))
+                .title(format!(" command: {} ", app.palette_filter)),
+        ),
         Rect { x: popup.x, y: popup.y, width: popup.width, height: 1 },
     );
     if !items.is_empty() {
-        let list_area = Rect {
-            y: popup.y + 1,
-            height: popup.height.saturating_sub(1),
-            ..popup
-        };
+        let list_area = Rect { y: popup.y + 1, height: popup.height.saturating_sub(1), ..popup };
         frame.render_widget(List::new(items), list_area);
     }
 }
@@ -977,10 +970,5 @@ fn centered(area: Rect, width: u16, height: u16) -> Rect {
 }
 
 fn short(id: &str) -> String {
-    if id.len() > 12 {
-        format!("{}…", &id[..12])
-    } else {
-        id.to_string()
-    }
+    if id.len() > 12 { format!("{}…", &id[..12]) } else { id.to_string() }
 }
-

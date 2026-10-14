@@ -2,7 +2,7 @@
 //! bus — nothing here invents content the model did not produce.
 
 use crate::runtime::Runtime;
-use picogent_core::bus::{kind, Event};
+use picogent_core::bus::{Event, kind};
 use picogent_core::session::{CreateOptions, PromptInput};
 use picogent_store::{PartKind, Role};
 use std::collections::HashSet;
@@ -16,9 +16,17 @@ use std::collections::HashSet;
 pub enum Row {
     /// Carries its message id because `Esc` → pick a message needs to say *which*
     /// message it acts on, and the row is what the selection points at.
-    User { id: String, text: String },
-    Assistant { id: String, text: String },
-    Reasoning { text: String },
+    User {
+        id: String,
+        text: String,
+    },
+    Assistant {
+        id: String,
+        text: String,
+    },
+    Reasoning {
+        text: String,
+    },
     Tool {
         id: String,
         name: String,
@@ -39,7 +47,9 @@ pub enum Row {
         cost: f64,
         duration_ms: u64,
     },
-    Notice { text: String },
+    Notice {
+        text: String,
+    },
 }
 
 impl Row {
@@ -234,8 +244,12 @@ impl QuestionField {
             return Some(typed.trim().to_string());
         }
         if self.multiple {
-            let picked: Vec<&str> =
-                self.picked.iter().filter_map(|i| self.options.get(*i)).map(String::as_str).collect();
+            let picked: Vec<&str> = self
+                .picked
+                .iter()
+                .filter_map(|i| self.options.get(*i))
+                .map(String::as_str)
+                .collect();
             if !picked.is_empty() {
                 return Some(picked.join(", "));
             }
@@ -292,7 +306,8 @@ impl MessageMenu {
     }
 
     pub fn move_by(&mut self, delta: isize) {
-        self.choice = (self.choice as isize + delta).clamp(0, self.actions().len() as isize - 1) as usize;
+        self.choice =
+            (self.choice as isize + delta).clamp(0, self.actions().len() as isize - 1) as usize;
     }
 }
 
@@ -337,10 +352,7 @@ impl Confirm {
     pub fn headline(&self) -> String {
         match &self.kind {
             ConfirmKind::RevertFrom { .. } => {
-                format!(
-                    "Revert {} of this conversation?",
-                    plural(self.removed_messages, "message")
-                )
+                format!("Revert {} of this conversation?", plural(self.removed_messages, "message"))
             }
         }
     }
@@ -367,11 +379,7 @@ impl Confirm {
 
 /// `1 message` / `3 messages`, so a count is never read as a bare number.
 pub fn plural(count: usize, noun: &str) -> String {
-    if count == 1 {
-        format!("{count} {noun}")
-    } else {
-        format!("{count} {noun}s")
-    }
+    if count == 1 { format!("{count} {noun}") } else { format!("{count} {noun}s") }
 }
 
 impl App {
@@ -418,9 +426,7 @@ impl App {
     /// Scoped to the open session on purpose — another session working is not a
     /// reason to lock up the one you are typing into.
     pub fn running(&self) -> bool {
-        self.session_id
-            .as_deref()
-            .is_some_and(|id| self.running.contains(id))
+        self.session_id.as_deref().is_some_and(|id| self.running.contains(id))
     }
 
     /// Whether this session has a turn in flight, whether or not it is open.
@@ -498,10 +504,12 @@ impl App {
                             continue;
                         }
                         match entry.message.role {
-                            Role::User => self.rows.push(Row::User { id: entry.message.id.clone(), text }),
-                            Role::Assistant => {
-                                self.rows.push(Row::Assistant { id: entry.message.id.clone(), text })
+                            Role::User => {
+                                self.rows.push(Row::User { id: entry.message.id.clone(), text })
                             }
+                            Role::Assistant => self
+                                .rows
+                                .push(Row::Assistant { id: entry.message.id.clone(), text }),
                             Role::System => self.rows.push(Row::Notice { text }),
                         }
                     }
@@ -519,10 +527,7 @@ impl App {
                             .or_else(|| part.tool_output.clone())
                             .unwrap_or_default();
                         // Key on the call id so live events update this row.
-                        let key = part
-                            .tool_call_id
-                            .clone()
-                            .unwrap_or_else(|| part.id.clone());
+                        let key = part.tool_call_id.clone().unwrap_or_else(|| part.id.clone());
                         self.rows.push(Row::Tool {
                             id: key,
                             name: part.tool_name.clone().unwrap_or_else(|| "tool".into()),
@@ -610,25 +615,25 @@ impl App {
     }
 
     /// Gives the optimistic user row the id the store assigned it.
-///
-/// `submit` pushes a user row the instant you press Enter, before the prompt has
-/// been admitted and given an id. Without this the row stays un-selectable until
-/// the app is reopened — so "revert from here" would be missing on the very
-/// message you just asked, which is the one you are most likely to aim at.
-fn adopt_message(&mut self, data: &serde_json::Value) {
-    let Some(info) = data.get("info") else { return };
-    if info.get("role").and_then(serde_json::Value::as_str) != Some("user") {
-        return;
-    }
-    let Some(id) = info.get("id").and_then(serde_json::Value::as_str) else { return };
-    if let Some(Row::User { id: row_id, .. }) = self.rows.last_mut() {
-        if row_id.is_empty() {
-            *row_id = id.to_string();
+    ///
+    /// `submit` pushes a user row the instant you press Enter, before the prompt has
+    /// been admitted and given an id. Without this the row stays un-selectable until
+    /// the app is reopened — so "revert from here" would be missing on the very
+    /// message you just asked, which is the one you are most likely to aim at.
+    fn adopt_message(&mut self, data: &serde_json::Value) {
+        let Some(info) = data.get("info") else { return };
+        if info.get("role").and_then(serde_json::Value::as_str) != Some("user") {
+            return;
+        }
+        let Some(id) = info.get("id").and_then(serde_json::Value::as_str) else { return };
+        if let Some(Row::User { id: row_id, .. }) = self.rows.last_mut() {
+            if row_id.is_empty() {
+                *row_id = id.to_string();
+            }
         }
     }
-}
 
-fn begin_step(&mut self, data: &serde_json::Value) {
+    fn begin_step(&mut self, data: &serde_json::Value) {
         let id = data
             .get("assistantMessageID")
             .and_then(|value| value.as_str())
@@ -651,10 +656,7 @@ fn begin_step(&mut self, data: &serde_json::Value) {
         let reasoning = number(&tokens, "reasoning");
         let cached = number(&tokens, "cacheRead");
         let cost = data.get("cost").and_then(serde_json::Value::as_f64).unwrap_or(0.0);
-        let duration_ms = data
-            .get("durationMs")
-            .and_then(serde_json::Value::as_u64)
-            .unwrap_or(0);
+        let duration_ms = data.get("durationMs").and_then(serde_json::Value::as_u64).unwrap_or(0);
 
         let total = input + output + reasoning;
         if total == 0 && cost == 0.0 && duration_ms == 0 {
@@ -666,10 +668,7 @@ fn begin_step(&mut self, data: &serde_json::Value) {
         self.spent.duration_ms += duration_ms;
         self.spent.steps += 1;
 
-        let mut text = format!(
-            "{total} tokens in {:.1}s",
-            duration_ms as f64 / 1000.0
-        );
+        let mut text = format!("{total} tokens in {:.1}s", duration_ms as f64 / 1000.0);
         if cached > 0 {
             text.push_str(&format!(" · {cached} cached"));
         }
@@ -717,10 +716,7 @@ fn begin_step(&mut self, data: &serde_json::Value) {
             .and_then(|value| value.as_str())
             .or_else(|| data.get("id").and_then(|value| value.as_str()))
             .unwrap_or_default();
-        let status = data
-            .get("tool_status")
-            .and_then(|value| value.as_str())
-            .unwrap_or("running");
+        let status = data.get("tool_status").and_then(|value| value.as_str()).unwrap_or("running");
         let error = data.get("tool_error").and_then(|value| value.as_str());
         let output = data.get("tool_output").and_then(|value| value.as_str());
         let detail = first_line(error.or(output).unwrap_or_default());
@@ -757,7 +753,8 @@ fn begin_step(&mut self, data: &serde_json::Value) {
         let Ok(questions) = serde_json::from_value::<Vec<picogent_core::interaction::Prompt>>(
             data.get("questions").cloned().unwrap_or(serde_json::Value::Null),
         ) else {
-            self.rows.push(Row::Notice { text: "a question arrived malformed and was ignored".into() });
+            self.rows
+                .push(Row::Notice { text: "a question arrived malformed and was ignored".into() });
             return;
         };
         let fields: Vec<QuestionField> = questions
@@ -780,9 +777,7 @@ fn begin_step(&mut self, data: &serde_json::Value) {
 
     /// The question currently on screen.
     pub fn question_field(&self) -> Option<&QuestionField> {
-        self.question
-            .as_ref()
-            .and_then(|form| form.questions.get(form.current))
+        self.question.as_ref().and_then(|form| form.questions.get(form.current))
     }
 
     /// Moves the option highlight.
@@ -964,10 +959,7 @@ fn begin_step(&mut self, data: &serde_json::Value) {
 
     pub fn interrupt(&mut self, runtime: &Runtime, tokio: &tokio::runtime::Handle) {
         let Some(session_id) = self.session_id.clone() else { return };
-        if tokio
-            .block_on(runtime.manager.interrupt(&session_id))
-            .is_err()
-        {
+        if tokio.block_on(runtime.manager.interrupt(&session_id)).is_err() {
             self.status = "could not interrupt".to_string();
         }
     }
@@ -1021,12 +1013,7 @@ fn begin_step(&mut self, data: &serde_json::Value) {
     /// On `App` rather than free-standing so every command reaches the same
     /// session, the same status line and the same row list — and so the palette's
     /// honesty test can compare the palette against this one match.
-    pub fn command(
-        &mut self,
-        runtime: &Runtime,
-        tokio: &tokio::runtime::Handle,
-        line: &str,
-    ) {
+    pub fn command(&mut self, runtime: &Runtime, tokio: &tokio::runtime::Handle, line: &str) {
         let mut parts = line.splitn(2, char::is_whitespace);
         let command = parts.next().unwrap_or_default().to_lowercase();
         // `/rename <title>` is one command with an argument, so the rest of the
@@ -1066,9 +1053,7 @@ fn begin_step(&mut self, data: &serde_json::Value) {
 
     /// The current session's id, or a complaint.
     fn current(&self) -> Result<String, String> {
-        self.session_id
-            .clone()
-            .ok_or_else(|| "no session is open".to_string())
+        self.session_id.clone().ok_or_else(|| "no session is open".to_string())
     }
 
     // -----------------------------------------------------------------------
@@ -1150,8 +1135,8 @@ fn begin_step(&mut self, data: &serde_json::Value) {
         if self.jobs.is_empty() {
             return;
         }
-        let next = (self.jobs_index as isize + delta)
-            .clamp(0, self.jobs.len().saturating_sub(1) as isize);
+        let next =
+            (self.jobs_index as isize + delta).clamp(0, self.jobs.len().saturating_sub(1) as isize);
         self.jobs_index = next as usize;
     }
 
@@ -1188,11 +1173,8 @@ fn begin_step(&mut self, data: &serde_json::Value) {
         let Some(view) = self.output.as_ref() else { return };
         let id = view.id.clone();
         let stopped = tokio.block_on(runtime.manager.shell.kill(&id));
-        self.status = if stopped {
-            "stopping".to_string()
-        } else {
-            "it had already finished".to_string()
-        };
+        self.status =
+            if stopped { "stopping".to_string() } else { "it had already finished".to_string() };
         self.refresh_output(runtime, tokio);
     }
 
@@ -1288,10 +1270,8 @@ fn begin_step(&mut self, data: &serde_json::Value) {
                     return;
                 }
                 // Counted now, while the messages are still there to count.
-                let removed = runtime
-                    .store
-                    .count_from(&session, Some(&menu.message))
-                    .unwrap_or((0, 0));
+                let removed =
+                    runtime.store.count_from(&session, Some(&menu.message)).unwrap_or((0, 0));
                 self.confirm = Some(Confirm {
                     kind: ConfirmKind::RevertFrom { session, message: menu.message },
                     preview: menu.preview,
@@ -1495,10 +1475,7 @@ fn begin_step(&mut self, data: &serde_json::Value) {
             Ok(report) => {
                 self.rows.clear();
                 self.load_current(runtime);
-                self.status = format!(
-                    "reverted — {} message(s) removed",
-                    report.removed_messages
-                );
+                self.status = format!("reverted — {} message(s) removed", report.removed_messages);
                 if report.pending_prompts > 0 {
                     self.rows.push(Row::Notice {
                         text: format!(

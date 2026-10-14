@@ -170,4 +170,3 @@ pub fn age(created: i64, updated: i64) -> String {
         format!("{}d", seconds / 86_400)
     }
 }
-

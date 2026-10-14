@@ -5,7 +5,7 @@
 
 use crate::cli::Format;
 use crate::runtime::Runtime;
-use picogent_core::bus::{kind, Event};
+use picogent_core::bus::{Event, kind};
 use picogent_core::session::{CreateOptions, PromptInput, SessionManager};
 use serde_json::json;
 
@@ -14,10 +14,7 @@ fn is_delta(kind: &str) -> bool {
     matches!(kind, kind::TEXT_DELTA | kind::REASONING_DELTA | kind::MESSAGE_PART_DELTA)
 }
 
-pub async fn execute(
-    runtime: &Runtime,
-    options: RunOptions,
-) -> Result<(), String> {
+pub async fn execute(runtime: &Runtime, options: RunOptions) -> Result<(), String> {
     let manager = runtime.session_manager(options.mode);
 
     if options.text.trim().is_empty() && options.session.is_none() {
@@ -28,10 +25,7 @@ pub async fn execute(
     // starts one of its own.
     for recovery in runtime.recover(options.mode).await? {
         if options.format == Format::Default {
-            eprintln!(
-                "recovered session {}: {}",
-                recovery.session, recovery.reason
-            );
+            eprintln!("recovered session {}: {}", recovery.session, recovery.reason);
         }
     }
 
@@ -73,7 +67,11 @@ pub async fn execute(
     manager
         .prompt(
             &session.id,
-            PromptInput { text: options.text.clone(), agent: options.agent.clone(), ..Default::default() },
+            PromptInput {
+                text: options.text.clone(),
+                agent: options.agent.clone(),
+                ..Default::default()
+            },
         )
         .await
         .map_err(|err| err.to_string())?;
@@ -237,18 +235,17 @@ fn data_u64(data: &serde_json::Value, key: &str) -> u64 {
 }
 
 fn short_model(data: &serde_json::Value) -> String {
-    data.get("model")
-        .and_then(|value| value.as_str())
-        .unwrap_or("")
-        .to_string()
+    data.get("model").and_then(|value| value.as_str()).unwrap_or("").to_string()
 }
 
 /// Prints the durable transcript, which is what actually happened.
-async fn emit_transcript(runtime: &Runtime, session_id: &str, format: Format) -> Result<(), String> {
-    let history = runtime
-        .store
-        .messages_with_parts(session_id, 10_000)
-        .map_err(|err| err.to_string())?;
+async fn emit_transcript(
+    runtime: &Runtime,
+    session_id: &str,
+    format: Format,
+) -> Result<(), String> {
+    let history =
+        runtime.store.messages_with_parts(session_id, 10_000).map_err(|err| err.to_string())?;
     let session = runtime.store.session(session_id).map_err(|err| err.to_string())?;
 
     match format {
@@ -264,24 +261,24 @@ async fn emit_transcript(runtime: &Runtime, session_id: &str, format: Format) ->
                     })
                 })
                 .collect();
-            println!("{}", serde_json::to_string_pretty(&json!({
-                "session": session,
-                "messages": lines,
-            })).unwrap_or_default());
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "session": session,
+                    "messages": lines,
+                }))
+                .unwrap_or_default()
+            );
         }
         Format::Silent => {}
         _ => {
             if let Some(session) = &session {
                 eprintln!(
                     "\nsession {} · {} in · {} out · ${:.4}",
-                    session.id,
-                    session.tokens.input,
-                    session.tokens.output,
-                    session.cost
+                    session.id, session.tokens.input, session.tokens.output, session.cost
                 );
             }
         }
     }
     Ok(())
 }
-
