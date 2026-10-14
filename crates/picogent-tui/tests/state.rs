@@ -19,7 +19,10 @@ fn text_deltas_accumulate_into_one_row() {
     let mut app = harness.app();
     app.session_id = Some("ses_test".into());
 
-    app.on_event(&harness.runtime, &event("session.step.started", json!({"assistantMessageID": "msg_1"})));
+    app.on_event(
+        &harness.runtime,
+        &event("session.step.started", json!({"assistantMessageID": "msg_1"})),
+    );
     app.on_event(&harness.runtime, &event("session.text.delta", json!({"delta": "Hello "})));
     app.on_event(&harness.runtime, &event("session.text.delta", json!({"delta": "world"})));
 
@@ -41,7 +44,10 @@ fn tool_rows_transition_instead_of_duplicating() {
     let mut app = harness.app();
     app.session_id = Some("ses_test".into());
 
-    app.on_event(&harness.runtime, &event("session.tool.called", json!({"id": "call_1", "name": "read"})));
+    app.on_event(
+        &harness.runtime,
+        &event("session.tool.called", json!({"id": "call_1", "name": "read"})),
+    );
     app.on_event(
         &harness.runtime,
         &event(
@@ -107,7 +113,11 @@ fn other_sessions_events_are_ignored() {
     );
     app.on_event(
         &harness.runtime,
-        &event_with_session("ses_mine", "session.step.started", json!({"assistantMessageID": "msg_1"})),
+        &event_with_session(
+            "ses_mine",
+            "session.step.started",
+            json!({"assistantMessageID": "msg_1"}),
+        ),
     );
     app.on_event(
         &harness.runtime,
@@ -151,13 +161,22 @@ fn scrolling_is_clamped_to_the_transcript() {
     app.session_id = Some("ses_test".into());
     app.viewport = 2;
 
-    app.on_event(&harness.runtime, &event("session.step.started", json!({"assistantMessageID": "m1"})));
+    app.on_event(
+        &harness.runtime,
+        &event("session.step.started", json!({"assistantMessageID": "m1"})),
+    );
     app.on_event(&harness.runtime, &event("session.text.delta", json!({"delta": "a"})));
     app.on_event(&harness.runtime, &event("session.execution.started", json!({})));
-    app.on_event(&harness.runtime, &event("session.step.started", json!({"assistantMessageID": "m2"})));
+    app.on_event(
+        &harness.runtime,
+        &event("session.step.started", json!({"assistantMessageID": "m2"})),
+    );
     app.on_event(&harness.runtime, &event("session.text.delta", json!({"delta": "b"})));
     app.on_event(&harness.runtime, &event("session.execution.started", json!({})));
-    app.on_event(&harness.runtime, &event("session.step.started", json!({"assistantMessageID": "m3"})));
+    app.on_event(
+        &harness.runtime,
+        &event("session.step.started", json!({"assistantMessageID": "m3"})),
+    );
     app.on_event(&harness.runtime, &event("session.text.delta", json!({"delta": "c"})));
 
     app.scroll_by(-1000);
@@ -177,10 +196,7 @@ fn scrolling_is_clamped_to_the_transcript() {
 #[test]
 fn every_palette_command_is_implemented() {
     let harness = harness();
-    let tokio = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("tokio");
+    let tokio = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("tokio");
     let handle = tokio.handle().clone();
     let mut app = harness.app();
 
@@ -209,10 +225,7 @@ fn every_palette_command_is_implemented() {
 #[test]
 fn rename_from_the_palette_actually_renames() {
     let harness = harness();
-    let tokio = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("tokio");
+    let tokio = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("tokio");
     let handle = tokio.handle().clone();
     let mut app = harness.app();
     // A fresh store has no sessions, and the app opens on the newest one.
@@ -234,10 +247,7 @@ fn rename_from_the_palette_actually_renames() {
 #[test]
 fn palette_commands_survive_an_empty_app() {
     let harness = harness();
-    let tokio = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("tokio");
+    let tokio = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("tokio");
     let handle = tokio.handle().clone();
     let mut app = harness.app();
     app.session_id = None;
@@ -268,7 +278,6 @@ fn event_with_session(
         durable: false,
     }
 }
-
 
 #[test]
 fn a_step_reports_tokens_time_and_cost() {
@@ -419,7 +428,12 @@ fn the_view_total_matches_the_session_row() {
     assert_eq!(row.tokens.input, 1000, "the projection did not roll the step up");
     assert_eq!(app.spent.tokens, row.tokens.input + row.tokens.output + row.tokens.reasoning);
     assert_eq!(app.spent.cached, row.tokens.cache_read);
-    assert!((app.spent.cost - row.cost).abs() < 1e-9, "view {} vs session {}", app.spent.cost, row.cost);
+    assert!(
+        (app.spent.cost - row.cost).abs() < 1e-9,
+        "view {} vs session {}",
+        app.spent.cost,
+        row.cost
+    );
 }
 
 /// Reopening a session rebuilds its totals from the transcript, rather than
@@ -459,7 +473,13 @@ fn reopening_a_session_restores_its_totals() {
             model_ref: None,
             finish: Some("stop".to_string()),
             error: None,
-            tokens: picogent_store::TokenUsage { input: 100, output: 50, reasoning: 0, cache_read: 5, cache_write: 0 },
+            tokens: picogent_store::TokenUsage {
+                input: 100,
+                output: 50,
+                reasoning: 0,
+                cache_read: 5,
+                cache_write: 0,
+            },
             cost,
         };
         store.insert_message(&message).expect("message");

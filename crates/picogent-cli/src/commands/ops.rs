@@ -43,14 +43,18 @@ pub async fn revert(runtime: &Runtime, id: &str, from: Option<&str>) -> Result<(
     // Tell the user where they stand. A headless command cannot ask permission,
     // so the honest move is to state what just became irreversible.
     if report.undoable {
-        println!("this can be taken back with `picogent undo {}` until something else is sent", report.session);
+        println!(
+            "this can be taken back with `picogent undo {}` until something else is sent",
+            report.session
+        );
     } else {
         // Not "this cannot be undone": right now it can. What is true is that the
         // *next* message closes the window, and a headless run cannot ask first.
         println!(
             "warning: once you send anything else, this cannot be taken back — \
-             right now you can still run `picogent undo {}`"
-        , report.session);
+             right now you can still run `picogent undo {}`",
+            report.session
+        );
     }
     Ok(())
 }
@@ -95,7 +99,8 @@ pub async fn rename(runtime: &Runtime, id: &str, title: &str) -> Result<(), Stri
 /// it used.
 pub fn stats(runtime: &Runtime, days: u32, all: bool, format: Format) -> Result<(), String> {
     let project = if all { None } else { runtime.project_id().ok() };
-    let report = runtime.store.usage_report(project.as_deref(), days).map_err(|err| err.to_string())?;
+    let report =
+        runtime.store.usage_report(project.as_deref(), days).map_err(|err| err.to_string())?;
 
     if format == Format::Json {
         println!("{}", serde_json::to_string_pretty(&report).map_err(|err| err.to_string())?);
@@ -154,10 +159,7 @@ pub fn tasks(runtime: &Runtime, id: &str) -> Result<(), String> {
         println!("{id} has not delegated to any subagent");
         return Ok(());
     }
-    println!(
-        "{:<28} {:<10} {:>7} {:>7} {:>9}  {}",
-        "ID", "AGENT", "IN", "OUT", "COST", "TASK"
-    );
+    println!("{:<28} {:<10} {:>7} {:>7} {:>9}  {}", "ID", "AGENT", "IN", "OUT", "COST", "TASK");
     for child in &children {
         println!(
             "{:<28} {:<10} {:>7} {:>7} {:>9.4}  {}",
@@ -171,9 +173,6 @@ pub fn tasks(runtime: &Runtime, id: &str) -> Result<(), String> {
     }
     let total: f64 = children.iter().map(|child| child.cost).sum();
     let tokens: u64 = children.iter().map(|child| child.tokens.input + child.tokens.output).sum();
-    println!(
-        "\n{} subagent(s) · {tokens} tokens · ${total:.4}",
-        children.len()
-    );
+    println!("\n{} subagent(s) · {tokens} tokens · ${total:.4}", children.len());
     Ok(())
 }

@@ -12,7 +12,8 @@ fn binary() -> std::path::PathBuf {
     if path.ends_with("deps") {
         path.pop();
     }
-    path.join("picogent").join("picogent.exe")
+    path.join("picogent")
+        .join("picogent.exe")
         .exists()
         .then(|| path.join("picogent").join("picogent.exe"))
         .unwrap_or_else(|| path.join("picogent.exe"))

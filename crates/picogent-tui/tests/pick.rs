@@ -10,8 +10,8 @@ mod support {
 
 use picogent_tui::state::{App, MessageAction, Row};
 use picogent_tui::ui::preview;
-use ratatui::backend::TestBackend;
 use ratatui::Terminal;
+use ratatui::backend::TestBackend;
 use serde_json::json;
 
 fn handle() -> tokio::runtime::Handle {
@@ -111,11 +111,7 @@ fn render(app: &mut App, width: u16, height: u16) -> String {
     let buffer = terminal.backend().buffer().clone();
     let area = *buffer.area();
     (0..area.height)
-        .map(|y| {
-            (0..area.width)
-                .map(|x| buffer.get(x, y).symbol())
-                .collect::<String>()
-        })
+        .map(|y| (0..area.width).map(|x| buffer.get(x, y).symbol()).collect::<String>())
         .collect::<Vec<_>>()
         .join("\n")
 }
@@ -143,13 +139,16 @@ fn the_pick_moves_between_messages_not_lines() {
     let harness = support::harness();
     let mut app = harness.app();
     seeded(&harness, &mut app);
-    app.rows.insert(3, Row::Tool {
-        id: "call_1".into(),
-        name: "read".into(),
-        status: "completed".into(),
-        detail: "output".into(),
-        failed: false,
-    });
+    app.rows.insert(
+        3,
+        Row::Tool {
+            id: "call_1".into(),
+            name: "read".into(),
+            status: "completed".into(),
+            detail: "output".into(),
+            failed: false,
+        },
+    );
     app.rows.push(Row::Step { text: "10 tokens".into(), tokens: 10, cost: 0.0, duration_ms: 1 });
 
     app.begin_pick().unwrap();
@@ -238,7 +237,6 @@ fn revert_here_deletes_the_picked_message() {
     let mut app = harness.app();
     seeded(&harness, &mut app);
 
-
     app.begin_pick().unwrap();
     app.move_pick(-3); // onto msg_u1
     let target = app.picked().unwrap().0;
@@ -310,7 +308,10 @@ fn the_status_line_only_advertises_a_live_undo() {
     let mut app = harness.app();
     seeded(&harness, &mut app);
 
-    assert!(!render(&mut app, 120, 24).contains("/undo available"), "an undo was advertised before any revert");
+    assert!(
+        !render(&mut app, 120, 24).contains("/undo available"),
+        "an undo was advertised before any revert"
+    );
 
     // Revert everything from the first message, leaving an empty window's worth
     // of history — and an open undo.
@@ -324,12 +325,18 @@ fn the_status_line_only_advertises_a_live_undo() {
     app.apply_menu(&harness.runtime, &tokio, MessageAction::RevertHere);
 
     let screen = render_with(&mut app, 120, 24, Some(&harness.runtime));
-    assert!(screen.contains("/undo available"), "an open undo window was not advertised:\n{screen}");
+    assert!(
+        screen.contains("/undo available"),
+        "an open undo window was not advertised:\n{screen}"
+    );
 
     // Take it, and the advertisement goes with it.
     app.command(&harness.runtime, &tokio, "/undo");
     let after = render_with(&mut app, 120, 24, Some(&harness.runtime));
-    assert!(!after.contains("/undo available"), "a spent undo window was still advertised:\n{after}");
+    assert!(
+        !after.contains("/undo available"),
+        "a spent undo window was still advertised:\n{after}"
+    );
 }
 
 /// A preview of a long, multi-line paste must stay one line and cut on a word.
@@ -389,17 +396,18 @@ fn an_optimistic_row_becomes_pickable_once_it_has_an_id() {
     assert_eq!(app.rows[0], Row::User { id: "msg_real".into(), text: "just asked".into() });
 }
 
-fn render_with(app: &mut App, width: u16, height: u16, runtime: Option<&picogent_tui::runtime::Runtime>) -> String {
+fn render_with(
+    app: &mut App,
+    width: u16,
+    height: u16,
+    runtime: Option<&picogent_tui::runtime::Runtime>,
+) -> String {
     let mut terminal = Terminal::new(TestBackend::new(width, height)).expect("terminal");
     terminal.draw(|frame| picogent_tui::ui::draw_with(frame, app, runtime)).expect("draw");
     let buffer = terminal.backend().buffer().clone();
     let area = *buffer.area();
     (0..area.height)
-        .map(|y| {
-            (0..area.width)
-                .map(|x| buffer.get(x, y).symbol())
-                .collect::<String>()
-        })
+        .map(|y| (0..area.width).map(|x| buffer.get(x, y).symbol()).collect::<String>())
         .collect::<Vec<_>>()
         .join("\n")
 }
@@ -458,10 +466,10 @@ fn a_permanent_revert_asks_first() {
     app.apply_menu(&harness.runtime, &tokio, MessageAction::RevertHere);
 
     let confirm = app.confirm.as_ref().expect("a permanent revert must ask");
-    assert_eq!(confirm.kind, picogent_tui::state::ConfirmKind::RevertFrom {
-        session: "ses_p".into(),
-        message: target.0,
-    });
+    assert_eq!(
+        confirm.kind,
+        picogent_tui::state::ConfirmKind::RevertFrom { session: "ses_p".into(), message: target.0 }
+    );
     assert_eq!(confirm.preview, target.1);
     assert!(confirm.removed_messages > 0, "the dialog does not say how much will go");
     // Nothing has happened yet. That is the entire point.
@@ -540,7 +548,10 @@ fn agreeing_performs_the_revert() {
     // Still recoverable: nothing has been said since this revert. That is the whole
     // subtlety the dialog has to convey — the safety net is here *now* and gone
     // after the next message.
-    assert!(app.can_undo(&harness.runtime), "a revert is never unrecoverable the instant it happens");
+    assert!(
+        app.can_undo(&harness.runtime),
+        "a revert is never unrecoverable the instant it happens"
+    );
     // And the app says so, rather than leaving a transcript to explain it.
     let notice = app
         .rows

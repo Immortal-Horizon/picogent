@@ -3,12 +3,12 @@
 use picogent_core::bus::Bus;
 use picogent_core::catalog::Catalog;
 use picogent_core::config::Config;
+use picogent_core::mcp::McpRegistry;
 use picogent_core::permission::{Mode, Permissions};
 use picogent_core::provider::registry::Registry;
 use picogent_core::registry::ToolEdit;
 use picogent_core::session::SessionManager;
 use picogent_core::tool::ToolRegistry as Tools;
-use picogent_core::mcp::McpRegistry;
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::Mutex;
@@ -42,9 +42,8 @@ impl Runtime {
         let config = Config::load(&cwd)?;
         let store = Arc::new(store);
         let bus = Bus::with_store(4096, Arc::clone(&store));
-        let project = store
-            .ensure_project(&cwd.to_string_lossy())
-            .map_err(|err| err.to_string())?;
+        let project =
+            store.ensure_project(&cwd.to_string_lossy()).map_err(|err| err.to_string())?;
         // The TUI answers permission prompts, so it starts in prompt mode.
         let permissions = Arc::new(Permissions::new(
             &config,
@@ -77,9 +76,7 @@ impl Runtime {
     }
 
     pub fn project_id(&self) -> Result<String, String> {
-        self.store
-            .ensure_project(&self.cwd.to_string_lossy())
-            .map_err(|err| err.to_string())
+        self.store.ensure_project(&self.cwd.to_string_lossy()).map_err(|err| err.to_string())
     }
 
     /// Recent sessions, newest first.
@@ -113,9 +110,7 @@ impl Runtime {
 
         // Remove first, or a reload is a union of everything ever configured and
         // never a subtraction.
-        self.tools.register(ToolEdit::Apply(Arc::new(
-            picogent_core::registry::remove_mcp_tools,
-        )));
+        self.tools.register(ToolEdit::Apply(Arc::new(picogent_core::registry::remove_mcp_tools)));
 
         let reconnected = McpRegistry::connect_all(&config.mcp).await;
         let mut report = picogent_core::registry::ReloadReport {
@@ -141,11 +136,7 @@ impl Runtime {
         tokio::spawn(async move { stale.shutdown().await });
 
         let after = picogent_core::registry::tool_names(&self.tools.scope());
-        report.removed = before
-            .iter()
-            .filter(|name| !after.contains(name))
-            .cloned()
-            .collect();
+        report.removed = before.iter().filter(|name| !after.contains(name)).cloned().collect();
         report.tools = after;
         Ok(report)
     }

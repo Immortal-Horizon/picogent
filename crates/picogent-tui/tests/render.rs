@@ -10,8 +10,8 @@ mod support {
 }
 
 use picogent_tui::state::{App, Row};
-use ratatui::backend::TestBackend;
 use ratatui::Terminal;
+use ratatui::backend::TestBackend;
 use serde_json::json;
 
 /// Draws the app into an off-screen terminal and returns the lines it wrote.
@@ -22,11 +22,7 @@ fn render(app: &mut App, width: u16, height: u16) -> Vec<String> {
     let buffer = terminal.backend().buffer().clone();
     let area = *buffer.area();
     (0..area.height)
-        .map(|y| {
-            (0..area.width)
-                .map(|x| buffer.get(x, y).symbol())
-                .collect::<String>()
-        })
+        .map(|y| (0..area.width).map(|x| buffer.get(x, y).symbol()).collect::<String>())
         .collect()
 }
 
@@ -151,7 +147,9 @@ fn every_row_type_renders() {
     ];
 
     let screen = render(&mut app, 100, 24).join("\n");
-    for expected in ["a question", "an answer", "thinking", "read", "10 tokens", "something happened"] {
+    for expected in
+        ["a question", "an answer", "thinking", "read", "10 tokens", "something happened"]
+    {
         assert!(screen.contains(expected), "`{expected}` did not render:\n{screen}");
     }
 }
@@ -186,7 +184,8 @@ fn with_sessions(app: &mut App, titles: &[String], open: usize) {
         })
         .collect();
     app.session_id = Some(format!("ses_{open}"));
-    app.session_index = app.sessions.iter().position(|s| Some(&s.id) == app.session_id.as_ref()).unwrap_or(0);
+    app.session_index =
+        app.sessions.iter().position(|s| Some(&s.id) == app.session_id.as_ref()).unwrap_or(0);
     app.rows = vec![Row::Notice { text: "body".into() }];
 }
 
@@ -199,14 +198,8 @@ fn a_single_session_gets_no_tab_bar() {
     with_sessions(&mut app, &["only one".to_string()], 0);
 
     let screen = render(&mut app, 100, 24).join("\n");
-    assert!(
-        screen.contains("only one"),
-        "the session title is not on screen:\n{screen}"
-    );
-    assert!(
-        !screen.contains('▎') && !screen.contains('▌'),
-        "a single session got a tab bar"
-    );
+    assert!(screen.contains("only one"), "the session title is not on screen:\n{screen}");
+    assert!(!screen.contains('▎') && !screen.contains('▌'), "a single session got a tab bar");
 }
 
 /// With several sessions you cannot see the others at all, and the switcher is
@@ -216,11 +209,7 @@ fn a_single_session_gets_no_tab_bar() {
 fn several_sessions_are_all_visible_without_opening_the_switcher() {
     let harness = support::harness();
     let mut app = harness.app();
-    with_sessions(
-        &mut app,
-        &["alpha work".into(), "beta work".into(), "gamma work".into()],
-        1,
-    );
+    with_sessions(&mut app, &["alpha work".into(), "beta work".into(), "gamma work".into()], 1);
 
     let screen = render(&mut app, 110, 24).join("\n");
     for title in ["alpha work", "beta work", "gamma work"] {
@@ -253,7 +242,8 @@ fn a_session_left_running_is_marked_as_running() {
     let after = render(&mut app, 110, 24);
 
     assert_ne!(
-        before, after.join("\n"),
+        before,
+        after.join("\n"),
         "starting a turn in another session changed nothing on screen"
     );
     // The marker sits next to the session that is running, not on the open one.
@@ -311,14 +301,8 @@ fn a_narrow_terminal_admits_what_it_dropped() {
     );
 
     let screen = render(&mut app, 46, 24).join("\n");
-    assert!(
-        screen.contains("more"),
-        "tabs were dropped without saying how many:\n{screen}"
-    );
-    assert!(
-        screen.contains("third"),
-        "and the session you are in was among them:\n{screen}"
-    );
+    assert!(screen.contains("more"), "tabs were dropped without saying how many:\n{screen}");
+    assert!(screen.contains("third"), "and the session you are in was among them:\n{screen}");
 }
 
 /// Short titles are the harder case, not the easy one.
@@ -336,10 +320,8 @@ fn short_titles_are_still_counted_when_they_do_not_fit() {
 
     for width in [20u16, 30, 40, 46, 60] {
         let screen = render(&mut app, width, 24).join("\n");
-        let shown = ["a", "b", "c", "d", "e"]
-            .iter()
-            .filter(|t| screen.contains(&format!(" {t} ")))
-            .count();
+        let shown =
+            ["a", "b", "c", "d", "e"].iter().filter(|t| screen.contains(&format!(" {t} "))).count();
         // The invariant is conditional, and deliberately so: the notice is owed
         // only when something was actually left out. Asserting it
         // unconditionally would be asserting a lie at the widths where
@@ -350,10 +332,7 @@ fn short_titles_are_still_counted_when_they_do_not_fit() {
             "at width {width}, {shown} of 5 sessions are shown but the `+N more` \
              notice says the opposite:\n{screen}"
         );
-        assert!(
-            screen.contains(" a "),
-            "at width {width} the open session was dropped:\n{screen}"
-        );
+        assert!(screen.contains(" a "), "at width {width} the open session was dropped:\n{screen}");
     }
 }
 
@@ -375,10 +354,7 @@ fn hidden_tabs_are_counted() {
     assert!(!wide.contains("more"), "nothing is hidden at width 200: {wide}");
 
     let narrow = render(&mut app, 40, 24).join("\n");
-    assert!(
-        narrow.contains("more"),
-        "a narrow terminal hid sessions without saying so:\n{narrow}"
-    );
+    assert!(narrow.contains("more"), "a narrow terminal hid sessions without saying so:\n{narrow}");
 }
 
 /// The strip replaces the old single-session header rather than being drawn
@@ -395,10 +371,7 @@ fn the_strip_replaces_the_old_header() {
         header.contains("one") && header.contains("two"),
         "the header does not carry both sessions: {header}"
     );
-    assert!(
-        !header.contains("ses_"),
-        "the header still shows a raw session id: {header}"
-    );
+    assert!(!header.contains("ses_"), "the header still shows a raw session id: {header}");
     // And the transcript below it is untouched.
     assert!(
         screen.iter().any(|line| line.contains("body")),

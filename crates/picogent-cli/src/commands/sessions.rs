@@ -8,10 +8,7 @@ use serde_json::json;
 
 pub fn list(runtime: &Runtime, limit: usize, format: Format) -> Result<(), String> {
     let project = runtime.project_id()?;
-    let sessions = runtime
-        .store
-        .sessions(&project, limit)
-        .map_err(|err| err.to_string())?;
+    let sessions = runtime.store.sessions(&project, limit).map_err(|err| err.to_string())?;
 
     if format == Format::Json {
         let rows: Vec<_> = sessions.iter().map(session_json).collect();
@@ -79,12 +76,9 @@ fn summarise(payload: &str) -> String {
         return payload.chars().take(60).collect();
     };
     match value.as_object() {
-        Some(map) if !map.is_empty() => map
-            .keys()
-            .take(3)
-            .cloned()
-            .collect::<Vec<String>>()
-            .join(", "),
+        Some(map) if !map.is_empty() => {
+            map.keys().take(3).cloned().collect::<Vec<String>>().join(", ")
+        }
         _ => payload.chars().take(60).collect(),
     }
 }
@@ -95,10 +89,7 @@ pub fn show(runtime: &Runtime, id: &str, format: Format) -> Result<(), String> {
         .session(id)
         .map_err(|err| err.to_string())?
         .ok_or_else(|| format!("session `{id}` not found"))?;
-    let history = runtime
-        .store
-        .messages_with_parts(id, 10_000)
-        .map_err(|err| err.to_string())?;
+    let history = runtime.store.messages_with_parts(id, 10_000).map_err(|err| err.to_string())?;
 
     if format == Format::Json {
         let messages: Vec<_> = history
@@ -154,7 +145,10 @@ pub fn show(runtime: &Runtime, id: &str, format: Format) -> Result<(), String> {
                 picogent_store::PartKind::Reasoning => {}
                 picogent_store::PartKind::Tool => {
                     let name = part.tool_name.as_deref().unwrap_or("tool");
-                    let status = format!("{:?}", part.tool_status.as_ref().unwrap_or(&picogent_store::ToolStatus::Pending));
+                    let status = format!(
+                        "{:?}",
+                        part.tool_status.as_ref().unwrap_or(&picogent_store::ToolStatus::Pending)
+                    );
                     if let Some(error) = part.tool_error.as_deref() {
                         println!("  [{name}] {status}: {}", error.trim());
                     } else if let Some(output) = part.tool_output.as_deref() {

@@ -15,10 +15,10 @@ mod contrast {
     include!("support/contrast.rs");
 }
 
-use picogent_core::bus::{kind, Event};
+use picogent_core::bus::{Event, kind};
 use picogent_tui::state::{App, Theme};
-use ratatui::backend::TestBackend;
 use ratatui::Terminal;
+use ratatui::backend::TestBackend;
 use serde_json::json;
 
 fn render(app: &mut App, width: u16, height: u16) -> Vec<String> {
@@ -26,11 +26,7 @@ fn render(app: &mut App, width: u16, height: u16) -> Vec<String> {
     terminal.draw(|frame| picogent_tui::ui::draw(frame, app)).expect("draw");
     let buffer = terminal.backend().buffer().clone();
     (0..buffer.area.height)
-        .map(|y| {
-            (0..buffer.area.width)
-                .map(|x| buffer.get(x, y).symbol())
-                .collect::<String>()
-        })
+        .map(|y| (0..buffer.area.width).map(|x| buffer.get(x, y).symbol()).collect::<String>())
         .collect()
 }
 
@@ -316,11 +312,7 @@ fn the_question_form_is_legible_in_both_themes() {
 
         let found = contrast::pairs(&mut app, 110, 30);
         let bad = contrast::unreadable(&found);
-        assert!(
-            bad.is_empty(),
-            "{theme:?}: the question form is not legible:\n{}",
-            bad.join("\n")
-        );
+        assert!(bad.is_empty(), "{theme:?}: the question form is not legible:\n{}", bad.join("\n"));
 
         // And it introduces no colour of its own. The form has to say what the
         // model asked, which options it suggested, which one it recommends and
@@ -349,5 +341,7 @@ fn show_the_form() {
     let harness = support::harness();
     let mut app = open(&harness);
     app.question_typed("postgres");
-    for line in render(&mut app, 100, 22) { println!("|{line}|"); }
+    for line in render(&mut app, 100, 22) {
+        println!("|{line}|");
+    }
 }

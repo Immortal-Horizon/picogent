@@ -12,8 +12,8 @@ mod support {
 
 use picogent_core::shell::{Job, Outcome};
 use picogent_tui::state::App;
-use ratatui::backend::TestBackend;
 use ratatui::Terminal;
+use ratatui::backend::TestBackend;
 use serde_json::Value;
 
 fn render(app: &mut App, width: u16, height: u16) -> Vec<String> {
@@ -23,11 +23,7 @@ fn render(app: &mut App, width: u16, height: u16) -> Vec<String> {
     let buffer = terminal.backend().buffer().clone();
     let area = *buffer.area();
     (0..area.height)
-        .map(|y| {
-            (0..area.width)
-                .map(|x| buffer.get(x, y).symbol())
-                .collect::<String>()
-        })
+        .map(|y| (0..area.width).map(|x| buffer.get(x, y).symbol()).collect::<String>())
         .collect()
 }
 
@@ -83,10 +79,7 @@ fn a_running_background_command_is_advertised() {
     let mut app = with_running_job(&harness);
 
     let screen = render(&mut app, 100, 24).join("\n");
-    assert!(
-        screen.contains("1 running"),
-        "a running build is not on screen:\n{screen}"
-    );
+    assert!(screen.contains("1 running"), "a running build is not on screen:\n{screen}");
 }
 
 /// Advertising a command the user cannot open would be worse than silence.
@@ -129,7 +122,10 @@ fn a_finished_command_stops_being_advertised() {
 
     app.on_event(
         &harness.runtime,
-        &event("shell.finished", job_payload("sh_abc", "cargo build --release", Outcome::Exited(0))),
+        &event(
+            "shell.finished",
+            job_payload("sh_abc", "cargo build --release", Outcome::Exited(0)),
+        ),
     );
 
     let screen = render(&mut app, 100, 24).join("\n");
@@ -147,7 +143,8 @@ fn another_sessions_build_is_not_advertised() {
     let mut app = harness.app();
     app.session_id = Some("ses_test".to_string());
 
-    let mut theirs = event("shell.started", job_payload("sh_theirs", "cargo build", Outcome::Running));
+    let mut theirs =
+        event("shell.started", job_payload("sh_theirs", "cargo build", Outcome::Running));
     theirs.session_id = Some("ses_other".into());
     app.on_event(&harness.runtime, &theirs);
 
@@ -269,7 +266,14 @@ fn settle(app: &mut App, harness: &support::Harness, handle: &tokio::runtime::Ha
     let seen = app
         .output
         .as_ref()
-        .map(|view| format!("outcome={:?} lines={} behind={}", view.outcome, view.lines().len(), view.behind))
+        .map(|view| {
+            format!(
+                "outcome={:?} lines={} behind={}",
+                view.outcome,
+                view.lines().len(),
+                view.behind
+            )
+        })
         .unwrap_or_else(|| "no view".to_string());
     panic!("the command never finished: {seen}");
 }
@@ -308,11 +312,8 @@ fn a_running_commands_output_is_on_screen() {
 #[test]
 fn the_view_says_a_command_is_still_running() {
     let harness = support::harness();
-    let nap = if cfg!(windows) {
-        "Start-Sleep -Seconds 3; echo late"
-    } else {
-        "sleep 3; echo late"
-    };
+    let nap =
+        if cfg!(windows) { "Start-Sleep -Seconds 3; echo late" } else { "sleep 3; echo late" };
     let (mut app, _) = viewing(&harness, nap);
 
     assert!(
@@ -366,10 +367,7 @@ fn a_failing_command_shows_its_exit_code() {
     settle(&mut app, &harness, handle);
 
     let screen = render(&mut app, 100, 24).join("\n");
-    assert!(
-        screen.contains("exit 7"),
-        "the exit code is not on screen:\n{screen}"
-    );
+    assert!(screen.contains("exit 7"), "the exit code is not on screen:\n{screen}");
 }
 
 /// The key hints are how a user finds out what they can do. A viewer that
@@ -391,23 +389,17 @@ fn a_truncated_log_says_lines_were_dropped() {
     let harness = support::harness();
     let mut app = harness.app();
     app.session_id = Some("ses_test".to_string());
-    let mut view = picogent_tui::jobs::OutputView::open(&serde_json::from_value(job_payload(
-        "sh_big",
-        "cargo build",
-        Outcome::Running,
-    ))
-    .expect("job"));
-    let flood: String = (0..picogent_tui::jobs::MAX_ROWS + 3)
-        .map(|n| format!("line {n}\n"))
-        .collect();
+    let mut view = picogent_tui::jobs::OutputView::open(
+        &serde_json::from_value(job_payload("sh_big", "cargo build", Outcome::Running))
+            .expect("job"),
+    );
+    let flood: String =
+        (0..picogent_tui::jobs::MAX_ROWS + 3).map(|n| format!("line {n}\n")).collect();
     view.ingest(&flood, flood.len() as u64);
     app.output = Some(view);
 
     let screen = render(&mut app, 100, 24).join("\n");
-    assert!(
-        screen.contains("dropped"),
-        "the log is silently missing its first lines:\n{screen}"
-    );
+    assert!(screen.contains("dropped"), "the log is silently missing its first lines:\n{screen}");
 }
 
 /// The viewer takes the whole screen. A half-covered transcript behind a log
