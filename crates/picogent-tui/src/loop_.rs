@@ -138,7 +138,13 @@ fn event_loop(
     Ok(())
 }
 
-fn handle_key(app: &mut App, runtime: &Runtime, tokio: &tokio::runtime::Handle, key: KeyEvent) {
+/// Routes one key to whatever is currently in front.
+///
+///
+/// The branch order *is* the design — it encodes which mode is in front of
+/// which — so it is written as one ordered sequence rather than a lookup, and
+/// `tests/keys.rs` pins the outcome of each step.
+pub fn handle_key(app: &mut App, runtime: &Runtime, tokio: &tokio::runtime::Handle, key: KeyEvent) {
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
 
     // Ctrl+C always quits, whatever is open.
