@@ -67,6 +67,15 @@ fn event_loop(
     tokio: &tokio::runtime::Handle,
 ) -> std::io::Result<()> {
     let mut app = App::new(runtime);
+    // Reopen anything a previous process left mid-turn, and say what happened.
+    //
+    // `Runtime::recover` existed and was never called, so a session interrupted
+    // by a crash or a closed laptop was simply never reopened — it sat in the
+    // list looking like any other finished conversation. The events it publishes
+    // arrive on the subscription below, so the rows would appear anyway; what
+    // needs this call is the *reopening*, and the reason text is what a user
+    // needs to know why their session looks different from how they left it.
+    recover(tokio, &mut app, runtime);
     let mut events = runtime.bus.subscribe();
     let mut last_redraw = Instant::now();
     let mut last_poll = Instant::now();
@@ -130,6 +139,37 @@ fn event_loop(
     // Restore the cursor before the alternate screen is torn down.
     terminal.draw(|frame| ui::draw(frame, &mut app))?;
     Ok(())
+}
+
+/// Reopens interrupted sessions and says so.
+///
+/// Separate from the event loop so a test can drive it — recovery is the one
+/// startup step with real behaviour, and it is exactly the kind that gets
+/// deleted as "unused" when nothing calls it. The text is what makes recovery
+/// visible: a session that comes back after an interruption has a different
+/// history than the one the user remembers, and silently losing the interrupted
+/// step is the kind of thing that is only noticed much later.
+///
+/// Failure is a notice rather than a fatal error: the app is perfectly usable
+/// without recovery, and refusing to start would turn a partial outage into a
+/// total one.
+pub fn recover(tokio: &tokio::runtime::Handle, app: &mut App, runtime: &Runtime) {
+    match tokio.block_on(runtime.recover()) {
+        Ok(recoveries) => {
+            for recovery in recoveries {
+                let outcome = if recovery.resumed { "reopened" } else { "could not be reopened" };
+                app.rows.push(Row::Notice {
+                    text: format!(
+                        "{} {}: {}",
+                        outcome,
+                        crate::state::short_id(&recovery.session),
+                        recovery.reason
+                    ),
+                });
+            }
+        }
+        Err(err) => app.rows.push(Row::Notice { text: format!("recovery failed: {err}") }),
+    }
 }
 
 /// Routes one terminal event. Returns whether the screen now needs redrawing.

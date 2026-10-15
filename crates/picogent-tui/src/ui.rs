@@ -886,7 +886,12 @@ fn draw_status(
     runtime: Option<&crate::runtime::Runtime>,
     palette: &Palette,
 ) {
-    let left = if app.running() {
+    let left = if app.status_is_notice {
+        // A toast outranks the spinner in the bar. It is the one thing published
+        // to say "this happened and you did not ask for it", so the running
+        // indicator must not push it out of the row it was given.
+        format!("· {}", app.status)
+    } else if app.running() {
         format!("● {}", app.status)
     } else if app.status.is_empty() {
         "ready".to_string()
@@ -1063,7 +1068,15 @@ pub fn palette_entries() -> Vec<(&'static str, &'static str)> {
         ("/fork", "copy this session and switch to the copy"),
         ("/revert", "empty this session's transcript"),
         ("/undo", "take back the last revert"),
+        ("/delete", "delete this session, after asking"),
+        ("/compact", "summarise the transcript now"),
+        ("/context", "how much of the context window is used"),
+        ("/agents", "list agents, or /agents <name> to switch"),
+        ("/model", "list models, or /model <id> to switch"),
+        ("/queue", "what is waiting to be said"),
         ("/stats", "show token and cost usage"),
+        ("/diff", "read the last file this session changed"),
+        ("/mcp", "which MCP servers are connected"),
         ("/reload", "re-read config and reconnect MCP servers"),
         ("/theme", "toggle light and dark"),
         ("/quit", "leave picogent"),

@@ -329,6 +329,12 @@ pub struct App {
     /// another. A set of ids is the thing the question is actually about.
     running: HashSet<String>,
     pub status: String,
+    /// True when `status` came from a `tui.toast` rather than from this app.
+    ///
+    /// The bar renders it differently, and the distinction is worth keeping: a
+    /// message the user did not ask for should not be indistinguishable from one
+    /// reporting what they just did.
+    pub status_is_notice: bool,
     /// The permission request currently awaiting an answer.
     pub ask: Option<Ask>,
     /// A `question` the model asked, with the form state for answering it.
@@ -558,6 +564,12 @@ impl MessageMenu {
 pub enum ConfirmKind {
     /// Revert this session from this message, with no way back.
     RevertFrom { session: String, message: String },
+    /// Delete this session and everything in it.
+    ///
+    /// Carries the session's own title so the dialog names the thing rather than
+    /// saying "this session" — `/delete` on a session called `fix the parser`
+    /// should ask about the parser, not about an id.
+    DeleteSession { session: String, title: String },
 }
 
 /// A yes/no that defaults to **no**.
@@ -596,6 +608,7 @@ impl Confirm {
             ConfirmKind::RevertFrom { .. } => {
                 format!("Revert {} of this conversation?", plural(self.removed_messages, "message"))
             }
+            ConfirmKind::DeleteSession { title, .. } => format!("Delete `{title}`?"),
         }
     }
 
@@ -609,19 +622,43 @@ impl Confirm {
                 // about a control that is one keystroke away and does work.
                 "Once you send another message, this cannot be taken back.".to_string()
             }
+            ConfirmKind::DeleteSession { .. } => {
+                "The whole conversation goes, with no way to get it back.".to_string()
+            }
         }
     }
 
     /// The reassurance, and the reason the dialog is worth reading: the undo
     /// button is still there, and this is the last moment it will be.
+    ///
+    /// Only true of a revert. There is no `/undelete`, so for a deletion the
+    /// footnote is the absence of one — which the dialog has to say rather than
+    /// let the user assume the same button is there.
     pub fn footnote(&self) -> String {
-        "You can still /undo this right now.".to_string()
+        match &self.kind {
+            ConfirmKind::RevertFrom { .. } => "You can still /undo this right now.".to_string(),
+            ConfirmKind::DeleteSession { .. } => "There is no way to undo this.".to_string(),
+        }
     }
 }
 
 /// `1 message` / `3 messages`, so a count is never read as a bare number.
 pub fn plural(count: usize, noun: &str) -> String {
     if count == 1 { format!("{count} {noun}") } else { format!("{count} {noun}s") }
+}
+
+/// An id short enough to sit in a dialog without being read as a paragraph.
+///
+/// By characters, not bytes: a slice at a byte offset would panic on any id
+/// carrying a multi-byte character, and an id is exactly the sort of string that
+/// has one.
+pub fn short_id(id: &str) -> String {
+    const LIMIT: usize = 12;
+    if id.chars().count() <= LIMIT {
+        return id.to_string();
+    }
+    let head: String = id.chars().take(LIMIT).collect();
+    format!("{head}\u{2026}")
 }
 
 impl App {
@@ -639,6 +676,7 @@ impl App {
             composer: String::new(),
             running: HashSet::new(),
             status: String::new(),
+            status_is_notice: false,
             ask: None,
             question: None,
             mode: Mode::Transcript,
@@ -884,6 +922,24 @@ impl App {
         // fact that must survive switching away — a turn you left running is
         // exactly the turn you need to know is still running.
         self.track_execution(event);
+
+        // `tui.toast` carries no session, so it is handled before the filter
+        // below — which would otherwise drop it, since `None` never equals an
+        // open session id.
+        //
+        // The bus publishes this kind and, until now, nothing read it. A
+        // front-end-neutral "say this to the user" channel that every subscriber
+        // ignores is worse than no channel: a tool that announces something and
+        // is heard by nobody looks like a bug in the announcing code, and the
+        // right place to fix that is not to delete the announcement.
+        if event.kind == kind::TOAST {
+            let message = event.data.get("message").and_then(|value| value.as_str()).unwrap_or("");
+            if !message.trim().is_empty() {
+                self.status = message.to_string();
+                self.status_is_notice = true;
+            }
+            return;
+        }
 
         // Only the open session's events reach the transcript.
         if event.session_id.as_deref() != self.session_id.as_deref() {
@@ -1477,6 +1533,13 @@ impl App {
             "/stats" => self.stats(runtime),
             "/diff" => self.show_diff(),
             "/reload" => self.reload(runtime, tokio),
+            "/agents" => self.agents(runtime, tokio, argument),
+            "/model" => self.model(runtime, tokio, argument),
+            "/compact" => self.compact(runtime, tokio),
+            "/delete" => self.delete(runtime, argument),
+            "/queue" => self.queue(runtime),
+            "/mcp" => tokio.block_on(self.mcp(runtime)),
+            "/context" => self.context(),
             "/theme" => {
                 self.theme = match self.theme {
                     Theme::Dark => Theme::Light,
@@ -1842,12 +1905,34 @@ impl App {
             return;
         };
         if !confirmed {
-            self.status = "revert cancelled".to_string();
+            self.status = match &confirm.kind {
+                ConfirmKind::RevertFrom { .. } => "revert cancelled".to_string(),
+                ConfirmKind::DeleteSession { .. } => "delete cancelled".to_string(),
+            };
             return;
         }
-        let ConfirmKind::RevertFrom { session, message } = &confirm.kind;
-        if let Err(err) = self.revert_from(runtime, tokio, session, message) {
-            self.rows.push(Row::Notice { text: err });
+        match &confirm.kind {
+            ConfirmKind::RevertFrom { session, message } => {
+                if let Err(err) = self.revert_from(runtime, tokio, session, message) {
+                    self.rows.push(Row::Notice { text: err });
+                }
+            }
+            ConfirmKind::DeleteSession { session, title } => {
+                if let Err(err) = runtime.store.delete_session(session) {
+                    self.rows.push(Row::Notice { text: format!("delete failed: {err}") });
+                    return;
+                }
+                // The sessions list is the only place the deleted one lived, so it
+                // is refreshed rather than patched -- and the open session is moved
+                // off the one that no longer exists rather than left pointing at it.
+                self.sessions = runtime.sessions(self.settings.sessions);
+                if self.session_id.as_deref() == Some(session.as_str()) {
+                    self.session_id = self.sessions.first().map(|open| open.id.clone());
+                    self.session_index = 0;
+                    self.rows.clear();
+                }
+                self.rows.push(Row::Notice { text: format!("deleted `{title}`") });
+            }
         }
     }
 
@@ -2078,6 +2163,314 @@ impl App {
             text.push_str(&format!("\n  {} · ${:.4}", row.key, row.cost));
         }
         self.rows.push(Row::Notice { text });
+    }
+
+    // -----------------------------------------------------------------------
+    // Commands the engine could do and the TUI never asked for
+    // -----------------------------------------------------------------------
+    //
+    // Each of these existed on `SessionManager` and had no way to be reached.
+    // They are transcript rows rather than new modes on purpose: all seven
+    // report something, and a mode that only shows text is a mode the user has
+    // to dismiss before reading the transcript again.
+    //
+    // `/delete` is the exception and opens the confirm dialog, because it is the
+    // only one of the seven that destroys anything.
+
+    /// `/agents` — lists the agents, or switches to the named one.
+    ///
+    /// Reads the current agent off the *session* rather than tracking it in the
+    /// UI, so `/agents` cannot disagree with what is actually running: a session
+    /// created before this command existed, or switched by something else, still
+    /// reports correctly.
+    fn agents(&mut self, runtime: &Runtime, tokio: &tokio::runtime::Handle, argument: &str) {
+        let agents = runtime.manager.agents();
+        if agents.is_empty() {
+            self.rows.push(Row::Notice { text: "no agents are configured".into() });
+            return;
+        }
+        let current = self.current_agent_id();
+
+        if !argument.is_empty() {
+            let Some(target) = agents.iter().find(|agent| agent.id == argument) else {
+                self.rows.push(Row::Notice {
+                    text: format!(
+                        "no agent named `{argument}`; /agents lists the {} available",
+                        agents.len()
+                    ),
+                });
+                return;
+            };
+            if !target.is_selectable() {
+                // A subagent is not something a user switches a session to.
+                self.rows.push(Row::Notice {
+                    text: format!("`{}` runs inside another agent, not as a session", argument),
+                });
+                return;
+            }
+            match self.switch_agent(runtime, tokio, argument) {
+                Ok(()) => {
+                    self.rows.push(Row::Notice { text: format!("switched to agent `{argument}`") })
+                }
+                Err(err) => {
+                    self.rows.push(Row::Notice { text: format!("could not switch agent: {err}") })
+                }
+            }
+            return;
+        }
+
+        let mut text = format!("{} agent(s) available", agents.len());
+        for agent in &agents {
+            let marker = if Some(&agent.id) == current.as_ref() { "*" } else { " " };
+            // What the agent *cannot* do, which is the part a name never tells
+            // you. One line each, because `plan` reading as free-running is
+            // exactly the mistake this is here to prevent.
+            let off: Vec<&str> =
+                agent.tools.iter().filter(|(_, on)| !**on).map(|(name, _)| name.as_str()).collect();
+            let tools =
+                if off.is_empty() { String::new() } else { format!(" — no {}", off.join(", ")) };
+            let kind = if agent.is_selectable() { "" } else { " (subagent)" };
+            text.push_str(&format!("\n{marker} {}{kind}{tools}", agent.name));
+        }
+        text.push_str("\n/agents <name> to switch");
+        self.rows.push(Row::Notice { text });
+    }
+
+    /// Which agent the open session is actually running.
+    ///
+    /// `None` rather than a default when there is no session, because "the
+    /// default agent" and "no agent" are different states and the list should not
+    /// mark one as current when the other is true.
+    fn current_agent_id(&self) -> Option<String> {
+        self.open_session().and_then(|session| session.agent_id.clone())
+    }
+
+    /// The open session, from the list already held on the app.
+    ///
+    /// Not a fresh read: `sessions` is refreshed on every `session.*` event, so a
+    /// session created or switched a moment ago is already here. Re-reading from
+    /// the store would be a second source, and the one that can lag.
+    fn open_session(&self) -> Option<&picogent_store::Session> {
+        let id = self.session_id.as_ref()?;
+        self.sessions.iter().find(|session| &session.id == id)
+    }
+
+    /// `/model` — lists the models in the catalog, or switches to the named one.
+    fn model(&mut self, runtime: &Runtime, tokio: &tokio::runtime::Handle, argument: &str) {
+        let catalog = picogent_core::catalog::Catalog::bundled();
+        let all = catalog.all_models();
+        if !argument.is_empty() {
+            match self.switch_model(runtime, tokio, argument) {
+                Ok(()) => {
+                    self.rows.push(Row::Notice { text: format!("switched to model `{argument}`") })
+                }
+                Err(err) => {
+                    let offered: Vec<String> =
+                        all.iter().take(6).map(|(p, m)| format!("{}/{}", p.id, m.id)).collect();
+                    self.rows.push(Row::Notice {
+                        text: format!(
+                            "could not switch to `{argument}`: {err}\navailable: {}",
+                            offered.join(", ")
+                        ),
+                    });
+                }
+            }
+            return;
+        }
+        let current = self.open_session().and_then(|session| session.model_ref.clone());
+        let mut text = format!("{} model(s) in the catalog", all.len());
+        for (provider, model) in all.iter().take(24) {
+            let id = format!("{}/{}", provider.id, model.id);
+            let marker = if Some(&id) == current.as_ref() { "*" } else { " " };
+            text.push_str(&format!("\n{marker} {id}"));
+        }
+        if all.len() > 24 {
+            text.push_str(&format!("\n… and {} more", all.len() - 24));
+        }
+        text.push_str("\n/model <id> to switch");
+        self.rows.push(Row::Notice { text });
+    }
+
+    fn switch_agent(
+        &mut self,
+        runtime: &Runtime,
+        tokio: &tokio::runtime::Handle,
+        agent: &str,
+    ) -> Result<(), String> {
+        let session = self.current()?;
+        tokio.block_on(runtime.manager.switch_agent(&session, agent)).map_err(|err| err.to_string())
+    }
+
+    fn switch_model(
+        &mut self,
+        runtime: &Runtime,
+        tokio: &tokio::runtime::Handle,
+        model: &str,
+    ) -> Result<(), String> {
+        let session = self.current()?;
+        tokio.block_on(runtime.manager.switch_model(&session, model)).map_err(|err| err.to_string())
+    }
+
+    /// `/compact` — summarises the transcript now.
+    ///
+    /// Refuses while a turn is in flight, rather than compacting a transcript
+    /// the model is partway through writing.
+    fn compact(&mut self, runtime: &Runtime, tokio: &tokio::runtime::Handle) {
+        let session = match self.current() {
+            Ok(session) => session,
+            Err(err) => {
+                self.rows.push(Row::Notice { text: err });
+                return;
+            }
+        };
+        if self.is_running(&session) {
+            self.rows.push(Row::Notice { text: "interrupt the turn before compacting".into() });
+            return;
+        }
+        match tokio.block_on(runtime.manager.compact(&session)) {
+            Ok(()) => self.rows.push(Row::Notice { text: "compacted".into() }),
+            Err(err) => self.rows.push(Row::Notice { text: format!("compact failed: {err}") }),
+        }
+    }
+
+    /// `/delete` — asks before deleting, then does.
+    ///
+    /// Always asks. `/revert` only asks when it cannot be undone, because
+    /// `/undo` exists; there is no `/undelete`, so every delete is permanent and
+    /// the dialog is the only place that fact can be stated.
+    ///
+    /// Only the open session. `/delete <id>` would mean the dialog has to name
+    /// something the user did not open, and a confirm dialog about a session
+    /// that is not on screen is a good way to delete the wrong one.
+    fn delete(&mut self, runtime: &Runtime, argument: &str) {
+        let session = match self.current() {
+            Ok(session) => session,
+            Err(err) => {
+                self.rows.push(Row::Notice { text: err });
+                return;
+            }
+        };
+        if !argument.is_empty() {
+            self.rows.push(Row::Notice {
+                text: "/delete takes no argument; open the session you want gone first".into(),
+            });
+            return;
+        }
+        if self.is_running(&session) {
+            self.rows.push(Row::Notice { text: "interrupt the turn before deleting".into() });
+            return;
+        }
+        let title = self.open_session().map_or_else(
+            || "this session".to_string(),
+            |session| match session.title.as_deref() {
+                Some(title) if !title.trim().is_empty() => title.to_string(),
+                _ => short_id(&session.id),
+            },
+        );
+        let (messages, parts) = runtime.store.count_from(&session, None).unwrap_or((0, 0));
+        self.enter(Mode::Confirm(Box::new(Confirm {
+            kind: ConfirmKind::DeleteSession { session, title },
+            preview: String::new(),
+            removed_messages: messages,
+            removed_parts: parts,
+            choice: 0,
+        })));
+    }
+
+    /// `/queue` — what is waiting to be said.
+    ///
+    /// Shown rather than editable: cancelling an inbox item is `cancel_inbox_item`,
+    /// and a list where pressing a key does nothing would be worse than a list
+    /// that says what it is.
+    fn queue(&mut self, runtime: &Runtime) {
+        let session = match self.current() {
+            Ok(session) => session,
+            Err(err) => {
+                self.rows.push(Row::Notice { text: err });
+                return;
+            }
+        };
+        match runtime.manager.inbox(&session) {
+            Ok(items) => {
+                let pending: Vec<_> = items.iter().filter(|item| item.is_pending()).collect();
+                if pending.is_empty() {
+                    self.rows.push(Row::Notice { text: "nothing queued".into() });
+                    return;
+                }
+                let mut text = format!("{} queued", plural(pending.len(), "message"));
+                for item in pending {
+                    let head: String = item.payload.chars().take(60).collect();
+                    text.push_str(&format!("\n  {}", item.payload.lines().next().unwrap_or(&head)));
+                }
+                self.rows.push(Row::Notice { text });
+            }
+            Err(err) => {
+                self.rows.push(Row::Notice { text: format!("could not read the queue: {err}") })
+            }
+        }
+    }
+
+    /// `/mcp` — which configured servers are connected and which are not.
+    async fn mcp(&mut self, runtime: &Runtime) {
+        // Cloned out of the mutex rather than held across the `rows.push`, so a redraw
+        // cannot block on a lock this method is holding.
+        let registry = runtime.mcp.lock().await.clone();
+        let names = registry.server_names();
+        let failures = registry.failures();
+        let mut text = if names.is_empty() {
+            "no MCP servers are connected".to_string()
+        } else {
+            format!("{} MCP server(s) connected", names.len())
+        };
+        for name in &names {
+            text.push_str(&format!("\n  {name}"));
+        }
+        // Failures are listed even when nothing connected, because "no servers"
+        // and "every server you configured failed" are different situations and
+        // the second is the one worth knowing about.
+        for failure in failures {
+            text.push_str(&format!("\n  {} — {}", failure.server, failure.reason));
+        }
+        if !names.is_empty() {
+            text.push_str(&format!("\n{} tool(s) offered", registry.tools().len()));
+        }
+        self.rows.push(Row::Notice { text });
+    }
+
+    /// `/context` — how much of the model's context window this session is using.
+    ///
+    /// The number the model cannot see and compaction is decided by. `/stats` is
+    /// about money over 30 days; this is about the next request.
+    fn context(&mut self) {
+        let Some(limit) = self.context_limit() else {
+            self.rows.push(Row::Notice {
+                text: "the current model's context size is not in the catalog".into(),
+            });
+            return;
+        };
+        let used = self.spent.tokens;
+        if used == 0 {
+            self.rows.push(Row::Notice { text: "nothing has been sent yet".into() });
+            return;
+        }
+        let percent = (used as f64 / limit as f64 * 100.0).clamp(0.0, 100.0);
+        let mut text = format!(
+            "{used} of {limit} tokens ({percent:.0}%) — {} left",
+            limit.saturating_sub(used)
+        );
+        if used as f64 >= limit as f64 * 0.8 {
+            // Said out loud because it is the thing the user would otherwise have
+            // to compute from two numbers to notice.
+            text.push_str("\n/compact to summarise the transcript");
+        }
+        self.rows.push(Row::Notice { text });
+    }
+
+    /// The context window of the model's current session, if the catalog knows it.
+    fn context_limit(&self) -> Option<u64> {
+        let model = self.open_session()?.model_ref.as_deref()?;
+        let (provider, model) = model.split_once('/')?;
+        picogent_core::catalog::Catalog::bundled().context_limit(provider, model)
     }
 
     fn reload(&mut self, runtime: &Runtime, tokio: &tokio::runtime::Handle) {
