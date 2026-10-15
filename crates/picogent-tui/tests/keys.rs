@@ -9,7 +9,7 @@
 #![allow(dead_code)]
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyEventState, KeyModifiers};
-use picogent_tui::state::{App, DiffOverlay, Row};
+use picogent_tui::state::{App, DiffOverlay, Mode, ModeKind, Row};
 use serde_json::json;
 
 mod support {
@@ -104,21 +104,37 @@ fn ctrl_c_quits() {
     assert!(app.should_quit);
 }
 
-/// DEFECT (documented, not yet fixed).
+/// DEFECT (fixed) — a control-modified letter is not text.
 ///
-/// Every `Ctrl+<letter>` other than `c` and `n` types its literal character
-/// into the composer, because the catch-all `KeyCode::Char(c)` arm does not
-/// check the modifier. `Ctrl+w`, `Ctrl+u` and friends are conventional editing
-/// keys, and a user pressing one expects something other than a stray letter.
+/// Every `Ctrl+<letter>` other than `c` and `n` used to type its literal
+/// character into the composer, because the catch-all `KeyCode::Char(c)` arm did
+/// not check the modifier. `Ctrl+w`, `Ctrl+u` and friends are conventional
+/// editing keys, so a user pressing one got a stray letter — and could not tell
+/// which letters in their prompt were theirs and which were accidents.
 ///
-/// This test asserts the *defect* so that fixing it is a visible edit here
-/// rather than a silent behaviour change.
+/// They now do nothing, which is the right answer for a key the app has no
+/// binding for: silence is recoverable, a corrupted prompt is not.
 #[test]
-fn a_control_letter_other_than_c_or_n_types_its_letter() {
+fn a_control_letter_other_than_c_or_n_types_nothing() {
     let harness = harness();
     let mut app = harness.app();
-    press_ctrl(&harness, &mut app, KeyCode::Char('w'));
-    assert_eq!(app.composer, "w", "this is the defect; fixing it changes this assertion");
+    for letter in ['w', 'u', 'k', 'e', 'x'] {
+        press_ctrl(&harness, &mut app, KeyCode::Char(letter));
+    }
+    assert_eq!(app.composer, "", "Ctrl+<letter> must not reach the composer: {:?}", app.composer);
+    assert!(!app.should_quit, "and Ctrl+C is the only one that quits");
+}
+
+/// `Ctrl+N` still starts a session, so the rule above is about *unbound* keys.
+///
+/// Without this the fix would be satisfied by ignoring every control key, which
+/// is a different bug wearing the same test.
+#[test]
+fn ctrl_n_still_reaches_its_binding() {
+    let harness = harness();
+    let mut app = harness.app();
+    press_ctrl(&harness, &mut app, KeyCode::Char('n'));
+    assert_eq!(app.composer, "", "Ctrl+N is a command, not text");
 }
 
 /// The composer scrolls the transcript.
@@ -140,32 +156,53 @@ fn arrows_scroll_the_transcript() {
     assert_eq!(app.scroll, 0, "Up scrolls back");
 }
 
-/// DEFECT (documented).
+/// DEFECT (fixed) — scrolling by hand and jumping to the end agree.
 ///
-/// `scroll_by` clamps against `rows.len() - 1` while `scroll_to_end` and the
-/// renderer both clamp against `rows.len() - viewport`. Those are two different
-/// definitions of "the bottom": with 30 rows and a 20-row viewport, scrolling
-/// down by hand can reach 29 — which is the last row index, not the newest
-/// *visible* row — so the user scrolls all the way down and stops ten rows short
-/// of the newest message.
+/// `scroll_by` clamped against `rows.len() - 1` while `scroll_to_end` and the
+/// renderer clamped against `rows.len() - viewport`. Three places answering one
+/// question, three answers: with 30 rows and a 20-row viewport, scrolling down
+/// by hand reached 29 — the index of the last row rather than of the newest
+/// *visible* one — so the user scrolled all the way down and stopped ten rows
+/// short of the newest message.
 ///
-/// Asserted as-is so the fix is a visible edit here. A redesign should have one
-/// function that answers "where is the bottom", because three places answering it
-/// differently is what produced this.
+/// One function answers it now, and this checks the two callers land on it.
 #[test]
-fn scrolling_down_by_hand_overshoots_the_real_bottom() {
+fn scrolling_down_by_hand_reaches_the_same_bottom_as_jumping_there() {
     let harness = harness();
-    let mut app = with_transcript(&harness);
-    app.viewport = 20;
-    let bottom = app.rows.len() - app.viewport;
+    let mut by_hand = with_transcript(&harness);
+    by_hand.viewport = 20;
     for _ in 0..200 {
+        press(&harness, &mut by_hand, KeyCode::Down);
+    }
+
+    let mut jumped = with_transcript(&harness);
+    jumped.viewport = 20;
+    jumped.scroll_to_end();
+
+    assert_eq!(
+        by_hand.scroll, jumped.scroll,
+        "the newest row must be the last one visible either way"
+    );
+    assert_eq!(by_hand.scroll, 10, "30 rows with a 20-row viewport");
+}
+
+/// A transcript shorter than the viewport scrolls to the top, not past it.
+///
+/// The other direction of the same clamp. `scroll_to_end` hid this behind
+/// `saturating_sub`, but the renderer did not use it, so a short session could
+/// be asked to render from a negative offset.
+#[test]
+fn a_transcript_shorter_than_the_screen_scrolls_to_zero() {
+    let harness = harness();
+    let mut app = harness.app();
+    app.viewport = 20;
+    for index in 0..3 {
+        app.rows.push(Row::User { id: format!("m{index}"), text: "hi".into() });
+    }
+    for _ in 0..50 {
         press(&harness, &mut app, KeyCode::Down);
     }
-    assert_eq!(
-        app.scroll,
-        app.rows.len() - 1,
-        "scroll_by stops at rows.len()-1 ({bottom} is the real bottom); this is the defect",
-    );
+    assert_eq!(app.scroll, 0, "there is nothing below three rows");
 }
 
 // ---------------------------------------------------------------------------
@@ -273,11 +310,11 @@ fn the_session_panel_takes_the_arrows() {
     let harness = harness();
     let mut app = harness.app();
     app.show_sessions();
-    assert!(app.show_sessions, "the panel should open");
+    assert!(app.in_mode(ModeKind::Sessions), "the panel should open");
     typed(&harness, &mut app, 'q');
     assert_eq!(app.composer, "", "a keystroke reached the composer behind the panel");
     press(&harness, &mut app, KeyCode::Esc);
-    assert!(!app.show_sessions, "Esc closes the panel");
+    assert!(!app.in_mode(ModeKind::Sessions), "Esc closes the panel");
 }
 
 /// The palette takes every key, including characters.
@@ -286,32 +323,54 @@ fn the_palette_takes_typing_into_its_filter() {
     let harness = harness();
     let mut app = harness.app();
     press(&harness, &mut app, KeyCode::Char(':'));
-    assert!(app.show_palette, "the palette should open");
+    assert!(app.in_mode(ModeKind::Palette), "the palette should open");
     typed(&harness, &mut app, 't');
     typed(&harness, &mut app, 'h');
     assert_eq!(app.palette_filter, "th");
     assert_eq!(app.composer, "", "a keystroke reached the composer behind the palette");
 }
 
-/// DEFECT (documented).
+/// DEFECT (fixed) — the palette and its keys must filter identically.
 ///
-/// The palette filters on the command *name* when handling keys, but on the
-/// *help text* when drawing. So a filter that matches a command's description
-/// shows it, while `Enter` indexes the name-filtered list — the highlighted row
-/// and the executed command can be different things.
+/// This used to filter on the command *name* when handling keys but on its
+/// *help text* when drawing. Typing `cost` showed `/stats`, because
+/// "show token and cost usage" contains the word, and `Enter` then indexed a
+/// name-filtered list that did not — so the row under the cursor and the command
+/// that ran were different things.
 ///
-/// Asserted as-is so the fix is a visible edit here.
+/// Asserted end to end rather than on the filter string, because the filter
+/// string was never the broken part: what has to agree is what is drawn against
+/// what runs.
 #[test]
-fn the_palette_filters_by_name_when_handling_keys() {
+fn a_palette_filter_matching_only_help_runs_the_row_it_shows() {
     let harness = harness();
-    let mut app = harness.app();
-    app.show_palette = true;
-    app.palette_filter.clear();
-    // "reload" is a command name; its help mentions MCP servers.
-    for c in "reload".chars() {
+    let mut app = with_transcript(&harness);
+    app.show_palette();
+    for c in "cost".chars() {
         typed(&harness, &mut app, c);
     }
-    assert_eq!(app.palette_filter, "reload");
+
+    let shown = picogent_tui::ui::palette_matches(&app.palette_filter);
+    assert!(
+        shown.iter().any(|(name, _)| *name == "/stats"),
+        "`cost` matches only the help text of /stats, so a name-only filter \
+         would show nothing: {:?}",
+        shown
+    );
+
+    press(&harness, &mut app, KeyCode::Enter);
+    assert!(
+        !app.in_mode(ModeKind::Palette),
+        "Enter should have closed the palette and run something"
+    );
+    // Asserting on the notice /stats produces, not on the filter — the filter was
+    // never the broken part. What has to be true is that `Enter` ran the command
+    // the picker was showing.
+    let ran_stats = app
+        .rows
+        .iter()
+        .any(|row| matches!(row, Row::Notice { text } if text.starts_with("last 30 days")));
+    assert!(ran_stats, "Enter ran {:?}, not /stats", app.rows.last());
 }
 
 // ---------------------------------------------------------------------------
@@ -325,7 +384,7 @@ fn both_colon_and_slash_open_the_palette() {
         let harness = harness();
         let mut app = harness.app();
         typed(&harness, &mut app, opener);
-        assert!(app.show_palette, "`{opener}` should open the palette");
+        assert!(app.in_mode(ModeKind::Palette), "`{opener}` should open the palette");
     }
 }
 
@@ -338,7 +397,7 @@ fn esc_while_idle_starts_picking() {
     let harness = harness();
     let mut app = with_transcript(&harness);
     press(&harness, &mut app, KeyCode::Esc);
-    assert!(app.picking, "Esc should start picking");
+    assert!(app.in_mode(ModeKind::Picking), "Esc should start picking");
 }
 
 /// Esc on a session with nothing in it says so, rather than doing nothing.
@@ -347,7 +406,7 @@ fn esc_on_an_empty_session_says_there_is_nothing_to_pick() {
     let harness = harness();
     let mut app = harness.app();
     press(&harness, &mut app, KeyCode::Esc);
-    assert!(!app.picking, "there is nothing to pick");
+    assert!(!app.in_mode(ModeKind::Picking), "there is nothing to pick");
     let said = app.rows.iter().any(|row| match row {
         Row::Notice { text } => text.contains("no messages"),
         _ => false,
@@ -361,9 +420,9 @@ fn another_key_cancels_the_picker() {
     let harness = harness();
     let mut app = with_transcript(&harness);
     press(&harness, &mut app, KeyCode::Esc);
-    assert!(app.picking);
+    assert!(app.in_mode(ModeKind::Picking));
     typed(&harness, &mut app, 'x');
-    assert!(!app.picking, "a keystroke must cancel the picker, not type");
+    assert!(!app.in_mode(ModeKind::Picking), "a keystroke must cancel the picker, not type");
     assert_eq!(app.composer, "", "and nothing may reach the composer");
 }
 
@@ -373,7 +432,7 @@ fn tab_opens_the_session_panel() {
     let harness = harness();
     let mut app = harness.app();
     press(&harness, &mut app, KeyCode::Tab);
-    assert!(app.show_sessions, "Tab opens the session panel");
+    assert!(app.in_mode(ModeKind::Sessions), "Tab opens the session panel");
 }
 
 /// Ctrl+N starts a new session.
@@ -387,12 +446,42 @@ fn ctrl_n_starts_a_new_session() {
     assert_ne!(app.session_id, None, "a new session should be opened");
 }
 
+/// A mode replaces whatever was in front, rather than opening on top of it.
+///
+/// Every one of these used to set its own flag without clearing the others, so
+/// two could be true at once. The key handler and the renderer each then picked
+/// a winner by their own `if` order, and those orders were reversed — which is
+/// correct on both sides and wrong the moment the two disagree.
+#[test]
+fn opening_a_mode_replaces_the_one_before_it() {
+    let harness = harness();
+    let mut app = with_transcript(&harness);
+
+    app.show_sessions();
+    app.begin_jobs(&harness.runtime, harness.tokio.handle());
+    assert!(app.in_mode(ModeKind::Jobs), "/jobs from the session panel must replace it");
+
+    app.show_palette();
+    assert!(app.in_mode(ModeKind::Palette), "the palette must replace the jobs list");
+    assert!(!app.in_mode(ModeKind::Jobs), "and the jobs list must not still be open");
+
+    app.close_mode();
+    assert!(app.in_mode(ModeKind::Transcript), "and Esc returns to the transcript");
+}
+
 /// PageUp and PageDown move by ten.
+///
+/// Needs a transcript taller than the viewport, and it is worth saying why this
+/// test says so: it used to push twelve rows into a twenty-row viewport and
+/// still expect to scroll, which only worked because `scroll_by` clamped against
+/// `rows.len() - 1`. Twelve rows that all fit is not a scrollable transcript, and
+/// the old clamp let the test pass for that reason.
 #[test]
 fn page_keys_move_by_ten() {
     let harness = harness();
     let mut app = harness.app();
-    for _ in 0..12 {
+    app.viewport = 10;
+    for _ in 0..30 {
         app.rows.push(Row::Notice { text: "a line".into() });
     }
     app.scroll = 0;
@@ -419,9 +508,9 @@ fn scrolling_clamps_rather_than_wrapping() {
 fn the_diff_view_takes_keys_without_typing() {
     let harness = harness();
     let mut app = harness.app();
-    app.diff_view = Some(DiffOverlay { path: "a.rs".into(), body: "-old\n+new".into() });
+    app.enter(Mode::Diff(Box::new(DiffOverlay { path: "a.rs".into(), body: "-old\n+new".into() })));
     typed(&harness, &mut app, 'q');
     assert_eq!(app.composer, "", "a keystroke reached the composer behind the diff");
     press(&harness, &mut app, KeyCode::Esc);
-    assert!(app.diff_view.is_none(), "Esc closes the diff");
+    assert!(app.diff().is_none(), "Esc closes the diff");
 }

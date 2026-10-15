@@ -8,7 +8,7 @@ mod support {
     include!("support/mod.rs");
 }
 
-use picogent_tui::state::{App, MessageAction, Row};
+use picogent_tui::state::{App, MessageAction, ModeKind, Row};
 use picogent_tui::ui::preview;
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
@@ -125,7 +125,7 @@ fn picking_starts_on_the_last_message() {
     seeded(&harness, &mut app);
 
     app.begin_pick().expect("there are messages");
-    assert!(app.picking);
+    assert!(app.in_mode(ModeKind::Picking));
     let (id, quote) = app.picked().expect("a message");
     assert_eq!(id, "msg_a2");
     assert_eq!(quote, "answer 2");
@@ -190,7 +190,7 @@ fn picking_an_empty_session_says_so() {
     let mut app = harness.app();
     let err = app.begin_pick().expect_err("an empty session has nothing to pick");
     assert!(err.contains("no messages"), "{err}");
-    assert!(!app.picking);
+    assert!(!app.in_mode(ModeKind::Picking));
 }
 
 /// The menu quotes the message it is about to act on. Confirming a revert that
@@ -205,7 +205,7 @@ fn the_menu_shows_both_actions_and_the_message() {
     app.move_pick(-3);
     app.open_menu().expect("a message is picked");
 
-    let menu = app.menu.as_ref().expect("the menu is open");
+    let menu = app.menu().expect("the menu is open");
     assert_eq!(menu.message, "msg_u1");
     assert_eq!(menu.preview, "question 1");
     assert_eq!(menu.choice, 0);
@@ -226,10 +226,10 @@ fn the_menu_choice_clamps() {
     app.begin_pick().unwrap();
     app.open_menu().unwrap();
 
-    app.menu.as_mut().unwrap().move_by(-1);
-    assert_eq!(app.menu.as_ref().unwrap().choice, 0, "the choice wrapped upwards");
-    app.menu.as_mut().unwrap().move_by(5);
-    assert_eq!(app.menu.as_ref().unwrap().selected(), MessageAction::RevertHere);
+    app.menu_mut().unwrap().move_by(-1);
+    assert_eq!(app.menu().unwrap().choice, 0, "the choice wrapped upwards");
+    app.menu_mut().unwrap().move_by(5);
+    assert_eq!(app.menu().unwrap().selected(), MessageAction::RevertHere);
 }
 
 /// "Revert until here" deletes the picked message. Confirmed against the store:
@@ -245,7 +245,7 @@ fn revert_here_deletes_the_picked_message() {
     app.move_pick(-3); // onto msg_u1
     let target = app.picked().unwrap().0;
     app.open_menu().unwrap();
-    app.menu.as_mut().unwrap().move_by(1); // Revert until here
+    app.menu_mut().unwrap().move_by(1); // Revert until here
     app.apply_menu(&harness.runtime, &tokio, MessageAction::RevertHere);
 
     let remaining: Vec<String> = harness
@@ -286,7 +286,7 @@ fn revert_then_undo_from_the_palette_restores_the_transcript() {
     app.begin_pick().unwrap();
     app.move_pick(-3);
     app.open_menu().unwrap();
-    app.menu.as_mut().unwrap().move_by(1);
+    app.menu_mut().unwrap().move_by(1);
     app.apply_menu(&harness.runtime, &tokio, MessageAction::RevertHere);
     assert!(app.can_undo(&harness.runtime));
 
@@ -325,7 +325,7 @@ fn the_status_line_only_advertises_a_live_undo() {
     }
     assert_eq!(app.picked().unwrap().0, "msg_u0");
     app.open_menu().unwrap();
-    app.menu.as_mut().unwrap().move_by(1);
+    app.menu_mut().unwrap().move_by(1);
     app.apply_menu(&harness.runtime, &tokio, MessageAction::RevertHere);
 
     let screen = render_with(&mut app, 120, 24, Some(&harness.runtime));
@@ -446,10 +446,10 @@ fn a_recoverable_revert_does_not_ask() {
     app.begin_pick().unwrap();
     app.move_pick(-3);
     app.open_menu().unwrap();
-    app.menu.as_mut().unwrap().move_by(1);
+    app.menu_mut().unwrap().move_by(1);
     app.apply_menu(&harness.runtime, &tokio, MessageAction::RevertHere);
 
-    assert!(app.confirm.is_none(), "a recoverable revert stopped to ask");
+    assert!(app.confirm().is_none(), "a recoverable revert stopped to ask");
     assert!(harness.runtime.store.transcript("ses_p", None, 50).unwrap().len() < 6);
 }
 
@@ -466,10 +466,10 @@ fn a_permanent_revert_asks_first() {
     app.move_pick(-3);
     let target = app.picked().unwrap();
     app.open_menu().unwrap();
-    app.menu.as_mut().unwrap().move_by(1);
+    app.menu_mut().unwrap().move_by(1);
     app.apply_menu(&harness.runtime, &tokio, MessageAction::RevertHere);
 
-    let confirm = app.confirm.as_ref().expect("a permanent revert must ask");
+    let confirm = app.confirm().expect("a permanent revert must ask");
     assert_eq!(
         confirm.kind,
         picogent_tui::state::ConfirmKind::RevertFrom { session: "ses_p".into(), message: target.0 }
@@ -493,10 +493,10 @@ fn the_dialog_opens_on_cancel() {
 
     app.begin_pick().unwrap();
     app.open_menu().unwrap();
-    app.menu.as_mut().unwrap().move_by(1);
+    app.menu_mut().unwrap().move_by(1);
     app.apply_menu(&harness.runtime, &tokio, MessageAction::RevertHere);
 
-    let confirm = app.confirm.as_ref().expect("asked");
+    let confirm = app.confirm().expect("asked");
     assert_eq!(confirm.choice, 0);
     assert!(!confirm.is_confirmed());
 }
@@ -513,14 +513,14 @@ fn declining_changes_nothing() {
     app.begin_pick().unwrap();
     app.move_pick(-3);
     app.open_menu().unwrap();
-    app.menu.as_mut().unwrap().move_by(1);
+    app.menu_mut().unwrap().move_by(1);
     app.apply_menu(&harness.runtime, &tokio, MessageAction::RevertHere);
     let before = stored(&harness);
-    assert!(app.confirm.is_some());
+    assert!(app.confirm().is_some());
 
     app.answer_confirm(&harness.runtime, &tokio, false);
 
-    assert!(app.confirm.is_none());
+    assert!(app.confirm().is_none());
     assert_eq!(stored(&harness), before, "declining still removed messages");
     assert_eq!(app.status, "revert cancelled");
 }
@@ -536,7 +536,7 @@ fn agreeing_performs_the_revert() {
     app.begin_pick().unwrap();
     app.move_pick(-3);
     app.open_menu().unwrap();
-    app.menu.as_mut().unwrap().move_by(1);
+    app.menu_mut().unwrap().move_by(1);
     app.apply_menu(&harness.runtime, &tokio, MessageAction::RevertHere);
     app.answer_confirm(&harness.runtime, &tokio, true);
 
@@ -575,9 +575,9 @@ fn the_dialog_says_why_it_is_permanent() {
 
     app.begin_pick().unwrap();
     app.open_menu().unwrap();
-    app.menu.as_mut().unwrap().move_by(1);
+    app.menu_mut().unwrap().move_by(1);
     app.apply_menu(&harness.runtime, &tokio, MessageAction::RevertHere);
-    let quoted = app.confirm.as_ref().expect("asked").preview.clone();
+    let quoted = app.confirm().expect("asked").preview.clone();
 
     let screen = render(&mut app, 100, 24);
     assert!(screen.contains("cannot be taken back"), "the dialog does not warn:\n{screen}");
@@ -597,7 +597,7 @@ fn answering_with_nothing_open_is_harmless() {
     let tokio = handle();
     let mut app = harness.app();
     app.answer_confirm(&harness.runtime, &tokio, true);
-    assert!(app.confirm.is_none());
+    assert!(app.confirm().is_none());
 }
 
 #[test]

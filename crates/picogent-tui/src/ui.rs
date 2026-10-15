@@ -1,7 +1,7 @@
 //! Rendering. The transcript is a scrolling view over `App::rows`.
 
 use crate::palette::Palette;
-use crate::state::{App, Row};
+use crate::state::{App, ModeKind, Row};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
@@ -33,7 +33,10 @@ pub fn draw_with(frame: &mut Frame, app: &mut App, runtime: Option<&crate::runti
         .split(area);
 
     draw_header(frame, rows[0], app, &palette);
-    if app.show_sessions {
+    // The session panel replaces the transcript rather than sitting over it: it
+    // is a list you navigate, and a list behind a half-covered transcript reads
+    // as a panel over a conversation you are no longer in.
+    if app.in_mode(ModeKind::Sessions) {
         draw_sessions(frame, rows[1], app, &palette);
     } else {
         draw_transcript(frame, rows[1], app, &palette);
@@ -41,32 +44,37 @@ pub fn draw_with(frame: &mut Frame, app: &mut App, runtime: Option<&crate::runti
     draw_composer(frame, rows[2], app, &palette);
     draw_status(frame, rows[3], app, runtime, &palette);
 
-    // Overlays are drawn least-blocking first, so whatever blocks the turn hardest
-    // is the thing on top. The order is the key handler's, read backwards: the
-    // question and the permission are what the turn is waiting *for*, and an
-    // overlay drawn over either is a hang with no cause on screen.
-    if app.show_jobs {
-        draw_jobs(frame, area, app, &palette);
+    // Exactly one of these can be true, so this is a match rather than four
+    // `if`s. It used to be four `if`s in an order nothing checked, while the key
+    // handler checked the same order reversed — and `begin_jobs` never cleared
+    // `show_sessions`, so a job list opened over the session panel drew the
+    // transcript underneath because the session branch came first.
+    match app.mode() {
+        ModeKind::Jobs => draw_jobs(frame, area, app, &palette),
+        // Full screen, and `Clear`ed inside: a half-covered transcript behind a
+        // log invites the reader to think the log ends where the panel does.
+        ModeKind::Output => draw_output(frame, area, app, &palette),
+        ModeKind::Diff => draw_diff(frame, area, app, &palette),
+        ModeKind::Palette => draw_palette(frame, area, app, &palette),
+        ModeKind::Menu => {
+            if let Some(menu) = app.menu() {
+                draw_message_menu(frame, area, app, menu, &palette);
+            }
+        }
+        ModeKind::Confirm => {
+            if let Some(confirm) = app.confirm() {
+                draw_confirm(frame, area, confirm, &palette);
+            }
+        }
+        ModeKind::Transcript | ModeKind::Picking | ModeKind::Sessions => {}
     }
-    // Full screen, and `Clear`ed inside: a half-covered transcript behind a log
-    // invites the reader to think the log ends where the panel does.
-    if app.output.is_some() {
-        draw_output(frame, area, app, &palette);
-    }
-    // Below the job output: a diff is what you open once you know which job to
-    // look at, so it must not cover the list you chose it from.
-    if app.diff_view.is_some() {
-        draw_diff(frame, area, app, &palette);
-    }
-    if app.show_palette {
-        draw_palette(frame, area, app, &palette);
-    }
-    if let Some(menu) = &app.menu {
-        draw_message_menu(frame, area, app, menu, &palette);
-    }
-    if let Some(confirm) = &app.confirm {
-        draw_confirm(frame, area, confirm, &palette);
-    }
+
+    // Above every mode, in this order. These are the only two things that can be
+    // open at once, and they are what the turn is waiting *for* — an overlay
+    // drawn over either is a hang with no cause on screen. The question is on
+    // top of the permission for the same reason the key handler reads it first:
+    // a question is the model asking, a permission is a decision already asked
+    // for, and answering the permission first would strand the question.
     if let Some(ask) = &app.ask {
         draw_permission(frame, area, app, ask, &palette);
     }
@@ -368,18 +376,20 @@ fn truncate(text: &str, limit: usize) -> String {
 
 fn draw_transcript(frame: &mut Frame, area: Rect, app: &mut App, palette: &Palette) {
     let height = area.height.saturating_sub(2) as usize;
-    // Keep the scroll anchor honest if the window changed size.
+    // Keep the scroll anchor honest if the window changed size. This is the
+    // third place that used to answer "where is the bottom" on its own; it now
+    // asks `App::scroll_max`, which is where `scroll_by` and `scroll_to_end`
+    // also ask.
     app.viewport = height.max(1);
-    if app.scroll + app.viewport > app.rows.len() {
-        app.scroll = app.rows.len().saturating_sub(app.viewport);
-    }
+    app.scroll = app.scroll.min(app.scroll_max());
     let end = (app.scroll + height).min(app.rows.len());
     let start = app.scroll.min(end);
 
+    let picking = app.pick_at();
     let items: Vec<ListItem> = app.rows[start..end]
         .iter()
         .enumerate()
-        .map(|(offset, row)| render_row(row, palette, app.picking && start + offset == app.pick))
+        .map(|(offset, row)| render_row(row, palette, Some(start + offset) == picking))
         .collect();
 
     // The title is decided before the Block is built, not patched onto it
@@ -389,14 +399,14 @@ fn draw_transcript(frame: &mut Frame, area: Rect, app: &mut App, palette: &Palet
     //
     // While picking, say so in the transcript's own title bar rather than only in
     // the status line — it is the panel the user's eyes are on.
-    let title = if app.picking {
+    let title = if picking.is_some() {
         format!("{} · ↑↓ pick a message · Enter to choose · Esc to cancel", title_for(app))
     } else {
         title_for(app)
     };
     let block = Block::default()
         .borders(Borders::ALL)
-        .border_style(Style::default().fg(if app.picking {
+        .border_style(Style::default().fg(if picking.is_some() {
             palette.accent
         } else {
             palette.border
@@ -616,10 +626,30 @@ fn render_row(row: &Row, palette: &Palette, picked: bool) -> ListItem<'static> {
                 .fg(if *cost > 0.0 { palette.warn } else { palette.muted })
                 .add_modifier(Modifier::ITALIC),
         ))]),
-        Row::Notice { text } => ListItem::new(vec![Line::from(Span::styled(
-            format!("· {text}"),
-            Style::default().fg(palette.muted).add_modifier(Modifier::ITALIC),
-        ))]),
+        Row::Notice { text } => {
+            // Split on newlines rather than embedding them in one `Line`.
+            //
+            // A `Span` holds a `String`, and ratatui writes it to the grid as
+            // characters — a `\n` in the middle is a control character painted
+            // into a cell, not a line break. `/stats` builds one `Notice` holding
+            // a total and a per-model breakdown separated by `\n`, so its
+            // breakdown rendered as three lines of mojibake on one row. Anything
+            // else that puts a newline in a notice has the same problem, so the
+            // split belongs here rather than in each caller.
+            let style = Style::default().fg(palette.muted).add_modifier(Modifier::ITALIC);
+            let lines: Vec<Line> = text
+                .lines()
+                .enumerate()
+                .map(|(index, line)| {
+                    // The marker goes on the first line only, so a continuation
+                    // reads as belonging to the notice above it rather than as a
+                    // notice of its own.
+                    let prefix = if index == 0 { "· " } else { "  " };
+                    Line::from(Span::styled(format!("{prefix}{line}"), style))
+                })
+                .collect();
+            ListItem::new(lines)
+        }
     }
 }
 
@@ -629,7 +659,7 @@ fn render_row(row: &Row, palette: &Palette, picked: bool) -> ListItem<'static> {
 /// full-screen panel here is: a half-covered transcript invites the reader to
 /// think the panel ends where the window does.
 fn draw_diff(frame: &mut Frame, area: Rect, app: &App, palette: &Palette) {
-    let Some(open) = &app.diff_view else { return };
+    let Some(open) = app.diff() else { return };
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(Style::default().fg(palette.accent))
@@ -798,7 +828,7 @@ fn draw_jobs(frame: &mut Frame, area: Rect, app: &App, palette: &Palette) {
 /// answer to "is it done" is not something you have to scroll to the bottom to
 /// find.
 fn draw_output(frame: &mut Frame, area: Rect, app: &mut App, palette: &Palette) {
-    let Some(view) = app.output.as_mut() else { return };
+    let Some(view) = app.output_mut() else { return };
     // Two rows of border, one of which is the footer.
     view.viewport = area.height.saturating_sub(3).max(1) as usize;
 
@@ -961,12 +991,8 @@ fn draw_permission(
 
 fn draw_palette(frame: &mut Frame, area: Rect, app: &App, palette: &Palette) {
     let width = area.width.saturating_sub(12).clamp(30, 60);
-    let entries = palette_entries();
-    let matches: Vec<(&str, &str)> = entries
-        .iter()
-        .copied()
-        .filter(|(_, help)| help.contains(&app.palette_filter.to_lowercase()))
-        .collect();
+    // The same list `handle_palette_key` indexes. See `palette_matches`.
+    let matches = palette_matches(&app.palette_filter);
     let height = (matches.len() as u16 + 2).min(area.height);
     let popup = centered(area, width, height.max(3));
 
@@ -1005,6 +1031,29 @@ fn draw_palette(frame: &mut Frame, area: Rect, app: &App, palette: &Palette) {
         let list_area = Rect { y: popup.y + 1, height: popup.height.saturating_sub(1), ..popup };
         frame.render_widget(List::new(items), list_area);
     }
+}
+
+/// The palette entries that survive `filter`.
+///
+/// One function, because the key handler and the renderer both need this list
+/// and they disagreed: the handler filtered on the command *name* while the
+/// renderer filtered on its *help text*. A filter matching only a description
+/// then highlighted one row and ran another — `Enter` executed something other
+/// than what the user was looking at, which is the worst class of bug a picker
+/// can have.
+///
+/// Matches on both, case-insensitively. Descriptions are how a user remembers
+/// a command they cannot name, so ignoring them would make the help text
+/// decorative.
+#[must_use]
+pub fn palette_matches(filter: &str) -> Vec<(&'static str, &'static str)> {
+    let needle = filter.trim().to_lowercase();
+    palette_entries()
+        .into_iter()
+        .filter(|(name, help)| {
+            needle.is_empty() || name.contains(&needle) || help.contains(&needle)
+        })
+        .collect()
 }
 
 /// Commands that actually do something. The previous palette advertised
