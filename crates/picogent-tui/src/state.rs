@@ -136,6 +136,155 @@ pub struct DiffOverlay {
     pub body: String,
 }
 
+/// What is in front of the transcript.
+///
+/// These were ten independent flags — `show_sessions`, `show_jobs`,
+/// `show_palette`, `picking`, `menu`, `confirm`, `output`, `diff_view` — and
+/// nothing ever cleared one when setting another. Two consequences, both real:
+///
+/// *Two could be open at once.* `begin_jobs` sets `show_jobs` without touching
+/// `show_sessions`, so `/jobs` from the session panel left both true. The key
+/// handler picked a winner by the order of its `if`s and the renderer picked a
+/// different one by the order of its `if`s, and the two orders are *reversed* —
+/// correct on both sides (keys reach the front-most first, painting goes
+/// background-first) but with nothing tying them together, so adding one mode
+/// meant remembering to update two lists in opposite orders.
+///
+/// An enum makes the invalid state unrepresentable rather than merely unlikely,
+/// and puts the order in one place: [`Mode::from_front`] for keys and
+/// [`Mode::paint_order`] for painting, both derived from the same ranking.
+///
+/// A `question` and a permission `ask` are deliberately *not* here. They can be
+/// open simultaneously — the model asked a question while a permission was still
+/// pending — and they are answered differently, so they stay separate `Option`s
+/// on `App` and are checked above the mode.
+#[derive(Clone, Debug, Default)]
+pub enum Mode {
+    /// Nothing but the transcript.
+    #[default]
+    Transcript,
+    /// `Esc` entered message-picking: arrows move between messages, `Enter`
+    /// opens the fork/revert menu.
+    Picking { at: usize },
+    /// The session switcher.
+    Sessions,
+    /// This session's background commands.
+    Jobs,
+    /// A command's output, full screen.
+    Output(Box<crate::jobs::OutputView>),
+    /// What a file looked like before and after the session touched it.
+    Diff(Box<DiffOverlay>),
+    /// The command palette.
+    Palette,
+    /// Fork or revert, over a picked message.
+    Menu(Box<MessageMenu>),
+    /// A decision before something irreversible happens.
+    ///
+    /// Above every other mode in the key handler: a prompt about deleting
+    /// history must not sit behind a mode that can also delete history.
+    Confirm(Box<Confirm>),
+}
+
+impl Mode {
+    /// Whether keys belong to the transcript's own scrolling and typing.
+    #[must_use]
+    pub fn is_transcript(&self) -> bool {
+        matches!(self, Mode::Transcript)
+    }
+
+    /// Whether this is one of the full-screen overlays, which `Clear` and own
+    /// every key.
+    #[must_use]
+    pub fn is_full_screen(&self) -> bool {
+        matches!(self, Mode::Output(_) | Mode::Diff(_))
+    }
+
+    /// Whether keys go to the composer.
+    ///
+    /// Only the transcript. `picking` moves a selection over the transcript and
+    /// any other key cancels it; the session panel and jobs list swallow keys;
+    /// the palette routes characters to its own filter. Each of those is a
+    /// decision, and none of them is "type a character behind me".
+    #[must_use]
+    pub fn types_into_composer(&self) -> bool {
+        matches!(self, Mode::Transcript)
+    }
+
+    /// The name used in diagnostics and by tests.
+    ///
+    /// A `Mode` carries data in most variants, so "is the palette open" cannot
+    /// be an equality check against a value the caller would have to construct.
+    /// Erasing to a kind makes it a question with an answer.
+    #[must_use]
+    pub fn kind(&self) -> ModeKind {
+        match self {
+            Mode::Transcript => ModeKind::Transcript,
+            Mode::Picking { .. } => ModeKind::Picking,
+            Mode::Sessions => ModeKind::Sessions,
+            Mode::Jobs => ModeKind::Jobs,
+            Mode::Output(_) => ModeKind::Output,
+            Mode::Diff(_) => ModeKind::Diff,
+            Mode::Palette => ModeKind::Palette,
+            Mode::Menu(_) => ModeKind::Menu,
+            Mode::Confirm(_) => ModeKind::Confirm,
+        }
+    }
+
+    /// Whether this is a specific mode, ignoring any data it carries.
+    #[must_use]
+    pub fn is(&self, kind: ModeKind) -> bool {
+        self.kind() == kind
+    }
+}
+
+/// A [`Mode`] with its data erased, for asking "is the palette open" without
+/// having to build one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ModeKind {
+    Transcript,
+    Picking,
+    Sessions,
+    Jobs,
+    Output,
+    Diff,
+    Palette,
+    Menu,
+    Confirm,
+}
+
+impl ModeKind {
+    /// Every kind. `mode_kinds_agree_with_the_variants` walks this against
+    /// [`Mode::kind`], because `kind()` is a hand-written mirror of the enum and
+    /// a variant added to one and forgotten in the other would become a mode
+    /// that cannot be recognised — and so can never be closed.
+    pub const ALL: [ModeKind; 9] = [
+        ModeKind::Transcript,
+        ModeKind::Picking,
+        ModeKind::Sessions,
+        ModeKind::Jobs,
+        ModeKind::Output,
+        ModeKind::Diff,
+        ModeKind::Palette,
+        ModeKind::Menu,
+        ModeKind::Confirm,
+    ];
+
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            ModeKind::Transcript => "transcript",
+            ModeKind::Picking => "picking",
+            ModeKind::Sessions => "sessions",
+            ModeKind::Jobs => "jobs",
+            ModeKind::Output => "output",
+            ModeKind::Diff => "diff",
+            ModeKind::Palette => "palette",
+            ModeKind::Menu => "menu",
+            ModeKind::Confirm => "confirm",
+        }
+    }
+}
+
 pub struct App {
     pub theme: Theme,
     /// Interface preferences, resolved from config at startup.
@@ -165,45 +314,37 @@ pub struct App {
     /// open, and whichever is answered first should be the one the model is
     /// actually blocked on.
     pub question: Option<QuestionForm>,
-    pub show_sessions: bool,
-    pub show_palette: bool,
-    pub palette_filter: String,
-    pub palette_index: usize,
+    /// What is in front of the transcript.
+    ///
+    /// Was eight independent flags and three `Option`s. Nothing cleared one when
+    /// setting another, so `begin_jobs` from inside the session panel left
+    /// `show_jobs` and `show_sessions` both true, and the key handler and the
+    /// renderer then each picked a winner by their own `if` order — two lists
+    /// that have to be maintained in opposite directions and that had drifted.
+    pub mode: Mode,
     pub should_quit: bool,
-    /// `Esc` has entered message-picking mode: arrows move between messages and
-    /// `Enter` opens the fork/revert menu.
-    pub picking: bool,
-    /// Index into `rows`. Snapped to a message row whenever it moves, so it can
-    /// never land on a tool line or a cost line and act on nothing.
-    pub pick: usize,
-    pub menu: Option<MessageMenu>,
     /// Background commands started in this session, newest first.
     ///
     /// The model can read their output through the tool; the user could not see
     /// them at all. A build that takes ten minutes and says nothing on screen is
     /// indistinguishable from a hang.
     pub jobs: Vec<picogent_core::shell::Job>,
+    /// What the palette is filtering on, and which of the survivors is selected.
+    ///
+    /// Also deliberately outside `Mode::Palette`, for the same reason: they are
+    /// the picker’s own state and describe no fact about what is on screen. A
+    /// leftover filter with the palette closed is dead data; two panels open at
+    /// once is a bug.
+    pub palette_filter: String,
+    pub palette_index: usize,
+    /// Where the jobs list's selection is.
     pub jobs_index: usize,
-    pub show_jobs: bool,
-    /// The command whose output is on screen.
-    ///
-    /// Separate from `show_jobs` because the two are sequential, not competing:
-    /// the list is how you choose one, the view is what you chose.
-    pub output: Option<crate::jobs::OutputView>,
-    /// The open diff view, when `/diff` is showing one.
-    ///
-    /// Separate from `output` because they are answers to different questions —
-    /// one is "what did this job print", the other "what did the session
-    /// change" — and a user with both open should be able to come back to
-    /// either.
-    pub diff_view: Option<DiffOverlay>,
     /// How far the open diff is scrolled, in lines.
-    pub diff_scroll: usize,
-    /// A decision the user has to answer before something irreversible happens.
     ///
-    /// Above every other mode in the key handler. A prompt about deleting history
-    /// must not be behind a mode that can also delete history.
-    pub confirm: Option<Confirm>,
+    /// Kept beside the mode rather than inside it for the reason above, but this
+    /// one is cleared on close, so a stale value cannot survive into the next
+    /// diff.
+    pub diff_scroll: usize,
     pub scroll: usize,
     /// Rows that fit on screen; the renderer keeps this current.
     pub viewport: usize,
@@ -477,21 +618,13 @@ impl App {
             status: String::new(),
             ask: None,
             question: None,
-            show_sessions: false,
-            show_palette: false,
+            mode: Mode::Transcript,
             palette_filter: String::new(),
             palette_index: 0,
             should_quit: false,
-            picking: false,
-            pick: 0,
-            menu: None,
             jobs: Vec::new(),
             jobs_index: 0,
-            show_jobs: false,
-            output: None,
-            diff_view: None,
             diff_scroll: 0,
-            confirm: None,
             scroll: 0,
             viewport: 20,
             streaming: String::new(),
@@ -509,6 +642,53 @@ impl App {
     /// reason to lock up the one you are typing into.
     pub fn running(&self) -> bool {
         self.session_id.as_deref().is_some_and(|id| self.running.contains(id))
+    }
+
+    /// Which mode is in front, without the data it carries.
+    #[must_use]
+    pub fn mode(&self) -> ModeKind {
+        self.mode.kind()
+    }
+
+    /// Whether `kind` is in front.
+    #[must_use]
+    pub fn in_mode(&self, kind: ModeKind) -> bool {
+        self.mode.is(kind)
+    }
+
+    /// The row the picker is on, or `None` when it is not picking.
+    ///
+    /// A row *index*, because that is what the transcript draws. Returning an
+    /// index rather than a message id means the renderer cannot accidentally
+    /// compare against something the transcript is not showing.
+    #[must_use]
+    pub fn pick_at(&self) -> Option<usize> {
+        match self.mode {
+            Mode::Picking { at } => Some(at),
+            _ => None,
+        }
+    }
+
+    /// Puts `mode` in front, returning whatever was there.
+    ///
+    /// Every caller goes through this rather than assigning `self.mode`, so that
+    /// the scroll offsets belonging to the outgoing mode do not survive into the
+    /// incoming one. `diff_scroll` was the live case: closing a diff and opening
+    /// the next one left the new diff scrolled halfway down a file the user had
+    /// never seen.
+    pub fn enter(&mut self, mode: Mode) -> Mode {
+        self.diff_scroll = 0;
+        std::mem::replace(&mut self.mode, mode)
+    }
+
+    /// Closes whatever is in front, returning to the transcript.
+    ///
+    /// Not "whatever is in front" in the general case — `Esc` on a `Confirm`
+    /// means *cancel the revert*, which is a different thing from closing the
+    /// dialog, and `answer_confirm` is what does it. This is the honest version,
+    /// used where the mode really is being dismissed rather than answered.
+    pub fn close_mode(&mut self) {
+        self.enter(Mode::Transcript);
     }
 
     /// Whether this session has a turn in flight, whether or not it is open.
@@ -841,12 +1021,42 @@ impl App {
     }
 
     /// Opens the session panel, unless `tui.sidebar` removed it.
+    ///
+    /// Refusing says why. A `Tab` that silently does nothing is indistinguishable
+    /// from a broken key, and the reason is one config line away.
     pub fn show_sessions(&mut self) {
         if self.settings.sidebar == crate::settings::Sidebar::Hidden {
             self.status = "The session panel is hidden by `tui.sidebar`.".to_string();
             return;
         }
-        self.show_sessions = true;
+        self.enter(Mode::Sessions);
+    }
+
+    /// Closes the session panel.
+    pub fn hide_sessions(&mut self) {
+        if self.mode.is(ModeKind::Sessions) {
+            self.close_mode();
+        }
+    }
+
+    /// Opens the command palette with an empty filter.
+    ///
+    /// Always starts empty rather than remembering the last one. A picker that
+    /// reopens showing a filter the user cannot see is a picker that looks empty,
+    /// and "the list is empty" is a thing they will believe rather than suspect.
+    pub fn show_palette(&mut self) {
+        self.palette_filter.clear();
+        self.palette_index = 0;
+        self.enter(Mode::Palette);
+    }
+
+    /// Closes the command palette, discarding the filter.
+    pub fn hide_palette(&mut self) {
+        if self.mode.is(ModeKind::Palette) {
+            self.palette_filter.clear();
+            self.palette_index = 0;
+            self.close_mode();
+        }
     }
 
     fn on_part(&mut self, data: &serde_json::Value) {
@@ -1176,19 +1386,42 @@ impl App {
         let Some(session) = self.sessions.get(index) else { return };
         self.session_id = Some(session.id.clone());
         self.session_index = index;
-        self.show_sessions = false;
+        self.close_mode();
         self.scroll = 0;
         self.load_current(runtime);
     }
 
-    pub fn scroll_by(&mut self, delta: isize) {
-        let max = self.rows.len().saturating_sub(1);
-        let next = (self.scroll as isize + delta).clamp(0, max as isize);
-        self.scroll = next as usize;
+    /// Where the bottom of the transcript is.
+    ///
+    /// One answer to one question. Three places used to answer it and gave three
+    /// different numbers: `scroll_by` clamped against `rows.len() - 1`, the
+    /// renderer and `scroll_to_end` clamped against `rows.len() - viewport`, and
+    /// the renderer then re-clamped on every frame anyway. With 30 rows and a
+    /// 20-row viewport, scrolling down by hand stopped at 29 — the index of the
+    /// last row, ten rows short of the newest thing on screen.
+    ///
+    /// "The bottom" means "the newest row is the last one visible", which is why
+    /// the viewport is part of it and why this is not `rows.len() - 1`.
+    #[must_use]
+    pub fn scroll_max(&self) -> usize {
+        self.rows.len().saturating_sub(self.viewport.max(1))
     }
 
+    /// Scrolls by `delta`, clamped to the transcript.
+    ///
+    /// A shorter transcript than the viewport scrolls to 0 rather than to a
+    /// negative offset: there is nothing above the first message.
+    pub fn scroll_by(&mut self, delta: isize) {
+        let max = self.scroll_max() as isize;
+        self.scroll = (self.scroll as isize + delta).clamp(0, max) as usize;
+    }
+
+    /// Scrolls so the newest row is the last one visible.
+    ///
+    /// The same answer as [`App::scroll_max`] reached from the other direction,
+    /// because the two disagreeing is exactly what the old code did.
     pub fn scroll_to_end(&mut self) {
-        self.scroll = self.rows.len().saturating_sub(self.viewport);
+        self.scroll = self.scroll_max();
     }
 
     /// Runs one palette command.
@@ -1269,13 +1502,34 @@ impl App {
         let Some(&last) = rows.last() else {
             return Err("this session has no messages yet".to_string());
         };
-        self.picking = true;
-        self.pick = last;
+        self.enter(Mode::Picking { at: last });
         Ok(())
     }
 
+    /// Leaves picking without doing anything to the message.
     pub fn cancel_pick(&mut self) {
-        self.picking = false;
+        if matches!(self.mode, Mode::Picking { .. }) {
+            self.close_mode();
+        }
+    }
+
+    /// Moves the pick by `delta` message rows.
+    ///
+    /// Counts *messages*, not rows, so a tool line or a cost line between two
+    /// messages is skipped rather than landed on. `at` is a row index because
+    /// that is what the transcript draws, and converting on the way in and out
+    /// would be one more place to get wrong.
+    pub fn move_pick(&mut self, delta: isize) {
+        let Mode::Picking { at } = self.mode else { return };
+        let messages = self.message_rows();
+        if messages.is_empty() {
+            return;
+        }
+        let current = messages.iter().position(|&row| row == at).unwrap_or(0) as isize;
+        let next = (current + delta).clamp(0, messages.len() as isize - 1) as usize;
+        if let Mode::Picking { at } = &mut self.mode {
+            *at = messages[next];
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -1291,11 +1545,13 @@ impl App {
         let session = self.session_id.clone().unwrap_or_default();
         self.jobs = tokio.block_on(runtime.manager.shell.list(Some(&session)));
         self.jobs_index = 0;
-        self.show_jobs = true;
+        self.enter(Mode::Jobs);
     }
 
     pub fn close_jobs(&mut self) {
-        self.show_jobs = false;
+        if self.mode.is(ModeKind::Jobs) {
+            self.close_mode();
+        }
     }
 
     /// Folds a `shell.started` / `shell.finished` payload into the list.
@@ -1333,12 +1589,32 @@ impl App {
         let Some(job) = self.jobs.get(self.jobs_index).cloned() else { return };
         let mut view = crate::jobs::OutputView::open(&job);
         view.refresh(&runtime.manager.shell, tokio);
-        self.show_jobs = false;
-        self.output = Some(view);
+        // The list is how you choose one; the view is what you chose. One mode,
+        // so choosing replaces rather than stacks.
+        self.enter(Mode::Output(Box::new(view)));
     }
 
     pub fn close_output(&mut self) {
-        self.output = None;
+        if self.mode.is(ModeKind::Output) {
+            self.close_mode();
+        }
+    }
+
+    /// The command whose output is on screen, if any.
+    #[must_use]
+    pub fn output(&self) -> Option<&crate::jobs::OutputView> {
+        match &self.mode {
+            Mode::Output(view) => Some(view),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub fn output_mut(&mut self) -> Option<&mut crate::jobs::OutputView> {
+        match &mut self.mode {
+            Mode::Output(view) => Some(view),
+            _ => None,
+        }
     }
 
     /// Opens the newest file the session changed, in the configured style.
@@ -1357,7 +1633,16 @@ impl App {
             self.status = "no file changes in this session".to_string();
             return;
         };
-        self.diff_view = Some(DiffOverlay { path: latest.0, body: latest.1 });
+        self.enter(Mode::Diff(Box::new(DiffOverlay { path: latest.0, body: latest.1 })));
+    }
+
+    /// The open diff, if any.
+    #[must_use]
+    pub fn diff(&self) -> Option<&DiffOverlay> {
+        match &self.mode {
+            Mode::Diff(diff) => Some(diff),
+            _ => None,
+        }
     }
 
     /// Re-renders the open diff at the terminal's real width.
@@ -1366,12 +1651,16 @@ impl App {
     /// for the old one would keep a layout that no longer fits — and a diff
     /// clipped to a stale width is a diff the reader cannot trust.
     pub fn rerender_diff(&mut self, width: u16) {
-        let Some(open) = self.diff_view.clone() else { return };
-        let Some(source) = self.diff_source_for(&open.path) else { return };
-        self.diff_view = Some(DiffOverlay {
-            path: open.path,
-            body: self.settings.diff_view.render(source.0, source.1, width),
-        });
+        let Some(path) = self.diff().map(|diff| diff.path.clone()) else { return };
+        let Some((before, after)) =
+            self.diff_source_for(&path).map(|(a, b)| (a.clone(), b.clone()))
+        else {
+            return;
+        };
+        let body = self.settings.diff_view.render(&before, &after, width);
+        if let Mode::Diff(diff) = &mut self.mode {
+            diff.body = body;
+        }
     }
 
     /// The raw pair behind an open diff.
@@ -1391,7 +1680,7 @@ impl App {
     /// Reads anything new. Called on a timer while the view is open, which is
     /// what makes it live rather than a snapshot taken when it opened.
     pub fn refresh_output(&mut self, runtime: &Runtime, tokio: &tokio::runtime::Handle) {
-        let Some(view) = self.output.as_mut() else { return };
+        let Some(view) = self.output_mut() else { return };
         view.refresh(&runtime.manager.shell, tokio);
     }
 
@@ -1401,8 +1690,7 @@ impl App {
     /// the keypress and the kill is not stopped, and saying so would be a lie
     /// about the one thing the user just asked for.
     pub fn stop_job(&mut self, runtime: &Runtime, tokio: &tokio::runtime::Handle) {
-        let Some(view) = self.output.as_ref() else { return };
-        let id = view.id.clone();
+        let Some(id) = self.output().map(|view| view.id.clone()) else { return };
         let stopped = tokio.block_on(runtime.manager.shell.kill(&id));
         self.status =
             if stopped { "stopping".to_string() } else { "it had already finished".to_string() };
@@ -1424,24 +1712,10 @@ impl App {
         }
     }
 
-    /// Moves the selection to the next or previous message.
-    ///
-    /// Clamps rather than wraps. Wrapping silently jumps from the oldest message
-    /// to the newest, and a cursor that leaps is a cursor that lands somewhere
-    /// you did not look.
-    pub fn move_pick(&mut self, delta: isize) {
-        let rows = self.message_rows();
-        if rows.is_empty() {
-            return;
-        }
-        let current = rows.iter().position(|index| *index == self.pick).unwrap_or(0) as isize;
-        let next = (current + delta).clamp(0, rows.len() as isize - 1) as usize;
-        self.pick = rows[next];
-    }
-
     /// The picked message, with a short quote of it.
     pub fn picked(&self) -> Option<(String, String)> {
-        let row = self.rows.get(self.pick)?;
+        let Mode::Picking { at } = self.mode else { return None };
+        let row = self.rows.get(at)?;
         match row {
             Row::User { id, text } | Row::Assistant { id, text } if !id.is_empty() => {
                 let preview = crate::ui::preview(text);
@@ -1458,13 +1732,31 @@ impl App {
         let Some((message, preview)) = self.picked() else {
             return Err("select a message first".to_string());
         };
-        self.menu = Some(MessageMenu { message, preview, choice: 0 });
-        self.picking = false;
+        self.enter(Mode::Menu(Box::new(MessageMenu { message, preview, choice: 0 })));
         Ok(())
     }
 
     pub fn close_menu(&mut self) {
-        self.menu = None;
+        if self.mode.is(ModeKind::Menu) {
+            self.close_mode();
+        }
+    }
+
+    /// The open fork/revert menu, if any.
+    #[must_use]
+    pub fn menu(&self) -> Option<&MessageMenu> {
+        match &self.mode {
+            Mode::Menu(menu) => Some(menu),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub fn menu_mut(&mut self) -> Option<&mut MessageMenu> {
+        match &mut self.mode {
+            Mode::Menu(menu) => Some(menu),
+            _ => None,
+        }
     }
 
     /// Applies the menu's choice.
@@ -1478,7 +1770,9 @@ impl App {
         tokio: &tokio::runtime::Handle,
         action: MessageAction,
     ) {
-        let Some(menu) = self.menu.take() else { return };
+        let Mode::Menu(menu) = std::mem::replace(&mut self.mode, Mode::Transcript) else {
+            return;
+        };
         match action {
             MessageAction::ForkHere => {
                 if let Err(err) = self.fork_at(runtime, tokio, &menu.message) {
@@ -1503,13 +1797,13 @@ impl App {
                 // Counted now, while the messages are still there to count.
                 let removed =
                     runtime.store.count_from(&session, Some(&menu.message)).unwrap_or((0, 0));
-                self.confirm = Some(Confirm {
+                self.enter(Mode::Confirm(Box::new(Confirm {
                     kind: ConfirmKind::RevertFrom { session, message: menu.message },
                     preview: menu.preview,
                     removed_messages: removed.0,
                     removed_parts: removed.1,
                     choice: 0,
-                });
+                })));
             }
         }
     }
@@ -1521,7 +1815,9 @@ impl App {
         tokio: &tokio::runtime::Handle,
         confirmed: bool,
     ) {
-        let Some(confirm) = self.confirm.take() else { return };
+        let Mode::Confirm(confirm) = std::mem::replace(&mut self.mode, Mode::Transcript) else {
+            return;
+        };
         if !confirmed {
             self.status = "revert cancelled".to_string();
             return;
@@ -1529,6 +1825,23 @@ impl App {
         let ConfirmKind::RevertFrom { session, message } = &confirm.kind;
         if let Err(err) = self.revert_from(runtime, tokio, session, message) {
             self.rows.push(Row::Notice { text: err });
+        }
+    }
+
+    /// The open confirm dialog, if any.
+    #[must_use]
+    pub fn confirm(&self) -> Option<&Confirm> {
+        match &self.mode {
+            Mode::Confirm(confirm) => Some(confirm),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub fn confirm_mut(&mut self) -> Option<&mut Confirm> {
+        match &mut self.mode {
+            Mode::Confirm(confirm) => Some(confirm),
+            _ => None,
         }
     }
 
@@ -1550,7 +1863,7 @@ impl App {
             .block_on(runtime.manager.fork(&session, Some(message)))
             .map_err(|err| format!("fork failed: {err}"))?;
         self.session_id = Some(fork.id.clone());
-        self.pick = 0;
+        self.close_mode();
         self.rows.clear();
         self.load_current(runtime);
         self.sessions = runtime.sessions(20);
@@ -1572,7 +1885,6 @@ impl App {
         let report = tokio
             .block_on(runtime.manager.revert(session, Some(message)))
             .map_err(|err| format!("revert failed: {err}"))?;
-        self.pick = 0;
         self.rows.clear();
         self.load_current(runtime);
         self.status = format!("reverted — {} message(s) removed", report.removed_messages);
@@ -1614,7 +1926,6 @@ impl App {
         }
         match tokio.block_on(runtime.manager.undo_revert(&session)) {
             Ok(report) => {
-                self.pick = 0;
                 self.rows.clear();
                 self.load_current(runtime);
                 self.status = format!("restored {} message(s)", report.restored_messages);
@@ -1794,5 +2105,144 @@ fn first_line(text: &str) -> String {
         format!("{head}…")
     } else {
         line.to_string()
+    }
+}
+
+#[cfg(test)]
+mod mode_tests {
+    use super::{Confirm, ConfirmKind, DiffOverlay, MessageMenu, Mode, ModeKind};
+    use crate::jobs::OutputView;
+
+    /// Every variant, in the order the enum declares them.
+    ///
+    /// One list, so the tests below walk the same shapes rather than each
+    /// inventing its own — and so a new variant has to be added in exactly one
+    /// place to be covered.
+    fn every_mode() -> Vec<Mode> {
+        vec![
+            Mode::Transcript,
+            Mode::Picking { at: 0 },
+            Mode::Sessions,
+            Mode::Jobs,
+            Mode::Output(Box::new(output_view())),
+            Mode::Diff(Box::new(DiffOverlay { path: String::new(), body: String::new() })),
+            Mode::Palette,
+            Mode::Menu(Box::new(MessageMenu {
+                message: String::new(),
+                preview: String::new(),
+                choice: 0,
+            })),
+            Mode::Confirm(Box::new(Confirm {
+                kind: ConfirmKind::RevertFrom { session: String::new(), message: String::new() },
+                preview: String::new(),
+                removed_messages: 0,
+                removed_parts: 0,
+                choice: 0,
+            })),
+        ]
+    }
+
+    /// `OutputView::open` needs a `Job`. All of `Job`'s fields are public, so this
+    /// builds one directly rather than growing a constructor for a value nothing
+    /// outside a test will ever want. The spool file does not exist and is never
+    /// read: what is asked of this view is which mode it is, not what a log says.
+    fn output_view() -> OutputView {
+        OutputView::open(&picogent_core::shell::Job {
+            id: "sh_test".into(),
+            session_id: "ses_test".into(),
+            command: "cargo build".into(),
+            workdir: std::path::PathBuf::from("/w"),
+            path: std::path::PathBuf::from("/tmp/sh_test.out"),
+            started_at: 0,
+            elapsed_ms: None,
+            outcome: picogent_core::shell::Outcome::Running,
+            bytes: 0,
+        })
+    }
+
+    /// `Mode::kind` is a hand-written mirror of the enum, and nothing in the type
+    /// system ties the two together.
+    ///
+    /// If they drift, a variant added to the enum and forgotten in `kind` becomes
+    /// unrecognisable: `handle_key` dispatches on `kind`, so the new mode would
+    /// have no arm, and `handle_event`'s exhaustive match would not fire either
+    /// because it matches on `ModeKind`. The failure is a mode that silently
+    /// falls through to nothing — for an overlay, a keystroke reaching the
+    /// composer behind it.
+    #[test]
+    fn mode_kinds_agree_with_the_variants() {
+        let all = every_mode();
+        assert_eq!(
+            all.len(),
+            ModeKind::ALL.len(),
+            "ModeKind::ALL has {} entries but the enum has {} variants",
+            ModeKind::ALL.len(),
+            all.len()
+        );
+        let kinds: Vec<ModeKind> = all.iter().map(Mode::kind).collect();
+        assert_eq!(
+            kinds,
+            ModeKind::ALL.to_vec(),
+            "ModeKind::ALL lists the kinds in a different order to the variants"
+        );
+        for mode in &all {
+            let kind = mode.kind();
+            assert!(mode.is(kind), "{kind:?} does not recognise its own variant: {mode:?}");
+            // And nothing else does, which is the property `is` exists to give.
+            for other in ModeKind::ALL.into_iter().filter(|other| *other != kind) {
+                assert!(!mode.is(other), "{mode:?} also claims to be {other:?}");
+            }
+        }
+    }
+
+    /// The names are for diagnostics and tests, so two of them being equal would
+    /// make a failure message lie about which mode failed.
+    #[test]
+    fn every_kind_has_its_own_name() {
+        for kind in ModeKind::ALL {
+            for other in ModeKind::ALL.into_iter().filter(|other| *other != kind) {
+                assert_ne!(kind.name(), other.name(), "{kind:?} and {other:?} share a name");
+            }
+        }
+    }
+
+    /// Only the transcript types. Everything else is a decision, a list, a viewer
+    /// or a picker, and each of those would be wrong to type a character into.
+    #[test]
+    fn only_the_transcript_takes_text() {
+        for mode in every_mode() {
+            assert_eq!(
+                mode.types_into_composer(),
+                mode.is(ModeKind::Transcript),
+                "{} disagrees with itself about taking text",
+                mode.kind().name()
+            );
+        }
+    }
+
+    /// The two viewers take the whole screen and are `Clear`ed; the rest are
+    /// panels drawn over a transcript that stays legible behind them.
+    #[test]
+    fn only_the_viewers_are_full_screen() {
+        for mode in every_mode() {
+            let expected = matches!(mode.kind(), ModeKind::Output | ModeKind::Diff);
+            assert_eq!(
+                mode.is_full_screen(),
+                expected,
+                "{} disagrees about being full screen",
+                mode.kind().name()
+            );
+        }
+    }
+
+    /// The transcript is the default.
+    ///
+    /// Worth pinning because `Default` is what `App::new` relies on to mean "the
+    /// user has not opened anything yet", and the only way that stays true is if
+    /// someone remembers to update it when a variant is added.
+    #[test]
+    fn the_default_mode_is_the_transcript() {
+        assert!(Mode::default().is(ModeKind::Transcript));
+        assert!(Mode::default().is_transcript());
     }
 }

@@ -4,7 +4,7 @@
 //! output appears while the turn is still running.
 
 use crate::runtime::Runtime;
-use crate::state::App;
+use crate::state::{App, Confirm, MessageMenu, ModeKind, Row};
 use crate::ui;
 use crossterm::event::{
     self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind,
@@ -80,14 +80,8 @@ fn event_loop(
         }
 
         if event::poll(TICK)? {
-            match event::read()? {
-                Event::Key(key) if key.kind == KeyEventKind::Press => {
-                    handle_key(&mut app, runtime, tokio, key);
-                    dirty = true;
-                }
-                Event::Resize(_, _) => dirty = true,
-                _ => {}
-            }
+            let event = event::read()?;
+            dirty |= handle_event(&mut app, runtime, tokio, event);
         }
 
         // Drain everything the engine published since the last tick.
@@ -126,7 +120,7 @@ fn event_loop(
         // last time. Polled rather than pushed, because the spool file is the
         // only source and a file does not publish events. Kept off the frame
         // tick so a screen of static text is not re-read 25 times a second.
-        if app.output.is_some() && last_poll.elapsed() >= crate::jobs::POLL {
+        if app.output().is_some() && last_poll.elapsed() >= crate::jobs::POLL {
             app.refresh_output(runtime, tokio);
             last_poll = Instant::now();
             dirty = true;
@@ -138,31 +132,74 @@ fn event_loop(
     Ok(())
 }
 
+/// Routes one terminal event. Returns whether the screen now needs redrawing.
+///
+/// Public, and separate from the event loop, so a test can hand it an
+/// `Event::Resize` that no terminal will ever produce. That gap was the bug:
+/// `App::rerender_diff` existed, was correct, and was never called, because
+/// `Event::Resize` only set `dirty = true`.
+///
+/// The obvious fix — extract `on_resize`, test that — is not enough, and
+/// mutation-checking said so. Deleting the call from the event loop left every
+/// test green, because the test called `on_resize` directly rather than through
+/// the dispatch that the bug was in. This function is the dispatch, so a test
+/// that drives it also covers the arm that calls it.
+///
+/// What depends on the width: `diffView: auto` picks split or unified at 100
+/// columns, so an open diff rendered for the old terminal keeps a layout fitted
+/// to it. Everything else is re-laid-out by the renderer each frame and needs
+/// nothing here.
+#[must_use]
+pub fn handle_event(
+    app: &mut App,
+    runtime: &Runtime,
+    tokio: &tokio::runtime::Handle,
+    event: Event,
+) -> bool {
+    match event {
+        Event::Key(key) if key.kind == KeyEventKind::Press => {
+            handle_key(app, runtime, tokio, key);
+            true
+        }
+        Event::Resize(width, _) => {
+            app.rerender_diff(width);
+            true
+        }
+        _ => false,
+    }
+}
+
 /// Routes one key to whatever is currently in front.
 ///
 ///
-/// The branch order *is* the design — it encodes which mode is in front of
-/// which — so it is written as one ordered sequence rather than a lookup, and
-/// `tests/keys.rs` pins the outcome of each step.
+/// Two things sit above the mode and are *not* modes:
+///
+/// * `Ctrl+C`, which quits from anywhere. A dialog that swallowed it would be a
+///   dialog that can trap someone in a session they cannot leave.
+/// * `question` and `ask`, which can be open at the same time as each other —
+///   the model asked something while a permission was still pending. Both outrank
+///   the mode: a model blocked on the user is blocked regardless of what else is
+///   on screen. A question outranks a permission, because a question is the
+///   model asking and a permission is a decision the user was already asked to
+///   make; answering the permission first would leave the question stranded.
+///
+/// Everything else is a total dispatch on [`ModeKind`]. It used to be an `if`
+/// chain whose order *was* the precedence rule, checked against a renderer whose
+/// order was the same list reversed. Adding a mode meant editing two lists in
+/// opposite directions and hoping; this is a match the compiler finishes.
 pub fn handle_key(app: &mut App, runtime: &Runtime, tokio: &tokio::runtime::Handle, key: KeyEvent) {
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
 
-    // Ctrl+C always quits, whatever is open.
     if ctrl && matches!(key.code, KeyCode::Char('c')) {
         app.should_quit = true;
         return;
     }
 
-    // A question the model asked takes the composer. It sits below the confirm
-    // dialog and above the permission prompt, because a question is the model
-    // waiting on *you* while a permission is the model waiting on a decision
-    // you were already asked to make.
     if app.question.is_some() {
         handle_question_key(app, runtime, tokio, key);
         return;
     }
 
-    // A pending permission prompt takes every key until it is answered.
     if app.ask.is_some() {
         match key.code {
             KeyCode::Char('y') | KeyCode::Char('Y') => app.reply_permission(runtime, tokio, "once"),
@@ -177,98 +214,106 @@ pub fn handle_key(app: &mut App, runtime: &Runtime, tokio: &tokio::runtime::Hand
         return;
     }
 
-    // A confirm is a decision about irreversible work, so it sits above every
-    // other mode: a prompt about deleting history must not be answered by a key
-    // handler that was written for scrolling.
-    if app.confirm.is_some() {
-        handle_confirm_key(app, runtime, tokio, key);
-        return;
+    // Dispatched on the *kind* rather than the mode, so each arm holds no borrow
+    // and can go on to call `&mut self` methods — `close_output` while scrolling
+    // the view it closes is the case that made the mode itself unusable as a
+    // match subject.
+    match app.mode() {
+        ModeKind::Confirm => handle_confirm_key(app, runtime, tokio, key),
+        ModeKind::Palette => handle_palette_key(app, runtime, tokio, key),
+        ModeKind::Menu => handle_menu_key(app, runtime, tokio, key),
+        ModeKind::Picking => handle_pick_key(app, key),
+        ModeKind::Sessions => handle_sessions_key(app, runtime, key),
+        ModeKind::Output => handle_output_key(app, runtime, tokio, key),
+        ModeKind::Diff => handle_diff_key(app, key),
+        ModeKind::Jobs => handle_jobs_key(app, runtime, tokio, key),
+        ModeKind::Transcript => handle_transcript_key(app, runtime, tokio, key, ctrl),
     }
+}
 
-    if app.show_palette {
-        handle_palette_key(app, runtime, tokio, key);
-        return;
-    }
-
-    // The fork/revert menu takes every key until it is answered or dismissed —
-    // it is a decision, and a stray keystroke behind it should not scroll the
-    // transcript the user is deciding about.
-    if app.menu.is_some() {
-        handle_menu_key(app, runtime, tokio, key);
-        return;
-    }
-
-    // Picking a message from history: arrows move, Enter asks what to do with it,
-    // Esc backs out. Drawn before the picker runs, so nothing else sees a key
-    // that was meant to move the selection.
-    if app.picking {
-        match key.code {
-            KeyCode::Up | KeyCode::Char('k') => app.move_pick(-1),
-            KeyCode::Down | KeyCode::Char('j') => app.move_pick(1),
-            KeyCode::Enter => {
-                if let Err(err) = app.open_menu() {
-                    app.cancel_pick();
-                    app.rows.push(crate::state::Row::Notice { text: err });
-                }
+/// Keys while picking a message out of the transcript.
+///
+/// Arrows move, `Enter` asks what to do with it, and anything else backs out. The
+/// last part is deliberate: a mode that swallowed the whole alphabet would leave
+/// no way out except `Esc`, and "press Esc to give up" is not something a user
+/// can be expected to guess at.
+///
+/// No `runtime`: selecting a message touches nothing outside the app. The
+/// handlers that *do* reach the engine take one, so the dispatch says which
+/// modes are capable of doing work.
+fn handle_pick_key(app: &mut App, key: KeyEvent) {
+    match key.code {
+        KeyCode::Up | KeyCode::Char('k') => app.move_pick(-1),
+        KeyCode::Down | KeyCode::Char('j') => app.move_pick(1),
+        KeyCode::Enter => {
+            if let Err(err) = app.open_menu() {
+                app.cancel_pick();
+                app.rows.push(Row::Notice { text: err });
             }
-            _ => app.cancel_pick(),
         }
-        return;
+        _ => app.cancel_pick(),
     }
+}
 
-    if app.show_sessions {
-        match key.code {
-            KeyCode::Up | KeyCode::Char('k') => {
-                app.session_index = app.session_index.saturating_sub(1);
-            }
-            KeyCode::Down | KeyCode::Char('j') => {
-                app.session_index =
-                    (app.session_index + 1).min(app.sessions.len().saturating_sub(1));
-            }
-            KeyCode::Enter => app.open(runtime, app.session_index),
-            KeyCode::Esc | KeyCode::Tab => app.show_sessions = false,
-            _ => {}
+fn handle_sessions_key(app: &mut App, runtime: &Runtime, key: KeyEvent) {
+    match key.code {
+        KeyCode::Up | KeyCode::Char('k') => {
+            app.session_index = app.session_index.saturating_sub(1);
         }
-        return;
-    }
-
-    // Watching a command's output takes every key. The arrows scroll here and
-    // mean nothing elsewhere, and a keystroke meant to scroll a log must not
-    // reach the composer behind it and type a character instead.
-    if app.output.is_some() {
-        handle_output_key(app, runtime, tokio, key);
-        return;
-    }
-
-    // A diff is read-only and closeable, and nothing else should happen while it
-    // is open -- a keystroke meant to close it must not reach the composer and
-    // type a character instead. Checked after the output panel so a diff opened
-    // from a job log closes first rather than swallowing the key.
-    if app.diff_view.is_some() {
-        match key.code {
-            KeyCode::Esc | KeyCode::Enter => app.diff_view = None,
-            KeyCode::Up | KeyCode::Char('k') => app.diff_scroll = app.diff_scroll.saturating_sub(1),
-            KeyCode::Down | KeyCode::Char('j') => {
-                app.diff_scroll = app.diff_scroll.saturating_add(1)
-            }
-            KeyCode::PageUp => app.diff_scroll = app.diff_scroll.saturating_sub(10),
-            KeyCode::PageDown => app.diff_scroll = app.diff_scroll.saturating_add(10),
-            _ => {}
+        KeyCode::Down | KeyCode::Char('j') => {
+            app.session_index = (app.session_index + 1).min(app.sessions.len().saturating_sub(1));
         }
-        return;
+        KeyCode::Enter => app.open(runtime, app.session_index),
+        KeyCode::Esc | KeyCode::Tab => app.hide_sessions(),
+        _ => {}
     }
+}
 
-    if app.show_jobs {
-        match key.code {
-            KeyCode::Up | KeyCode::Char('k') => app.move_job(-1),
-            KeyCode::Down | KeyCode::Char('j') => app.move_job(1),
-            KeyCode::Enter => app.open_job(runtime, tokio),
-            KeyCode::Esc => app.close_jobs(),
-            _ => {}
-        }
-        return;
+fn handle_jobs_key(
+    app: &mut App,
+    runtime: &Runtime,
+    tokio: &tokio::runtime::Handle,
+    key: KeyEvent,
+) {
+    match key.code {
+        KeyCode::Up | KeyCode::Char('k') => app.move_job(-1),
+        KeyCode::Down | KeyCode::Char('j') => app.move_job(1),
+        KeyCode::Enter => app.open_job(runtime, tokio),
+        KeyCode::Esc => app.close_jobs(),
+        _ => {}
     }
+}
 
+/// Keys while a diff is open.
+///
+/// Read-only: the arrows and page keys scroll, `Esc` and `Enter` close, and
+/// nothing types. A keystroke meant to close a diff must not reach the composer
+/// behind it and become a character.
+fn handle_diff_key(app: &mut App, key: KeyEvent) {
+    match key.code {
+        KeyCode::Esc | KeyCode::Enter => app.close_mode(),
+        KeyCode::Up | KeyCode::Char('k') => app.diff_scroll = app.diff_scroll.saturating_sub(1),
+        KeyCode::Down | KeyCode::Char('j') => app.diff_scroll = app.diff_scroll.saturating_add(1),
+        KeyCode::PageUp => app.diff_scroll = app.diff_scroll.saturating_sub(10),
+        KeyCode::PageDown => app.diff_scroll = app.diff_scroll.saturating_add(10),
+        _ => {}
+    }
+}
+
+/// Keys in the transcript, where the composer lives.
+///
+/// This is the only place `Char` becomes text, and it refuses any character
+/// carrying CONTROL. It used to take it unconditionally, so `Ctrl+w`,
+/// `Ctrl+u` and every other editing shortcut put a stray letter in the message
+/// the user was composing — and the user had no way to tell which letters were
+/// meant and which were accidents.
+fn handle_transcript_key(
+    app: &mut App,
+    runtime: &Runtime,
+    tokio: &tokio::runtime::Handle,
+    key: KeyEvent,
+    ctrl: bool,
+) {
     match key.code {
         KeyCode::Enter => {
             let text = app.composer.trim().to_string();
@@ -289,7 +334,7 @@ pub fn handle_key(app: &mut App, runtime: &Runtime, tokio: &tokio::runtime::Hand
             if app.running() {
                 app.interrupt(runtime, tokio);
             } else if let Err(err) = app.begin_pick() {
-                app.rows.push(crate::state::Row::Notice { text: err });
+                app.rows.push(Row::Notice { text: err });
             }
         }
         KeyCode::Tab => app.show_sessions(),
@@ -298,12 +343,8 @@ pub fn handle_key(app: &mut App, runtime: &Runtime, tokio: &tokio::runtime::Hand
         KeyCode::PageUp => app.scroll_by(-10),
         KeyCode::PageDown => app.scroll_by(10),
         KeyCode::Char('n') if ctrl => app.new_session(runtime, tokio),
-        KeyCode::Char(':') | KeyCode::Char('/') => {
-            app.show_palette = true;
-            app.palette_filter.clear();
-            app.palette_index = 0;
-        }
-        KeyCode::Char(c) => app.composer.push(c),
+        KeyCode::Char(':') | KeyCode::Char('/') => app.show_palette(),
+        KeyCode::Char(c) if !ctrl => app.composer.push(c),
         _ => {}
     }
 }
@@ -319,9 +360,10 @@ fn handle_output_key(
     tokio: &tokio::runtime::Handle,
     key: KeyEvent,
 ) {
-    let Some(view) = app.output.as_mut() else { return };
+    // Read the view out before matching: scrolling it borrows the mode, and
+    // closing it needs `&mut App`.
+    let Some(view) = app.output_mut() else { return };
     match key.code {
-        KeyCode::Esc | KeyCode::Char('q') => app.close_output(),
         KeyCode::Up | KeyCode::Char('k') => view.scroll_by(-1),
         KeyCode::Down | KeyCode::Char('j') => view.scroll_by(1),
         KeyCode::PageUp => view.scroll_by(-10),
@@ -329,6 +371,10 @@ fn handle_output_key(
         // `End` reattaches, which is what a log viewer is expected to do and is
         // the only way back to live output.
         KeyCode::End => view.follow(),
+        _ => {}
+    }
+    match key.code {
+        KeyCode::Esc | KeyCode::Char('q') => app.close_output(),
         // `s`, not `k`: the arrows and `j`/`k` are scroll everywhere else in the
         // app, and taking `k` for stop would make one key mean two things
         // depending on which mode is open.
@@ -418,17 +464,17 @@ fn handle_confirm_key(
         }
         KeyCode::Char('y') | KeyCode::Char('Y') => app.answer_confirm(runtime, tokio, true),
         KeyCode::Up | KeyCode::Left | KeyCode::Char('k') | KeyCode::Char('h') => {
-            if let Some(confirm) = app.confirm.as_mut() {
+            if let Some(confirm) = app.confirm_mut() {
                 confirm.move_by(-1);
             }
         }
         KeyCode::Down | KeyCode::Right | KeyCode::Char('j') | KeyCode::Char('l') => {
-            if let Some(confirm) = app.confirm.as_mut() {
+            if let Some(confirm) = app.confirm_mut() {
                 confirm.move_by(1);
             }
         }
         KeyCode::Enter => {
-            let confirmed = app.confirm.as_ref().is_some_and(|confirm| confirm.is_confirmed());
+            let confirmed = app.confirm().is_some_and(Confirm::is_confirmed);
             app.answer_confirm(runtime, tokio, confirmed);
         }
         _ => {}
@@ -445,17 +491,17 @@ fn handle_menu_key(
     match key.code {
         KeyCode::Esc => app.close_menu(),
         KeyCode::Up | KeyCode::Char('k') => {
-            if let Some(menu) = app.menu.as_mut() {
+            if let Some(menu) = app.menu_mut() {
                 menu.move_by(-1);
             }
         }
         KeyCode::Down | KeyCode::Char('j') => {
-            if let Some(menu) = app.menu.as_mut() {
+            if let Some(menu) = app.menu_mut() {
                 menu.move_by(1);
             }
         }
         KeyCode::Enter => {
-            let action = app.menu.as_ref().map(|menu| menu.selected());
+            let action = app.menu().map(MessageMenu::selected);
             if let Some(action) = action {
                 app.apply_menu(runtime, tokio, action);
             }
@@ -470,35 +516,32 @@ fn handle_palette_key(
     tokio: &tokio::runtime::Handle,
     key: KeyEvent,
 ) {
-    let entries = ui::palette_entries();
-    let matches: Vec<&str> = entries
-        .iter()
-        .map(|(name, _)| *name)
-        .filter(|name| name.contains(&app.palette_filter.to_lowercase()))
-        .collect();
-
     match key.code {
-        KeyCode::Esc => {
-            app.show_palette = false;
-            app.palette_filter.clear();
-        }
+        KeyCode::Esc => app.hide_palette(),
         KeyCode::Up => app.palette_index = app.palette_index.saturating_sub(1),
         KeyCode::Down => {
-            app.palette_index = (app.palette_index + 1).min(matches.len().saturating_sub(1))
+            let last = ui::palette_matches(&app.palette_filter).len().saturating_sub(1);
+            app.palette_index = (app.palette_index + 1).min(last);
         }
         KeyCode::Backspace => {
             app.palette_filter.pop();
             app.palette_index = 0;
         }
         KeyCode::Enter => {
-            if let Some(command) = matches.get(app.palette_index) {
+            // Indexed into the same list the renderer drew. They used to be
+            // different lists: this filtered on the command's *name* and
+            // `draw_palette` filtered on its *help text*, so a filter matching
+            // only a description highlighted one row and ran another.
+            let command = ui::palette_matches(&app.palette_filter)
+                .get(app.palette_index)
+                .map(|(name, _)| *name);
+            if let Some(command) = command {
                 let command = command.to_string();
-                app.show_palette = false;
-                app.palette_filter.clear();
+                app.hide_palette();
                 app.command(runtime, tokio, &command);
             }
         }
-        KeyCode::Char(c) => {
+        KeyCode::Char(c) if !ctrl(key) => {
             app.palette_filter.push(c);
             app.palette_index = 0;
         }

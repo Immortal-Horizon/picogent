@@ -11,7 +11,7 @@ mod support {
 }
 
 use picogent_core::shell::{Job, Outcome};
-use picogent_tui::state::App;
+use picogent_tui::state::{App, Mode};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use serde_json::Value;
@@ -166,7 +166,7 @@ fn another_sessions_build_is_not_advertised() {
 fn the_command_list_says_which_command_and_how_it_is_doing() {
     let harness = support::harness();
     let mut app = with_running_job(&harness);
-    app.show_jobs = true;
+    app.enter(Mode::Jobs);
     app.jobs_index = 0;
 
     let screen = render(&mut app, 100, 24).join("\n");
@@ -186,7 +186,7 @@ fn a_failed_command_does_not_look_like_a_successful_one() {
         &harness.runtime,
         &event("shell.finished", job_payload("sh_bad", "cargo test", Outcome::Exited(101))),
     );
-    app.show_jobs = true;
+    app.enter(Mode::Jobs);
     app.jobs_index = 0;
 
     assert!(render(&mut app, 100, 24).join("\n").contains("failed"));
@@ -199,7 +199,7 @@ fn an_empty_command_list_says_there_is_nothing() {
     let harness = support::harness();
     let mut app = harness.app();
     app.session_id = Some("ses_test".to_string());
-    app.show_jobs = true;
+    app.enter(Mode::Jobs);
 
     let screen = render(&mut app, 100, 24).join("\n");
     assert!(
@@ -241,11 +241,7 @@ fn viewing(harness: &support::Harness, command: &str) -> (App, String) {
     // file here would let a test about output arriving after the view opened
     // pass before anything arrived, which is the opposite of what it claims.
     for _ in 0..200 {
-        if app
-            .output
-            .as_ref()
-            .is_some_and(|view| !view.lines().is_empty() || view.outcome.is_some())
-        {
+        if app.output().is_some_and(|view| !view.lines().is_empty() || view.outcome.is_some()) {
             break;
         }
         std::thread::sleep(std::time::Duration::from_millis(25));
@@ -258,14 +254,13 @@ fn viewing(harness: &support::Harness, command: &str) -> (App, String) {
 fn settle(app: &mut App, harness: &support::Harness, handle: &tokio::runtime::Handle) {
     for _ in 0..200 {
         app.refresh_output(&harness.runtime, handle);
-        if app.output.as_ref().is_some_and(|view| view.outcome.is_some()) {
+        if app.output().is_some_and(|view| view.outcome.is_some()) {
             return;
         }
         std::thread::sleep(std::time::Duration::from_millis(25));
     }
     let seen = app
-        .output
-        .as_ref()
+        .output()
         .map(|view| {
             format!(
                 "outcome={:?} lines={} behind={}",
@@ -396,7 +391,7 @@ fn a_truncated_log_says_lines_were_dropped() {
     let flood: String =
         (0..picogent_tui::jobs::MAX_ROWS + 3).map(|n| format!("line {n}\n")).collect();
     view.ingest(&flood, flood.len() as u64);
-    app.output = Some(view);
+    app.enter(Mode::Output(Box::new(view)));
 
     let screen = render(&mut app, 100, 24).join("\n");
     assert!(screen.contains("dropped"), "the log is silently missing its first lines:\n{screen}");

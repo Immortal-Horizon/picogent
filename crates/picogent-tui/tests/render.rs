@@ -383,3 +383,97 @@ fn the_strip_replaces_the_old_header() {
         screen.join("\n")
     );
 }
+
+// ---------------------------------------------------------------------------
+// Notices that span several lines
+// ---------------------------------------------------------------------------
+
+/// The display column `word` starts at, counting characters.
+///
+/// Not `str::find`: the transcript's border is a three-byte box-drawing
+/// character, so a byte index names a column the eye never sees. Two rows that
+/// line up perfectly can have different byte offsets, and a test comparing byte
+/// offsets then fails on correct output — which it did, once.
+fn column_of(line: &str, word: &str) -> usize {
+    line.char_indices()
+        .find_map(|(index, _)| {
+            line[index..].starts_with(word).then_some(line[..index].chars().count())
+        })
+        .unwrap_or_else(|| panic!("{word:?} is not on this row: {line:?}"))
+}
+
+/// A notice containing newlines renders as several rows.
+///
+/// `/stats` builds one `Notice` holding a total and a per-model breakdown
+/// separated by `\n`. `Row::Notice` used to wrap the whole string in one `Span`,
+/// and ratatui writes a `Span` to the grid as characters — so the newlines were
+/// painted into cells as control characters and the breakdown was unreadable
+/// rather than absent.
+///
+#[test]
+fn a_notice_containing_newlines_becomes_several_rows() {
+    let harness = support::harness();
+    let mut app = harness.app();
+    app.rows.push(Row::Notice {
+        text: "last 30 days | 1200 in | 300 out | $0.0042\n  anthropic/claude | $0.0031\n  openai/gpt | $0.0011"
+            .into(),
+    });
+
+    let screen = render(&mut app, 100, 24);
+    let total = screen
+        .iter()
+        .position(|line| line.contains("last 30 days"))
+        .unwrap_or_else(|| panic!("the notice did not reach the screen:\n{}", screen.join("\n")));
+
+    assert!(
+        screen[total + 1].contains("anthropic/claude"),
+        "the per-model breakdown is not on the next row, so /stats shows one \
+         line of control characters instead of a breakdown:\n{}",
+        screen.join("\n")
+    );
+    assert!(
+        screen[total + 2].contains("openai/gpt"),
+        "the second breakdown row is missing too:\n{}",
+        screen.join("\n")
+    );
+}
+
+/// Only the first line carries the marker, and the text lines up across them.
+///
+/// A continuation line marked as its own notice would read as three unrelated
+/// remarks; indented one column left of the marker it reads as one. So the
+/// words line up, not the markers.
+#[test]
+fn a_notices_continuation_lines_read_as_part_of_the_first() {
+    let harness = support::harness();
+    let mut app = harness.app();
+    app.rows.push(Row::Notice { text: "first line\nsecond line".into() });
+
+    let screen = render(&mut app, 60, 24);
+    let first = screen.iter().find(|line| line.contains("first line")).expect("missing");
+    let second = screen.iter().find(|line| line.contains("second line")).expect("missing");
+
+    assert!(first.contains('\u{b7}'), "the first line should carry the notice marker: {first:?}");
+    assert!(
+        !second.contains('\u{b7}'),
+        "a continuation line is marked as its own notice: {second:?}"
+    );
+    assert_eq!(
+        column_of(first, "first"),
+        column_of(second, "second"),
+        "the continuation should line up under the text, not under the marker:\n{first:?}\n{second:?}"
+    );
+}
+
+/// A single-line notice is unchanged: one row, marker, no trailing blank.
+#[test]
+fn a_one_line_notice_is_still_one_row() {
+    let harness = support::harness();
+    let mut app = harness.app();
+    app.rows.push(Row::Notice { text: "just this".into() });
+
+    let screen = render(&mut app, 60, 24);
+    let row = screen.iter().position(|line| line.contains("just this")).expect("missing");
+    assert!(screen[row].contains('\u{b7}'));
+    assert!(!screen[row + 1].contains("just this"), "one notice is spilling onto a second row");
+}

@@ -20,7 +20,7 @@ mod contrast {
 use contrast::{BODY, MARK, contrast, indexed_rgb, is_text, pairs, unreadable};
 
 use picogent_tui::palette::Palette;
-use picogent_tui::state::{App, Row, Theme};
+use picogent_tui::state::{App, ModeKind, Row, Theme};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use ratatui::style::Color;
@@ -141,7 +141,7 @@ fn a_picked_row_is_legible() {
     for theme in [Theme::Dark, Theme::Light] {
         let mut app = busy(theme);
         app.begin_pick().expect("picking a populated transcript");
-        assert!(app.picking, "picking did not start");
+        assert!(app.in_mode(ModeKind::Picking), "picking did not start");
         let found = pairs(&mut app, 110, 30);
 
         let short = unreadable(&found);

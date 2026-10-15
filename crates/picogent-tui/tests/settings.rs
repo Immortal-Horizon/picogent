@@ -15,9 +15,17 @@ mod support {
 }
 
 use picogent_tui::settings::Sidebar;
-use picogent_tui::state::{Row, Theme};
+use picogent_tui::state::{ModeKind, Row, Theme};
 use serde_json::json;
 use support::harness_with_config;
+
+/// A terminal resize, built rather than waited for.
+///
+/// The whole point of `handle_event` being callable is that no test can produce a
+/// real `Event::Resize` without a real terminal behind it.
+fn resize(width: u16, height: u16) -> crossterm::event::Event {
+    crossterm::event::Event::Resize(width, height)
+}
 
 fn event(kind: &str, data: serde_json::Value) -> picogent_core::bus::Event {
     picogent_core::bus::Event {
@@ -133,7 +141,7 @@ fn a_hidden_sidebar_does_not_open() {
     let mut app = harness.app();
     assert_eq!(app.settings.sidebar, Sidebar::Hidden);
     app.show_sessions();
-    assert!(!app.show_sessions, "the session panel opened with sidebar hidden");
+    assert!(!app.in_mode(ModeKind::Sessions), "the session panel opened with sidebar hidden");
     assert!(
         app.status.contains("hidden"),
         "the user must be told why the panel did not open: {:?}",
@@ -147,7 +155,7 @@ fn an_auto_sidebar_still_opens() {
         harness_with_config(r#"{"model":"anthropic/claude-sonnet-4-6","tui":{"sidebar":"auto"}}"#);
     let mut app = harness.app();
     app.show_sessions();
-    assert!(app.show_sessions, "the session panel must still open by default");
+    assert!(app.in_mode(ModeKind::Sessions), "the session panel must still open by default");
 }
 
 #[test]
@@ -205,7 +213,7 @@ fn an_edit_rows_change_is_available_to_the_diff_view() {
     }
 
     app.show_diff();
-    let open = app.diff_view.as_ref().expect("the diff view opened");
+    let open = app.diff().expect("the diff view opened");
     assert_eq!(open.path, "src/main.rs");
     assert!(open.body.contains("new"), "the open diff is empty: {}", open.body);
 }
@@ -220,7 +228,7 @@ fn a_tool_without_a_recorded_change_gets_no_diff() {
     app.session_id = Some("ses_test".into());
     app.upsert_tool_public("call_1", "read", "completed", "file contents", false, None);
     app.show_diff();
-    assert!(app.diff_view.is_none(), "a read produced a diff: {:?}", app.diff_view);
+    assert!(app.diff().is_none(), "a read produced a diff: {:?}", app.diff());
     assert!(app.status.contains("no file changes"), "the user must be told why: {:?}", app.status);
 }
 
@@ -256,4 +264,91 @@ fn an_unknown_diff_view_is_reported() {
         "{:?}",
         harness.runtime.settings_problems
     );
+}
+
+/// DEFECT (fixed) — resizing re-renders the open diff at the real width.
+///
+/// `App::rerender_diff` existed, was correct, and was never called: `Event::Resize`
+/// only set `dirty = true`. So with `diffView: auto` the layout was resolved
+/// against the width the diff happened to open at and then kept it, through every
+/// later resize. A diff fitted to the wrong width is a diff the reader cannot
+/// trust — it either wastes half the screen or clips.
+///
+/// Asserted by driving `handle_event` — the dispatch the event loop actually
+/// calls — rather than `rerender_diff`, which is what the bug was. A test on the
+/// function would have passed the whole time the function was unreachable.
+///
+/// It is deliberately not `handle_event` → `on_resize` → `rerender_diff` either.
+/// That version was written first and mutation-checking rejected it: deleting the
+/// `on_resize` call from `handle_event` left every test green, because the test
+/// called `on_resize` directly and so never covered the arm that was broken.
+#[test]
+fn resizing_the_terminal_rerenders_the_open_diff() {
+    let harness = harness_with_config(r#"{"model":"anthropic/claude-sonnet-4-6"}"#);
+    let mut app = harness.app();
+    app.session_id = Some("ses_test".into());
+    app.upsert_tool_public(
+        "call_1",
+        "write",
+        "completed",
+        "Updated src/main.rs",
+        false,
+        Some(&json!({
+            "path": "src/main.rs",
+            "before": "fn main() {\n    println!(\"old\");\n}\n",
+            "after": "fn main() {\n    println!(\"new\");\n}\n",
+        })),
+    );
+    app.show_diff();
+
+    // `auto` is unified below 100 columns and split at or above it, so the two
+    // renders differ in shape rather than only in width.
+    let redrew = picogent_tui::loop_::handle_event(
+        &mut app,
+        &harness.runtime,
+        harness.tokio.handle(),
+        resize(60, 40),
+    );
+    assert!(redrew, "a resize changes the layout, so it must ask for a redraw");
+    let narrow = app.diff().expect("still open").body.clone();
+    let redrew = picogent_tui::loop_::handle_event(
+        &mut app,
+        &harness.runtime,
+        harness.tokio.handle(),
+        resize(160, 40),
+    );
+    assert!(redrew, "and again on the way up");
+    let wide = app.diff().expect("still open").body.clone();
+
+    assert_ne!(
+        narrow, wide,
+        "a resize must change a diff whose layout is width-dependent:\n{narrow}\n---\n{wide}"
+    );
+    assert!(
+        app.settings.diff_view.resolve(160).is_split(),
+        "160 columns should resolve to split, so the re-render should have split"
+    );
+    assert!(wide.contains("old") && wide.contains("new"), "the re-render lost content:\n{wide}");
+}
+
+/// A resize with no diff open does nothing.
+///
+/// The other direction of the same wiring: a resize must not reach past a closed
+/// mode into whatever used to be there.
+#[test]
+fn resizing_with_no_diff_open_is_harmless() {
+    let harness = harness_with_config(r#"{"model":"anthropic/claude-sonnet-4-6"}"#);
+    let mut app = harness.app();
+    app.rows.push(Row::Notice { text: "hello".into() });
+    for width in [40, 200] {
+        let redrew = picogent_tui::loop_::handle_event(
+            &mut app,
+            &harness.runtime,
+            harness.tokio.handle(),
+            resize(width, 24),
+        );
+        assert!(redrew, "the layout still changed at {width} columns");
+    }
+    assert!(app.diff().is_none(), "a resize invented a diff");
+    assert_eq!(app.rows.len(), 1, "a resize disturbed the transcript");
 }

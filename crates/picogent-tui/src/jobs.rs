@@ -40,6 +40,13 @@ pub const MAX_ROWS: usize = 2_000;
 pub const POLL: Duration = Duration::from_millis(250);
 
 /// A job being watched.
+///
+/// `Clone` because `Mode::Output` carries one and a test wants to assert on the
+/// mode without consuming the app. `Debug` is written by hand rather than
+/// derived: the struct holds an entire build log, and a derived `Debug` would
+/// put every line of it into the failure message of any assertion that ever
+/// mentions the mode — which is exactly the assertion most likely to fail.
+#[derive(Clone)]
 pub struct OutputView {
     pub id: String,
     pub command: String,
@@ -79,6 +86,24 @@ pub struct OutputView {
     pub behind: u64,
     /// Set when the job has aged out of the registry.
     pub gone: bool,
+}
+
+impl std::fmt::Debug for OutputView {
+    /// Shape, not content.
+    ///
+    /// The point of the output is that it is large; printing it in a failure
+    /// message would bury the assertion that actually failed.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OutputView")
+            .field("id", &self.id)
+            .field("command", &self.command)
+            .field("rows", &self.rows.len())
+            .field("dropped", &self.dropped)
+            .field("following", &self.following)
+            .field("outcome", &self.outcome)
+            .field("gone", &self.gone)
+            .finish_non_exhaustive()
+    }
 }
 
 impl OutputView {
