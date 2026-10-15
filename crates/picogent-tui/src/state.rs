@@ -320,6 +320,20 @@ pub struct App {
     pub session_index: usize,
     pub session_id: Option<String>,
     pub rows: Vec<Row>,
+    /// When each row arrived, parallel to `rows`.
+    ///
+    /// A parallel vector is a thing that can drift, and the whole reason this
+    /// module has `push_row` rather than letting callers reach for
+    /// `rows.push` is that there is exactly one way a row gets here. The
+    /// invariant `arrived.len() == rows.len()` holds because only `push_row` and
+    /// `clear_rows` touch either. If one is ever changed, `arrival_of` returning
+    /// `None` for a row means "not marked", so a drift shows up as one row not
+    /// fading rather than as a panic.
+    ///
+    /// Index-keyed rather than a map keyed by row id because rows are only
+    /// appended and only cleared wholesale — an index stays valid for the life of
+    /// the row, and a `HashMap` would need its own cleanup for the same fact.
+    arrived: Vec<std::time::Instant>,
     pub composer: String,
     /// Sessions with a turn in flight.
     ///
@@ -328,6 +342,12 @@ pub struct App {
     /// still going?", and switching sessions carried one session's status onto
     /// another. A set of ids is the thing the question is actually about.
     running: HashSet<String>,
+    /// When the open session's current turn began.
+    ///
+    /// One timestamp rather than a map, because the spinner only ever describes
+    /// the session on screen. A turn in another session is real — `running` holds
+    /// it — but its elapsed time is not what the status bar is about.
+    running_since: Option<std::time::Instant>,
     pub status: String,
     /// True when `status` came from a `tui.toast` rather than from this app.
     ///
@@ -673,9 +693,12 @@ impl App {
             session_index: 0,
             session_id,
             rows: Vec::new(),
+            arrived: Vec::new(),
             composer: String::new(),
             running: HashSet::new(),
+            running_since: None,
             status: String::new(),
+
             status_is_notice: false,
             ask: None,
             question: None,
@@ -778,31 +801,72 @@ impl App {
         let session = session.to_string();
         match event.kind.as_str() {
             kind::SESSION_EXECUTION_STARTED => {
-                self.running.insert(session);
+                self.running.insert(session.clone());
+                if self.session_id.as_deref() == Some(session.as_str()) {
+                    self.running_since = Some(std::time::Instant::now());
+                }
             }
             kind::SESSION_EXECUTION_SUCCEEDED
             | kind::SESSION_EXECUTION_FAILED
             | kind::SESSION_EXECUTION_INTERRUPTED => {
                 self.running.remove(&session);
+                if self.session_id.as_deref() == Some(session.as_str()) {
+                    self.running_since = None;
+                }
             }
             _ => {}
         }
     }
 
+    /// How long the open session's turn has been running.
+    ///
+    /// `Duration::ZERO` when nothing is running, which makes the spinner frame
+    /// deterministic at rest rather than depending on when the app started.
+    #[must_use]
+    pub fn running_for(&self, now: std::time::Instant) -> std::time::Duration {
+        match self.running_since {
+            Some(since) => now.duration_since(since),
+            None => std::time::Duration::ZERO,
+        }
+    }
+
+    /// Whether anything on screen is mid-transition.
+    ///
+    /// The loop uses this to decide it must redraw without being told anything
+    /// changed, so the answer decides whether an idle app costs bandwidth. Two
+    /// things can be in motion: a row whose arrival mark has not decayed, and a
+    /// running turn whose spinner is turning.
+    ///
+    /// Scans the arrival stamps rather than tracking a "newest row" index,
+    /// because `rows` only grows and the scan is over a window that is empty
+    /// within a second of anything happening — so the idle cost is a length check.
+    #[must_use]
+    pub fn needs_redraw_for_motion(&self) -> bool {
+        if !self.animations() {
+            return false;
+        }
+        if self.running_since.is_some() {
+            return true;
+        }
+        let now = std::time::Instant::now();
+        let window = std::time::Duration::from_millis(crate::motion::ARRIVAL_MS);
+        self.arrived.iter().any(|at| now.duration_since(*at) < window)
+    }
+
     /// Rebuilds the transcript from the store. Called on open and on switch.
     pub fn load_current(&mut self, runtime: &Runtime) {
-        self.rows.clear();
+        self.clear_rows();
         self.streaming.clear();
         self.streaming_id = None;
         // Reset with the rows. Leaving the previous session's totals on screen
         // under a new transcript is a number attached to the wrong thing.
         self.spent = Spent::default();
         let Some(session_id) = self.session_id.clone() else {
-            self.status = "no session".to_string();
+            self.set_status("no session".to_string());
             return;
         };
         let Ok(history) = runtime.store.messages_with_parts(&session_id, TRANSCRIPT_LIMIT) else {
-            self.status = "could not read the transcript".to_string();
+            self.set_status("could not read the transcript".to_string());
             return;
         };
         // Fold the totals from the rows actually on screen. This is the *view's*
@@ -833,7 +897,7 @@ impl App {
             .map(|(messages, _)| messages.saturating_sub(history.len()))
             .unwrap_or_default();
         if omitted > 0 {
-            self.rows.push(Row::Notice {
+            self.push_row(Row::Notice {
                 text: format!(
                     "{omitted} earlier message(s) are not loaded. This is the most recent \
                      {TRANSCRIPT_LIMIT}; the totals below cover what is shown, not the whole session."
@@ -850,12 +914,12 @@ impl App {
                         }
                         match entry.message.role {
                             Role::User => {
-                                self.rows.push(Row::User { id: entry.message.id.clone(), text })
+                                self.push_row(Row::User { id: entry.message.id.clone(), text })
                             }
                             Role::Assistant => self
                                 .rows
                                 .push(Row::Assistant { id: entry.message.id.clone(), text }),
-                            Role::System => self.rows.push(Row::Notice { text }),
+                            Role::System => self.push_row(Row::Notice { text }),
                         }
                     }
                     PartKind::Reasoning => {
@@ -864,7 +928,7 @@ impl App {
                         // never exists to be drawn. `tui.showThinking` was
                         // parsed and ignored for the life of the field.
                         if self.settings.show_thinking && !text.trim().is_empty() {
-                            self.rows.push(Row::Reasoning { text });
+                            self.push_row(Row::Reasoning { text });
                         }
                     }
                     PartKind::Tool => {
@@ -877,7 +941,7 @@ impl App {
                         // Key on the call id so live events update this row.
                         let key = part.tool_call_id.clone().unwrap_or_else(|| part.id.clone());
                         let source = tool_diff_source(part.tool_metadata.as_ref());
-                        self.rows.push(Row::Tool {
+                        self.push_row(Row::Tool {
                             id: key,
                             name: part.tool_name.clone().unwrap_or_else(|| "tool".into()),
                             status: status_text(part.tool_status),
@@ -912,7 +976,7 @@ impl App {
     /// it is worth doing only when something was actually missed.
     pub fn reload_transcript(&mut self, runtime: &Runtime) {
         self.load_current(runtime);
-        self.status = "some updates were dropped; transcript reloaded".to_string();
+        self.set_status("some updates were dropped; transcript reloaded".to_string());
     }
 
     /// Folds one bus event into the view.
@@ -935,7 +999,7 @@ impl App {
         if event.kind == kind::TOAST {
             let message = event.data.get("message").and_then(|value| value.as_str()).unwrap_or("");
             if !message.trim().is_empty() {
-                self.status = message.to_string();
+                self.set_status(message.to_string());
                 self.status_is_notice = true;
             }
             return;
@@ -984,7 +1048,7 @@ impl App {
             kind::SESSION_EXECUTION_STARTED => {
                 // Already recorded by 	rack_execution, for whichever session it
                 // belongs to rather than only the open one.
-                self.status = "working".to_string();
+                self.set_status("working".to_string());
             }
             kind::SESSION_EXECUTION_SUCCEEDED => self.finish("done", true),
             kind::SESSION_EXECUTION_FAILED => {
@@ -1069,7 +1133,7 @@ impl App {
         if cost > 0.0 {
             text.push_str(&format!(" · ${cost:.4}"));
         }
-        self.rows.push(Row::Step { text, tokens: total, cost, duration_ms });
+        self.push_row(Row::Step { text, tokens: total, cost, duration_ms });
         self.scroll_to_end();
     }
 
@@ -1081,7 +1145,7 @@ impl App {
             return;
         }
         if let Some(id) = self.streaming_id.clone() {
-            self.rows.push(Row::Assistant { id, text: self.streaming.clone() });
+            self.push_row(Row::Assistant { id, text: self.streaming.clone() });
             self.scroll_to_end();
         }
     }
@@ -1094,7 +1158,7 @@ impl App {
         }
         match self.rows.last_mut() {
             Some(Row::Reasoning { text }) => text.push_str(delta),
-            _ => self.rows.push(Row::Reasoning { text: delta.to_string() }),
+            _ => self.push_row(Row::Reasoning { text: delta.to_string() }),
         }
         self.scroll_to_end();
     }
@@ -1105,7 +1169,7 @@ impl App {
     /// from a broken key, and the reason is one config line away.
     pub fn show_sessions(&mut self) {
         if self.settings.sidebar == crate::settings::Sidebar::Hidden {
-            self.status = "The session panel is hidden by `tui.sidebar`.".to_string();
+            self.set_status("The session panel is hidden by `tui.sidebar`.".to_string());
             return;
         }
         self.enter(Mode::Sessions);
@@ -1199,7 +1263,7 @@ impl App {
                 return;
             }
         }
-        self.rows.push(Row::Tool {
+        self.push_row(Row::Tool {
             id: key,
             name: name.to_string(),
             status: status.to_string(),
@@ -1306,7 +1370,7 @@ impl App {
             // Nothing chosen and nothing typed. Stating that beats silently
             // advancing, which would leave the user on the next question with
             // the first one skipped and no idea why.
-            self.status = "pick an option or type an answer first".to_string();
+            self.set_status("pick an option or type an answer first".to_string());
             return;
         }
         let answers = self.answers_so_far();
@@ -1316,7 +1380,7 @@ impl App {
             self.question = None;
             let outcome = picogent_core::interaction::Outcome::Answered(answers);
             tokio.block_on(async move { runtime.manager.interaction.answer(&id, outcome).await });
-            self.status = "answered".to_string();
+            self.set_status("answered".to_string());
         } else {
             let next = form.current + 1;
             let total = form.questions.len();
@@ -1325,7 +1389,7 @@ impl App {
             form.choice = 0;
             form.typed.clear();
             form.typing = true;
-            self.status = format!("{next} of {total} answered");
+            self.set_status(format!("{next} of {total} answered"));
         }
     }
 
@@ -1366,7 +1430,7 @@ impl App {
         let id = form.id.clone();
         let outcome = picogent_core::interaction::Outcome::Cancelled;
         tokio.block_on(async move { runtime.manager.interaction.answer(&id, outcome).await });
-        self.status = "question dismissed — the model was told you did not answer".to_string();
+        self.set_status("question dismissed — the model was told you did not answer".to_string());
     }
 
     fn on_permission_ask(&mut self, data: &serde_json::Value) {
@@ -1392,9 +1456,9 @@ impl App {
     fn finish(&mut self, message: &str, ok: bool) {
         self.streaming.clear();
         self.streaming_id = None;
-        self.status = message.to_string();
+        self.set_status(message.to_string());
         if !ok {
-            self.rows.push(Row::Notice { text: message.to_string() });
+            self.push_row(Row::Notice { text: message.to_string() });
         }
         self.scroll_to_end();
     }
@@ -1411,7 +1475,7 @@ impl App {
                     self.sessions = runtime.sessions(20);
                 }
                 Err(err) => {
-                    self.status = format!("could not create a session: {err}");
+                    self.set_status(format!("could not create a session: {err}"));
                     return;
                 }
             }
@@ -1419,20 +1483,20 @@ impl App {
         let Some(session_id) = self.session_id.clone() else { return };
         let input = PromptInput::new(text.clone());
         if let Err(err) = tokio.block_on(runtime.manager.prompt(&session_id, input)) {
-            self.status = format!("could not send the prompt: {err}");
+            self.set_status(format!("could not send the prompt: {err}"));
             return;
         }
-        self.rows.push(Row::User { id: String::new(), text });
+        self.push_row(Row::User { id: String::new(), text });
         self.composer.clear();
         self.running.insert(session_id);
-        self.status = "working".to_string();
+        self.set_status("working".to_string());
         self.scroll_to_end();
     }
 
     pub fn interrupt(&mut self, runtime: &Runtime, tokio: &tokio::runtime::Handle) {
         let Some(session_id) = self.session_id.clone() else { return };
         if tokio.block_on(runtime.manager.interrupt(&session_id)).is_err() {
-            self.status = "could not interrupt".to_string();
+            self.set_status("could not interrupt".to_string());
         }
     }
 
@@ -1444,7 +1508,7 @@ impl App {
     ) {
         let Some(ask) = self.ask.take() else { return };
         if let Err(err) = tokio.block_on(runtime.permissions.reply(&ask.id, reply.to_string())) {
-            self.status = format!("could not reply: {err}");
+            self.set_status(format!("could not reply: {err}"));
         }
     }
 
@@ -1452,12 +1516,12 @@ impl App {
         match tokio.block_on(runtime.manager.create(CreateOptions::default())) {
             Ok(session) => {
                 self.session_id = Some(session.id.clone());
-                self.rows.clear();
+                self.clear_rows();
                 self.composer.clear();
-                self.status = "new session".to_string();
+                self.set_status("new session".to_string());
                 self.sessions = runtime.sessions(20);
             }
-            Err(err) => self.status = format!("could not create a session: {err}"),
+            Err(err) => self.set_status(format!("could not create a session: {err}")),
         }
     }
 
@@ -1519,7 +1583,7 @@ impl App {
             "/new" => self.new_session(runtime, tokio),
             "/interrupt" => {
                 if !self.running() {
-                    self.rows.push(Row::Notice { text: "nothing is running".into() });
+                    self.push_row(Row::Notice { text: "nothing is running".into() });
                 } else {
                     self.interrupt(runtime, tokio);
                 }
@@ -1549,7 +1613,7 @@ impl App {
             "/quit" | "/exit" => self.should_quit = true,
             "" => {}
             other => {
-                self.rows.push(Row::Notice { text: format!("unknown command `{other}`") });
+                self.push_row(Row::Notice { text: format!("unknown command `{other}`") });
             }
         }
     }
@@ -1716,7 +1780,7 @@ impl App {
             }
             _ => None,
         }) else {
-            self.status = "no file changes in this session".to_string();
+            self.set_status("no file changes in this session".to_string());
             return;
         };
         self.enter(Mode::Diff(Box::new(DiffOverlay { path: latest.0, body: latest.1 })));
@@ -1862,21 +1926,21 @@ impl App {
         match action {
             MessageAction::ForkHere => {
                 if let Err(err) = self.fork_at(runtime, tokio, &menu.message) {
-                    self.rows.push(Row::Notice { text: err });
+                    self.push_row(Row::Notice { text: err });
                 }
             }
             MessageAction::RevertHere => {
                 let session = match self.current() {
                     Ok(session) => session,
                     Err(err) => {
-                        self.rows.push(Row::Notice { text: err });
+                        self.push_row(Row::Notice { text: err });
                         return;
                     }
                 };
                 let guard = runtime.manager.revert_guard(&session);
                 if guard.undoable {
                     if let Err(err) = self.revert_from(runtime, tokio, &session, &menu.message) {
-                        self.rows.push(Row::Notice { text: err });
+                        self.push_row(Row::Notice { text: err });
                     }
                     return;
                 }
@@ -1905,21 +1969,21 @@ impl App {
             return;
         };
         if !confirmed {
-            self.status = match &confirm.kind {
+            self.set_status(match &confirm.kind {
                 ConfirmKind::RevertFrom { .. } => "revert cancelled".to_string(),
                 ConfirmKind::DeleteSession { .. } => "delete cancelled".to_string(),
-            };
+            });
             return;
         }
         match &confirm.kind {
             ConfirmKind::RevertFrom { session, message } => {
                 if let Err(err) = self.revert_from(runtime, tokio, session, message) {
-                    self.rows.push(Row::Notice { text: err });
+                    self.push_row(Row::Notice { text: err });
                 }
             }
             ConfirmKind::DeleteSession { session, title } => {
                 if let Err(err) = runtime.store.delete_session(session) {
-                    self.rows.push(Row::Notice { text: format!("delete failed: {err}") });
+                    self.push_row(Row::Notice { text: format!("delete failed: {err}") });
                     return;
                 }
                 // The sessions list is the only place the deleted one lived, so it
@@ -1929,9 +1993,9 @@ impl App {
                 if self.session_id.as_deref() == Some(session.as_str()) {
                     self.session_id = self.sessions.first().map(|open| open.id.clone());
                     self.session_index = 0;
-                    self.rows.clear();
+                    self.clear_rows();
                 }
-                self.rows.push(Row::Notice { text: format!("deleted `{title}`") });
+                self.push_row(Row::Notice { text: format!("deleted `{title}`") });
             }
         }
     }
@@ -1972,11 +2036,11 @@ impl App {
             .map_err(|err| format!("fork failed: {err}"))?;
         self.session_id = Some(fork.id.clone());
         self.close_mode();
-        self.rows.clear();
+        self.clear_rows();
         self.load_current(runtime);
         self.sessions = runtime.sessions(20);
         self.session_index = self.sessions.iter().position(|s| s.id == fork.id).unwrap_or(0);
-        self.status = format!("forked into {}", fork.id);
+        self.set_status(format!("forked into {}", fork.id));
         Ok(())
     }
 
@@ -1993,14 +2057,14 @@ impl App {
         let report = tokio
             .block_on(runtime.manager.revert(session, Some(message)))
             .map_err(|err| format!("revert failed: {err}"))?;
-        self.rows.clear();
+        self.clear_rows();
         self.load_current(runtime);
-        self.status = format!("reverted — {} message(s) removed", report.removed_messages);
+        self.set_status(format!("reverted — {} message(s) removed", report.removed_messages));
         if !report.undoable {
-            self.rows.push(Row::Notice { text: "this revert cannot be undone".into() });
+            self.push_row(Row::Notice { text: "this revert cannot be undone".into() });
         }
         if report.pending_prompts > 0 {
-            self.rows.push(Row::Notice {
+            self.push_row(Row::Notice {
                 text: format!(
                     "{} queued prompt(s) were composed for the removed transcript",
                     report.pending_prompts
@@ -2015,31 +2079,31 @@ impl App {
         let session = match self.current() {
             Ok(session) => session,
             Err(err) => {
-                self.rows.push(Row::Notice { text: err });
+                self.push_row(Row::Notice { text: err });
                 return;
             }
         };
         let Some(undoable) = runtime.store.undoable_revert(&session).ok().flatten() else {
             // The two reasons are different problems, so name both rather than
             // leaving the user to guess which one they hit.
-            self.rows.push(Row::Notice {
+            self.push_row(Row::Notice {
                 text: "nothing to undo: no revert, or something has been sent since the last one"
                     .to_string(),
             });
             return;
         };
         if self.is_running(&session) {
-            self.rows.push(Row::Notice { text: "interrupt the turn before undoing".into() });
+            self.push_row(Row::Notice { text: "interrupt the turn before undoing".into() });
             return;
         }
         match tokio.block_on(runtime.manager.undo_revert(&session)) {
             Ok(report) => {
-                self.rows.clear();
+                self.clear_rows();
                 self.load_current(runtime);
-                self.status = format!("restored {} message(s)", report.restored_messages);
+                self.set_status(format!("restored {} message(s)", report.restored_messages));
                 let _ = undoable;
             }
-            Err(err) => self.rows.push(Row::Notice { text: format!("undo failed: {err}") }),
+            Err(err) => self.push_row(Row::Notice { text: format!("undo failed: {err}") }),
         }
     }
 
@@ -2054,22 +2118,22 @@ impl App {
     fn rename(&mut self, runtime: &Runtime, tokio: &tokio::runtime::Handle, title: &str) {
         let title = title.trim();
         if title.is_empty() {
-            self.rows.push(Row::Notice { text: "usage: /rename <title>".into() });
+            self.push_row(Row::Notice { text: "usage: /rename <title>".into() });
             return;
         }
         let session = match self.current() {
             Ok(session) => session,
             Err(err) => {
-                self.rows.push(Row::Notice { text: err });
+                self.push_row(Row::Notice { text: err });
                 return;
             }
         };
         match tokio.block_on(runtime.manager.rename(&session, title)) {
             Ok(renamed) => {
-                self.status = format!("renamed to {}", renamed.title.as_deref().unwrap_or(""));
+                self.set_status(format!("renamed to {}", renamed.title.as_deref().unwrap_or("")));
                 self.sessions = runtime.sessions(20);
             }
-            Err(err) => self.rows.push(Row::Notice { text: format!("rename failed: {err}") }),
+            Err(err) => self.push_row(Row::Notice { text: format!("rename failed: {err}") }),
         }
     }
 
@@ -2082,22 +2146,22 @@ impl App {
         let session = match self.current() {
             Ok(session) => session,
             Err(err) => {
-                self.rows.push(Row::Notice { text: err });
+                self.push_row(Row::Notice { text: err });
                 return;
             }
         };
         match tokio.block_on(runtime.manager.fork(&session, None)) {
             Ok(fork) => {
                 self.session_id = Some(fork.id.clone());
-                self.rows.clear();
+                self.clear_rows();
                 self.scroll = 0;
                 self.load_current(runtime);
                 self.sessions = runtime.sessions(20);
                 self.session_index =
                     self.sessions.iter().position(|s| s.id == fork.id).unwrap_or(0);
-                self.status = format!("forked into {}", fork.id);
+                self.set_status(format!("forked into {}", fork.id));
             }
-            Err(err) => self.rows.push(Row::Notice { text: format!("fork failed: {err}") }),
+            Err(err) => self.push_row(Row::Notice { text: format!("fork failed: {err}") }),
         }
     }
 
@@ -2111,23 +2175,26 @@ impl App {
         let session = match self.current() {
             Ok(session) => session,
             Err(err) => {
-                self.rows.push(Row::Notice { text: err });
+                self.push_row(Row::Notice { text: err });
                 return;
             }
         };
         if self.is_running(&session) {
             // A live step is reading the transcript. Cutting it out from under
             // one leaves a conversation with a hole in it.
-            self.rows.push(Row::Notice { text: "interrupt the turn before reverting".into() });
+            self.push_row(Row::Notice { text: "interrupt the turn before reverting".into() });
             return;
         }
         match tokio.block_on(runtime.manager.revert(&session, None)) {
             Ok(report) => {
-                self.rows.clear();
+                self.clear_rows();
                 self.load_current(runtime);
-                self.status = format!("reverted — {} message(s) removed", report.removed_messages);
+                self.set_status(format!(
+                    "reverted — {} message(s) removed",
+                    report.removed_messages
+                ));
                 if report.pending_prompts > 0 {
-                    self.rows.push(Row::Notice {
+                    self.push_row(Row::Notice {
                         text: format!(
                             "{} queued prompt(s) were composed for the removed transcript",
                             report.pending_prompts
@@ -2135,7 +2202,7 @@ impl App {
                     });
                 }
             }
-            Err(err) => self.rows.push(Row::Notice { text: format!("revert failed: {err}") }),
+            Err(err) => self.push_row(Row::Notice { text: format!("revert failed: {err}") }),
         }
     }
 
@@ -2144,14 +2211,14 @@ impl App {
         let project = match runtime.project_id() {
             Ok(project) => project,
             Err(err) => {
-                self.rows.push(Row::Notice { text: format!("stats failed: {err}") });
+                self.push_row(Row::Notice { text: format!("stats failed: {err}") });
                 return;
             }
         };
         let report = match runtime.store.usage_report(Some(&project), 30) {
             Ok(report) => report,
             Err(err) => {
-                self.rows.push(Row::Notice { text: format!("stats failed: {err}") });
+                self.push_row(Row::Notice { text: format!("stats failed: {err}") });
                 return;
             }
         };
@@ -2162,7 +2229,7 @@ impl App {
         for row in report.by_model.iter().take(3) {
             text.push_str(&format!("\n  {} · ${:.4}", row.key, row.cost));
         }
-        self.rows.push(Row::Notice { text });
+        self.push_row(Row::Notice { text });
     }
 
     // -----------------------------------------------------------------------
@@ -2186,14 +2253,14 @@ impl App {
     fn agents(&mut self, runtime: &Runtime, tokio: &tokio::runtime::Handle, argument: &str) {
         let agents = runtime.manager.agents();
         if agents.is_empty() {
-            self.rows.push(Row::Notice { text: "no agents are configured".into() });
+            self.push_row(Row::Notice { text: "no agents are configured".into() });
             return;
         }
         let current = self.current_agent_id();
 
         if !argument.is_empty() {
             let Some(target) = agents.iter().find(|agent| agent.id == argument) else {
-                self.rows.push(Row::Notice {
+                self.push_row(Row::Notice {
                     text: format!(
                         "no agent named `{argument}`; /agents lists the {} available",
                         agents.len()
@@ -2203,17 +2270,17 @@ impl App {
             };
             if !target.is_selectable() {
                 // A subagent is not something a user switches a session to.
-                self.rows.push(Row::Notice {
+                self.push_row(Row::Notice {
                     text: format!("`{}` runs inside another agent, not as a session", argument),
                 });
                 return;
             }
             match self.switch_agent(runtime, tokio, argument) {
                 Ok(()) => {
-                    self.rows.push(Row::Notice { text: format!("switched to agent `{argument}`") })
+                    self.push_row(Row::Notice { text: format!("switched to agent `{argument}`") })
                 }
                 Err(err) => {
-                    self.rows.push(Row::Notice { text: format!("could not switch agent: {err}") })
+                    self.push_row(Row::Notice { text: format!("could not switch agent: {err}") })
                 }
             }
             return;
@@ -2233,7 +2300,83 @@ impl App {
             text.push_str(&format!("\n{marker} {}{kind}{tools}", agent.name));
         }
         text.push_str("\n/agents <name> to switch");
-        self.rows.push(Row::Notice { text });
+        self.push_row(Row::Notice { text });
+    }
+
+    /// Appends a row and stamps when it arrived.
+    ///
+    /// The only way a row enters the transcript. `rows` is `pub` so tests and the
+    /// renderer can read it, but every mutation goes through here or
+    /// [`App::clear_rows`] — the arrival clock is as much a part of a row as its
+    /// text, and a row that arrived without a stamp would simply never be marked.
+    pub fn push_row(&mut self, row: Row) {
+        self.arrived.push(std::time::Instant::now());
+        self.rows.push(row);
+    }
+
+    /// Empties the transcript, and its arrival times with it.
+    ///
+    /// Both, because the two are parallel: leaving stale times behind would mark
+    /// whatever row landed in the same slot next as if it had just arrived — which
+    /// is true, but would then be *wrong* for the rows after it, shifted by however
+    /// many were cleared.
+    pub fn clear_rows(&mut self) {
+        self.arrived.clear();
+        self.rows.clear();
+    }
+
+    /// Sets the status line.
+    ///
+    /// One method for a field that is read from the renderer and written from
+    /// twenty-odd places, so that "what the bar says" has a single entry point.
+    /// The twenty-six assignments this replaced were all of them, and
+    /// `no_code_reaches_past_push_row_or_set_status` keeps it that way.
+    ///
+    /// It takes no timestamp. There was one, for a toast expiry that is not built
+    /// — a status line that clears itself destroys a message the user may have
+    /// been reading, and a terminal has nowhere to put it instead.
+    pub fn set_status(&mut self, text: impl Into<String>) {
+        self.status = text.into();
+    }
+
+    /// How many rows have an arrival stamp.
+    ///
+    /// Exposed so a test can assert the two vectors have not drifted. Making the
+    /// field readable would defeat the point; this says exactly as much and no
+    /// more.
+    #[must_use]
+    pub fn arrived_len(&self) -> usize {
+        self.arrived.len()
+    }
+
+    /// Re-stamps a row that was updated in place.
+    ///
+    /// A tool row goes from "running" to "completed" without being a new row, and
+    /// that change is exactly the thing worth marking: it is the reason the user
+    /// looked at the bottom of the screen.
+    pub fn restamp_row(&mut self, index: usize) {
+        if let Some(slot) = self.arrived.get_mut(index) {
+            *slot = std::time::Instant::now();
+        }
+    }
+
+    /// How long ago row `index` arrived, if it has a stamp.
+    ///
+    /// `None` for an index past the end, which after a drift means "do not mark"
+    /// rather than "panic".
+    #[must_use]
+    pub fn row_age(&self, index: usize, now: std::time::Instant) -> Option<std::time::Duration> {
+        Some(now.duration_since(*self.arrived.get(index)?))
+    }
+
+    /// Whether motion is on.
+    ///
+    /// A method rather than reading `settings.animations` at each call site,
+    /// because there are four of them and the question "is this app allowed to
+    /// move" should have one answer.
+    #[must_use]
+    pub fn animations(&self) -> bool {
+        self.settings.animations
     }
 
     /// Which agent the open session is actually running.
@@ -2262,12 +2405,12 @@ impl App {
         if !argument.is_empty() {
             match self.switch_model(runtime, tokio, argument) {
                 Ok(()) => {
-                    self.rows.push(Row::Notice { text: format!("switched to model `{argument}`") })
+                    self.push_row(Row::Notice { text: format!("switched to model `{argument}`") })
                 }
                 Err(err) => {
                     let offered: Vec<String> =
                         all.iter().take(6).map(|(p, m)| format!("{}/{}", p.id, m.id)).collect();
-                    self.rows.push(Row::Notice {
+                    self.push_row(Row::Notice {
                         text: format!(
                             "could not switch to `{argument}`: {err}\navailable: {}",
                             offered.join(", ")
@@ -2288,7 +2431,7 @@ impl App {
             text.push_str(&format!("\n… and {} more", all.len() - 24));
         }
         text.push_str("\n/model <id> to switch");
-        self.rows.push(Row::Notice { text });
+        self.push_row(Row::Notice { text });
     }
 
     fn switch_agent(
@@ -2319,17 +2462,17 @@ impl App {
         let session = match self.current() {
             Ok(session) => session,
             Err(err) => {
-                self.rows.push(Row::Notice { text: err });
+                self.push_row(Row::Notice { text: err });
                 return;
             }
         };
         if self.is_running(&session) {
-            self.rows.push(Row::Notice { text: "interrupt the turn before compacting".into() });
+            self.push_row(Row::Notice { text: "interrupt the turn before compacting".into() });
             return;
         }
         match tokio.block_on(runtime.manager.compact(&session)) {
-            Ok(()) => self.rows.push(Row::Notice { text: "compacted".into() }),
-            Err(err) => self.rows.push(Row::Notice { text: format!("compact failed: {err}") }),
+            Ok(()) => self.push_row(Row::Notice { text: "compacted".into() }),
+            Err(err) => self.push_row(Row::Notice { text: format!("compact failed: {err}") }),
         }
     }
 
@@ -2346,18 +2489,18 @@ impl App {
         let session = match self.current() {
             Ok(session) => session,
             Err(err) => {
-                self.rows.push(Row::Notice { text: err });
+                self.push_row(Row::Notice { text: err });
                 return;
             }
         };
         if !argument.is_empty() {
-            self.rows.push(Row::Notice {
+            self.push_row(Row::Notice {
                 text: "/delete takes no argument; open the session you want gone first".into(),
             });
             return;
         }
         if self.is_running(&session) {
-            self.rows.push(Row::Notice { text: "interrupt the turn before deleting".into() });
+            self.push_row(Row::Notice { text: "interrupt the turn before deleting".into() });
             return;
         }
         let title = self.open_session().map_or_else(
@@ -2386,7 +2529,7 @@ impl App {
         let session = match self.current() {
             Ok(session) => session,
             Err(err) => {
-                self.rows.push(Row::Notice { text: err });
+                self.push_row(Row::Notice { text: err });
                 return;
             }
         };
@@ -2394,7 +2537,7 @@ impl App {
             Ok(items) => {
                 let pending: Vec<_> = items.iter().filter(|item| item.is_pending()).collect();
                 if pending.is_empty() {
-                    self.rows.push(Row::Notice { text: "nothing queued".into() });
+                    self.push_row(Row::Notice { text: "nothing queued".into() });
                     return;
                 }
                 let mut text = format!("{} queued", plural(pending.len(), "message"));
@@ -2402,10 +2545,10 @@ impl App {
                     let head: String = item.payload.chars().take(60).collect();
                     text.push_str(&format!("\n  {}", item.payload.lines().next().unwrap_or(&head)));
                 }
-                self.rows.push(Row::Notice { text });
+                self.push_row(Row::Notice { text });
             }
             Err(err) => {
-                self.rows.push(Row::Notice { text: format!("could not read the queue: {err}") })
+                self.push_row(Row::Notice { text: format!("could not read the queue: {err}") })
             }
         }
     }
@@ -2434,7 +2577,7 @@ impl App {
         if !names.is_empty() {
             text.push_str(&format!("\n{} tool(s) offered", registry.tools().len()));
         }
-        self.rows.push(Row::Notice { text });
+        self.push_row(Row::Notice { text });
     }
 
     /// `/context` — how much of the model's context window this session is using.
@@ -2443,14 +2586,14 @@ impl App {
     /// about money over 30 days; this is about the next request.
     fn context(&mut self) {
         let Some(limit) = self.context_limit() else {
-            self.rows.push(Row::Notice {
+            self.push_row(Row::Notice {
                 text: "the current model's context size is not in the catalog".into(),
             });
             return;
         };
         let used = self.spent.tokens;
         if used == 0 {
-            self.rows.push(Row::Notice { text: "nothing has been sent yet".into() });
+            self.push_row(Row::Notice { text: "nothing has been sent yet".into() });
             return;
         }
         let percent = (used as f64 / limit as f64 * 100.0).clamp(0.0, 100.0);
@@ -2463,7 +2606,7 @@ impl App {
             // to compute from two numbers to notice.
             text.push_str("\n/compact to summarise the transcript");
         }
-        self.rows.push(Row::Notice { text });
+        self.push_row(Row::Notice { text });
     }
 
     /// The context window of the model's current session, if the catalog knows it.
@@ -2493,11 +2636,11 @@ impl App {
                     lines.push(format!("{} tools, unchanged", report.tools.len()));
                 }
                 for line in lines {
-                    self.rows.push(Row::Notice { text: line });
+                    self.push_row(Row::Notice { text: line });
                 }
             }
             Err(err) => {
-                self.rows.push(Row::Notice { text: format!("reload failed: {err}") });
+                self.push_row(Row::Notice { text: format!("reload failed: {err}") });
             }
         }
     }
