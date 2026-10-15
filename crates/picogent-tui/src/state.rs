@@ -196,7 +196,7 @@ impl Mode {
     /// every key.
     #[must_use]
     pub fn is_full_screen(&self) -> bool {
-        matches!(self, Mode::Output(_) | Mode::Diff(_))
+        self.kind().is_full_screen()
     }
 
     /// Whether keys go to the composer.
@@ -207,7 +207,7 @@ impl Mode {
     /// decision, and none of them is "type a character behind me".
     #[must_use]
     pub fn types_into_composer(&self) -> bool {
-        matches!(self, Mode::Transcript)
+        self.kind().types_into_composer()
     }
 
     /// The name used in diagnostics and by tests.
@@ -282,6 +282,29 @@ impl ModeKind {
             ModeKind::Menu => "menu",
             ModeKind::Confirm => "confirm",
         }
+    }
+
+    /// Whether this is one of the full-screen overlays, which `Clear` and own
+    /// every key.
+    ///
+    /// On the kind rather than the mode, because the renderer asks it about a
+    /// `ModeKind` — the same question `Mode::is_full_screen` forwards here, and
+    /// answering it in both places is how the two would come to disagree about
+    /// which overlays take the whole window.
+    #[must_use]
+    pub fn is_full_screen(self) -> bool {
+        matches!(self, ModeKind::Output | ModeKind::Diff)
+    }
+
+    /// Whether keys go to the composer.
+    ///
+    /// Only the transcript. `picking` moves a selection over the transcript and
+    /// any other key cancels it; the session panel and jobs list swallow keys;
+    /// the palette routes characters to its own filter. Each of those is a
+    /// decision, and none of them is "type a character behind me".
+    #[must_use]
+    pub fn types_into_composer(self) -> bool {
+        matches!(self, ModeKind::Transcript)
     }
 }
 

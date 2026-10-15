@@ -1,9 +1,10 @@
 //! Rendering. The transcript is a scrolling view over `App::rows`.
 
+use crate::layout::{Bands, footer, overlay_area, sized_popup};
 use crate::palette::Palette;
 use crate::state::{App, ModeKind, Row};
 use ratatui::Frame;
-use ratatui::layout::{Constraint, Direction, Layout, Rect};
+use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap};
@@ -22,48 +23,48 @@ pub fn draw_with(frame: &mut Frame, app: &mut App, runtime: Option<&crate::runti
     let palette = Palette::of(app.theme);
     frame.render_widget(Block::default().style(palette.base()), area);
 
-    let rows = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(2),
-            Constraint::Min(3),
-            Constraint::Length(3),
-            Constraint::Length(1),
-        ])
-        .split(area);
+    // Every rectangle on this frame comes from here. It used to be one
+    // `rows[0..4]` split inline, with the *meaning* of each row living at the
+    // call site — so nothing stopped a caller drawing the transcript into the
+    // status band, and the widths of five dialogs were five separate guesses.
+    let bands = Bands::of(area);
 
-    draw_header(frame, rows[0], app, &palette);
+    draw_header(frame, bands.header, app, &palette);
     // The session panel replaces the transcript rather than sitting over it: it
     // is a list you navigate, and a list behind a half-covered transcript reads
     // as a panel over a conversation you are no longer in.
     if app.in_mode(ModeKind::Sessions) {
-        draw_sessions(frame, rows[1], app, &palette);
+        draw_sessions(frame, bands.body, app, &palette);
     } else {
-        draw_transcript(frame, rows[1], app, &palette);
+        draw_transcript(frame, bands.body, app, &palette);
     }
-    draw_composer(frame, rows[2], app, &palette);
-    draw_status(frame, rows[3], app, runtime, &palette);
+    draw_composer(frame, bands.composer, app, &palette);
+    draw_status(frame, bands.status, app, runtime, &palette);
 
     // Exactly one of these can be true, so this is a match rather than four
     // `if`s. It used to be four `if`s in an order nothing checked, while the key
     // handler checked the same order reversed — and `begin_jobs` never cleared
     // `show_sessions`, so a job list opened over the session panel drew the
     // transcript underneath because the session branch came first.
+    //
+    // `whole` vs `overlay` is decided by `ModeKind` rather than each draw function
+    // deciding for itself, so a viewer cannot accidentally be half-height.
+    let whole = overlay_area(&bands, app.mode().is_full_screen());
     match app.mode() {
-        ModeKind::Jobs => draw_jobs(frame, area, app, &palette),
+        ModeKind::Jobs => draw_jobs(frame, whole, app, &palette),
         // Full screen, and `Clear`ed inside: a half-covered transcript behind a
         // log invites the reader to think the log ends where the panel does.
-        ModeKind::Output => draw_output(frame, area, app, &palette),
-        ModeKind::Diff => draw_diff(frame, area, app, &palette),
-        ModeKind::Palette => draw_palette(frame, area, app, &palette),
+        ModeKind::Output => draw_output(frame, whole, app, &palette),
+        ModeKind::Diff => draw_diff(frame, whole, app, &palette),
+        ModeKind::Palette => draw_palette(frame, whole, app, &palette),
         ModeKind::Menu => {
             if let Some(menu) = app.menu() {
-                draw_message_menu(frame, area, app, menu, &palette);
+                draw_message_menu(frame, whole, app, menu, &palette);
             }
         }
         ModeKind::Confirm => {
             if let Some(confirm) = app.confirm() {
-                draw_confirm(frame, area, confirm, &palette);
+                draw_confirm(frame, whole, confirm, &palette);
             }
         }
         ModeKind::Transcript | ModeKind::Picking | ModeKind::Sessions => {}
@@ -100,12 +101,11 @@ fn draw_question(
     palette: &Palette,
 ) {
     let Some(field) = form.questions.get(form.current) else { return };
-    let width = area.width.saturating_sub(6).clamp(24, 76);
     // Measured from what is about to be drawn rather than guessed. A fixed
     // height here was a clipping bug waiting for the next field to be added,
     // and `CONFIRM_LINES` already showed that lesson twice.
     let height = (3 + field.options.len() + 6).min(area.height as usize) as u16;
-    let popup = centered(area, width, height);
+    let popup = sized_popup(area, height, 6, 24);
 
     let mut lines = Vec::new();
     if form.questions.len() > 1 {
@@ -198,11 +198,9 @@ const CONFIRM_LINES: u16 = 13;
 /// how much, and *why* there is no way back — the last one matters most, since a
 /// rule the user cannot verify is a rule they cannot trust.
 fn draw_confirm(frame: &mut Frame, area: Rect, confirm: &crate::state::Confirm, palette: &Palette) {
-    let width = area.width.saturating_sub(8).clamp(40, 72);
     // Sized to the content, not guessed: a dialog whose Cancel button is clipped
     // off the bottom is not a dialog, it is a trapdoor.
-    let height = CONFIRM_LINES.min(area.height);
-    let popup = centered(area, width, height);
+    let popup = sized_popup(area, CONFIRM_LINES, 8, 40);
 
     let mut lines = vec![
         Line::from(Span::styled(
@@ -438,9 +436,7 @@ fn draw_message_menu(
     menu: &crate::state::MessageMenu,
     palette: &Palette,
 ) {
-    let width = area.width.saturating_sub(10).clamp(32, 64);
-    let height = 8.min(area.height);
-    let popup = centered(area, width, height);
+    let popup = sized_popup(area, 8, 10, 32);
 
     let mut lines = vec![
         Line::from(Span::styled(
@@ -681,7 +677,7 @@ fn draw_diff(frame: &mut Frame, area: Rect, app: &App, palette: &Palette) {
     // the diff, which is the content the user came to read.
     frame.render_widget(
         Paragraph::new(Span::styled(" esc to close", Style::default().fg(palette.muted))),
-        Rect { x: area.x, y: area.y + area.height.saturating_sub(1), width: area.width, height: 1 },
+        footer(area, 1),
     );
 }
 
@@ -952,9 +948,8 @@ fn draw_permission(
     ask: &crate::state::Ask,
     palette: &Palette,
 ) {
-    let width = area.width.saturating_sub(8).clamp(30, 78);
-    let height = 9.min(area.height);
-    let popup = centered(area, width, height);
+    let popup = sized_popup(area, 9, 8, 30);
+    let height = popup.height;
 
     let mut lines = vec![
         Line::from(Span::styled(
@@ -990,11 +985,11 @@ fn draw_permission(
 }
 
 fn draw_palette(frame: &mut Frame, area: Rect, app: &App, palette: &Palette) {
-    let width = area.width.saturating_sub(12).clamp(30, 60);
     // The same list `handle_palette_key` indexes. See `palette_matches`.
     let matches = palette_matches(&app.palette_filter);
-    let height = (matches.len() as u16 + 2).min(area.height);
-    let popup = centered(area, width, height.max(3));
+    // Two rows of border, and never fewer than three: a two-row palette is a
+    // filter line with no room to show what it filtered to.
+    let popup = sized_popup(area, (matches.len() as u16 + 2).max(3), 12, 30);
 
     let items: Vec<ListItem> = matches
         .iter()
@@ -1073,17 +1068,6 @@ pub fn palette_entries() -> Vec<(&'static str, &'static str)> {
         ("/theme", "toggle light and dark"),
         ("/quit", "leave picogent"),
     ]
-}
-
-fn centered(area: Rect, width: u16, height: u16) -> Rect {
-    let width = width.min(area.width);
-    let height = height.min(area.height);
-    Rect {
-        x: area.x + (area.width - width) / 2,
-        y: area.y + (area.height - height) / 2,
-        width,
-        height,
-    }
 }
 
 fn short(id: &str) -> String {
