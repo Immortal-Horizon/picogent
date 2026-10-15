@@ -1,6 +1,7 @@
 //! Rendering. The transcript is a scrolling view over `App::rows`.
 
 use crate::layout::{Bands, footer, overlay_area, sized_popup};
+use crate::motion;
 use crate::palette::Palette;
 use crate::state::{App, ModeKind, Row};
 use ratatui::Frame;
@@ -384,10 +385,17 @@ fn draw_transcript(frame: &mut Frame, area: Rect, app: &mut App, palette: &Palet
     let start = app.scroll.min(end);
 
     let picking = app.pick_at();
+    let now = std::time::Instant::now();
+    let animated = app.animations();
     let items: Vec<ListItem> = app.rows[start..end]
         .iter()
         .enumerate()
-        .map(|(offset, row)| render_row(row, palette, Some(start + offset) == picking))
+        .map(|(offset, row)| {
+            let index = start + offset;
+            let arrived =
+                app.row_age(index, now).and_then(|age| motion::arrival_step(age, animated));
+            render_row(row, palette, Some(index) == picking, arrived)
+        })
         .collect();
 
     // The title is decided before the Block is built, not patched onto it
@@ -494,9 +502,13 @@ fn title_for(app: &App) -> String {
 /// row more legible, and painting a background *under* it does the opposite for
 /// anything dim: the contrast drops the moment you select the row you were
 /// reading. `tests/theme.rs` measures this rather than assuming it.
-fn picked_row(lines: Vec<Line<'static>>, picked: bool, palette: &Palette) -> ListItem<'static> {
+fn picked_lines(
+    lines: Vec<Line<'static>>,
+    picked: bool,
+    palette: &Palette,
+) -> (Vec<Line<'static>>, Option<Style>) {
     if !picked {
-        return ListItem::new(lines);
+        return (lines, None);
     }
     let marked: Vec<Line<'static>> = lines
         .into_iter()
@@ -506,7 +518,57 @@ fn picked_row(lines: Vec<Line<'static>>, picked: bool, palette: &Palette) -> Lis
             Line::from(spans)
         })
         .collect();
-    ListItem::new(marked).style(Style::default().bg(palette.picked))
+    (marked, Some(Style::default().bg(palette.picked)))
+}
+
+/// Repaints a row's spans to say it has just arrived.
+///
+/// A terminal has no alpha channel, so a fade cannot be a fade — it has to be a
+/// change of colour between a few states. This is three: the row's own colours,
+/// then the palette's `arriving`, then `arriving` and bold.
+///
+/// A span that already names a colour keeps it, because that colour is a
+/// statement about what the text *is* - a failed tool, a cost, the user's own
+/// voice - and a row that has just failed should still read as *failed*.
+///
+/// The exception is `muted`, which is the *absence* of a statement rather than
+/// one: notices, row labels, book-keeping. Replacing it says nothing false, and
+/// without the exception the mark was nearly invisible, because most of the
+/// transcript is muted and "keep the colour" meant "change nothing".
+fn mark_arrival(
+    lines: Vec<Line<'static>>,
+    step: Option<u8>,
+    palette: &Palette,
+) -> Vec<Line<'static>> {
+    let Some(step) = step else { return lines };
+    lines
+        .into_iter()
+        .map(|line| {
+            let spans = line
+                .spans
+                .into_iter()
+                .map(|span| Span::styled(span.content, arrival_style(step, span.style, palette)))
+                .collect::<Vec<_>>();
+            Line::from(spans).style(line.style)
+        })
+        .collect()
+}
+
+fn arrival_style(step: u8, base: Style, palette: &Palette) -> Style {
+    let bold = if step == 3 { Modifier::BOLD } else { Modifier::empty() };
+    // `muted` is the *absence* of a statement — notices, labels, bookkeepping —
+    // so replacing it says nothing false. Every other colour is a statement
+    // about what the text is: a failure, a cost, the user's own voice. Those keep
+    // their colour and gain only the weight.
+    //
+    // Without this distinction the mark was almost invisible: a notice row is
+    // muted on every variant, so "keep the colour" meant "change nothing" for
+    // most of the transcript.
+    match base.fg {
+        None => base.fg(palette.arriving).add_modifier(bold),
+        Some(color) if color == palette.muted => base.fg(palette.arriving).add_modifier(bold),
+        _ => base.add_modifier(bold),
+    }
 }
 
 /// Rewrites `muted` as `text`, leaving everything else alone.
@@ -540,9 +602,24 @@ pub fn preview(text: &str) -> String {
     format!("{cut}…")
 }
 
-fn render_row(row: &Row, palette: &Palette, picked: bool) -> ListItem<'static> {
+fn render_row(
+    row: &Row,
+    palette: &Palette,
+    picked: bool,
+    arrived: Option<u8>,
+) -> ListItem<'static> {
+    let (lines, item_style) = render_row_lines(row, palette, picked);
+    ListItem::new(mark_arrival(lines, arrived, palette)).style(item_style.unwrap_or_default())
+}
+
+/// The lines of one row, and the item-level style it needs.
+fn render_row_lines(
+    row: &Row,
+    palette: &Palette,
+    picked: bool,
+) -> (Vec<Line<'static>>, Option<Style>) {
     match row {
-        Row::User { text, .. } => picked_row(
+        Row::User { text, .. } => picked_lines(
             vec![
                 Line::from(Span::styled(
                     "you  ",
@@ -553,7 +630,7 @@ fn render_row(row: &Row, palette: &Palette, picked: bool) -> ListItem<'static> {
             picked,
             palette,
         ),
-        Row::Assistant { text, .. } => picked_row(
+        Row::Assistant { text, .. } => picked_lines(
             vec![
                 // Muted, not green. It used to be green, which made green mean
                 // both "the machine talking" and "this tool succeeded"; two
@@ -568,13 +645,16 @@ fn render_row(row: &Row, palette: &Palette, picked: bool) -> ListItem<'static> {
             picked,
             palette,
         ),
-        Row::Reasoning { text } => ListItem::new(vec![
-            Line::from(Span::styled("think", Style::default().fg(palette.muted))),
-            Line::from(Span::styled(
-                text.clone(),
-                Style::default().fg(palette.muted).add_modifier(Modifier::ITALIC),
-            )),
-        ]),
+        Row::Reasoning { text } => (
+            vec![
+                Line::from(Span::styled("think", Style::default().fg(palette.muted))),
+                Line::from(Span::styled(
+                    text.clone(),
+                    Style::default().fg(palette.muted).add_modifier(Modifier::ITALIC),
+                )),
+            ],
+            None,
+        ),
         Row::Tool { name, status, detail, failed, diff, diff_path, .. } => {
             let (marker, colour) = match (status.as_str(), failed) {
                 (_, true) => ("✗", palette.danger),
@@ -612,16 +692,19 @@ fn render_row(row: &Row, palette: &Palette, picked: bool) -> ListItem<'static> {
                     Style::default().fg(palette.muted),
                 )));
             }
-            ListItem::new(lines)
+            (lines, None)
         }
-        Row::Step { text, cost, .. } => ListItem::new(vec![Line::from(Span::styled(
-            format!("  {text}"),
-            // Cost is the part worth noticing, so it gets the only colour on the
-            // row. Everything else about a step is bookkeeping.
-            Style::default()
-                .fg(if *cost > 0.0 { palette.warn } else { palette.muted })
-                .add_modifier(Modifier::ITALIC),
-        ))]),
+        Row::Step { text, cost, .. } => (
+            vec![Line::from(Span::styled(
+                format!("  {text}"),
+                // Cost is the part worth noticing, so it gets the only colour on
+                // the row. Everything else about a step is bookkeeping.
+                Style::default()
+                    .fg(if *cost > 0.0 { palette.warn } else { palette.muted })
+                    .add_modifier(Modifier::ITALIC),
+            ))],
+            None,
+        ),
         Row::Notice { text } => {
             // Split on newlines rather than embedding them in one `Line`.
             //
@@ -644,7 +727,7 @@ fn render_row(row: &Row, palette: &Palette, picked: bool) -> ListItem<'static> {
                     Line::from(Span::styled(format!("{prefix}{line}"), style))
                 })
                 .collect();
-            ListItem::new(lines)
+            (lines, None)
         }
     }
 }
@@ -886,17 +969,34 @@ fn draw_status(
     runtime: Option<&crate::runtime::Runtime>,
     palette: &Palette,
 ) {
+    let now = std::time::Instant::now();
+    let animated = app.animations();
+
+    // The working indicator. A spinner rather than the static dot it was, because
+    // the rotation is what says the app is still awake — a terminal over SSH looks
+    // identical to a hung one otherwise, and the loop only redraws when something
+    // is dirty, so "nothing changed" and "nothing happened" are the same picture.
+    let working = if app.running() {
+        let mark = motion::spinner_frame(app.running_for(now), animated).unwrap_or('\u{25cf}');
+        format!("{mark} ")
+    } else {
+        String::new()
+    };
+
+    // A toast outranks the working indicator: it is the one thing published to
+    // say "this happened and you did not ask for it", so the spinner must not
+    // push it out of the row it was given.
+    //
+    // It does not expire. A status line that clears itself destroys a message the
+    // user may have been reading, and a terminal has no notification area to put
+    // it in instead — the next message replaces it, which is what a status line
+    // is for.
     let left = if app.status_is_notice {
-        // A toast outranks the spinner in the bar. It is the one thing published
-        // to say "this happened and you did not ask for it", so the running
-        // indicator must not push it out of the row it was given.
-        format!("· {}", app.status)
-    } else if app.running() {
-        format!("● {}", app.status)
-    } else if app.status.is_empty() {
+        format!("· {} · ", app.status)
+    } else if app.status.is_empty() && !app.running() {
         "ready".to_string()
     } else {
-        app.status.clone()
+        format!("{working}{}", app.status)
     };
     let right = "Tab sessions · Ctrl+N new · Ctrl+C quit";
     let width = area.width as usize;

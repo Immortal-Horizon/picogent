@@ -82,7 +82,7 @@ fn event_loop(
     let mut dirty = true;
 
     while !app.should_quit {
-        if dirty && last_redraw.elapsed() >= TICK {
+        if should_draw(&app, dirty, last_redraw.elapsed()) {
             terminal.draw(|frame| ui::draw(frame, &mut app))?;
             last_redraw = Instant::now();
             dirty = false;
@@ -139,6 +139,23 @@ fn event_loop(
     // Restore the cursor before the alternate screen is torn down.
     terminal.draw(|frame| ui::draw(frame, &mut app))?;
     Ok(())
+}
+
+/// Whether this frame should be drawn.
+///
+/// Named and public because it *is* the redraw policy, and a policy that lives
+/// inline in the loop is a policy nothing can test.
+///
+///
+/// Three conditions, and the order is not arbitrary: the tick gate is a rate
+/// limit and applies to every frame, so it is checked first and a caller reading
+/// the tests cannot mistake "too soon" for "not needed".
+#[must_use]
+pub fn should_draw(app: &App, dirty: bool, since_last_redraw: Duration) -> bool {
+    if since_last_redraw < TICK {
+        return false;
+    }
+    dirty || app.needs_redraw_for_motion()
 }
 
 /// Reopens interrupted sessions and says so.

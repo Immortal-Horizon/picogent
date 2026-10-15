@@ -52,6 +52,17 @@ pub struct Palette {
     /// Window and panel outlines. Quieter than [`Palette::muted`], because a
     /// border is a frame and a frame should not read as content.
     pub border: Color,
+    /// A transcript row that has only just arrived.
+    ///
+    /// A meaning of its own rather than a brighter version of an existing one.
+    /// The palette names colours by what they *mean*, and reusing [`Palette::muted`]
+    /// or [`Palette::warn`] for "this is new" would give those two a second job
+    /// that a reader could not tell apart from the first — which is the mistake
+    /// the assistant's label made when it was green.
+    ///
+    /// Deliberately not [`Palette::accent`]: that is the user's own voice and the
+    /// selection, and nothing else is allowed it.
+    pub arriving: Color,
 }
 
 impl Palette {
@@ -73,6 +84,10 @@ impl Palette {
                 warn: indexed(179),
                 picked: indexed(238),
                 border: indexed(243),
+                // Brighter than `text` (252) without reaching `accent`, so a
+                // freshly-arrived row reads as "notice this" and settles to
+                // ordinary body text rather than to a brand colour.
+                arriving: indexed(159),
             },
             Theme::Light => Self {
                 // Same hues, inverted weight. The accent is the same colour
@@ -87,6 +102,7 @@ impl Palette {
                 warn: indexed(130),
                 picked: indexed(254),
                 border: indexed(244),
+                arriving: indexed(25),
             },
         }
     }

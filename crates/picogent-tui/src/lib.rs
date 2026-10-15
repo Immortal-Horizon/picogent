@@ -12,6 +12,7 @@
 pub mod jobs;
 pub mod layout;
 pub mod loop_;
+pub mod motion;
 pub mod palette;
 pub mod runtime;
 pub mod settings;

@@ -137,6 +137,14 @@ pub struct Settings {
     pub sidebar: Sidebar,
     pub diff_view: DiffView,
     pub show_thinking: bool,
+    /// Whether the interface marks state changes with motion.
+    ///
+    /// Was parsed and never read, under a comment saying so. It now gates
+    /// exactly three things, all of which are also correct without it: a newly
+    /// arrived row is marked for a moment, the working indicator rotates, and a
+    /// toast expires. With this off the first is never marked, the second is a
+    /// static dot, and the third stays until something else replaces it.
+    pub animations: bool,
     /// How many recent sessions the sidebar lists.
     pub sessions: usize,
 }
@@ -149,6 +157,7 @@ impl Default for Settings {
             sidebar: Sidebar::Auto,
             diff_view: DiffView::Auto,
             show_thinking: true,
+            animations: true,
             sessions: 20,
         }
     }
@@ -220,6 +229,7 @@ impl Settings {
 
         settings.mouse = tui.mouse;
         settings.show_thinking = tui.show_thinking;
+        settings.animations = tui.animations;
         settings.sessions = tui.sessions.max(1);
 
         (settings, problems)
