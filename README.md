@@ -1,0 +1,121 @@
+# Picogent
+
+A tiny, fast agentic coding harness in Rust. It runs a coding agent in a terminal
+against your own providers, remembers every session, and shows its work.
+
+```
+cargo install --path crates/picogent-cli
+picogent run
+```
+
+## What it is
+
+One process. One session. Your providers, your API keys, your machine.
+
+```console
+$ picogent run
+$ picogent run "add a healthcheck endpoint and test it"
+$ picogent run --continue                      # pick up the latest session
+$ picogent run -s ses_01H... --format json     # headless, machine-readable
+```
+
+Everything a session does is recorded as a durable event log in SQLite, so a
+session survives the process and `picogent replay <id>` can print it back. That is
+the difference between an agent you can inspect and one you have to trust.
+
+| | |
+|---|---|
+| **Providers** | Anthropic, OpenAI, Gemini — selected per message, not per session |
+| **Tools** | `read` `write` `edit` `patch` `glob` `grep` `shell` `webfetch` `sandbox` `browser` `task` `question`, plus `skill`, `websearch`, and anything MCP servers provide |
+| **Front end** | A terminal UI, and a headless mode that speaks JSON |
+| **Permissions** | Per-action, per-resource rules with wildcards; every grant can be revoked |
+
+## The parts that are unusual
+
+Most of this is table stakes for an agent harness. Four things here are not, and
+are the reason to look.
+
+**A patch tool, because models already know how to write one.** The most
+expensive mistake a model makes is reproducing a 400-line file to change one
+line. It spends output budget it did not have and rewrites 399 lines as a side
+effect. `patch` takes the file-oriented diff format models are trained on, and
+resolves every hunk *before* writing anything: a patch whose third file has a bad
+context leaves the first two untouched, because a half-applied patch leaves the
+model reasoning about a repository state it cannot see.
+
+**A formatter runs after every write.** A model reproduces text it read a turn
+or two ago, so its indentation is a guess, and a project with opinions rewrites
+it. Left alone, the model's next `read` disagrees with its own `edit` and it
+spends a whole turn working out why. `formatter = true` runs the project's own
+formatter and re-reads the result, so the model is told what actually landed.
+Off by default — a feature that rewrites your files should be something you
+turn on.
+
+**Cache breakpoints where they help.** A system prompt split into a stable half
+and a volatile one, with `cache_control` placed on the breakpoints that are
+actually worth reusing. Most of a long session is stable, and a provider will
+re-read all of it every turn unless told otherwise.
+
+**Tools that shrink, rather than truncate.** When output is too large to send, it
+goes to a file under the data directory and the model is told the path, so the
+part that matters survives instead of being discarded from the end. Retention is
+seven days.
+
+## Getting set up
+
+Picogent needs a provider key and a model catalog. Keys are read from the
+environment, conventionally:
+
+```sh
+export ANTHROPIC_API_KEY=...      # or OPENAI_API_KEY, GEMINI_API_KEY
+picogent run
+```
+
+`picogent config` inspects and edits configuration; `picogent agent` does the same
+for agents. Configuration lives in `picogent.json` in the workspace, or globally
+under your data directory, and a `--directory` chooses the workspace.
+
+
+## Building from source
+
+```sh
+cargo build --workspace --release    # -> target/release/picogent
+cargo test  --workspace             # 1202 tests
+```
+
+The release build is a single 9.4 MB binary. TLS is `rustls`, so there is no
+OpenSSL to install and no system TLS stack to agree with; there is no server, no
+daemon, and nothing to install beside the executable.
+
+CI runs on Linux, macOS and Windows. Windows is not incidental — a CRLF file
+losing its line endings on every edit is the kind of bug that only a Windows
+run finds, and this project was developed on it.
+
+## Project layout
+
+```
+crates/picogent-core/    engine: session loop, tools, providers, storage, TUI state
+crates/picogent-tui/     terminal front end
+crates/picogent-cli/     the `picogent` binary
+crates/picogent-store/   SQLite schema and migrations
+```
+
+There is **no `unsafe`** anywhere in the tree and CI enforces that, along with
+`clippy -D warnings`, `rustfmt`, and a declared minimum supported Rust version
+that is actually tested rather than merely declared.
+
+## What this release is not
+
+Honest about the gaps, because a `1.0` label on a project that overstates itself
+is worse than a `0.9`:
+
+- **No plugin system.** The seam is documented on `registry.rs` and nothing
+  pretends otherwise. We shipped and then deleted a hollow version of this rather
+  than keep an API surface that did nothing.
+- **No LSP.** Diagnostics would be the single largest quality win available and
+  they are not here.
+- **One user model.** Local, single-process. No sharing, no sync.
+
+## Licence
+
+MIT. See [`LICENSE`](./LICENSE).

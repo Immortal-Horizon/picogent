@@ -1,0 +1,147 @@
+# Changelog
+
+All notable changes to this project are recorded here.
+
+The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
+the project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
+with one departure, stated below.
+
+---
+
+## Unreleased
+
+Nothing yet.
+
+---
+
+## 1.0.0 — 2026-10-16
+
+The first tagged release. Everything below is in it; there is no earlier version
+to migrate from.
+
+**A note on the version number.** There was no `0.x` release, so there is no
+`0.x` upgrade path and no deprecation window to speak of. `1.0.0` marks the
+point where the shape is settled, not a claim that nothing will change — see
+"What is not stable" below.
+
+### Added
+
+**A patch tool.** Models emit diffs; `util::diff` could compute one and had no
+way to read one, so a format every model is trained on was unavailable. Takes
+adds, updates, moves and deletes across several files in one call. Every hunk is
+resolved against the filesystem before anything is written, so a patch that
+fails on its third file leaves the first two untouched — a half-applied patch
+leaves the model reasoning about a repository state it cannot see.
+
+**A post-edit formatter.** Six built-ins (`rustfmt`, `gofmt`, `shfmt`, `nixfmt`,
+`black`, `prettier`), each claimed only when the project has its own
+configuration file, and resolved against the repository root so an unrelated
+project further up the tree cannot claim a file in this one. Off by default;
+`formatter = true` runs the table, a map configures it by name, and a configured
+`command` replaces detection entirely. A formatter that cannot start does not
+fail the write that preceded it.
+
+**User-defined commands.** A markdown file under `commands/`, `command/` or
+`.picogent/commands/` becomes `/name`, with `$1..$9` and `$ARGUMENTS`
+substitution and `` !`command` `` shell interpolation. `agent:` and `model:` in
+the frontmatter switch the session.
+
+**Lazy skill disclosure.** Skills are a catalogue in the system prompt rather
+than their full text, loaded on demand by a `skill` tool or an `@name` mention.
+The cost of the old shape grew with every skill a user added, and was invisible
+until the bill arrived.
+
+**Tool-output spill-to-file.** Output too large to send is written under the
+data directory and the path is returned, so the part that matters survives
+instead of being discarded from the end. Seven-day retention.
+
+**Prompt cache breakpoints.** The system prompt is split into a stable half and
+a volatile one, with `cache_control` placed on the breakpoints worth reusing.
+Anthropic only, and the first two tiers of prompt caching do not behave the same
+way across providers.
+
+**A UTF-8 BOM handled properly, everywhere.** It was three tools failing in three
+different ways: `patch` could not touch line 1 of a marked file at all, `write`
+dropped it silently, and `edit` worked only by accident. `read` was also handing
+the marker to the model as an invisible character, so whether it reproduced the
+marker on the way back was a coin flip. The marker now never reaches the model or
+a matcher, and comes back because the file had it.
+
+**CRLF-preserving edits.** `read` shows the model `\n` whatever the file has, and
+the matcher compared those bytes against raw ones — so on a CRLF file every edit
+fell through to the tolerant tier and rewrote the file's line endings. One LF
+line per edit, and every diff afterwards showed the damage. Matching now runs
+against an LF view with offsets mapped back, and replacement lines take their
+endings from the region they replace.
+
+**A `/skills` picker and a `/commands` listing.** Selecting a skill injects it
+unconditionally, because a skill the user picked is a skill they meant.
+
+### Changed
+
+**`boundary_path` grew a `boundary_paths` sibling.** `patch` acts on every file
+it names, and a check that stopped at the first would let a patch name one file
+inside the workspace and one outside it while still reporting that the boundary
+was enforced. `boundary_path` remains, defaulting through to the new method, so
+the fifteen single-path tools are unchanged.
+
+**`patch` is gated as `edit` rather than as `patch`.** One permission rule
+covering all three ways of changing a file is what a user means when they write
+one.
+
+**CI runs on Linux, macOS and Windows.** Windows is not incidental: a CRLF file
+losing its line endings on every edit is the kind of bug only a Windows run
+finds, and this project was developed on it.
+
+**Tests run with `--no-fail-fast`.** One red binary used to hide the state of the
+other forty-four, and the report said "1 failed" when in fact one binary failed
+and forty-three never ran.
+
+### Fixed
+
+**Two races in the suite.** A TUI test asserted a view said "running" by starting
+a process that slept three seconds and rendering after — so under a full-workspace
+run the window elapsed, the view correctly said "exited", and the test failed. It
+was measuring the scheduler; it is now built from a constructed job state, and
+the binary is 2.4 seconds faster. The background-job sweep chose which job to
+drop by a millisecond clock, so jobs started in the same millisecond tied and the
+tie was broken by hash ordering; jobs now carry a monotonic sequence.
+
+### Removed
+
+**The plugin system.** `plugin.rs` was 111 lines that walked a directory, logged
+filenames, and implemented a compaction hook as a `tracing::debug!`. It was the
+only place this project shipped an API surface that did nothing, and a surface
+that advertises a capability and does not is worse than no surface. The
+deferral rationale is recorded on `registry.rs`, which is where a plugin system
+would attach.
+
+### Fixed, but the version had no single source
+
+
+`tests/versioning.rs` now fails the build if any member declares a literal
+version, if the declared version is not a plain semver triple, if a document
+quotes a different one, if the `User-Agent` disagrees, or if the on-disk schema
+version is ever made to track the crate version — the two count different things
+and coupling them would mean a patch release forcing a schema change or a schema
+change forcing a major release.
+
+### What is not stable
+
+Semantic Versioning says 1.0.0 promises a stable interface. This release does not
+make that promise for the on-disk format:
+
+- **The SQLite schema may gain migrations on any release.** `picogent_store::
+  VERSION` counts migrations, is append-only, and is unrelated to the crate
+  version. Migrations from any released version upgrade cleanly, and the version
+  probe is a test rather than a convention.
+- **Configuration keys may be added.** An unrecognised key is reported as a
+  warning naming the key, and keys that were *removed* say so explicitly rather
+  than reading as typos.
+- **Markdown frontmatter for agents, commands and skills may gain fields.**
+
+
+---
+
+[Unreleased]: https://github.com/anomalyco/picogent/compare/v1.0.0...HEAD
+[1.0.0]: https://github.com/anomalyco/picogent/releases/tag/v1.0.0

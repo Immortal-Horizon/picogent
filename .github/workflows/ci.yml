@@ -12,7 +12,15 @@ env:
 
 jobs:
   check:
-    runs-on: ubuntu-latest
+    strategy:
+      # `fail-fast: false` so one broken platform does not hide the state of the
+      # others. With it on, a Windows-only failure cancels the macOS run and the
+      # report says "cancelled", which reads as "not run" rather than "not run
+      # because something else broke".
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
 
@@ -29,6 +37,26 @@ jobs:
       - name: Formatting
         run: cargo fmt --all --check
 
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked
+
+      - name: Build
+        run: cargo build --workspace --locked
+
+      - name: Test
+        # `--no-fail-fast` so every binary runs even when an earlier one fails.
+        # Without it one red binary hides the state of the other forty-four,
+        # and the report says "1 failed" when in fact one binary failed and
+        # forty-three never ran. That is how a suite stops being evidence.
+        run: cargo test --workspace --locked --no-fail-fast
+
+  line_endings:
+    # Not part of the matrix: this is a property of the repository, not of a
+    # platform, and it only has to be checked once.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
       - name: Line endings
         run: |
           # `cargo fmt` does not descend into `include!`d files, so a tracked
@@ -36,40 +64,15 @@ jobs:
           # passes -- which is how tests/support/contrast.rs came to carry ten
           # CRLF endings unnoticed. `.gitattributes` normalises at checkout;
           # this catches it being reintroduced by a later edit.
+          #
+          # `git ls-files` output is CRLF-terminated on Windows checkouts, which
+          # is why this runs on one runner instead of three.
           found=$(git ls-files '*.rs' | xargs grep -l $'\r' || true)
           if [ -n "$found" ]; then
             echo "CR byte in tracked .rs files, which must be LF:"
             echo "$found"
             exit 1
           fi
-
-      - name: Clippy
-        run: cargo clippy --workspace --all-targets
-
-      - name: Build
-        run: cargo build --workspace --locked
-
-      - name: Test
-        run: cargo test --workspace --locked
-
-  msrv:
-    # `rust-version = "1.98"` is declared in Cargo.toml and nothing tested it, so
-    # a dependency could raise the floor and the declaration would keep lying:
-    # `stable` stays green while the stated minimum stops building. The comment
-    # in the `check` job claimed CI exercises the MSRV "as the floor"; this job
-    # is what makes that true.
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - name: Install the declared MSRV
-        run: |
-          rustup toolchain install 1.98 --profile minimal
-          rustup default 1.98
-      - uses: Swatinem/rust-cache@v2
-      - name: Build at the declared minimum
-        run: cargo build --workspace --locked
-      - name: Test at the declared minimum
-        run: cargo test --workspace --locked
 
   no_unsafe:
     # There is no `unsafe` in the tree today, so this enforces the status quo
@@ -97,3 +100,39 @@ jobs:
             echo "delete this step."
             exit 1
           fi
+
+  versioning:
+    # The release version has one home, and this is what stops it acquiring
+    # others. It lives in `tests/versioning.rs` rather than here because it is a
+    # property of the source tree and belongs to the suite -- a CI-only check is a
+    # check that stops running the moment CI is skipped, which is exactly when
+    # someone is about to bump a version.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install the pinned toolchain
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+      - uses: Swatinem/rust-cache@v2
+      - name: One version, one source
+        run: cargo test -p picogent-core --test versioning
+
+  msrv:
+    # `rust-version = "1.98"` is declared in Cargo.toml and nothing tested it, so
+    # a dependency could raise the floor and the declaration would keep lying:
+    # `stable` stays green while the stated minimum stops building. The comment
+    # in the `check` job claimed CI exercises the MSRV "as the floor"; this job
+    # is what makes that true.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install the declared MSRV
+        run: |
+          rustup toolchain install 1.98 --profile minimal
+          rustup default 1.98
+      - uses: Swatinem/rust-cache@v2
+      - name: Build at the declared minimum
+        run: cargo build --workspace --locked
+      - name: Test at the declared minimum
+        run: cargo test --workspace --locked --no-fail-fast

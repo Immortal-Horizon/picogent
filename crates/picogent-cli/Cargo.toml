@@ -6,6 +6,10 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+# The workspace has two binaries and `cargo run` has to pick one. Without this it
+# errors, which makes the first thing anyone tries after `cargo build` fail. It is
+# a package key, not a workspace key, which is why it is here.
+default-run = "picogent"
 
 [[bin]]
 name = "picogent"
