@@ -1208,6 +1208,7 @@ pub fn palette_entries() -> Vec<(&'static str, &'static str)> {
         ("/interrupt", "stop the running turn"),
         ("/jobs", "watch a background command's output"),
         ("/skills", "name a skill to use it on the next message"),
+        ("/commands", "list the commands you have defined"),
         ("/sessions", "switch session"),
         ("/rename", "rename this session"),
         ("/fork", "copy this session and switch to the copy"),

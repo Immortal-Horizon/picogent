@@ -1487,10 +1487,30 @@ impl App {
     }
 
     pub fn submit(&mut self, runtime: &Runtime, tokio: &tokio::runtime::Handle) {
-        let text = self.composer.trim().to_string();
-        if text.is_empty() || self.running() {
+        let typed = self.composer.trim().to_string();
+        if typed.is_empty() || self.running() {
             return;
         }
+        // A leading `/name` is expanded here rather than in the engine, because
+        // the engine has the commands but not the user's intent, and `/review`
+        // only means the review command because someone typed it that way.
+        //
+        // A failure to expand is reported and nothing is sent. Falling back to
+        // sending the raw `/name` would put a line the model cannot act on into
+        // the conversation as though the command had run.
+        let expansion = picogent_core::command::resolve(&typed, &runtime.commands());
+        let text = match &expansion {
+            Some(expansion) => expansion.text.clone(),
+            None => {
+                if let Err(err) =
+                    picogent_core::command::check_expansion(&typed, &runtime.commands())
+                {
+                    self.push_row(Row::Notice { text: err });
+                    return;
+                }
+                typed.clone()
+            }
+        };
         if self.session_id.is_none() {
             match tokio.block_on(runtime.manager.create(CreateOptions::default())) {
                 Ok(session) => {
@@ -1504,6 +1524,37 @@ impl App {
             }
         }
         let Some(session_id) = self.session_id.clone() else { return };
+        // A command's `agent:` and `model:` are honoured rather than parsed and
+        // ignored. They were shipped as frontmatter that did nothing, which is
+        // the same shape as the plugin module: a field that reads as set, is set,
+        // and changes nothing. The switches are ordered agent-then-model so the
+        // model's resolution sees the agent it belongs to.
+        if let Some(expansion) = &expansion {
+            if let Some(agent) = &expansion.agent {
+                if let Err(err) = tokio.block_on(runtime.manager.switch_agent(&session_id, agent)) {
+                    self.push_row(Row::Notice {
+                        text: format!(
+                            "command `{name}` wants agent `{agent}`: {err}",
+                            name = expansion.command
+                        ),
+                    });
+                    return;
+                }
+                self.set_status(format!("agent: {agent}"));
+            }
+            if let Some(model) = &expansion.model {
+                if let Err(err) = tokio.block_on(runtime.manager.switch_model(&session_id, model)) {
+                    self.push_row(Row::Notice {
+                        text: format!(
+                            "command `{name}` wants model `{model}`: {err}",
+                            name = expansion.command
+                        ),
+                    });
+                    return;
+                }
+                self.set_status(format!("model: {model}"));
+            }
+        }
         // Resolved here rather than in the engine: the engine has skills but not
         // the *user's* intent, and an `@name` only means something because someone
         // typed it. A message with no mention is sent untouched.
@@ -1621,6 +1672,7 @@ impl App {
             "/sessions" => self.show_sessions(),
             "/jobs" => self.begin_jobs(runtime, tokio),
             "/skills" => self.begin_skills(runtime),
+            "/commands" => self.list_commands(runtime),
             "/rename" => self.rename(runtime, tokio, argument),
             "/fork" => self.fork(runtime, tokio),
             "/revert" => self.revert(runtime, tokio),
@@ -1890,6 +1942,25 @@ impl App {
             (1, 1) => Some("/jobs · 1 running".to_string()),
             (0, _) => Some("/jobs".to_string()),
             (running, _) => Some(format!("/jobs · {running} running")),
+        }
+    }
+
+    /// Lists the user-defined commands, or says there are none.
+    ///
+    /// Rows rather than a mode, for the same reason `/agents` and `/mcp` are rows:
+    /// they report, and a mode showing only text is a mode you have to dismiss
+    /// before reading the transcript again.
+    pub fn list_commands(&mut self, runtime: &Runtime) {
+        let commands = runtime.commands();
+        if commands.is_empty() {
+            self.push_row(Row::Notice {
+                text: "no commands defined -- put a .md file in ./commands/ and run /reload".into(),
+            });
+            return;
+        }
+        self.push_row(Row::Notice { text: format!("{} command(s):", commands.len()) });
+        for command in commands {
+            self.push_row(Row::Notice { text: format!("  {}", command.summary()) });
         }
     }
 
