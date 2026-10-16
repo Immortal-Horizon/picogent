@@ -168,6 +168,12 @@ pub enum Mode {
     Picking { at: usize },
     /// The session switcher.
     Sessions,
+    /// The skill picker.
+    ///
+    /// A list to navigate and `Enter` to name a skill in the composer, which is
+    /// what makes lazy loading safe: the user can always say "use this one" and
+    /// have its body injected whether or not the model would have reached for it.
+    Skills,
     /// This session's background commands.
     Jobs,
     /// A command's output, full screen.
@@ -221,6 +227,7 @@ impl Mode {
             Mode::Transcript => ModeKind::Transcript,
             Mode::Picking { .. } => ModeKind::Picking,
             Mode::Sessions => ModeKind::Sessions,
+            Mode::Skills => ModeKind::Skills,
             Mode::Jobs => ModeKind::Jobs,
             Mode::Output(_) => ModeKind::Output,
             Mode::Diff(_) => ModeKind::Diff,
@@ -244,6 +251,7 @@ pub enum ModeKind {
     Transcript,
     Picking,
     Sessions,
+    Skills,
     Jobs,
     Output,
     Diff,
@@ -257,10 +265,11 @@ impl ModeKind {
     /// [`Mode::kind`], because `kind()` is a hand-written mirror of the enum and
     /// a variant added to one and forgotten in the other would become a mode
     /// that cannot be recognised — and so can never be closed.
-    pub const ALL: [ModeKind; 9] = [
+    pub const ALL: [ModeKind; 10] = [
         ModeKind::Transcript,
         ModeKind::Picking,
         ModeKind::Sessions,
+        ModeKind::Skills,
         ModeKind::Jobs,
         ModeKind::Output,
         ModeKind::Diff,
@@ -275,6 +284,7 @@ impl ModeKind {
             ModeKind::Transcript => "transcript",
             ModeKind::Picking => "picking",
             ModeKind::Sessions => "sessions",
+            ModeKind::Skills => "skills",
             ModeKind::Jobs => "jobs",
             ModeKind::Output => "output",
             ModeKind::Diff => "diff",
@@ -388,6 +398,14 @@ pub struct App {
     pub palette_index: usize,
     /// Where the jobs list's selection is.
     pub jobs_index: usize,
+    /// Skills available to name, and where the picker's selection is.
+    ///
+    /// A snapshot taken when the picker opens rather than a live view of the
+    /// runtime, so the list cannot change under the cursor mid-navigation.
+    /// Re-taken by `/reload`, which is the moment a user who just wrote a
+    /// `SKILL.md` expects to see it.
+    pub skills: Vec<picogent_core::skill::Skill>,
+    pub skill_index: usize,
     /// How far the open diff is scrolled, in lines.
     ///
     /// Kept beside the mode rather than inside it for the reason above, but this
@@ -692,6 +710,11 @@ impl App {
             sessions,
             session_index: 0,
             session_id,
+            // Taken once here rather than per `/skills`: the picker snapshots the
+            // list so it cannot change under the cursor, and an empty list at
+            // startup is corrected by `/reload`.
+            skills: runtime.skills(),
+            skill_index: 0,
             rows: Vec::new(),
             arrived: Vec::new(),
             composer: String::new(),
@@ -1481,6 +1504,13 @@ impl App {
             }
         }
         let Some(session_id) = self.session_id.clone() else { return };
+        // Resolved here rather than in the engine: the engine has skills but not
+        // the *user's* intent, and an `@name` only means something because someone
+        // typed it. A message with no mention is sent untouched.
+        let (text, mentions) = picogent_core::skill::resolve_mentions(&text, &runtime.skills());
+        for name in &mentions.unknown {
+            self.push_row(Row::Notice { text: format!("no skill named `@{name}`") });
+        }
         let input = PromptInput::new(text.clone());
         if let Err(err) = tokio.block_on(runtime.manager.prompt(&session_id, input)) {
             self.set_status(format!("could not send the prompt: {err}"));
@@ -1590,6 +1620,7 @@ impl App {
             }
             "/sessions" => self.show_sessions(),
             "/jobs" => self.begin_jobs(runtime, tokio),
+            "/skills" => self.begin_skills(runtime),
             "/rename" => self.rename(runtime, tokio, argument),
             "/fork" => self.fork(runtime, tokio),
             "/revert" => self.revert(runtime, tokio),
@@ -1860,6 +1891,66 @@ impl App {
             (0, _) => Some("/jobs".to_string()),
             (running, _) => Some(format!("/jobs · {running} running")),
         }
+    }
+
+    /// Opens the skill picker.
+    ///
+    /// Entering a mode whose list is empty is worse than saying there is nothing
+    /// there, so an empty workspace reports instead of opening. The status bar
+    /// says the same thing, and this is the path a user takes when they did not
+    /// believe it.
+    pub fn begin_skills(&mut self, runtime: &Runtime) {
+        self.skills = runtime.skills();
+        self.skill_index = 0;
+        if self.skills.is_empty() {
+            self.push_row(Row::Notice {
+                text: "no skills found — put a SKILL.md in ./skills/ and run /reload".into(),
+            });
+            return;
+        }
+        self.enter(Mode::Skills);
+    }
+
+    /// Moves the picker's selection.
+    ///
+    /// Clamped, like every other list: wrapping in a short list means `↓` at the
+    /// end silently selects something else, and a picker that moves the cursor
+    /// somewhere you did not ask for is worse than one that stops.
+    pub fn move_skill(&mut self, delta: isize) {
+        if self.skills.is_empty() {
+            return;
+        }
+        let len = self.skills.len() as isize;
+        self.skill_index = (self.skill_index as isize + delta).clamp(0, len - 1) as usize;
+    }
+
+    /// The skill under the cursor.
+    pub fn chosen_skill(&self) -> Option<&picogent_core::skill::Skill> {
+        self.skills.get(self.skill_index)
+    }
+
+    /// Names the chosen skill in the composer and closes the picker.
+    ///
+    /// The mention is inserted rather than the body, so the composer still shows
+    /// what the user is about to send and can delete it. That matters because
+    /// `@name` is resolved at submit: the transcript shows the token, the model
+    /// gets the body, and neither has to guess what the other meant.
+    pub fn use_skill(&mut self) {
+        let Some(skill) = self.chosen_skill().map(|skill| skill.name.clone()) else {
+            self.close_mode();
+            return;
+        };
+        self.insert_mention(&skill);
+        self.close_mode();
+    }
+
+    /// Puts `@name` in the composer, with the spacing a word needs.
+    fn insert_mention(&mut self, name: &str) {
+        if !self.composer.is_empty() && !self.composer.ends_with(char::is_whitespace) {
+            self.composer.push(' ');
+        }
+        self.composer.push('@');
+        self.composer.push_str(name);
     }
 
     /// The picked message, with a short quote of it.
@@ -2682,6 +2773,7 @@ mod mode_tests {
             Mode::Transcript,
             Mode::Picking { at: 0 },
             Mode::Sessions,
+            Mode::Skills,
             Mode::Jobs,
             Mode::Output(Box::new(output_view())),
             Mode::Diff(Box::new(DiffOverlay { path: String::new(), body: String::new() })),

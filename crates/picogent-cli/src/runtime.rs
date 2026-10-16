@@ -68,7 +68,8 @@ impl Runtime {
             self.bus.clone(),
             Arc::clone(&self.store),
         ));
-        let tools = register_mcp_tools(&self.mcp, &self.config, Some(self.consent_gate()));
+        let skills = picogent_core::session::discover_skills(&self.cwd, &self.cwd);
+        let tools = register_mcp_tools(&self.mcp, &self.config, Some(self.consent_gate()), skills);
         SessionManager::new(
             Arc::new(self.config.clone()),
             Arc::clone(&self.store),
@@ -119,10 +120,20 @@ fn register_mcp_tools(
     mcp: &picogent_core::mcp::McpRegistry,
     config: &picogent_core::Config,
     consent: Option<Arc<picogent_core::search::consent::ConsentGate>>,
+    skills: Vec<picogent_core::skill::Skill>,
 ) -> Arc<ToolRegistry> {
     let tools = Arc::new(ToolRegistry::from_config_with_consent(config, consent));
     for tool in mcp.tools() {
         tools.register(picogent_core::registry::ToolEdit::add(tool));
+    }
+    // A headless run needs this as much as the TUI does. Without it the system
+    // prompt carries a catalog telling the model to call a `skill` tool it does
+    // not have — the worst kind of prompt: an instruction to use a capability
+    // the model can see missing.
+    if !skills.is_empty() {
+        tools.register(picogent_core::registry::ToolEdit::Add(Arc::new(
+            picogent_core::tool::skill::SkillTool::new(skills),
+        )));
     }
     tools
 }
