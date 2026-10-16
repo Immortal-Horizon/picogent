@@ -49,6 +49,7 @@ fn job_payload(id: &str, command: &str, outcome: Outcome) -> Value {
         workdir: std::path::PathBuf::from("/w"),
         path: std::path::PathBuf::from(format!("/tmp/{id}.out")),
         started_at: 1000,
+        sequence: 1,
         elapsed_ms: Some(4000),
         outcome,
         bytes: 64,
@@ -304,16 +305,69 @@ fn a_running_commands_output_is_on_screen() {
 
 /// The view has to say the command is still running. A log that stops growing
 /// looks identical to a command that stopped.
+///
+/// Driven from a constructed `Outcome::Running` rather than from a real process
+/// that sleeps. The claim is about how the view renders a running job, and the
+/// view is a pure function of the job list — so a real process bought a race and
+/// no coverage. It was a three-second window asserted with no margin, and under a
+/// whole-workspace run that window elapsed between the spawn and the render, so
+/// the view correctly said "exited" and the test failed. The process version was
+/// measuring the scheduler.
 #[test]
 fn the_view_says_a_command_is_still_running() {
     let harness = support::harness();
-    let nap =
-        if cfg!(windows) { "Start-Sleep -Seconds 3; echo late" } else { "sleep 3; echo late" };
-    let (mut app, _) = viewing(&harness, nap);
+    let mut app = harness.app();
+    app.session_id = Some("ses_test".to_string());
+    app.on_event(
+        &harness.runtime,
+        &event("shell.started", job_payload("sh_slow", "cargo build --release", Outcome::Running)),
+    );
+    app.jobs = vec![Job {
+        id: "sh_slow".into(),
+        session_id: "ses_test".into(),
+        command: "cargo build --release".into(),
+        workdir: std::path::PathBuf::from("/w"),
+        path: std::path::PathBuf::from("/tmp/sh_slow.out"),
+        started_at: 1000,
+        sequence: 1,
+        elapsed_ms: None,
+        outcome: Outcome::Running,
+        bytes: 0,
+    }];
+    app.jobs_index = 0;
+    app.open_job(&harness.runtime, harness.tokio.handle());
 
+    let screen = render(&mut app, 100, 24).join("\n");
+    assert!(screen.contains("running"), "a running command is not labelled as such:\n{screen}");
+}
+
+/// And the same view, one state on: the label has to change, or "running" says
+/// nothing. Without both halves the assertion above would pass on a view that
+/// printed the word unconditionally.
+#[test]
+fn the_same_view_stops_saying_running_once_the_command_exits() {
+    let harness = support::harness();
+    let mut app = harness.app();
+    app.session_id = Some("ses_test".to_string());
+    app.jobs = vec![Job {
+        id: "sh_done".into(),
+        session_id: "ses_test".into(),
+        command: "cargo build --release".into(),
+        workdir: std::path::PathBuf::from("/w"),
+        path: std::path::PathBuf::from("/tmp/sh_done.out"),
+        started_at: 1000,
+        sequence: 1,
+        elapsed_ms: Some(4000),
+        outcome: Outcome::Exited(0),
+        bytes: 64,
+    }];
+    app.jobs_index = 0;
+    app.open_job(&harness.runtime, harness.tokio.handle());
+
+    let screen = render(&mut app, 100, 24).join("\n");
     assert!(
-        render(&mut app, 100, 24).join("\n").contains("running"),
-        "a command still going is not labelled as such"
+        !screen.contains("still running"),
+        "a finished command is still labelled as running:\n{screen}"
     );
 }
 

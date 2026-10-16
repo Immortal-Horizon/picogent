@@ -10,6 +10,7 @@ fn job() -> Job {
         workdir: std::path::PathBuf::from("."),
         path: std::path::PathBuf::from("x"),
         started_at: 0,
+        sequence: 0,
         elapsed_ms: None,
         outcome: Outcome::Running,
         bytes: 0,
