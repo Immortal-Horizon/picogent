@@ -64,14 +64,36 @@ pub async fn execute(runtime: &Runtime, options: RunOptions) -> Result<(), Strin
         eprintln!();
     }
 
+    // A leading `/name` is expanded before the prompt is built, so a headless
+    // run gets the same commands a TUI session does. An unknown slash command is
+    // not an error here: it is a message the user wants sent, and `run` has
+    // always sent whatever it was given.
+    let commands = picogent_core::session::discover_commands(&runtime.cwd, &runtime.cwd);
+    let expansion = picogent_core::command::resolve(&options.text, &commands);
+    let text = expansion.as_ref().map_or_else(|| options.text.clone(), |e| e.text.clone());
+    // A command's `agent:` and `model:` are honoured, not parsed and ignored.
+    // Ordered agent-then-model so the model resolves against the agent it
+    // belongs to. A switch that fails stops the turn rather than running it on
+    // the wrong one, which is what "silently does nothing" looks like.
+    if let Some(expansion) = &expansion {
+        if let Some(agent) = &expansion.agent {
+            manager
+                .switch_agent(&session.id, agent)
+                .await
+                .map_err(|err| format!("/{} wants agent `{agent}`: {err}", expansion.command))?;
+        }
+        if let Some(model) = &expansion.model {
+            manager
+                .switch_model(&session.id, model)
+                .await
+                .map_err(|err| format!("/{} wants model `{model}`: {err}", expansion.command))?;
+        }
+    }
+
     manager
         .prompt(
             &session.id,
-            PromptInput {
-                text: options.text.clone(),
-                agent: options.agent.clone(),
-                ..Default::default()
-            },
+            PromptInput { text, agent: options.agent.clone(), ..Default::default() },
         )
         .await
         .map_err(|err| err.to_string())?;

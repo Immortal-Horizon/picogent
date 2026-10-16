@@ -7,7 +7,7 @@ use picogent_core::mcp::McpRegistry;
 use picogent_core::permission::{Mode, Permissions};
 use picogent_core::provider::registry::Registry;
 use picogent_core::registry::ToolEdit;
-use picogent_core::session::{SessionManager, discover_skills};
+use picogent_core::session::{SessionManager, discover_commands, discover_skills};
 use picogent_core::tool::ToolRegistry as Tools;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -49,6 +49,11 @@ pub struct Runtime {
     /// held only to clone a `Vec` out, never across an await, so the picker always
     /// sees one coherent list rather than a set changing under it.
     pub skills: Arc<std::sync::Mutex<Vec<picogent_core::skill::Skill>>>,
+    /// User-defined commands, and what `/commands` lists.
+    ///
+    /// Same shape and same reason as `skills`: re-read on `/reload`, because a
+    /// user who just wrote a command file should not have to restart to use it.
+    pub commands: Arc<std::sync::Mutex<Vec<picogent_core::command::Command>>>,
 }
 
 impl Runtime {
@@ -83,6 +88,7 @@ impl Runtime {
         let tools = register_mcp_tools(&mcp.lock().await.clone());
         let skills = Arc::new(std::sync::Mutex::new(discover_skills(&cwd, &cwd)));
         register_skill_tool(&tools, &skills);
+        let commands = Arc::new(std::sync::Mutex::new(discover_commands(&cwd, &cwd)));
 
         let manager = SessionManager::new(
             Arc::new(config.clone()),
@@ -110,6 +116,7 @@ impl Runtime {
             mcp,
             tools,
             skills,
+            commands,
         })
     }
 
@@ -124,6 +131,11 @@ impl Runtime {
     /// would make a `/reload` deadlock the event loop from the drawing side.
     pub fn skills(&self) -> Vec<picogent_core::skill::Skill> {
         self.skills.lock().unwrap_or_else(|err| err.into_inner()).clone()
+    }
+
+    /// A snapshot of the user-defined commands for this workspace.
+    pub fn commands(&self) -> Vec<picogent_core::command::Command> {
+        self.commands.lock().unwrap_or_else(|err| err.into_inner()).clone()
     }
 
     /// Recent sessions, newest first.
@@ -173,6 +185,8 @@ impl Runtime {
         // previous list in place whenever the new discovery found nothing.
         self.tools.register(ToolEdit::Apply(Arc::new(picogent_core::registry::remove_mcp_tools)));
         *self.skills.lock().unwrap_or_else(|err| err.into_inner()) = skills;
+        *self.commands.lock().unwrap_or_else(|err| err.into_inner()) =
+            discover_commands(&self.cwd, &self.cwd);
         register_skill_tool(&self.tools, &self.skills);
 
         let reconnected = McpRegistry::connect_all(&config.mcp).await;
