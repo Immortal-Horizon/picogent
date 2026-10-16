@@ -2876,6 +2876,7 @@ mod mode_tests {
             workdir: std::path::PathBuf::from("/w"),
             path: std::path::PathBuf::from("/tmp/sh_test.out"),
             started_at: 0,
+            sequence: 0,
             elapsed_ms: None,
             outcome: picogent_core::shell::Outcome::Running,
             bytes: 0,
