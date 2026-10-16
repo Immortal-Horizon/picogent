@@ -7,7 +7,7 @@ use picogent_core::mcp::McpRegistry;
 use picogent_core::permission::{Mode, Permissions};
 use picogent_core::provider::registry::Registry;
 use picogent_core::registry::ToolEdit;
-use picogent_core::session::SessionManager;
+use picogent_core::session::{SessionManager, discover_skills};
 use picogent_core::tool::ToolRegistry as Tools;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -42,6 +42,13 @@ pub struct Runtime {
     /// The tool registry every session reads. Edits land here; sessions hold
     /// the same handle, so they see them without being rebuilt.
     pub tools: Arc<Tools>,
+    /// Skills discovered for this workspace, and what `/skills` lists.
+    ///
+    /// Behind a mutex for the same reason as `mcp`: `/reload` replaces the whole
+    /// list, and the picker reads it from a synchronous key handler. The lock is
+    /// held only to clone a `Vec` out, never across an await, so the picker always
+    /// sees one coherent list rather than a set changing under it.
+    pub skills: Arc<std::sync::Mutex<Vec<picogent_core::skill::Skill>>>,
 }
 
 impl Runtime {
@@ -74,6 +81,8 @@ impl Runtime {
 
         let mcp = Arc::new(Mutex::new(Arc::new(McpRegistry::connect_all(&config.mcp).await)));
         let tools = register_mcp_tools(&mcp.lock().await.clone());
+        let skills = Arc::new(std::sync::Mutex::new(discover_skills(&cwd, &cwd)));
+        register_skill_tool(&tools, &skills);
 
         let manager = SessionManager::new(
             Arc::new(config.clone()),
@@ -100,11 +109,21 @@ impl Runtime {
             settings_problems,
             mcp,
             tools,
+            skills,
         })
     }
 
     pub fn project_id(&self) -> Result<String, String> {
         self.store.ensure_project(&self.cwd.to_string_lossy()).map_err(|err| err.to_string())
+    }
+
+    /// A snapshot of the skills discovered for this workspace.
+    ///
+    /// Cloned rather than borrowed because the caller outlives the lock: the
+    /// picker holds its list across frames, and holding a `MutexGuard` in `App`
+    /// would make a `/reload` deadlock the event loop from the drawing side.
+    pub fn skills(&self) -> Vec<picogent_core::skill::Skill> {
+        self.skills.lock().unwrap_or_else(|err| err.into_inner()).clone()
     }
 
     /// Recent sessions, newest first.
@@ -134,11 +153,27 @@ impl Runtime {
     /// reload cannot tell it from one that did nothing.
     pub async fn reload(&self) -> Result<picogent_core::registry::ReloadReport, String> {
         let config = Config::load(&self.cwd).map_err(|err| err.to_string())?;
+        Ok(self
+            .apply_reload(&config, picogent_core::session::discover_skills(&self.cwd, &self.cwd))
+            .await)
+    }
+
+    /// The reload itself, with discovery passed in rather than done here, so a
+    /// test can drive it without a config on disk.
+    async fn apply_reload(
+        &self,
+        config: &Config,
+        skills: Vec<picogent_core::skill::Skill>,
+    ) -> picogent_core::registry::ReloadReport {
         let before = picogent_core::registry::tool_names(&self.tools.scope());
 
         // Remove first, or a reload is a union of everything ever configured and
-        // never a subtraction.
+        // never a subtraction. Skills go with the MCP tools so a `SKILL.md` that
+        // was deleted stops being offered — overwriting the tool would leave the
+        // previous list in place whenever the new discovery found nothing.
         self.tools.register(ToolEdit::Apply(Arc::new(picogent_core::registry::remove_mcp_tools)));
+        *self.skills.lock().unwrap_or_else(|err| err.into_inner()) = skills;
+        register_skill_tool(&self.tools, &self.skills);
 
         let reconnected = McpRegistry::connect_all(&config.mcp).await;
         let mut report = picogent_core::registry::ReloadReport {
@@ -166,7 +201,7 @@ impl Runtime {
         let after = picogent_core::registry::tool_names(&self.tools.scope());
         report.removed = before.iter().filter(|name| !after.contains(name)).cloned().collect();
         report.tools = after;
-        Ok(report)
+        report
     }
 }
 
@@ -180,4 +215,25 @@ pub fn register_mcp_tools(mcp: &McpRegistry) -> Arc<Tools> {
         tools.register(ToolEdit::add(tool));
     }
     tools
+}
+
+/// Registers the `skill` tool, if this workspace has any skills.
+///
+/// An edit rather than a built-in, because the set is per-workspace and changes
+/// under `/reload`. `ToolEdit::Add` replaces a tool of the same name in place, so
+/// re-registering refreshes the list rather than stacking copies that shadow each
+/// other.
+///
+/// Removed first either way: a workspace whose skills were all deleted must stop
+/// advertising the tool, and adding nothing over a stale `skill` entry would leave
+/// the previous list callable.
+fn register_skill_tool(
+    tools: &Tools,
+    skills: &Arc<std::sync::Mutex<Vec<picogent_core::skill::Skill>>>,
+) {
+    tools.register(ToolEdit::Remove("skill"));
+    let skills = skills.lock().unwrap_or_else(|err| err.into_inner()).clone();
+    if !skills.is_empty() {
+        tools.register(ToolEdit::Add(Arc::new(picogent_core::tool::skill::SkillTool::new(skills))));
+    }
 }

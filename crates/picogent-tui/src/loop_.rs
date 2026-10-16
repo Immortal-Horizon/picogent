@@ -281,6 +281,7 @@ pub fn handle_key(app: &mut App, runtime: &Runtime, tokio: &tokio::runtime::Hand
         ModeKind::Menu => handle_menu_key(app, runtime, tokio, key),
         ModeKind::Picking => handle_pick_key(app, key),
         ModeKind::Sessions => handle_sessions_key(app, runtime, key),
+        ModeKind::Skills => handle_skills_key(app, key),
         ModeKind::Output => handle_output_key(app, runtime, tokio, key),
         ModeKind::Diff => handle_diff_key(app, key),
         ModeKind::Jobs => handle_jobs_key(app, runtime, tokio, key),
@@ -322,6 +323,21 @@ fn handle_sessions_key(app: &mut App, runtime: &Runtime, key: KeyEvent) {
         }
         KeyCode::Enter => app.open(runtime, app.session_index),
         KeyCode::Esc | KeyCode::Tab => app.hide_sessions(),
+        _ => {}
+    }
+}
+
+/// Keys while the skill picker is open.
+///
+/// Read-only, like every other overlay: `Enter` names the skill in the composer
+/// and closes, `Esc` backs out, and nothing types here. A keystroke meant to
+/// dismiss a picker must not land in the composer behind it.
+fn handle_skills_key(app: &mut App, key: KeyEvent) {
+    match key.code {
+        KeyCode::Up | KeyCode::Char('k') => app.move_skill(-1),
+        KeyCode::Down | KeyCode::Char('j') => app.move_skill(1),
+        KeyCode::Enter => app.use_skill(),
+        KeyCode::Esc | KeyCode::Tab => app.close_mode(),
         _ => {}
     }
 }

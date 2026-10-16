@@ -53,6 +53,7 @@ pub fn draw_with(frame: &mut Frame, app: &mut App, runtime: Option<&crate::runti
     let whole = overlay_area(&bands, app.mode().is_full_screen());
     match app.mode() {
         ModeKind::Jobs => draw_jobs(frame, whole, app, &palette),
+        ModeKind::Skills => draw_skills(frame, whole, app, &palette),
         // Full screen, and `Clear`ed inside: a half-covered transcript behind a
         // log invites the reader to think the log ends where the panel does.
         ModeKind::Output => draw_output(frame, whole, app, &palette),
@@ -854,6 +855,49 @@ fn draw_composer(frame: &mut Frame, area: Rect, app: &App, palette: &Palette) {
 /// Says how each one is doing, because a list that only showed the commands
 /// would make the user open each in turn to find out which finished — and the
 /// answer to "is my build still going" is the thing being looked for.
+/// The skill picker.
+///
+/// The description is shown, not just the name, because the name is what the
+/// model will decide on and this list is where a user writes or corrects it.
+/// An entry with an empty description renders as the name alone rather than
+/// trailing whitespace.
+fn draw_skills(frame: &mut Frame, area: Rect, app: &App, palette: &Palette) {
+    let width = app.skills.iter().map(|skill| skill.name.len()).max().unwrap_or(0);
+    let items: Vec<ListItem> = app
+        .skills
+        .iter()
+        .enumerate()
+        .map(|(index, skill)| {
+            let selected = index == app.skill_index;
+            let mut spans = vec![Span::styled(
+                format!("{:<width$}  ", skill.name),
+                Style::default()
+                    .fg(if selected { palette.accent } else { palette.text })
+                    .add_modifier(if selected { Modifier::BOLD } else { Modifier::empty() }),
+            )];
+            if !skill.description.trim().is_empty() {
+                spans.push(Span::styled(
+                    skill.description.clone(),
+                    Style::default().fg(palette.muted),
+                ));
+            }
+            ListItem::new(Line::from(spans))
+        })
+        .collect();
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(palette.border))
+        .title_style(Style::default().fg(palette.muted))
+        .title(" skills · ↑↓ select · Enter name it · Esc back ");
+    frame.render_widget(
+        List::new(items)
+            .block(block)
+            .highlight_style(Style::default().bg(palette.muted).add_modifier(Modifier::BOLD)),
+        area,
+    );
+}
+
 fn draw_jobs(frame: &mut Frame, area: Rect, app: &App, palette: &Palette) {
     let items: Vec<ListItem> = app
         .jobs
@@ -1163,6 +1207,7 @@ pub fn palette_entries() -> Vec<(&'static str, &'static str)> {
         ("/new", "start a new session"),
         ("/interrupt", "stop the running turn"),
         ("/jobs", "watch a background command's output"),
+        ("/skills", "name a skill to use it on the next message"),
         ("/sessions", "switch session"),
         ("/rename", "rename this session"),
         ("/fork", "copy this session and switch to the copy"),
