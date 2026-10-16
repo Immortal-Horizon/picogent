@@ -3,7 +3,11 @@ members = ["crates/*"]
 resolver = "3"
 
 [workspace.package]
-version = "0.1.0"
+# The one place the project's version is written. Every crate inherits it with
+# `version.workspace = true`, `--version` and the outbound `User-Agent` read it
+# through `CARGO_PKG_VERSION`, and `tests/versioning.rs` fails the build if any of
+# those disagree — including a document that quotes a different number.
+version = "1.0.0"
 edition = "2024"
 rust-version = "1.98"
 license = "MIT"

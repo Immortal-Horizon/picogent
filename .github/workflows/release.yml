@@ -1,0 +1,177 @@
+name: release
+
+# Manual, and deliberately so: tagging is a promise about a tree, and a promise
+# should be made by a person looking at it. Nothing here decides *what* the
+# version is -- `[workspace.package].version` in the root `Cargo.toml` does, and
+# `tests/versioning.rs` fails if anything disagrees with it.
+#
+# The order of the jobs is the design. `verify` gates everything and produces
+# nothing; `binaries` cannot start until the tree has passed; `publish` cannot
+# start until every artifact exists. A workflow that builds first and checks
+# afterwards has already made the artifact by the time it decides the source was
+# not sound.
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Tag to build, e.g. v1.0.0. Must match [workspace.package].version.'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.value }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag }}
+
+      - name: Install the pinned toolchain
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: The tag agrees with the manifest
+        id: version
+        run: |
+          # A tag is the one version string a human reads and a machine trusts.
+          # If `v1.0.1` is published for a 1.0.0 tree, every issue, every
+          # support answer and every downstream lockfile that names it is wrong,
+          # and nothing downstream would ever find out which.
+          declared=$(sed -n '/^\[workspace\.package\]/,/^\[/p' Cargo.toml \
+            | grep -E '^version' | head -1 | cut -d'"' -f2)
+          echo "manifest says: $declared"
+          echo "tag says:      ${{ inputs.tag }}"
+          if [ "v$declared" != "${{ inputs.tag }}" ]; then
+            echo
+            echo "The tag does not match the version. One of them is wrong and"
+            echo "nothing downstream would ever find out which."
+            exit 1
+          fi
+          echo "value=$declared" >> "$GITHUB_OUTPUT"
+
+      - name: The version has one source
+        run: cargo test -p picogent-core --test versioning
+
+      - name: Formatting
+        run: cargo fmt --all --check
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: The suite, every binary
+        run: cargo test --workspace --locked --no-fail-fast
+
+      - name: No unsafe
+        run: |
+          found=$(git grep -nE '\bunsafe[[:space:]]+(fn|impl|trait|extern)\b|\bunsafe[[:space:]]*\{' -- 'crates/*/src/**/*.rs' || true)
+          if [ -n "$found" ]; then
+            echo "unsafe introduced:"; echo "$found"; exit 1
+          fi
+
+  binaries:
+    needs: verify
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+            archive: picogent-windows-x86_64.zip
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-latest
+            archive: picogent-linux-x86_64.tar.gz
+          - target: aarch64-apple-darwin
+            os: macos-latest
+            archive: picogent-macos-aarch64.tar.gz
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag }}
+
+      - name: Install the pinned toolchain
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustup target add ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build
+        run: cargo build --release --locked --bin picogent --target ${{ matrix.target }}
+
+      - name: It is the binary we think it is
+        shell: bash
+        run: |
+          # The artifact has to answer for itself. `strip = true` is already in
+          # the release profile so there is nothing to strip here, but a release
+          # whose binary cannot print its own version is not a release, and the
+          # only moment anyone notices is after a user has installed it.
+          binary=$(ls target/${{ matrix.target }}/release/picogent*)
+          echo "built: $binary"
+          "$binary" --version
+          case "$("$binary" --version)" in
+            *"${{ needs.verify.outputs.version }}") ;;
+            *) echo "the binary does not report the released version"; exit 1 ;;
+          esac
+
+      - name: Archive
+        shell: bash
+        run: |
+          mkdir -p staging
+          cp target/${{ matrix.target }}/release/picogent* staging/
+          cp README.md LICENSE staging/
+          case "${{ matrix.archive }}" in
+            *.zip)      (cd staging && zip -r "../${{ matrix.archive }}" .) ;;
+            *.tar.gz)   tar -czf "${{ matrix.archive }}" -C staging . ;;
+          esac
+          rm -rf staging
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.archive }}
+          path: ${{ matrix.archive }}
+          if-no-files-found: error
+
+  publish:
+    # Both gates, and both orders: `verify` for soundness, `binaries` so the
+    # release cannot be created with a file list pointing at nothing.
+    needs: [verify, binaries]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag }}
+
+      - name: Install the pinned toolchain
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Collect the artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: Publish the crates
+        run: cargo publish --locked
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+
+      - name: Record the release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.tag }}
+          generate_release_notes: true
+          files: artifacts/*.zip artifacts/*.tar.gz
