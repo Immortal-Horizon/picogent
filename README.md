@@ -80,7 +80,7 @@ under your data directory, and a `--directory` chooses the workspace.
 
 ```sh
 cargo build --workspace --release    # -> target/release/picogent
-cargo test  --workspace             # 1202 tests
+cargo test  --workspace             # 1206 tests
 ```
 
 The release build is a single 9.4 MB binary. TLS is `rustls`, so there is no
@@ -103,6 +103,13 @@ crates/picogent-store/   SQLite schema and migrations
 There is **no `unsafe`** anywhere in the tree and CI enforces that, along with
 `clippy -D warnings`, `rustfmt`, and a declared minimum supported Rust version
 that is actually tested rather than merely declared.
+
+## What this release guarantees
+
+From 1.0.0 the SQLite schema and the configuration keys are stable: existing
+keys keep working and keep their names, and migrations are only ever appended.
+New keys and new migrations may be added. [`CHANGELOG.md`](./CHANGELOG.md) says
+exactly what is and is not covered, including the parts no test can enforce.
 
 ## What this release is not
 

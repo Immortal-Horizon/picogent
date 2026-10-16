@@ -126,19 +126,33 @@ version is ever made to track the crate version — the two count different thin
 and coupling them would mean a patch release forcing a schema change or a schema
 change forcing a major release.
 
+### What is stable from 1.0.0
+
+Semantic Versioning says 1.0.0 promises a stable interface. This release makes
+that promise for three surfaces, and backs two of them with tests:
+
+- **The SQLite schema.** `picogent_store::VERSION` counts migrations, is
+  append-only, and is unrelated to the crate version — `tests/versioning.rs`
+  fails if the two ever coincide. Migrations from any released version upgrade
+  cleanly, and that is a test (`fresh_database_reaches_the_current_version`,
+  `every_prior_version_upgrades_to_the_current_version`), not a convention.
+  Migrations may be **added** on any release; existing ones are never edited.
+- **The configuration keys.** Every key in 1.0.0 stays readable and keeps its
+  name. New keys may be added. A key that has to go goes through `REMOVED_KEYS`,
+  which produces "this has been removed, delete it" rather than "this looks like
+  a typo". The 1.0.0 set is frozen in `tests/versioning.rs`, and the same test
+  checks the *other* direction — a key listed but with no field behind it is the
+  `autoupdate` shape, which parses, serialises and does nothing.
+- **Tool names and the CLI surface.**
+
 ### What is not stable
 
-Semantic Versioning says 1.0.0 promises a stable interface. This release does not
-make that promise for the on-disk format:
-
-- **The SQLite schema may gain migrations on any release.** `picogent_store::
-  VERSION` counts migrations, is append-only, and is unrelated to the crate
-  version. Migrations from any released version upgrade cleanly, and the version
-  probe is a test rather than a convention.
-- **Configuration keys may be added.** An unrecognised key is reported as a
-  warning naming the key, and keys that were *removed* say so explicitly rather
-  than reading as typos.
-- **Markdown frontmatter for agents, commands and skills may gain fields.**
+- **The meaning of a configuration key.** A test can prove a key still exists and
+  is still read. Nothing can prove it still means what it meant, and a redefinition
+  would break you while every check stayed green. This is code review's job, not
+  the suite's.
+- **Markdown frontmatter semantics.** The field names on agents, commands and
+  skills are stable; what a field *does* is not part of the promise.
 
 
 ---
