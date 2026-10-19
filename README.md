@@ -122,6 +122,19 @@ keys keep working and keep their names, and migrations are only ever appended.
 New keys and new migrations may be added. [`CHANGELOG.md`](./CHANGELOG.md) says
 exactly what is and is not covered, including the parts no test can enforce.
 
+## Documents
+
+Every document in this repository, and what it is for. `cargo test` proves this
+list is complete and that every pointer in it resolves — a document that is not
+on this list is a document nobody can find, and a pointer that does not resolve
+is a document that was renamed and never followed.
+
+  what is deliberately still open.
+  every finding.
+  against the reference implementation, with the gaps ranked honestly.
+  comparisons, kept for the reasoning it records.
+- [`CHANGELOG.md`](./CHANGELOG.md) — what changed in each release.
+
 ## What this release is not
 
 Honest about the gaps, because a `1.0` label on a project that overstates itself
