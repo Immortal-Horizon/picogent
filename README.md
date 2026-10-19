@@ -10,6 +10,17 @@ picogent run
 
 ## What it is
 
+> **This is an independent project.** It is
+> MIT-licensed; it has its own release train
+> (1.0.0, 2026-10-16) and its own non-goals:
+> no HTTP server, no SSE or WebSocket feed, no SDK crate or OpenAPI, no
+> desktop shell, no multi-user or remote access. Its reference is OpenCode, checked out
+> locally and never committed. It is referenced by nothing else and it
+> references nothing else.** It lives in the same workspace because they share a
+> workspace, not because one is part of the other. *(Recorded 2026-10-19, because a
+> reader of the workspace root could not tell it from an unrelated
+> project.)*
+
 One process. One session. Your providers, your API keys, your machine.
 
 ```console
