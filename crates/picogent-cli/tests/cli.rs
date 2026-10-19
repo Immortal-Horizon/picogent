@@ -12,10 +12,17 @@ fn binary() -> std::path::PathBuf {
     if path.ends_with("deps") {
         path.pop();
     }
-    if path.join("picogent").join("picogent.exe").exists() {
-        path.join("picogent").join("picogent.exe")
+    // The binary's name carries the platform's executable suffix: `.exe` on
+    // Windows, nothing on Unix. Looking for one spelling meant this helper
+    // could never find the binary on Linux or macOS, so **every CLI test in
+    // this file failed there** with "No such file or directory" — which reads
+    // like a broken build rather than a broken lookup, and is why the suite
+    // was green on the machine that wrote it and red everywhere else.
+    let exe = format!("picogent{}", std::env::consts::EXE_SUFFIX);
+    if path.join("picogent").join(&exe).exists() {
+        path.join("picogent").join(exe)
     } else {
-        path.join("picogent.exe")
+        path.join(exe)
     }
 }
 

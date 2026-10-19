@@ -110,7 +110,10 @@ fn binary() -> std::path::PathBuf {
     if path.ends_with("deps") {
         path.pop();
     }
-    path.join("picogent.exe")
+    // The platform's executable suffix: `.exe` on Windows, nothing on Unix.
+    // See the same helper in `cli.rs` - a fixed spelling meant this lookup
+    // could never succeed off Windows.
+    path.join(format!("picogent{}", std::env::consts::EXE_SUFFIX))
 }
 
 struct Fixture {
