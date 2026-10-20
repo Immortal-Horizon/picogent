@@ -151,6 +151,8 @@ is a document that was renamed and never followed.
 
   what is deliberately still open.
   portable crate, and to fold the two front ends into one binary.
+  leaves this repository, becomes the shared Rust core, and Picogent becomes
+  its first consumer.
   every finding.
   against the reference implementation, with the gaps ranked honestly.
   comparisons, kept for the reasoning it records.
