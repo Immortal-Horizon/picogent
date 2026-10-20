@@ -6,7 +6,7 @@
 
 use crate::cli::Format;
 use crate::runtime::Runtime;
-use picogent_core::permission::Mode;
+use picogent_engine::permission::Mode;
 
 pub async fn fork(runtime: &Runtime, id: &str, at: Option<&str>) -> Result<(), String> {
     let manager = runtime.session_manager(Mode::DenyAll);

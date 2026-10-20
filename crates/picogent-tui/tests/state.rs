@@ -259,7 +259,7 @@ fn palette_commands_survive_an_empty_app() {
     assert!(app.should_quit, "/quit should still work with no session open");
 }
 
-fn event(kind: &str, data: serde_json::Value) -> picogent_core::bus::Event {
+fn event(kind: &str, data: serde_json::Value) -> picogent_engine::bus::Event {
     event_with_session("ses_test", kind, data)
 }
 
@@ -267,8 +267,8 @@ fn event_with_session(
     session: &str,
     kind: &str,
     data: serde_json::Value,
-) -> picogent_core::bus::Event {
-    picogent_core::bus::Event {
+) -> picogent_engine::bus::Event {
+    picogent_engine::bus::Event {
         id: "evt_1".into(),
         created: 0,
         kind: kind.to_string(),

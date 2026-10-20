@@ -4,13 +4,13 @@
 //! own database: two handles mean two databases, and saved permissions or
 //! sessions written through one are invisible to the other.
 
-use picogent_core::bus::Bus;
-use picogent_core::catalog::Catalog;
-use picogent_core::config::Config;
-use picogent_core::permission::{Mode, Permissions};
-use picogent_core::provider::registry::Registry;
-use picogent_core::session::SessionManager;
-use picogent_core::tool::ToolRegistry;
+use picogent_engine::bus::Bus;
+use picogent_engine::catalog::Catalog;
+use picogent_engine::config::Config;
+use picogent_engine::permission::{Mode, Permissions};
+use picogent_engine::provider::registry::Registry;
+use picogent_engine::session::SessionManager;
+use picogent_engine::tool::ToolRegistry;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -20,7 +20,7 @@ pub struct Runtime {
     pub store: Arc<picogent_store::Store>,
     pub bus: Bus,
     /// Tools offered by configured MCP servers. Empty when none are configured.
-    pub mcp: Arc<picogent_core::mcp::McpRegistry>,
+    pub mcp: Arc<picogent_engine::mcp::McpRegistry>,
 }
 
 impl Runtime {
@@ -33,11 +33,11 @@ impl Runtime {
     /// capability the model can see is never one that quietly does nothing.
     pub async fn new(cwd: PathBuf) -> Result<Self, String> {
         let config = Config::load(&cwd)?;
-        let path = picogent_core::paths::database();
+        let path = picogent_engine::paths::database();
         let store = Arc::new(picogent_store::Store::open(&path).map_err(|err| err.to_string())?);
         // One store handle shared by the bus and the session manager.
         let bus = Bus::with_store(4096, Arc::clone(&store));
-        let mcp = Arc::new(picogent_core::mcp::McpRegistry::connect_all(&config.mcp).await);
+        let mcp = Arc::new(picogent_engine::mcp::McpRegistry::connect_all(&config.mcp).await);
         Ok(Runtime { cwd, config, store, bus, mcp })
     }
 
@@ -54,7 +54,7 @@ impl Runtime {
     pub async fn recover(
         &self,
         mode: Mode,
-    ) -> Result<Vec<picogent_core::session::Recovery>, String> {
+    ) -> Result<Vec<picogent_engine::session::Recovery>, String> {
         self.session_manager(mode).recover().await.map_err(|err| err.to_string())
     }
 
@@ -68,7 +68,7 @@ impl Runtime {
             self.bus.clone(),
             Arc::clone(&self.store),
         ));
-        let skills = picogent_core::session::discover_skills(&self.cwd, &self.cwd);
+        let skills = picogent_engine::session::discover_skills(&self.cwd, &self.cwd);
         let tools = register_mcp_tools(&self.mcp, &self.config, Some(self.consent_gate()), skills);
         SessionManager::new(
             Arc::new(self.config.clone()),
@@ -84,8 +84,8 @@ impl Runtime {
 
     /// The gate that decides whether a query may leave the machine, and remembers
     /// the answer across sessions.
-    pub fn consent_gate(&self) -> Arc<picogent_core::search::consent::ConsentGate> {
-        Arc::new(picogent_core::search::consent::ConsentGate::new(
+    pub fn consent_gate(&self) -> Arc<picogent_engine::search::consent::ConsentGate> {
+        Arc::new(picogent_engine::search::consent::ConsentGate::new(
             Some(Arc::clone(&self.store)),
             self.config.websearch.consent,
         ))
@@ -103,7 +103,7 @@ impl Runtime {
             .clone()
             .or_else(|| self.config.model.clone())
             .or_else(|| {
-                picogent_core::provider::registry::default_model(&self.config, Catalog::bundled())
+                picogent_engine::provider::registry::default_model(&self.config, Catalog::bundled())
                     .map(|model| model.to_string_ref())
             })
             .unwrap_or_else(|| {
@@ -117,22 +117,22 @@ impl Runtime {
 /// Not a constructor argument: tools arrive after startup, and a later reload
 /// must be able to add and remove them without a new registry.
 fn register_mcp_tools(
-    mcp: &picogent_core::mcp::McpRegistry,
-    config: &picogent_core::Config,
-    consent: Option<Arc<picogent_core::search::consent::ConsentGate>>,
-    skills: Vec<picogent_core::skill::Skill>,
+    mcp: &picogent_engine::mcp::McpRegistry,
+    config: &picogent_engine::Config,
+    consent: Option<Arc<picogent_engine::search::consent::ConsentGate>>,
+    skills: Vec<picogent_engine::skill::Skill>,
 ) -> Arc<ToolRegistry> {
     let tools = Arc::new(ToolRegistry::from_config_with_consent(config, consent));
     for tool in mcp.tools() {
-        tools.register(picogent_core::registry::ToolEdit::add(tool));
+        tools.register(picogent_engine::registry::ToolEdit::add(tool));
     }
     // A headless run needs this as much as the TUI does. Without it the system
     // prompt carries a catalog telling the model to call a `skill` tool it does
     // not have — the worst kind of prompt: an instruction to use a capability
     // the model can see missing.
     if !skills.is_empty() {
-        tools.register(picogent_core::registry::ToolEdit::Add(Arc::new(
-            picogent_core::tool::skill::SkillTool::new(skills),
+        tools.register(picogent_engine::registry::ToolEdit::Add(Arc::new(
+            picogent_engine::tool::skill::SkillTool::new(skills),
         )));
     }
     tools

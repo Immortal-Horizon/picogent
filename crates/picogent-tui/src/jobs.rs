@@ -23,7 +23,7 @@
 
 use std::time::Duration;
 
-use picogent_core::shell::{Job, Outcome, Shell};
+use picogent_engine::shell::{Job, Outcome, Shell};
 
 /// Lines retained before the oldest are dropped.
 ///
@@ -385,8 +385,8 @@ mod tests {
     #[test]
     fn reading_output_shows_it() {
         let mut view = view();
-        view.ingest("Compiling picogent-core v0.1.0\nFinished in 4s\n", 42);
-        assert_eq!(view.lines(), ["Compiling picogent-core v0.1.0", "Finished in 4s"]);
+        view.ingest("Compiling picogent-engine v0.1.0\nFinished in 4s\n", 42);
+        assert_eq!(view.lines(), ["Compiling picogent-engine v0.1.0", "Finished in 4s"]);
         assert_eq!(view.cursor, 42, "the cursor did not advance");
     }
 

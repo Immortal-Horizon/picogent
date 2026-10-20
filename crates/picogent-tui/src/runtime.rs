@@ -1,14 +1,14 @@
 //! Wiring shared by the TUI: one config, one store, one bus, one manager.
 
-use picogent_core::bus::Bus;
-use picogent_core::catalog::Catalog;
-use picogent_core::config::Config;
-use picogent_core::mcp::McpRegistry;
-use picogent_core::permission::{Mode, Permissions};
-use picogent_core::provider::registry::Registry;
-use picogent_core::registry::ToolEdit;
-use picogent_core::session::{SessionManager, discover_commands, discover_skills};
-use picogent_core::tool::ToolRegistry as Tools;
+use picogent_engine::bus::Bus;
+use picogent_engine::catalog::Catalog;
+use picogent_engine::config::Config;
+use picogent_engine::mcp::McpRegistry;
+use picogent_engine::permission::{Mode, Permissions};
+use picogent_engine::provider::registry::Registry;
+use picogent_engine::registry::ToolEdit;
+use picogent_engine::session::{SessionManager, discover_commands, discover_skills};
+use picogent_engine::tool::ToolRegistry as Tools;
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::Mutex;
@@ -48,17 +48,17 @@ pub struct Runtime {
     /// list, and the picker reads it from a synchronous key handler. The lock is
     /// held only to clone a `Vec` out, never across an await, so the picker always
     /// sees one coherent list rather than a set changing under it.
-    pub skills: Arc<std::sync::Mutex<Vec<picogent_core::skill::Skill>>>,
+    pub skills: Arc<std::sync::Mutex<Vec<picogent_engine::skill::Skill>>>,
     /// User-defined commands, and what `/commands` lists.
     ///
     /// Same shape and same reason as `skills`: re-read on `/reload`, because a
     /// user who just wrote a command file should not have to restart to use it.
-    pub commands: Arc<std::sync::Mutex<Vec<picogent_core::command::Command>>>,
+    pub commands: Arc<std::sync::Mutex<Vec<picogent_engine::command::Command>>>,
 }
 
 impl Runtime {
     pub async fn new(cwd: PathBuf) -> Result<Self, String> {
-        let store = picogent_store::Store::open(picogent_core::paths::database())
+        let store = picogent_store::Store::open(picogent_engine::paths::database())
             .map_err(|err| err.to_string())?;
         Self::with_store(cwd, store).await
     }
@@ -130,13 +130,13 @@ impl Runtime {
     /// picker holds its list across frames, and holding a `MutexGuard` in `App`
     /// would make a `/reload` deadlock the event loop from the drawing side.
     #[must_use]
-    pub fn skills(&self) -> Vec<picogent_core::skill::Skill> {
+    pub fn skills(&self) -> Vec<picogent_engine::skill::Skill> {
         self.skills.lock().unwrap_or_else(|err| err.into_inner()).clone()
     }
 
     /// A snapshot of the user-defined commands for this workspace.
     #[must_use]
-    pub fn commands(&self) -> Vec<picogent_core::command::Command> {
+    pub fn commands(&self) -> Vec<picogent_engine::command::Command> {
         self.commands.lock().unwrap_or_else(|err| err.into_inner()).clone()
     }
 
@@ -152,7 +152,7 @@ impl Runtime {
     /// Called once at startup. The caller decides how to surface each outcome —
     /// recovery's limits (it does not replay the interrupted model call) belong
     /// where the user can see them.
-    pub async fn recover(&self) -> Result<Vec<picogent_core::session::Recovery>, String> {
+    pub async fn recover(&self) -> Result<Vec<picogent_engine::session::Recovery>, String> {
         self.manager.recover().await.map_err(|err| err.to_string())
     }
 
@@ -166,10 +166,10 @@ impl Runtime {
     ///
     /// Returns what changed, because a caller that cannot see the effect of a
     /// reload cannot tell it from one that did nothing.
-    pub async fn reload(&self) -> Result<picogent_core::registry::ReloadReport, String> {
+    pub async fn reload(&self) -> Result<picogent_engine::registry::ReloadReport, String> {
         let config = Config::load(&self.cwd).map_err(|err| err.to_string())?;
         Ok(self
-            .apply_reload(&config, picogent_core::session::discover_skills(&self.cwd, &self.cwd))
+            .apply_reload(&config, picogent_engine::session::discover_skills(&self.cwd, &self.cwd))
             .await)
     }
 
@@ -178,22 +178,22 @@ impl Runtime {
     async fn apply_reload(
         &self,
         config: &Config,
-        skills: Vec<picogent_core::skill::Skill>,
-    ) -> picogent_core::registry::ReloadReport {
-        let before = picogent_core::registry::tool_names(&self.tools.scope());
+        skills: Vec<picogent_engine::skill::Skill>,
+    ) -> picogent_engine::registry::ReloadReport {
+        let before = picogent_engine::registry::tool_names(&self.tools.scope());
 
         // Remove first, or a reload is a union of everything ever configured and
         // never a subtraction. Skills go with the MCP tools so a `SKILL.md` that
         // was deleted stops being offered — overwriting the tool would leave the
         // previous list in place whenever the new discovery found nothing.
-        self.tools.register(ToolEdit::Apply(Arc::new(picogent_core::registry::remove_mcp_tools)));
+        self.tools.register(ToolEdit::Apply(Arc::new(picogent_engine::registry::remove_mcp_tools)));
         *self.skills.lock().unwrap_or_else(|err| err.into_inner()) = skills;
         *self.commands.lock().unwrap_or_else(|err| err.into_inner()) =
             discover_commands(&self.cwd, &self.cwd);
         register_skill_tool(&self.tools, &self.skills);
 
         let reconnected = McpRegistry::connect_all(&config.mcp).await;
-        let mut report = picogent_core::registry::ReloadReport {
+        let mut report = picogent_engine::registry::ReloadReport {
             reconnected: reconnected.server_names(),
             failed: reconnected
                 .failures()
@@ -215,7 +215,7 @@ impl Runtime {
         };
         tokio::spawn(async move { stale.shutdown().await });
 
-        let after = picogent_core::registry::tool_names(&self.tools.scope());
+        let after = picogent_engine::registry::tool_names(&self.tools.scope());
         report.removed = before.iter().filter(|name| !after.contains(name)).cloned().collect();
         report.tools = after;
         report
@@ -247,11 +247,13 @@ pub fn register_mcp_tools(mcp: &McpRegistry) -> Arc<Tools> {
 /// the previous list callable.
 fn register_skill_tool(
     tools: &Tools,
-    skills: &Arc<std::sync::Mutex<Vec<picogent_core::skill::Skill>>>,
+    skills: &Arc<std::sync::Mutex<Vec<picogent_engine::skill::Skill>>>,
 ) {
     tools.register(ToolEdit::Remove("skill"));
     let skills = skills.lock().unwrap_or_else(|err| err.into_inner()).clone();
     if !skills.is_empty() {
-        tools.register(ToolEdit::Add(Arc::new(picogent_core::tool::skill::SkillTool::new(skills))));
+        tools.register(ToolEdit::Add(Arc::new(picogent_engine::tool::skill::SkillTool::new(
+            skills,
+        ))));
     }
 }

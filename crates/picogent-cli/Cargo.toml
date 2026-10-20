@@ -16,7 +16,7 @@ name = "picogent"
 path = "src/main.rs"
 
 [dependencies]
-picogent-core = { path = "../picogent-core" }
+picogent-engine = { path = "../picogent-engine" }
 picogent-store = { path = "../picogent-store" }
 anyhow.workspace = true
 clap.workspace = true

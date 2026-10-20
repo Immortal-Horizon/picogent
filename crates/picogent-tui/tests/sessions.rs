@@ -10,7 +10,7 @@ mod support {
     include!("support/mod.rs");
 }
 
-use picogent_core::bus::{Event, kind};
+use picogent_engine::bus::{Event, kind};
 use picogent_tui::state::{App, MessageAction, Row};
 use serde_json::json;
 

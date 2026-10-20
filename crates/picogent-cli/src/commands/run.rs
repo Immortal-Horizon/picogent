@@ -5,8 +5,8 @@
 
 use crate::cli::Format;
 use crate::runtime::Runtime;
-use picogent_core::bus::{Event, kind};
-use picogent_core::session::{CreateOptions, PromptInput, SessionManager};
+use picogent_engine::bus::{Event, kind};
+use picogent_engine::session::{CreateOptions, PromptInput, SessionManager};
 use serde_json::json;
 
 /// Events that only drive the live text view; not interesting as records.
@@ -55,7 +55,7 @@ pub async fn execute(runtime: &Runtime, options: RunOptions) -> Result<(), Strin
         eprintln!("session {}", session.id);
         eprintln!("model   {}", runtime.describe_model(&options));
         eprintln!("agent   {}", options.agent.as_deref().unwrap_or("build"));
-        if options.mode == picogent_core::permission::Mode::DenyAll {
+        if options.mode == picogent_engine::permission::Mode::DenyAll {
             eprintln!(
                 "note    tool permissions default to deny in headless mode; \
                  pass --auto or --yolo to allow them"
@@ -68,8 +68,8 @@ pub async fn execute(runtime: &Runtime, options: RunOptions) -> Result<(), Strin
     // run gets the same commands a TUI session does. An unknown slash command is
     // not an error here: it is a message the user wants sent, and `run` has
     // always sent whatever it was given.
-    let commands = picogent_core::session::discover_commands(&runtime.cwd, &runtime.cwd);
-    let expansion = picogent_core::command::resolve(&options.text, &commands);
+    let commands = picogent_engine::session::discover_commands(&runtime.cwd, &runtime.cwd);
+    let expansion = picogent_engine::command::resolve(&options.text, &commands);
     let text = expansion.as_ref().map_or_else(|| options.text.clone(), |e| e.text.clone());
     // A command's `agent:` and `model:` are honoured, not parsed and ignored.
     // Ordered agent-then-model so the model resolves against the agent it
@@ -113,7 +113,7 @@ pub struct RunOptions {
     pub model: Option<String>,
     pub agent: Option<String>,
     pub format: Format,
-    pub mode: picogent_core::permission::Mode,
+    pub mode: picogent_engine::permission::Mode,
 }
 
 /// Resolves an explicit `--session` or the most recent session for `--continue`.

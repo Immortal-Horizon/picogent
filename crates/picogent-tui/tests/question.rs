@@ -15,7 +15,7 @@ mod contrast {
     include!("support/contrast.rs");
 }
 
-use picogent_core::bus::{Event, kind};
+use picogent_engine::bus::{Event, kind};
 use picogent_tui::state::{App, Theme};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;

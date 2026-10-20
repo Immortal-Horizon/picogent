@@ -18,7 +18,7 @@
 //! hunting for a setting that appears to be set.
 
 use crate::state::Theme;
-use picogent_core::config::{Config, TuiConfig};
+use picogent_engine::config::{Config, TuiConfig};
 use std::fmt::Write;
 
 /// Whether the session list can be opened at all.
@@ -76,7 +76,7 @@ impl DiffView {
 
     fn render_fixed(self, before: &str, after: &str, width: u16) -> String {
         match self {
-            DiffView::Unified => picogent_core::util::diff::unified_diff(before, after, 3),
+            DiffView::Unified => picogent_engine::util::diff::unified_diff(before, after, 3),
             _ => render_split(before, after, width),
         }
     }
@@ -87,10 +87,10 @@ impl DiffView {
 /// A free function rather than a method because it needs no `self` once the
 /// choice is made, and `clip` is shared with nothing else.
 fn render_split(before: &str, after: &str, width: u16) -> String {
-    use picogent_core::util::diff::DiffOp;
+    use picogent_engine::util::diff::DiffOp;
 
     let half = (width.saturating_sub(3) / 2).max(8) as usize;
-    let diff = picogent_core::util::diff::diff_lines(before, after);
+    let diff = picogent_engine::util::diff::diff_lines(before, after);
     let mut out = String::new();
     for line in diff.lines {
         // The old side shows deletions, the new side insertions; an equal line

@@ -1104,7 +1104,7 @@ dependencies = [
  "anyhow",
  "clap",
  "futures-util",
- "picogent-core",
+ "picogent-engine",
  "picogent-store",
  "serde",
  "serde_json",
@@ -1115,7 +1115,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "picogent-core"
+name = "picogent-engine"
 version = "1.0.0"
 dependencies = [
  "futures-util",
@@ -1152,7 +1152,7 @@ name = "picogent-tui"
 version = "1.0.0"
 dependencies = [
  "crossterm",
- "picogent-core",
+ "picogent-engine",
  "picogent-store",
  "ratatui",
  "serde",

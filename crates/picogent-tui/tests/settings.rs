@@ -27,8 +27,8 @@ fn resize(width: u16, height: u16) -> crossterm::event::Event {
     crossterm::event::Event::Resize(width, height)
 }
 
-fn event(kind: &str, data: serde_json::Value) -> picogent_core::bus::Event {
-    picogent_core::bus::Event {
+fn event(kind: &str, data: serde_json::Value) -> picogent_engine::bus::Event {
+    picogent_engine::bus::Event {
         id: "evt_1".into(),
         created: 0,
         kind: kind.to_string(),

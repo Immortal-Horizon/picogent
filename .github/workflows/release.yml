@@ -61,7 +61,7 @@ jobs:
           echo "value=$declared" >> "$GITHUB_OUTPUT"
 
       - name: The version has one source
-        run: cargo test -p picogent-core --test versioning
+        run: cargo test -p picogent-engine --test versioning
 
       - name: Formatting
         run: cargo fmt --all --check

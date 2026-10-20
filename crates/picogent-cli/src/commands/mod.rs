@@ -9,7 +9,7 @@ pub mod sessions;
 
 use crate::cli::{Cli, Commands};
 use crate::runtime::Runtime;
-use picogent_core::permission::Mode;
+use picogent_engine::permission::Mode;
 use serde_json::json;
 
 pub async fn run(args: Cli) -> Result<(), String> {
@@ -72,7 +72,7 @@ fn permission_mode(auto: bool, yolo: bool) -> Mode {
 }
 
 fn agents(runtime: &Runtime, id: Option<String>, list: bool) -> Result<(), String> {
-    let agents = picogent_core::agent::load(&runtime.config);
+    let agents = picogent_engine::agent::load(&runtime.config);
     if agents.is_empty() {
         return Err("no agents are defined".to_string());
     }
@@ -110,7 +110,7 @@ fn config(
 ) -> Result<(), String> {
     use std::fs;
 
-    let path = picogent_core::paths::config_dir().join("picogent.json");
+    let path = picogent_engine::paths::config_dir().join("picogent.json");
     let mut value: serde_json::Value = match fs::read_to_string(&path) {
         Ok(text) => serde_json::from_str(&text).unwrap_or_else(|_| json!({})),
         Err(_) => json!({}),

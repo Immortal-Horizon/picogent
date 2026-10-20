@@ -1,11 +1,11 @@
 //! Regression guards for the findings in the Rust audit (2026-10).
 //!
 
-use picogent_core::Bus;
-use picogent_core::config::{AgentMode, Config, Effect, PermissionRule, PermissionSpec};
-use picogent_core::permission::{Mode, Permissions, SessionPolicy};
-use picogent_core::tool::shell::shell_permission_resource;
-use picogent_core::util::wildcard_match;
+use picogent_engine::Bus;
+use picogent_engine::config::{AgentMode, Config, Effect, PermissionRule, PermissionSpec};
+use picogent_engine::permission::{Mode, Permissions, SessionPolicy};
+use picogent_engine::tool::shell::shell_permission_resource;
+use picogent_engine::util::wildcard_match;
 use std::sync::Arc;
 
 /// Builds a real scoped permission set and asks it for a verdict.
@@ -90,7 +90,7 @@ fn a_chained_command_is_not_auto_allowed_by_its_prefix() {
 #[test]
 fn dot_dot_does_not_escape_a_scoped_path_allow_rule() {
     assert!(wildcard_match("src/main.rs", "src/**"));
-    let resolved = picogent_core::tool::resolve_path(
+    let resolved = picogent_engine::tool::resolve_path(
         std::path::Path::new("/w/app"),
         "src/../../../../etc/passwd",
     );

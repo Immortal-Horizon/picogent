@@ -3,7 +3,7 @@
 use crate::cli::Format;
 use crate::commands::{age, session_json};
 use crate::runtime::Runtime;
-use picogent_core::permission::Mode;
+use picogent_engine::permission::Mode;
 use serde_json::json;
 
 pub fn list(runtime: &Runtime, limit: usize, format: Format) -> Result<(), String> {

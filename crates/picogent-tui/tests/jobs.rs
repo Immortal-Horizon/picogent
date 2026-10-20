@@ -10,7 +10,7 @@ mod support {
     include!("support/mod.rs");
 }
 
-use picogent_core::shell::{Job, Outcome};
+use picogent_engine::shell::{Job, Outcome};
 use picogent_tui::state::{App, Mode};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
@@ -27,8 +27,8 @@ fn render(app: &mut App, width: u16, height: u16) -> Vec<String> {
         .collect()
 }
 
-fn event(kind: &str, data: Value) -> picogent_core::bus::Event {
-    picogent_core::bus::Event {
+fn event(kind: &str, data: Value) -> picogent_engine::bus::Event {
+    picogent_engine::bus::Event {
         id: "evt_1".into(),
         created: 0,
         kind: kind.to_string(),
@@ -212,7 +212,7 @@ fn an_empty_command_list_says_there_is_nothing() {
 fn viewing(harness: &support::Harness, command: &str) -> (App, String) {
     let handle = harness.tokio.handle();
     let job = handle
-        .block_on(harness.runtime.manager.shell.start(picogent_core::shell::Start {
+        .block_on(harness.runtime.manager.shell.start(picogent_engine::shell::Start {
             session_id: "ses_test".into(),
             command: command.into(),
             workdir: std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")),

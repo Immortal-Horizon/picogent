@@ -16,7 +16,7 @@ name = "picogent-tui"
 path = "src/main.rs"
 
 [dependencies]
-picogent-core = { path = "../picogent-core" }
+picogent-engine = { path = "../picogent-engine" }
 picogent-store = { path = "../picogent-store" }
 ratatui = { version = "0.26", features = ["all-widgets"] }
 crossterm = "0.27"

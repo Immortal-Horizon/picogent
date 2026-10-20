@@ -900,10 +900,10 @@ fn draw_jobs(frame: &mut Frame, area: Rect, app: &App, palette: &Palette) {
         .map(|(index, job)| {
             let selected = index == app.jobs_index;
             let (state, colour) = match job.outcome {
-                picogent_core::shell::Outcome::Running => ("running", palette.accent),
-                picogent_core::shell::Outcome::Exited(0) => ("ok", palette.ok),
-                picogent_core::shell::Outcome::Exited(_) => ("failed", palette.danger),
-                picogent_core::shell::Outcome::Killed => ("stopped", palette.warn),
+                picogent_engine::shell::Outcome::Running => ("running", palette.accent),
+                picogent_engine::shell::Outcome::Exited(0) => ("ok", palette.ok),
+                picogent_engine::shell::Outcome::Exited(_) => ("failed", palette.danger),
+                picogent_engine::shell::Outcome::Killed => ("stopped", palette.warn),
             };
             ListItem::new(Line::from(vec![
                 Span::styled(format!("{}  ", short(&job.id)), Style::default().fg(palette.muted)),
@@ -951,10 +951,10 @@ fn draw_output(frame: &mut Frame, area: Rect, app: &mut App, palette: &Palette) 
 
     let outcome = match view.outcome {
         None => "running".to_string(),
-        Some(picogent_core::shell::Outcome::Exited(0)) => "finished".to_string(),
-        Some(picogent_core::shell::Outcome::Exited(code)) => format!("exit {code}"),
-        Some(picogent_core::shell::Outcome::Killed) => "stopped".to_string(),
-        Some(picogent_core::shell::Outcome::Running) => "running".to_string(),
+        Some(picogent_engine::shell::Outcome::Exited(0)) => "finished".to_string(),
+        Some(picogent_engine::shell::Outcome::Exited(code)) => format!("exit {code}"),
+        Some(picogent_engine::shell::Outcome::Killed) => "stopped".to_string(),
+        Some(picogent_engine::shell::Outcome::Running) => "running".to_string(),
     };
 
     let mut title = format!(" {} · {} · {outcome} ", view.command, short(&view.id));
