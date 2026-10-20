@@ -1,0 +1,386 @@
+//! Process-wide wiring, shared by every front end.
+//!
+//! One config, one store handle, one event bus, one tool registry, one set of
+//! discovered skills and commands. The terminal interface and the headless
+//! commands are two views of this, not two wirings of it.
+//!
+//! Commands must not open their own database: two handles mean two databases,
+//! and saved permissions or sessions written through one are invisible to the
+//! other.
+
+use crate::settings::Settings;
+use picogent_engine::bus::Bus;
+use picogent_engine::catalog::Catalog;
+use picogent_engine::command::Command;
+use picogent_engine::config::Config;
+use picogent_engine::mcp::McpRegistry;
+use picogent_engine::permission::{Mode, Permissions};
+use picogent_engine::provider::registry::Registry;
+use picogent_engine::registry::{ReloadReport, ToolEdit};
+use picogent_engine::search::consent::ConsentGate;
+use picogent_engine::session::{Recovery, SessionManager, discover_commands, discover_skills};
+use picogent_engine::skill::Skill;
+use picogent_engine::tool::ToolRegistry;
+use picogent_store::Store;
+use std::path::PathBuf;
+use std::sync::Arc;
+use tokio::sync::Mutex;
+
+/// Which front end is driving, and what it can answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FrontEnd {
+    /// The terminal interface.
+    ///
+    /// A person is there, so it answers permission prompts and the questions a
+    /// tool asks. A request nobody can answer parks the turn for ever, which is
+    /// why this is a property of the front end rather than of the session.
+    Terminal,
+    /// A headless command, under a permission mode.
+    Headless(Mode),
+}
+
+impl FrontEnd {
+    /// The permission mode this front end runs under.
+    #[must_use]
+    pub fn mode(self) -> Mode {
+        match self {
+            FrontEnd::Terminal => Mode::Prompt,
+            FrontEnd::Headless(mode) => mode,
+        }
+    }
+
+    /// Whether somebody is there to answer a question.
+    fn answerable(self) -> bool {
+        matches!(self, FrontEnd::Terminal)
+    }
+}
+
+/// Everything a front end needs, and nothing it does not.
+pub struct Runtime {
+    /// The workspace this runtime acts on.
+    pub cwd: PathBuf,
+    /// The configuration, resolved once.
+    pub config: Config,
+    /// The database handle.
+    ///
+    /// One handle for the process. Two would mean two databases, and anything
+    /// written through one would be invisible to the other.
+    pub store: Arc<Store>,
+    /// The event bus every session publishes through.
+    pub bus: Bus,
+    /// The project this workspace belongs to.
+    pub project: String,
+    /// The tool registry every session reads.
+    ///
+    /// Edits land here and sessions hold the same handle, so a reload is seen
+    /// without rebuilding anything a running step is holding.
+    pub tools: Arc<ToolRegistry>,
+    /// The session manager every front end drives.
+    pub manager: SessionManager,
+    /// The permissions the manager answers through.
+    pub permissions: Arc<Permissions>,
+    /// The live MCP connections.
+    ///
+    /// Behind a mutex rather than a plain field because a reload swaps it — and
+    /// the connections it drops must stay alive until then, because the tools
+    /// they exposed still need them to run.
+    pub mcp: Arc<Mutex<Arc<McpRegistry>>>,
+    /// Skills discovered for this workspace.
+    ///
+    /// Behind a mutex for the same reason as `mcp`: `/reload` replaces the whole
+    /// list, and the picker reads it from a synchronous key handler. The lock is
+    /// held only to clone a `Vec` out, never across an await, so the picker
+    /// always sees one coherent list rather than a set changing under it.
+    pub skills: Arc<std::sync::Mutex<Vec<Skill>>>,
+    /// User-defined commands, and what `/commands` lists.
+    ///
+    /// Same shape and same reason as `skills`: re-read on `/reload`, because a
+    /// user who just wrote a command file should not have to restart to use it.
+    pub commands: Arc<std::sync::Mutex<Vec<Command>>>,
+    /// Interface preferences, resolved from the configuration once.
+    pub settings: Settings,
+    /// Settings values that were present but not understood.
+    ///
+    /// Surfaced rather than swallowed: a `"sidebar": "narrow"` that silently
+    /// became `"auto"` would leave the user hunting for a setting that reads as
+    /// set and does nothing.
+    pub settings_problems: Vec<String>,
+}
+
+impl Runtime {
+    /// Loads configuration, opens the on-disk database, and connects to any
+    /// configured MCP servers.
+    ///
+    /// Configuration errors are fatal rather than silently defaulted: running
+    /// with a different ruleset than the user wrote is worse than not starting.
+    /// A server that will not start is *not* fatal — but it is reported, so a
+    /// capability the model can see is never one that quietly does nothing.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message naming the problem if the configuration cannot be
+    /// read, the database cannot be opened, or the workspace cannot be
+    /// resolved to a project.
+    pub async fn new(cwd: PathBuf, front_end: FrontEnd) -> Result<Self, String> {
+        let config = Config::load(&cwd)?;
+        let path = picogent_engine::paths::database();
+        let store = Store::open(&path).map_err(|err| err.to_string())?;
+        Self::with_config(cwd, config, store, front_end).await
+    }
+
+    /// Builds a runtime over an existing store, so tests can inject one.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message naming the problem if the configuration cannot be read
+    /// or the workspace cannot be resolved to a project.
+    pub async fn with_store(
+        cwd: PathBuf,
+        store: Store,
+        front_end: FrontEnd,
+    ) -> Result<Self, String> {
+        let config = Config::load(&cwd)?;
+        Self::with_config(cwd, config, store, front_end).await
+    }
+
+    /// The wiring, given everything it needs.
+    async fn with_config(
+        cwd: PathBuf,
+        config: Config,
+        store: Store,
+        front_end: FrontEnd,
+    ) -> Result<Self, String> {
+        let (settings, settings_problems) = Settings::from_config(&config);
+        for problem in &settings_problems {
+            tracing::warn!(target: "picogent::settings", "{problem}");
+        }
+
+        let store = Arc::new(store);
+        // One store handle shared by the bus and the session manager.
+        let bus = Bus::with_store(4096, Arc::clone(&store));
+        let project =
+            store.ensure_project(&cwd.to_string_lossy()).map_err(|err| err.to_string())?;
+
+        let consent =
+            Arc::new(ConsentGate::new(Some(Arc::clone(&store)), config.websearch.consent));
+        // Built from the configuration, so `websearch`, `sandbox`, `shell`,
+        // `tools` and `formatter` are the user's settings rather than the
+        // defaults. The terminal interface used to build the default set and
+        // ignore all five.
+        let tools = Arc::new(ToolRegistry::from_config_with_consent(&config, Some(consent)));
+
+        let mcp = Arc::new(Mutex::new(Arc::new(McpRegistry::connect_all(&config.mcp).await)));
+        let skills = Arc::new(std::sync::Mutex::new(discover_skills(&cwd, &cwd)));
+        let commands = Arc::new(std::sync::Mutex::new(discover_commands(&cwd, &cwd)));
+        {
+            let registry = mcp.lock().await.clone();
+            let skills = skills.lock().unwrap_or_else(|err| err.into_inner()).clone();
+            register_mcp_tools(&tools, &registry, &skills);
+        }
+
+        let permissions = Arc::new(Permissions::new(
+            &config,
+            &project,
+            &cwd.to_string_lossy(),
+            front_end.mode(),
+            bus.clone(),
+            Arc::clone(&store),
+        ));
+
+        let manager = SessionManager::new(
+            Arc::new(config.clone()),
+            Arc::clone(&store),
+            bus.clone(),
+            Arc::new(Registry::build(&config, Catalog::bundled())),
+            Arc::clone(&tools),
+            Arc::clone(&permissions),
+            cwd.clone(),
+            cwd.clone(),
+        );
+        // The channel starts unanswerable and every front end has to say it can
+        // take questions, because the failure for forgetting is a headless run
+        // parked on a prompt nobody will ever read.
+        if front_end.answerable() {
+            manager.interaction.set_answerable(true);
+        }
+
+        Ok(Runtime {
+            cwd,
+            config,
+            store,
+            bus,
+            project,
+            tools,
+            manager,
+            permissions,
+            mcp,
+            skills,
+            commands,
+            settings,
+            settings_problems,
+        })
+    }
+
+    /// The id of the project this workspace belongs to.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message naming the problem if the project cannot be resolved.
+    pub fn project_id(&self) -> Result<String, String> {
+        Ok(self.project.clone())
+    }
+
+    /// A snapshot of the skills discovered for this workspace.
+    #[must_use]
+    pub fn skills(&self) -> Vec<Skill> {
+        self.skills.lock().unwrap_or_else(|err| err.into_inner()).clone()
+    }
+
+    /// A snapshot of the user-defined commands for this workspace.
+    #[must_use]
+    pub fn commands(&self) -> Vec<Command> {
+        self.commands.lock().unwrap_or_else(|err| err.into_inner()).clone()
+    }
+
+    /// Recent sessions of this project, newest first.
+    #[must_use]
+    pub fn sessions(&self, limit: usize) -> Vec<picogent_store::Session> {
+        self.store.sessions(&self.project, limit).unwrap_or_default()
+    }
+
+    /// Reopens sessions whose execution was cut off by a crash or shutdown.
+    ///
+    /// Run once per process before anything can start a turn. Recovery is
+    /// honest about its limits: it resolves the indeterminate state and reopens
+    /// the session, but it does not replay the interrupted model call, because
+    /// that request was never recorded.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message naming the problem if the store could not be read.
+    pub async fn recover(&self) -> Result<Vec<Recovery>, String> {
+        self.manager.recover().await.map_err(|err| err.to_string())
+    }
+
+    /// Re-reads config and reconnects MCP servers, applying the result as
+    /// registry edits.
+    ///
+    /// Without this, an MCP server that failed to start stays broken for the
+    /// whole process, and editing config means restarting. The registry is
+    /// append-only, so a reload *adds* edits rather than rebuilding anything a
+    /// running step might be holding.
+    ///
+    /// Returns what changed, because a caller that cannot see the effect of a
+    /// reload cannot tell it from one that did nothing.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message naming the problem if the configuration cannot be read.
+    pub async fn reload(&self) -> Result<ReloadReport, String> {
+        let config = Config::load(&self.cwd).map_err(|err| err.to_string())?;
+        Ok(self.apply_reload(&config, discover_skills(&self.cwd, &self.cwd)).await)
+    }
+
+    /// The reload itself, with discovery passed in rather than done here, so a
+    /// test can drive it without a config on disk.
+    async fn apply_reload(&self, config: &Config, skills: Vec<Skill>) -> ReloadReport {
+        let before = picogent_engine::registry::tool_names(&self.tools.scope());
+
+        // Remove first, or a reload is a union of everything ever configured and
+        // never a subtraction. Skills go with the MCP tools so a `SKILL.md` that
+        // was deleted stops being offered — overwriting the tool would leave the
+        // previous list in place whenever the new discovery found nothing.
+        self.tools.register(ToolEdit::Apply(Arc::new(picogent_engine::registry::remove_mcp_tools)));
+        *self.skills.lock().unwrap_or_else(|err| err.into_inner()) = skills;
+        *self.commands.lock().unwrap_or_else(|err| err.into_inner()) =
+            discover_commands(&self.cwd, &self.cwd);
+        let skills = self.skills.lock().unwrap_or_else(|err| err.into_inner()).clone();
+        register_skill_tool(&self.tools, &skills);
+
+        let reconnected = McpRegistry::connect_all(&config.mcp).await;
+        let mut report = ReloadReport {
+            reconnected: reconnected.server_names(),
+            failed: reconnected
+                .failures()
+                .iter()
+                .map(|failure| (failure.server.clone(), failure.reason.clone()))
+                .collect(),
+            ..Default::default()
+        };
+        for tool in reconnected.tools() {
+            self.tools.register(ToolEdit::add(tool));
+        }
+
+        // The previous connections are replaced, not kept: their tools have been
+        // removed from the registry and would otherwise be unreachable ghosts
+        // still holding child processes open.
+        let stale = {
+            let mut slot = self.mcp.lock().await;
+            std::mem::replace(&mut *slot, Arc::new(reconnected))
+        };
+        tokio::spawn(async move { stale.shutdown().await });
+
+        let after = picogent_engine::registry::tool_names(&self.tools.scope());
+        report.removed = before.iter().filter(|name| !after.contains(name)).cloned().collect();
+        report.tools = after;
+        report
+    }
+
+    /// Servers that could not be reached, as one line each.
+    #[must_use]
+    pub async fn mcp_failures(&self) -> Vec<String> {
+        let registry = self.mcp.lock().await.clone();
+        registry.failures().iter().map(|failure| failure.to_string()).collect()
+    }
+
+    /// The model a run will use, for display purposes.
+    ///
+    /// The explicit choice first, then the configured default, then whatever the
+    /// configured providers imply. Nothing configured at all is said plainly,
+    /// because a run that cannot name its model is a run the user has to guess
+    /// about.
+    #[must_use]
+    pub fn describe_model(&self, model: Option<&str>) -> String {
+        model
+            .map(str::to_string)
+            .or_else(|| self.config.model.clone())
+            .or_else(|| {
+                picogent_engine::provider::registry::default_model(&self.config, Catalog::bundled())
+                    .map(|model| model.to_string_ref())
+            })
+            .unwrap_or_else(|| {
+                "none configured (set `model` or export a provider API key)".to_string()
+            })
+    }
+}
+
+/// Registers every tool a connected MCP server offers, and the `skill` tool if
+/// this workspace has any skills.
+///
+/// Not a constructor argument: tools arrive after startup, and a later reload
+/// must be able to add and remove them without a new registry.
+fn register_mcp_tools(tools: &ToolRegistry, mcp: &McpRegistry, skills: &[Skill]) {
+    for tool in mcp.tools() {
+        tools.register(ToolEdit::add(tool));
+    }
+    register_skill_tool(tools, skills);
+}
+
+/// Registers the `skill` tool, if this workspace has any skills.
+///
+/// An edit rather than a built-in, because the set is per-workspace and changes
+/// under `/reload`. `ToolEdit::Add` replaces a tool of the same name in place,
+/// so re-registering refreshes the list rather than stacking copies that shadow
+/// each other.
+///
+/// Removed first either way: a workspace whose skills were all deleted must stop
+/// advertising the tool, and adding nothing over a stale `skill` entry would
+/// leave the previous list callable.
+fn register_skill_tool(tools: &ToolRegistry, skills: &[Skill]) {
+    tools.register(ToolEdit::Remove("skill"));
+    if !skills.is_empty() {
+        tools.register(ToolEdit::Add(Arc::new(picogent_engine::tool::skill::SkillTool::new(
+            skills.to_vec(),
+        ))));
+    }
+}

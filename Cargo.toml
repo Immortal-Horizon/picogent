@@ -15,6 +15,16 @@ repository = "https://github.com/SurenaSKQ/picogent"
 description = "A tiny, fast, agentic coding harness in Rust"
 
 [workspace.dependencies]
+# The crates of this project, with the version they are published under.
+#
+# A path dependency without a version cannot be published: `cargo publish`
+# refuses a manifest whose dependencies have no version to resolve to on the
+# registry. The version here is the same string as `[workspace.package]`, and
+# `tests/versioning.rs` fails the build if the two ever disagree — so the
+# version still has one home, and the check moved rather than disappeared.
+picogent-engine = { path = "crates/picogent-engine", version = "1.0.0" }
+picogent-store = { path = "crates/picogent-store", version = "1.0.0" }
+
 anyhow = "1"
 clap = { version = "4", features = ["derive", "wrap_help"] }
 futures-util = "0.3"

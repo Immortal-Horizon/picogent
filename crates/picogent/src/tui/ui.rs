@@ -1,0 +1,1234 @@
+//! Rendering. The transcript is a scrolling view over `App::rows`.
+
+use crate::tui::layout::{Bands, footer, overlay_area, sized_popup};
+use crate::tui::motion;
+use crate::tui::palette::Palette;
+use crate::tui::state::{App, ModeKind, Row};
+use ratatui::Frame;
+use ratatui::layout::Rect;
+use ratatui::style::{Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap};
+use std::fmt::Write;
+
+pub fn draw(frame: &mut Frame, app: &mut App) {
+    draw_with(frame, app, None)
+}
+
+/// Draws with everything the status bar needs.
+///
+/// The runtime is optional so the view can be rendered in a test with no store
+/// behind it; without it the undo hint is simply absent, which is a less
+/// informative status line rather than a wrong one.
+pub fn draw_with(frame: &mut Frame, app: &mut App, runtime: Option<&crate::runtime::Runtime>) {
+    let area = frame.size();
+    let palette = Palette::of(app.theme);
+    frame.render_widget(Block::default().style(palette.base()), area);
+
+    // Every rectangle on this frame comes from here. It used to be one
+    // `rows[0..4]` split inline, with the *meaning* of each row living at the
+    // call site — so nothing stopped a caller drawing the transcript into the
+    // status band, and the widths of five dialogs were five separate guesses.
+    let bands = Bands::of(area);
+
+    draw_header(frame, bands.header, app, &palette);
+    // The session panel replaces the transcript rather than sitting over it: it
+    // is a list you navigate, and a list behind a half-covered transcript reads
+    // as a panel over a conversation you are no longer in.
+    if app.in_mode(ModeKind::Sessions) {
+        draw_sessions(frame, bands.body, app, &palette);
+    } else {
+        draw_transcript(frame, bands.body, app, &palette);
+    }
+    draw_composer(frame, bands.composer, app, &palette);
+    draw_status(frame, bands.status, app, runtime, &palette);
+
+    // Exactly one of these can be true, so this is a match rather than four
+    // `if`s. The order matches the key handler's, or a job list opened over the
+    // session panel draws the transcript underneath.
+    //
+    // `whole` vs `overlay` is decided by `ModeKind` rather than each draw function
+    // deciding for itself, so a viewer cannot accidentally be half-height.
+    let whole = overlay_area(&bands, app.mode().is_full_screen());
+    match app.mode() {
+        ModeKind::Jobs => draw_jobs(frame, whole, app, &palette),
+        ModeKind::Skills => draw_skills(frame, whole, app, &palette),
+        // Full screen, and `Clear`ed inside: a half-covered transcript behind a
+        // log invites the reader to think the log ends where the panel does.
+        ModeKind::Output => draw_output(frame, whole, app, &palette),
+        ModeKind::Diff => draw_diff(frame, whole, app, &palette),
+        ModeKind::Palette => draw_palette(frame, whole, app, &palette),
+        ModeKind::Menu => {
+            if let Some(menu) = app.menu() {
+                draw_message_menu(frame, whole, app, menu, &palette);
+            }
+        }
+        ModeKind::Confirm => {
+            if let Some(confirm) = app.confirm() {
+                draw_confirm(frame, whole, confirm, &palette);
+            }
+        }
+        ModeKind::Transcript | ModeKind::Picking | ModeKind::Sessions => {}
+    }
+
+    // Above every mode, in this order. These are the only two things that can be
+    // open at once, and they are what the turn waits *for*: an overlay over either
+    // is a hang with no cause on screen. The question is on top because the key
+    // handler reads it first: a question is the model asking, a permission is a
+    // decision already asked for, so answering the permission strands the question.
+    if let Some(ask) = &app.ask {
+        draw_permission(frame, area, app, ask, &palette);
+    }
+    if let Some(question) = &app.question {
+        draw_question(frame, area, question, &palette);
+    }
+}
+
+/// The form for a question the model asked.
+///
+/// Laid out to make one thing obvious: what was asked, and what the model
+/// suggested. The recommendation stays marked, because the model was asked to
+/// put its own preference first and a list that hides which one that was throws
+/// away the reason the ordering mattered.
+///
+/// The free-text field is always shown, even when there are options. Options are
+/// suggestions — the tool description says so, and a form that only offers them
+/// would make the model's narrowing look like a decision the user already made.
+fn draw_question(
+    frame: &mut Frame,
+    area: Rect,
+    form: &crate::tui::state::QuestionForm,
+    palette: &Palette,
+) {
+    let Some(field) = form.questions.get(form.current) else { return };
+    // Measured from what is about to be drawn rather than guessed. A fixed
+    // height here was a clipping bug waiting for the next field to be added,
+    // and `CONFIRM_LINES` already showed that lesson twice.
+    let height = (3 + field.options.len() + 6).min(area.height as usize) as u16;
+    let popup = sized_popup(area, height, 6, 24);
+
+    let mut lines = Vec::new();
+    if form.questions.len() > 1 {
+        lines.push(Line::from(Span::styled(
+            format!("question {} of {}", form.current + 1, form.questions.len()),
+            Style::default().fg(palette.muted),
+        )));
+    }
+    if let Some(header) = &field.header {
+        lines.push(Line::from(Span::styled(
+            header.clone(),
+            Style::default().fg(palette.accent).add_modifier(Modifier::BOLD),
+        )));
+    }
+    lines.push(Line::from(Span::styled(
+        field.question.clone(),
+        Style::default().add_modifier(Modifier::BOLD),
+    )));
+    lines.push(Line::from(""));
+
+    for (index, option) in field.options.iter().enumerate() {
+        let selected = index == form.choice;
+        let ticked = field.picked.contains(&index);
+        let marker = if field.multiple {
+            if ticked { "[x]" } else { "[ ]" }
+        } else if selected {
+            "\u{203A}"
+        } else {
+            " "
+        };
+        lines.push(Line::from(vec![
+            Span::styled(
+                format!(" {marker} "),
+                Style::default().fg(if selected || ticked {
+                    palette.accent
+                } else {
+                    palette.muted
+                }),
+            ),
+            Span::styled(
+                option.clone(),
+                Style::default()
+                    .fg(if selected { palette.accent } else { palette.text })
+                    .add_modifier(if selected { Modifier::BOLD } else { Modifier::empty() }),
+            ),
+        ]));
+    }
+
+    if !field.options.is_empty() {
+        lines.push(Line::from(""));
+    }
+    // The text field carries a cursor only while it is the one receiving keys.
+    // Two fields on one form with no focus indicator is a form you type an
+    // answer into and then wonder why nothing happened.
+    let caret = if form.typing { "\u{258F}" } else { " " };
+    let field_style = if form.typing {
+        Style::default().fg(palette.text)
+    } else {
+        Style::default().fg(palette.muted)
+    };
+    lines.push(Line::from(Span::styled(format!(" {caret} {}", form.typed), field_style)));
+    lines.push(Line::from(Span::styled(
+        if form.typing {
+            "   typing - Tab to pick from the list"
+        } else {
+            "   picking - Tab to type instead"
+        },
+        Style::default().fg(palette.muted),
+    )));
+    lines.push(Line::from(Span::styled(
+        " Enter answer · ↑↓ choose · Tab type · Esc dismiss",
+        Style::default().fg(palette.muted),
+    )));
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(palette.accent))
+        .title(" the model asked ");
+    frame.render_widget(Clear, popup);
+    frame.render_widget(Paragraph::new(lines).style(palette.base()).block(block), popup);
+}
+/// Rows in the confirm dialog, plus its two borders. Counted from the drawing
+/// below rather than guessed — see [`draw_confirm`].
+const CONFIRM_LINES: u16 = 13;
+
+/// The confirmation for a revert that cannot be undone.
+///
+/// Red, because this is the one dialog in the app where the answer is not
+/// recoverable. Everything it says is a fact the user can check: which message,
+/// how much, and *why* there is no way back — the last one matters most, since a
+/// rule the user cannot verify is a rule they cannot trust.
+fn draw_confirm(
+    frame: &mut Frame,
+    area: Rect,
+    confirm: &crate::tui::state::Confirm,
+    palette: &Palette,
+) {
+    // Sized to the content, not guessed: a dialog whose Cancel button is clipped
+    // off the bottom is not a dialog, it is a trapdoor.
+    let popup = sized_popup(area, CONFIRM_LINES, 8, 40);
+
+    let mut lines = vec![
+        Line::from(Span::styled(
+            confirm.headline(),
+            Style::default().fg(palette.danger).add_modifier(Modifier::BOLD),
+        )),
+        Line::from(Span::raw("")),
+        Line::from(Span::styled(
+            format!("on: {}", confirm.preview),
+            Style::default().fg(palette.muted).add_modifier(Modifier::ITALIC),
+        )),
+        Line::from(Span::styled(
+            format!(
+                "{} and {} will be deleted",
+                crate::tui::state::plural(confirm.removed_messages, "message"),
+                crate::tui::state::plural(confirm.removed_parts, "part")
+            ),
+            Style::default().fg(palette.muted),
+        )),
+        Line::from(Span::raw("")),
+        Line::from(Span::styled(confirm.warning(), Style::default().fg(palette.warn))),
+        Line::from(Span::styled(confirm.footnote(), Style::default().fg(palette.muted))),
+        Line::from(Span::raw("")),
+    ];
+
+    // Cancel first, so the highlighted option is the safe one on open.
+    for (index, label) in ["Cancel", "Revert anyway"].iter().enumerate() {
+        let selected = index == confirm.choice;
+        lines.push(Line::from(vec![
+            Span::styled(
+                format!(" {} ", if selected { "›" } else { " " }),
+                Style::default().fg(if selected { palette.accent } else { palette.muted }),
+            ),
+            Span::styled(
+                (*label).to_string(),
+                Style::default()
+                    .fg(if selected { palette.accent } else { palette.text })
+                    .add_modifier(if selected { Modifier::BOLD } else { Modifier::empty() }),
+            ),
+        ]));
+    }
+    lines.push(Line::from(Span::styled(
+        " ↑↓ choose · y revert · n cancel",
+        Style::default().fg(palette.muted),
+    )));
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(palette.danger))
+        .title_style(Style::default().fg(palette.danger))
+        .title(" permanent ");
+    frame.render_widget(Paragraph::new(lines).style(palette.base()).block(block), popup);
+}
+
+/// The top line: the program name, and the sessions you could be in.
+///
+/// One session gets the plain header it always had. A tab bar of one is chrome
+/// with nothing to do, and the title already says where you are.
+fn draw_header(frame: &mut Frame, area: Rect, app: &App, palette: &Palette) {
+    const BRAND: &str = " picogent ";
+    let brand = Span::styled(
+        BRAND.to_string(),
+        Style::default().fg(palette.accent).add_modifier(Modifier::BOLD),
+    );
+
+    if app.sessions.len() < 2 {
+        let session = app.session_id.clone().unwrap_or_else(|| "no session".into());
+        let title = app
+            .session_id
+            .as_ref()
+            .and_then(|id| app.sessions.iter().find(|s| &s.id == id))
+            .and_then(|s| s.title.clone())
+            .unwrap_or_default();
+        let left = format!("{BRAND} {}", short(&session));
+        let right = if title.is_empty() { String::new() } else { format!(" {title}") };
+        let width = area.width as usize;
+        let gap = width.saturating_sub(left.chars().count() + right.chars().count() + 2);
+        let line = Line::from(vec![
+            Span::styled(left, Style::default().fg(palette.accent).add_modifier(Modifier::BOLD)),
+            Span::raw(" ".repeat(gap)),
+            Span::styled(right, Style::default().fg(palette.muted)),
+        ]);
+        frame.render_widget(Paragraph::new(line).style(palette.base()), area);
+        return;
+    }
+
+    // The strip exists for one reason: the event filter drops everything for a
+    // session you are not in, so a turn you left running is otherwise invisible.
+    // There is no way to know you left one.
+    let width = area.width as usize;
+    let mut spans = vec![brand];
+    let mut used = BRAND.chars().count();
+
+    let current = app.session_id.as_deref().and_then(|id| app.sessions.iter().find(|s| s.id == id));
+
+    // The open session goes first and in full. It is the one you have to be able
+    // to read at any width; the others are context, and context is what gets
+    // truncated when the terminal is narrow.
+    if let Some(session) = current {
+        let cell = tab_cell(session, app);
+        let take = (width.saturating_sub(used)).min(cell.chars().count());
+        if take >= 2 {
+            used += push_tab(&mut spans, &truncate(&cell, take), true, palette);
+        }
+    }
+
+    let mut hidden = 0usize;
+    // Room for the "+N more" is reserved *before* the tabs are laid out, so a
+    // terminal too narrow for both drops the notice rather than a tab. It is
+    // nine columns at its widest; eleven leaves room for the number to grow.
+    const MORE: usize = 11;
+    let room = width.saturating_sub(MORE);
+    for session in &app.sessions {
+        if current.is_some_and(|open| open.id == session.id) {
+            continue;
+        }
+        let cell = tab_cell(session, app);
+        if used + cell.chars().count() < room {
+            used += push_tab(&mut spans, &cell, false, palette) + 1;
+        } else {
+            hidden += 1;
+        }
+    }
+
+    if hidden > 0 {
+        spans.push(Span::styled(format!("+{hidden} more "), Style::default().fg(palette.border)));
+    }
+    frame.render_widget(Paragraph::new(Line::from(spans)).style(palette.base()), area);
+}
+
+/// ` title `, plus a marker when the session has a turn in flight.
+///
+/// The marker marks a real state — it is read from the running set, not drawn by
+/// habit — and it is the only glyph in the strip, so a `●` on screen means
+/// something is actually working.
+fn tab_cell(session: &picogent_store::Session, app: &App) -> String {
+    let name = session
+        .title
+        .clone()
+        .filter(|t| !t.trim().is_empty())
+        .unwrap_or_else(|| short(&session.id));
+    if app.is_running(&session.id) { format!(" {name} ● ") } else { format!(" {name} ") }
+}
+
+/// Returns the width it used.
+fn push_tab(spans: &mut Vec<Span<'static>>, cell: &str, open: bool, palette: &Palette) -> usize {
+    let style = if open {
+        Style::default().fg(palette.accent).add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(palette.muted)
+    };
+    let len = cell.chars().count();
+    spans.push(Span::styled(cell.to_string(), style));
+    len
+}
+
+/// Cuts to `limit` columns, ending in `…` when anything was removed.
+fn truncate(text: &str, limit: usize) -> String {
+    if text.chars().count() <= limit {
+        return text.to_string();
+    }
+    if limit <= 1 {
+        return " ".repeat(limit);
+    }
+    let cut: String = text.chars().take(limit - 1).collect();
+    format!("{cut} ")
+}
+
+fn draw_transcript(frame: &mut Frame, area: Rect, app: &mut App, palette: &Palette) {
+    let height = area.height.saturating_sub(2) as usize;
+    // Keep the scroll anchor honest if the window changed size. This is the
+    // third place that used to answer "where is the bottom" on its own; it now
+    // asks `App::scroll_max`, which is where `scroll_by` and `scroll_to_end`
+    // also ask.
+    app.viewport = height.max(1);
+    app.scroll = app.scroll.min(app.scroll_max());
+    let end = (app.scroll + height).min(app.rows.len());
+    let start = app.scroll.min(end);
+
+    let picking = app.pick_at();
+    let now = std::time::Instant::now();
+    let animated = app.animations();
+    let items: Vec<ListItem> = app.rows[start..end]
+        .iter()
+        .enumerate()
+        .map(|(offset, row)| {
+            let index = start + offset;
+            let arrived =
+                app.row_age(index, now).and_then(|age| motion::arrival_step(age, animated));
+            render_row(row, palette, Some(index) == picking, arrived)
+        })
+        .collect();
+
+    // The title is decided before the Block is built, not patched onto it
+    // afterwards. `Block::title` appends to a list rather than replacing, so
+    // setting it twice renders both, and the panel said "transcript ─ transcript
+    // · ↑↓ pick a message" for as long as picking was on.
+    //
+    // While picking, say so in the transcript's own title bar rather than only in
+    // the status line — it is the panel the user's eyes are on.
+    let title = if picking.is_some() {
+        format!("{} · ↑↓ pick a message · Enter to choose · Esc to cancel", title_for(app))
+    } else {
+        title_for(app)
+    };
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(if picking.is_some() {
+            palette.accent
+        } else {
+            palette.border
+        }))
+        .title_style(Style::default().fg(palette.muted))
+        .title(title);
+
+    if items.is_empty() {
+        frame.render_widget(
+            Paragraph::new("No messages yet. Type a request and press Enter.")
+                .style(palette.base())
+                .block(block),
+            area,
+        );
+        return;
+    }
+    frame.render_widget(List::new(items).block(block), area);
+}
+
+/// The fork/revert menu, anchored on the transcript.
+///
+/// Two actions and a preview of the message they act on. The preview matters:
+/// without it, confirming a revert that deletes most of a conversation is a leap
+/// of faith.
+fn draw_message_menu(
+    frame: &mut Frame,
+    area: Rect,
+    app: &App,
+    menu: &crate::tui::state::MessageMenu,
+    palette: &Palette,
+) {
+    let popup = sized_popup(area, 8, 10, 32);
+
+    let mut lines = vec![
+        Line::from(Span::styled(
+            format!(" on: {}", menu.preview),
+            Style::default().fg(palette.muted).add_modifier(Modifier::ITALIC),
+        )),
+        Line::from(Span::raw("")),
+    ];
+    for (index, (label, help)) in crate::tui::state::MessageAction::entries().iter().enumerate() {
+        let selected = index == menu.choice;
+        lines.push(Line::from(vec![
+            Span::styled(
+                format!(" {} ", if selected { "›" } else { " " }),
+                Style::default().fg(palette.accent),
+            ),
+            Span::styled(
+                (*label).to_string(),
+                Style::default()
+                    .fg(if selected { palette.accent } else { palette.text })
+                    .add_modifier(if selected { Modifier::BOLD } else { Modifier::empty() }),
+            ),
+        ]));
+        lines.push(Line::from(Span::styled(
+            format!("   {help}"),
+            Style::default().fg(palette.muted),
+        )));
+    }
+    lines.push(Line::from(Span::raw("")));
+    lines.push(Line::from(Span::styled(
+        " ↑↓ choose · Enter confirm · Esc cancel",
+        Style::default().fg(palette.muted),
+    )));
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(palette.accent))
+        .title_style(Style::default().fg(palette.muted))
+        .title(" message ");
+    let _ = app;
+    frame.render_widget(Paragraph::new(lines).style(palette.base()).block(block), popup);
+}
+
+fn title_for(app: &App) -> String {
+    if app.running() { " transcript · working ".to_string() } else { " transcript ".to_string() }
+}
+
+/// Marks the row the picker is on.
+///
+/// A `▌` gutter plus a raised surface. The gutter matters: a picked row that
+/// only changes colour is invisible on a transcript where four other rows are
+/// already coloured, and a selection you cannot see is a selection you cannot
+/// trust.
+///
+/// Muted text is lifted to body on a picked row. Selection is meant to make a
+/// row more legible, and painting a background *under* it does the opposite for
+/// anything dim: the contrast drops the moment you select the row you were
+/// reading. `tests/theme.rs` measures this rather than assuming it.
+fn picked_lines(
+    lines: Vec<Line<'static>>,
+    picked: bool,
+    palette: &Palette,
+) -> (Vec<Line<'static>>, Option<Style>) {
+    if !picked {
+        return (lines, None);
+    }
+    let marked: Vec<Line<'static>> = lines
+        .into_iter()
+        .map(|line| {
+            let mut spans = vec![Span::styled("▌", Style::default().fg(palette.accent))];
+            spans.extend(line.spans.into_iter().map(|span| lift_muted(span, palette)));
+            Line::from(spans)
+        })
+        .collect();
+    (marked, Some(Style::default().bg(palette.picked)))
+}
+
+/// Repaints a row's spans to say it has just arrived.
+///
+/// A terminal has no alpha channel, so a fade cannot be a fade — it has to be a
+/// change of colour between a few states. This is three: the row's own colours,
+/// then the palette's `arriving`, then `arriving` and bold.
+///
+/// A span that already names a colour keeps it, because that colour is a
+/// statement about what the text *is* - a failed tool, a cost, the user's own
+/// voice - and a row that has just failed should still read as *failed*.
+///
+/// The exception is `muted`, which is the *absence* of a statement rather than
+/// one: notices, row labels, book-keeping. Replacing it says nothing false, and
+/// without the exception the mark was nearly invisible, because most of the
+/// transcript is muted and "keep the colour" meant "change nothing".
+fn mark_arrival(
+    lines: Vec<Line<'static>>,
+    step: Option<u8>,
+    palette: &Palette,
+) -> Vec<Line<'static>> {
+    let Some(step) = step else { return lines };
+    lines
+        .into_iter()
+        .map(|line| {
+            let spans = line
+                .spans
+                .into_iter()
+                .map(|span| Span::styled(span.content, arrival_style(step, span.style, palette)))
+                .collect::<Vec<_>>();
+            Line::from(spans).style(line.style)
+        })
+        .collect()
+}
+
+fn arrival_style(step: u8, base: Style, palette: &Palette) -> Style {
+    let bold = if step == 3 { Modifier::BOLD } else { Modifier::empty() };
+    // `muted` is the *absence* of a statement — notices, labels, bookkeepping —
+    // so replacing it says nothing false. Every other colour is a statement
+    // about what the text is: a failure, a cost, the user's own voice. Those keep
+    // their colour and gain only the weight.
+    //
+    // Without this distinction the mark was almost invisible: a notice row is
+    // muted on every variant, so "keep the colour" meant "change nothing" for
+    // most of the transcript.
+    match base.fg {
+        None => base.fg(palette.arriving).add_modifier(bold),
+        Some(color) if color == palette.muted => base.fg(palette.arriving).add_modifier(bold),
+        _ => base.add_modifier(bold),
+    }
+}
+
+/// Rewrites `muted` as `text`, leaving everything else alone.
+///
+/// Deliberately narrow: the point is to recover contrast on a raised surface,
+/// not to restyle the row. Any other transformation would be the selection
+/// deciding how the content looks, which is not a selection's business.
+fn lift_muted(span: Span<'static>, palette: &Palette) -> Span<'static> {
+    if span.style.fg != Some(palette.muted) {
+        return span;
+    }
+    Span::styled(span.content, span.style.fg(palette.text))
+}
+
+/// One line of a message, for the menu's preview.
+///
+/// Collapses whitespace so a multi-line paste does not blow the popup open, and
+/// cuts on a word boundary — a preview ending mid-word reads as a truncation
+/// bug rather than a design decision.
+#[must_use]
+pub fn preview(text: &str) -> String {
+    const LIMIT: usize = 56;
+    let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.chars().count() <= LIMIT {
+        return collapsed;
+    }
+    let cut: String = collapsed.chars().take(LIMIT).collect();
+    let cut = match cut.rfind(' ') {
+        Some(at) if at > LIMIT / 2 => cut[..at].to_string(),
+        _ => cut,
+    };
+    format!("{cut}…")
+}
+
+fn render_row(
+    row: &Row,
+    palette: &Palette,
+    picked: bool,
+    arrived: Option<u8>,
+) -> ListItem<'static> {
+    let (lines, item_style) = render_row_lines(row, palette, picked);
+    ListItem::new(mark_arrival(lines, arrived, palette)).style(item_style.unwrap_or_default())
+}
+
+/// The lines of one row, and the item-level style it needs.
+fn render_row_lines(
+    row: &Row,
+    palette: &Palette,
+    picked: bool,
+) -> (Vec<Line<'static>>, Option<Style>) {
+    match row {
+        Row::User { text, .. } => picked_lines(
+            vec![
+                Line::from(Span::styled(
+                    "you  ",
+                    Style::default().fg(palette.accent).add_modifier(Modifier::BOLD),
+                )),
+                Line::from(text.clone()),
+            ],
+            picked,
+            palette,
+        ),
+        Row::Assistant { text, .. } => picked_lines(
+            vec![
+                // Muted, not green. It used to be green, which made green mean
+                // both "the machine talking" and "this tool succeeded"; two
+                // meanings and one colour, so the reader had to guess which. The
+                // label already says `ai` in letters.
+                Line::from(Span::styled(
+                    "ai   ",
+                    Style::default().fg(palette.muted).add_modifier(Modifier::BOLD),
+                )),
+                Line::from(text.clone()),
+            ],
+            picked,
+            palette,
+        ),
+        Row::Reasoning { text } => (
+            vec![
+                Line::from(Span::styled("think", Style::default().fg(palette.muted))),
+                Line::from(Span::styled(
+                    text.clone(),
+                    Style::default().fg(palette.muted).add_modifier(Modifier::ITALIC),
+                )),
+            ],
+            None,
+        ),
+        Row::Tool { name, status, detail, failed, diff, diff_path, .. } => {
+            let (marker, colour) = match (status.as_str(), failed) {
+                (_, true) => ("✗", palette.danger),
+                ("completed", false) => ("✓", palette.ok),
+                ("error", false) => ("✗", palette.danger),
+                ("pending", _) => ("·", palette.muted),
+                _ => ("→", palette.warn),
+            };
+            let mut lines = vec![Line::from(vec![
+                Span::styled(format!("{marker} "), Style::default().fg(colour)),
+                Span::styled(
+                    format!("{name} "),
+                    Style::default().fg(colour).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(status.clone(), Style::default().fg(palette.muted)),
+            ])];
+            if !detail.is_empty() {
+                lines.push(Line::from(Span::styled(
+                    format!("  {detail}"),
+                    Style::default().fg(if *failed { palette.danger } else { palette.muted }),
+                )));
+            }
+            // What the call changed, for `edit` and `write`. Both record
+            // `before` and `after` in their metadata and the part carries it
+            // durably, so the transcript could always have shown this and did
+            // not: a file edit reported as "Updated src/main.rs (4 bytes)".
+            //
+            // Collapsed to a header line here; the full diff is what `/diff`
+            // opens. Inlining a full patch under every tool call would bury the
+            // conversation.
+            if let Some(diff) = diff {
+                let label = diff_path.as_deref().filter(|p| !p.is_empty()).unwrap_or("file");
+                lines.push(Line::from(Span::styled(
+                    format!("  {label} — {} changed, /diff to read", diff.lines().count()),
+                    Style::default().fg(palette.muted),
+                )));
+            }
+            (lines, None)
+        }
+        Row::Step { text, cost, .. } => (
+            vec![Line::from(Span::styled(
+                format!("  {text}"),
+                // Cost is the part worth noticing, so it gets the only colour on
+                // the row. Everything else about a step is bookkeeping.
+                Style::default()
+                    .fg(if *cost > 0.0 { palette.warn } else { palette.muted })
+                    .add_modifier(Modifier::ITALIC),
+            ))],
+            None,
+        ),
+        Row::Notice { text } => {
+            // Split on newlines rather than embedding them in one `Line`.
+            //
+            // A `Span` holds a `String` and ratatui paints it as characters, so a
+            // `\n` in the middle is a control character in a cell, not a line
+            // break. `/stats` put a total and a breakdown in one notice, and it
+            // rendered as mojibake. The split belongs here rather than in each
+            // caller.
+            let style = Style::default().fg(palette.muted).add_modifier(Modifier::ITALIC);
+            let lines: Vec<Line> = text
+                .lines()
+                .enumerate()
+                .map(|(index, line)| {
+                    // The marker goes on the first line only, so a continuation
+                    // reads as belonging to the notice above it rather than as a
+                    // notice of its own.
+                    let prefix = if index == 0 { "· " } else { "  " };
+                    Line::from(Span::styled(format!("{prefix}{line}"), style))
+                })
+                .collect();
+            (lines, None)
+        }
+    }
+}
+
+/// The open diff: what a file looked like before and after the session touched it.
+///
+/// `Clear`ed, and drawn last of the passive overlays, for the reason every other
+/// full-screen panel here is: a half-covered transcript invites the reader to
+/// think the panel ends where the window does.
+fn draw_diff(frame: &mut Frame, area: Rect, app: &App, palette: &Palette) {
+    let Some(open) = app.diff() else { return };
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(palette.accent))
+        .title(format!(" {} ", open.path));
+    let inner = block.inner(area);
+    frame.render_widget(Clear, area);
+    frame.render_widget(block, area);
+
+    let lines: Vec<Line> = open.body.lines().map(|line| diff_line(line, palette)).collect();
+    // Clamped to the content rather than trusted: `diff_scroll` survives a
+    // resize, and a taller diff on the next frame would otherwise start below
+    // its own end.
+    let max_scroll = lines.len().saturating_sub(inner.height as usize);
+    let scroll = app.diff_scroll.min(max_scroll);
+    let visible: Vec<Line> = lines.into_iter().skip(scroll).take(inner.height as usize).collect();
+    frame.render_widget(List::new(visible), inner);
+
+    // The close hint sits in the bottom border rather than taking a row from
+    // the diff, which is the content the user came to read.
+    frame.render_widget(
+        Paragraph::new(Span::styled(" esc to close", Style::default().fg(palette.muted))),
+        footer(area, 1),
+    );
+}
+
+/// Colours a diff line by its gutter, and nothing else.
+///
+/// The colour has to come from the line's own first character rather than from
+/// the text: a deleted line of source can contain the word "error", and colouring
+/// by content would mark it as something it is not.
+fn diff_line(line: &str, palette: &Palette) -> Line<'static> {
+    let (style, body) = match line.get(..2) {
+        Some("+ ") | Some("++") => (Style::default().fg(palette.ok), line),
+        Some("- ") | Some("--") => (Style::default().fg(palette.danger), line),
+        Some("@@") => (Style::default().fg(palette.accent), line),
+        Some("| ") => (Style::default().fg(palette.muted), line),
+        _ => (Style::default().fg(palette.text), line),
+    };
+    Line::from(Span::styled(body.to_string(), style))
+}
+
+fn draw_sessions(frame: &mut Frame, area: Rect, app: &App, palette: &Palette) {
+    let items: Vec<ListItem> = app
+        .sessions
+        .iter()
+        .enumerate()
+        .map(|(index, session)| {
+            let selected = index == app.session_index;
+            let title = session.title.clone().unwrap_or_else(|| "(untitled)".into());
+            let line = Line::from(vec![
+                Span::styled(
+                    format!("{}  ", short(&session.id)),
+                    Style::default().fg(palette.muted),
+                ),
+                Span::styled(
+                    title,
+                    Style::default()
+                        .fg(if selected { palette.accent } else { palette.text })
+                        .add_modifier(if selected { Modifier::BOLD } else { Modifier::empty() }),
+                ),
+                Span::styled(
+                    format!("  {} in / {} out", session.tokens.input, session.tokens.output),
+                    Style::default().fg(palette.muted),
+                ),
+            ]);
+            ListItem::new(line)
+        })
+        .collect();
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(palette.border))
+        .title_style(Style::default().fg(palette.muted))
+        .title(" sessions · ↑↓ select · Enter open · Esc back ");
+    if items.is_empty() {
+        frame.render_widget(
+            Paragraph::new("No sessions yet.").style(palette.base()).block(block),
+            area,
+        );
+        return;
+    }
+    let mut state = ListState::default();
+    state.select(Some(app.session_index.min(app.sessions.len() - 1)));
+    frame.render_widget(
+        List::new(items)
+            .block(block)
+            .highlight_style(Style::default().bg(palette.muted).add_modifier(Modifier::BOLD)),
+        area,
+    );
+    // Keep the selection visible.
+    let _ = &mut state;
+}
+
+fn draw_composer(frame: &mut Frame, area: Rect, app: &App, palette: &Palette) {
+    let hint = if app.running() { "running · Esc to interrupt" } else { "Enter to send" };
+    let paragraph = Paragraph::new(Line::from(vec![
+        Span::styled("› ", Style::default().fg(palette.accent).add_modifier(Modifier::BOLD)),
+        Span::raw(app.composer.clone()),
+    ]))
+    .block(
+        Block::default()
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(palette.border))
+            .title_style(Style::default().fg(palette.muted))
+            .title(format!(" {hint} ")),
+    )
+    .style(palette.base());
+    frame.render_widget(paragraph, area);
+}
+
+/// The list of background commands.
+///
+/// Says how each one is doing, because a list that only showed the commands
+/// would make the user open each in turn to find out which finished — and the
+/// answer to "is my build still going" is the thing being looked for.
+/// The skill picker.
+///
+/// The description is shown, not just the name, because the name is what the
+/// model will decide on and this list is where a user writes or corrects it.
+/// An entry with an empty description renders as the name alone rather than
+/// trailing whitespace.
+fn draw_skills(frame: &mut Frame, area: Rect, app: &App, palette: &Palette) {
+    let width = app.skills.iter().map(|skill| skill.name.len()).max().unwrap_or(0);
+    let items: Vec<ListItem> = app
+        .skills
+        .iter()
+        .enumerate()
+        .map(|(index, skill)| {
+            let selected = index == app.skill_index;
+            let mut spans = vec![Span::styled(
+                format!("{:<width$}  ", skill.name),
+                Style::default()
+                    .fg(if selected { palette.accent } else { palette.text })
+                    .add_modifier(if selected { Modifier::BOLD } else { Modifier::empty() }),
+            )];
+            if !skill.description.trim().is_empty() {
+                spans.push(Span::styled(
+                    skill.description.clone(),
+                    Style::default().fg(palette.muted),
+                ));
+            }
+            ListItem::new(Line::from(spans))
+        })
+        .collect();
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(palette.border))
+        .title_style(Style::default().fg(palette.muted))
+        .title(" skills · ↑↓ select · Enter name it · Esc back ");
+    frame.render_widget(
+        List::new(items)
+            .block(block)
+            .highlight_style(Style::default().bg(palette.muted).add_modifier(Modifier::BOLD)),
+        area,
+    );
+}
+
+fn draw_jobs(frame: &mut Frame, area: Rect, app: &App, palette: &Palette) {
+    let items: Vec<ListItem> = app
+        .jobs
+        .iter()
+        .enumerate()
+        .map(|(index, job)| {
+            let selected = index == app.jobs_index;
+            let (state, colour) = match job.outcome {
+                picogent_engine::shell::Outcome::Running => ("running", palette.accent),
+                picogent_engine::shell::Outcome::Exited(0) => ("ok", palette.ok),
+                picogent_engine::shell::Outcome::Exited(_) => ("failed", palette.danger),
+                picogent_engine::shell::Outcome::Killed => ("stopped", palette.warn),
+            };
+            ListItem::new(Line::from(vec![
+                Span::styled(format!("{}  ", short(&job.id)), Style::default().fg(palette.muted)),
+                Span::styled(
+                    job.command.clone(),
+                    Style::default()
+                        .fg(if selected { palette.accent } else { palette.text })
+                        .add_modifier(if selected { Modifier::BOLD } else { Modifier::empty() }),
+                ),
+                Span::styled(format!("  {state}"), Style::default().fg(colour)),
+            ]))
+        })
+        .collect();
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(palette.border))
+        .title_style(Style::default().fg(palette.muted))
+        .title(" background commands · ↑↓ select · Enter watch · Esc back ");
+    if items.is_empty() {
+        frame.render_widget(
+            Paragraph::new("Nothing running in the background.").style(palette.base()).block(block),
+            area,
+        );
+        return;
+    }
+    frame.render_widget(
+        List::new(items)
+            .block(block)
+            .highlight_style(Style::default().bg(palette.muted).add_modifier(Modifier::BOLD)),
+        area,
+    );
+}
+
+/// One command's output, live.
+///
+/// Full-screen, because a build log is longer than any panel and reading a
+/// truncated one is the whole problem. The header carries the state, so the
+/// answer to "is it done" is not something you have to scroll to the bottom to
+/// find.
+fn draw_output(frame: &mut Frame, area: Rect, app: &mut App, palette: &Palette) {
+    let Some(view) = app.output_mut() else { return };
+    // Two rows of border, one of which is the footer.
+    view.viewport = area.height.saturating_sub(3).max(1) as usize;
+
+    let outcome = match view.outcome {
+        None => "running".to_string(),
+        Some(picogent_engine::shell::Outcome::Exited(0)) => "finished".to_string(),
+        Some(picogent_engine::shell::Outcome::Exited(code)) => format!("exit {code}"),
+        Some(picogent_engine::shell::Outcome::Killed) => "stopped".to_string(),
+        Some(picogent_engine::shell::Outcome::Running) => "running".to_string(),
+    };
+
+    let mut title = format!(" {} · {} · {outcome} ", view.command, short(&view.id));
+    if view.dropped() > 0 {
+        // Said out loud, because a log missing its start looks complete.
+        write!(title, "· {} earlier lines dropped ", view.dropped()).ok();
+    }
+    if view.behind > 0 {
+        write!(title, "· {} unread ", view.behind).ok();
+    }
+
+    let lines: Vec<Line> = view
+        .visible()
+        .iter()
+        .map(|line| Line::from(Span::styled(line.clone(), Style::default().fg(palette.text))))
+        .collect();
+    let footer = if view.following() {
+        " ↓ following · s stop · Esc back "
+    } else {
+        " ↑↓ scroll · End follow · s stop · Esc back "
+    };
+
+    // `Clear` first. A block's style paints its borders, not its interior, so
+    // without this the transcript shows through the middle of the log and a
+    // short piece of output reads as if that were all of it.
+    frame.render_widget(Clear, area);
+    frame.render_widget(
+        Paragraph::new(lines)
+            .style(palette.base())
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .border_style(Style::default().fg(palette.border))
+                    .title_style(Style::default().fg(palette.muted))
+                    .title(title)
+                    .title_bottom(Line::from(Span::styled(
+                        footer,
+                        Style::default().fg(palette.muted),
+                    ))),
+            )
+            .wrap(Wrap { trim: false }),
+        area,
+    );
+}
+
+fn draw_status(
+    frame: &mut Frame,
+    area: Rect,
+    app: &App,
+    runtime: Option<&crate::runtime::Runtime>,
+    palette: &Palette,
+) {
+    let now = std::time::Instant::now();
+    let animated = app.animations();
+
+    // The working indicator. A spinner rather than the static dot it was, because
+    // the rotation is what says the app is still awake — a terminal over SSH looks
+    // identical to a hung one otherwise, and the loop only redraws when something
+    // is dirty, so "nothing changed" and "nothing happened" are the same picture.
+    let working = if app.running() {
+        let mark = motion::spinner_frame(app.running_for(now), animated).unwrap_or('\u{25cf}');
+        format!("{mark} ")
+    } else {
+        String::new()
+    };
+
+    // A toast outranks the working indicator: it is the one thing published to
+    // say "this happened and you did not ask for it", so the spinner must not
+    // push it out of the row it was given.
+    //
+    // It does not expire. A status line that clears itself destroys a message the
+    // user may have been reading, and a terminal has no notification area to put
+    // it in instead — the next message replaces it, which is what a status line
+    // is for.
+    let left = if app.status_is_notice {
+        format!("· {} · ", app.status)
+    } else if app.status.is_empty() && !app.running() {
+        "ready".to_string()
+    } else {
+        format!("{working}{}", app.status)
+    };
+    let right = "Tab sessions · Ctrl+N new · Ctrl+C quit";
+    let width = area.width as usize;
+    let right_len = right.chars().count();
+
+    // The hints are how you get out, so they are laid down first and the spend
+    // summary only takes what is left. Sizing the fit against the status alone
+    // pushed the hints off a narrow terminal — the user loses "Ctrl+C quit" on
+    // exactly the screen where they most need it.
+    let spent = app.spent.summary();
+    let left_len = left.chars().count();
+    // An open undo window is time-limited and silently expires, so it is
+    // advertised rather than left for the user to discover it has gone.
+    let undo = if runtime.is_some_and(|runtime| app.can_undo(runtime)) {
+        " · /undo available"
+    } else {
+        ""
+    };
+    // Background work is only advertised while it is running. A build that says
+    // nothing for ten minutes is indistinguishable from a hang, and the fix is
+    // one keystroke away from being unknown.
+    let jobs = app.jobs_hint().map(|hint| format!(" · {hint}")).unwrap_or_default();
+    let mut left = format!("{left}{undo}{jobs}");
+    let fits = spent != "no steps yet"
+        && left.chars().count() + spent.chars().count() + 3 + right_len <= width;
+    if fits {
+        left = format!("{left}  ·  {spent}");
+    } else if left_len + right_len > width {
+        // Not even the status fits. Truncate it rather than the hints.
+        let keep = width.saturating_sub(right_len + 1);
+        let truncated: String = left.chars().take(keep).collect();
+        left = if truncated.chars().count() < left_len {
+            format!("{truncated}…")
+        } else {
+            truncated
+        };
+    }
+
+    let gap = width.saturating_sub(left.chars().count() + right_len);
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled(left, Style::default().fg(palette.muted)),
+            Span::raw(" ".repeat(gap)),
+            Span::styled(right, Style::default().fg(palette.muted)),
+        ])),
+        area,
+    );
+}
+
+fn draw_permission(
+    frame: &mut Frame,
+    area: Rect,
+    app: &App,
+    ask: &crate::tui::state::Ask,
+    palette: &Palette,
+) {
+    let popup = sized_popup(area, 9, 8, 30);
+    let height = popup.height;
+
+    let mut lines = vec![
+        Line::from(Span::styled(
+            "Permission required",
+            Style::default().fg(palette.warn).add_modifier(Modifier::BOLD),
+        )),
+        Line::from(""),
+        Line::from(format!("  action:  {}", ask.action)),
+        Line::from(format!("  targets: {}", ask.resources.join(", "))),
+        Line::from(""),
+        Line::from(Span::styled(
+            "  y  allow once     a  allow always     n  reject",
+            Style::default().fg(palette.accent),
+        )),
+        Line::from(Span::styled(
+            format!("  session {}", short(app.session_id.as_deref().unwrap_or("—"))),
+            Style::default().fg(palette.muted),
+        )),
+    ];
+    lines.truncate(height as usize - 2);
+
+    frame.render_widget(Clear, popup);
+    frame.render_widget(
+        Paragraph::new(lines).style(palette.base()).wrap(Wrap { trim: false }).block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(palette.warn))
+                .title_style(Style::default().fg(palette.warn))
+                .title(" picogent "),
+        ),
+        popup,
+    );
+}
+
+fn draw_palette(frame: &mut Frame, area: Rect, app: &App, palette: &Palette) {
+    // The same list `handle_palette_key` indexes. See `palette_matches`.
+    let matches = palette_matches(&app.palette_filter);
+    // Two rows of border, and never fewer than three: a two-row palette is a
+    // filter line with no room to show what it filtered to.
+    let popup = sized_popup(area, (matches.len() as u16 + 2).max(3), 12, 30);
+
+    let items: Vec<ListItem> = matches
+        .iter()
+        .enumerate()
+        .map(|(index, (name, help))| {
+            ListItem::new(Line::from(vec![
+                Span::styled(
+                    name.to_string(),
+                    Style::default()
+                        .fg(if index == app.palette_index { palette.accent } else { palette.text })
+                        .add_modifier(if index == app.palette_index {
+                            Modifier::BOLD
+                        } else {
+                            Modifier::empty()
+                        }),
+                ),
+                Span::styled(format!("  {help}"), Style::default().fg(palette.muted)),
+            ]))
+        })
+        .collect();
+
+    frame.render_widget(Clear, popup);
+    frame.render_widget(
+        Paragraph::new(app.palette_filter.to_string()).style(palette.base()).block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(palette.accent))
+                .title_style(Style::default().fg(palette.muted))
+                .title(format!(" command: {} ", app.palette_filter)),
+        ),
+        Rect { x: popup.x, y: popup.y, width: popup.width, height: 1 },
+    );
+    if !items.is_empty() {
+        let list_area = Rect { y: popup.y + 1, height: popup.height.saturating_sub(1), ..popup };
+        frame.render_widget(List::new(items), list_area);
+    }
+}
+
+/// The palette entries that survive `filter`.
+///
+/// One function, because the key handler and the renderer both need this list
+/// and they disagreed: the handler filtered on the command *name* while the
+/// renderer filtered on its *help text*. A filter matching only a description
+/// then highlighted one row and ran another — `Enter` executed something other
+/// than what the user was looking at, which is the worst class of bug a picker
+/// can have.
+///
+/// Matches on both, case-insensitively. Descriptions are how a user remembers
+/// a command they cannot name, so ignoring them would make the help text
+/// decorative.
+#[must_use]
+pub fn palette_matches(filter: &str) -> Vec<(&'static str, &'static str)> {
+    let needle = filter.trim().to_lowercase();
+    palette_entries()
+        .into_iter()
+        .filter(|(name, help)| {
+            needle.is_empty() || name.contains(&needle) || help.contains(&needle)
+        })
+        .collect()
+}
+
+/// Commands that actually do something. The previous palette advertised
+/// `/delete`, `/export` and `/provider`, none of which existed.
+#[must_use]
+pub fn palette_entries() -> Vec<(&'static str, &'static str)> {
+    vec![
+        ("/new", "start a new session"),
+        ("/interrupt", "stop the running turn"),
+        ("/jobs", "watch a background command's output"),
+        ("/skills", "name a skill to use it on the next message"),
+        ("/commands", "list the commands you have defined"),
+        ("/sessions", "switch session"),
+        ("/rename", "rename this session"),
+        ("/fork", "copy this session and switch to the copy"),
+        ("/revert", "empty this session's transcript"),
+        ("/undo", "take back the last revert"),
+        ("/delete", "delete this session, after asking"),
+        ("/compact", "summarise the transcript now"),
+        ("/context", "how much of the context window is used"),
+        ("/agents", "list agents, or /agents <name> to switch"),
+        ("/model", "list models, or /model <id> to switch"),
+        ("/queue", "what is waiting to be said"),
+        ("/stats", "show token and cost usage"),
+        ("/diff", "read the last file this session changed"),
+        ("/mcp", "which MCP servers are connected"),
+        ("/reload", "re-read config and reconnect MCP servers"),
+        ("/theme", "toggle light and dark"),
+        ("/quit", "leave picogent"),
+    ]
+}
+
+fn short(id: &str) -> String {
+    if id.len() > 12 { format!("{}…", &id[..12]) } else { id.to_string() }
+}

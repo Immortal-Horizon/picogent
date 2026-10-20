@@ -1,0 +1,2977 @@
+//! Live application state. Every field is derived from the store or the event
+//! bus — nothing here invents content the model did not produce.
+
+use crate::runtime::Runtime;
+use picogent_engine::bus::{Event, kind};
+use picogent_engine::session::{CreateOptions, PromptInput};
+use picogent_store::{PartKind, Role};
+use std::collections::HashSet;
+use std::fmt::Write;
+
+/// Messages loaded into the transcript when a session is opened.
+///
+/// A window, not the whole history. When it truncates, `load_current` says so on
+/// screen rather than leaving a short transcript to be read as a whole one.
+pub const TRANSCRIPT_LIMIT: usize = 500;
+
+/// One renderable line of the transcript.
+///
+/// `PartialEq` because "did this row change" is how the optimistic user row gets
+/// its id — but not `Eq`: a step's cost is an `f64`, and equality on money to
+/// claim identity is a mistake waiting to be made.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Row {
+    /// Carries its message id because `Esc` → pick a message needs to say *which*
+    /// message it acts on, and the row is what the selection points at.
+    User {
+        id: String,
+        text: String,
+    },
+    Assistant {
+        id: String,
+        text: String,
+    },
+    Reasoning {
+        text: String,
+    },
+    Tool {
+        id: String,
+        name: String,
+        status: String,
+        detail: String,
+        failed: bool,
+        /// A diff of what this call changed, for `edit` and `write`.
+        ///
+        /// Both tools already record `before` and `after` in their metadata and
+        /// the part carries it durably, so the text was there and unread. Held
+        /// as a rendered diff rather than the raw pair so the view does not have
+        /// to know which format is in use.
+        diff: Option<String>,
+        /// The path this diff is about, for the header line.
+        diff_path: Option<String>,
+        /// The raw pair, kept so a resize can re-render at the new width.
+        ///
+        /// Both halves rather than the rendered text: `Auto` resolves against
+        /// the terminal, and re-deriving the halves from the store would be a
+        /// second code path for a fact the row already holds.
+        diff_before: Option<String>,
+        diff_after: Option<String>,
+    },
+    /// What one model call cost, in tokens, money and time.
+    ///
+    /// Rendered from `session.step.ended`, which is the same event the projector
+    /// rolls the session totals up from — so the number on screen and the number
+    /// in `picogent sessions` cannot disagree. Computing it anywhere else would be
+    /// a second source of truth for money, which is the thing this project has
+    /// the standing rule about.
+    Step {
+        text: String,
+        tokens: u64,
+        cost: f64,
+        duration_ms: u64,
+    },
+    Notice {
+        text: String,
+    },
+}
+
+impl Row {
+    fn set_tool_detail(
+        &mut self,
+        id: &str,
+        status: &str,
+        detail: &str,
+        failed: bool,
+        diff: Option<String>,
+        diff_path: Option<String>,
+    ) -> bool {
+        match self {
+            Row::Tool {
+                id: tool_id,
+                status: s,
+                detail: d,
+                failed: f,
+                diff: rendered,
+                diff_path: path,
+                ..
+            } if tool_id == id => {
+                *s = status.to_string();
+                *d = detail.to_string();
+                *f = failed;
+                // Only set, never cleared: a live `running` event carries no
+                // diff, and blanking the one the completed event just installed
+                // would make the row flicker on every tool call.
+                if let Some(text) = diff {
+                    *rendered = Some(text);
+                    *path = diff_path;
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+}
+
+/// The `before`/`after` pair a tool recorded, if it recorded one.
+///
+/// `None` for every tool except `edit` and `write`. Guessing from a single half
+/// would show a diff of nothing against nothing, which reads as "no change"
+/// rather than as "not applicable".
+pub(crate) fn tool_diff_source(metadata: Option<&serde_json::Value>) -> Option<(String, String)> {
+    let metadata = metadata?;
+    let before = metadata.get("before").and_then(serde_json::Value::as_str)?;
+    let after = metadata.get("after").and_then(serde_json::Value::as_str)?;
+    Some((before.to_string(), after.to_string()))
+}
+
+/// The theme, re-exported so the interface's own modules can name it from
+/// beside the state they draw.
+pub use crate::theme::Theme;
+
+/// One file's change, as the open diff view shows it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiffOverlay {
+    pub path: String,
+    pub body: String,
+}
+
+/// What is in front of the transcript.
+///
+/// These were ten independent flags — `show_sessions`, `show_jobs`,
+/// `show_palette`, `picking`, `menu`, `confirm`, `output`, `diff_view` — and
+/// nothing ever cleared one when setting another. Two consequences, both real:
+///
+/// *Two could be open at once.* `begin_jobs` sets `show_jobs` without touching
+/// `show_sessions`, so `/jobs` from the session panel left both true. The key
+/// handler picked a winner by the order of its `if`s and the renderer picked a
+/// different one by the order of its `if`s, and the two orders are *reversed* —
+/// correct on both sides (keys reach the front-most first, painting goes
+/// background-first) but with nothing tying them together, so adding one mode
+/// meant remembering to update two lists in opposite orders.
+///
+/// An enum makes the invalid state unrepresentable rather than merely unlikely:
+/// there is one value to order, and the key handler and the renderer both match
+/// on it rather than each consulting a list of flags.
+///
+/// A `question` and a permission `ask` are deliberately *not* here. They can be
+/// open simultaneously — the model asked a question while a permission was still
+/// pending — and they are answered differently, so they stay separate `Option`s
+/// on `App` and are checked above the mode.
+#[derive(Clone, Debug, Default)]
+pub enum Mode {
+    /// Nothing but the transcript.
+    #[default]
+    Transcript,
+    /// `Esc` entered message-picking: arrows move between messages, `Enter`
+    /// opens the fork/revert menu.
+    Picking { at: usize },
+    /// The session switcher.
+    Sessions,
+    /// The skill picker.
+    ///
+    /// A list to navigate and `Enter` to name a skill in the composer, which is
+    /// what makes lazy loading safe: the user can always say "use this one" and
+    /// have its body injected whether or not the model would have reached for it.
+    Skills,
+    /// This session's background commands.
+    Jobs,
+    /// A command's output, full screen.
+    Output(Box<crate::tui::jobs::OutputView>),
+    /// What a file looked like before and after the session touched it.
+    Diff(Box<DiffOverlay>),
+    /// The command palette.
+    Palette,
+    /// Fork or revert, over a picked message.
+    Menu(Box<MessageMenu>),
+    /// A decision before something irreversible happens.
+    ///
+    /// Above every other mode in the key handler: a prompt about deleting
+    /// history must not sit behind a mode that can also delete history.
+    Confirm(Box<Confirm>),
+}
+
+impl Mode {
+    /// Whether keys belong to the transcript's own scrolling and typing.
+    #[must_use]
+    pub fn is_transcript(&self) -> bool {
+        matches!(self, Mode::Transcript)
+    }
+
+    /// Whether this is one of the full-screen overlays, which `Clear` and own
+    /// every key.
+    #[must_use]
+    pub fn is_full_screen(&self) -> bool {
+        self.kind().is_full_screen()
+    }
+
+    /// Whether keys go to the composer.
+    ///
+    /// Only the transcript. `picking` moves a selection over the transcript and
+    /// any other key cancels it; the session panel and jobs list swallow keys;
+    /// the palette routes characters to its own filter. Each of those is a
+    /// decision, and none of them is "type a character behind me".
+    #[must_use]
+    pub fn types_into_composer(&self) -> bool {
+        self.kind().types_into_composer()
+    }
+
+    /// The name used in diagnostics and by tests.
+    ///
+    /// A `Mode` carries data in most variants, so "is the palette open" cannot
+    /// be an equality check against a value the caller would have to construct.
+    /// Erasing to a kind makes it a question with an answer.
+    #[must_use]
+    pub fn kind(&self) -> ModeKind {
+        match self {
+            Mode::Transcript => ModeKind::Transcript,
+            Mode::Picking { .. } => ModeKind::Picking,
+            Mode::Sessions => ModeKind::Sessions,
+            Mode::Skills => ModeKind::Skills,
+            Mode::Jobs => ModeKind::Jobs,
+            Mode::Output(_) => ModeKind::Output,
+            Mode::Diff(_) => ModeKind::Diff,
+            Mode::Palette => ModeKind::Palette,
+            Mode::Menu(_) => ModeKind::Menu,
+            Mode::Confirm(_) => ModeKind::Confirm,
+        }
+    }
+
+    /// Whether this is a specific mode, ignoring any data it carries.
+    #[must_use]
+    pub fn is(&self, kind: ModeKind) -> bool {
+        self.kind() == kind
+    }
+}
+
+/// A [`Mode`] with its data erased, for asking "is the palette open" without
+/// having to build one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ModeKind {
+    Transcript,
+    Picking,
+    Sessions,
+    Skills,
+    Jobs,
+    Output,
+    Diff,
+    Palette,
+    Menu,
+    Confirm,
+}
+
+impl ModeKind {
+    /// Every kind. `mode_kinds_agree_with_the_variants` walks this against
+    /// [`Mode::kind`], because `kind()` is a hand-written mirror of the enum and
+    /// a variant added to one and forgotten in the other would become a mode
+    /// that cannot be recognised — and so can never be closed.
+    pub const ALL: [ModeKind; 10] = [
+        ModeKind::Transcript,
+        ModeKind::Picking,
+        ModeKind::Sessions,
+        ModeKind::Skills,
+        ModeKind::Jobs,
+        ModeKind::Output,
+        ModeKind::Diff,
+        ModeKind::Palette,
+        ModeKind::Menu,
+        ModeKind::Confirm,
+    ];
+
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            ModeKind::Transcript => "transcript",
+            ModeKind::Picking => "picking",
+            ModeKind::Sessions => "sessions",
+            ModeKind::Skills => "skills",
+            ModeKind::Jobs => "jobs",
+            ModeKind::Output => "output",
+            ModeKind::Diff => "diff",
+            ModeKind::Palette => "palette",
+            ModeKind::Menu => "menu",
+            ModeKind::Confirm => "confirm",
+        }
+    }
+
+    /// Whether this is one of the full-screen overlays, which `Clear` and own
+    /// every key.
+    ///
+    /// On the kind rather than the mode, because the renderer asks it about a
+    /// `ModeKind` — the same question `Mode::is_full_screen` forwards here, and
+    /// answering it in both places is how the two would come to disagree about
+    /// which overlays take the whole window.
+    #[must_use]
+    pub fn is_full_screen(self) -> bool {
+        matches!(self, ModeKind::Output | ModeKind::Diff)
+    }
+
+    /// Whether keys go to the composer.
+    ///
+    /// Only the transcript. `picking` moves a selection over the transcript and
+    /// any other key cancels it; the session panel and jobs list swallow keys;
+    /// the palette routes characters to its own filter. Each of those is a
+    /// decision, and none of them is "type a character behind me".
+    #[must_use]
+    pub fn types_into_composer(self) -> bool {
+        matches!(self, ModeKind::Transcript)
+    }
+}
+
+pub struct App {
+    pub theme: Theme,
+    /// Interface preferences, resolved from config at startup.
+    ///
+    /// Held on the app rather than re-read from config per frame, so
+    /// `showThinking` is a field the render path can consult.
+    pub settings: crate::settings::Settings,
+    /// Sessions available for switching, newest first.
+    pub sessions: Vec<picogent_store::Session>,
+    pub session_index: usize,
+    pub session_id: Option<String>,
+    pub rows: Vec<Row>,
+    /// When each row arrived, parallel to `rows`.
+    ///
+    /// A parallel vector is a thing that can drift, and the whole reason this
+    /// module has `push_row` rather than letting callers reach for
+    /// `rows.push` is that there is exactly one way a row gets here. The
+    /// invariant `arrived.len() == rows.len()` holds because only `push_row` and
+    /// `clear_rows` touch either. If one is ever changed, `arrival_of` returning
+    /// `None` for a row means "not marked", so a drift shows up as one row not
+    /// fading rather than as a panic.
+    ///
+    /// Index-keyed rather than a map keyed by row id because rows are only
+    /// appended and only cleared wholesale — an index stays valid for the life of
+    /// the row, and a `HashMap` would need its own cleanup for the same fact.
+    arrived: Vec<std::time::Instant>,
+    pub composer: String,
+    /// Sessions with a turn in flight.
+    ///
+    /// This was one `running: bool`, which is only ever a true statement about
+    /// whichever session happens to be open. It could not answer "is anything
+    /// still going?", and switching sessions carried one session's status onto
+    /// another. A set of ids is the thing the question is actually about.
+    running: HashSet<String>,
+    /// When the open session's current turn began.
+    ///
+    /// One timestamp rather than a map, because the spinner only ever describes
+    /// the session on screen. A turn in another session is real — `running` holds
+    /// it — but its elapsed time is not what the status bar is about.
+    running_since: Option<std::time::Instant>,
+    pub status: String,
+    /// True when `status` came from a `tui.toast` rather than from this app.
+    ///
+    /// The bar renders it differently, and the distinction is worth keeping: a
+    /// message the user did not ask for should not be indistinguishable from one
+    /// reporting what they just did.
+    pub status_is_notice: bool,
+    /// The permission request currently awaiting an answer.
+    pub ask: Option<Ask>,
+    /// A `question` the model asked, with the form state for answering it.
+    ///
+    /// Above `ask` in the key handler. A permission and a question can both be
+    /// open, and whichever is answered first should be the one the model is
+    /// actually blocked on.
+    pub question: Option<QuestionForm>,
+    /// What is in front of the transcript.
+    ///
+    /// Was eight independent flags and three `Option`s. Nothing cleared one when
+    /// setting another, so `begin_jobs` from inside the session panel left
+    /// `show_jobs` and `show_sessions` both true, and the key handler and the
+    /// renderer then each picked a winner by their own `if` order — two lists
+    /// that have to be maintained in opposite directions and that had drifted.
+    pub mode: Mode,
+    pub should_quit: bool,
+    /// Background commands started in this session, newest first.
+    ///
+    /// The model can read their output through the tool; the user could not see
+    /// them at all. A build that takes ten minutes and says nothing on screen is
+    /// indistinguishable from a hang.
+    pub jobs: Vec<picogent_engine::shell::Job>,
+    /// What the palette is filtering on, and which of the survivors is selected.
+    ///
+    /// Also deliberately outside `Mode::Palette`, for the same reason: they are
+    /// the picker’s own state and describe no fact about what is on screen. A
+    /// leftover filter with the palette closed is dead data; two panels open at
+    /// once is a bug.
+    pub palette_filter: String,
+    pub palette_index: usize,
+    /// Where the jobs list's selection is.
+    pub jobs_index: usize,
+    /// Skills available to name, and where the picker's selection is.
+    ///
+    /// A snapshot taken when the picker opens rather than a live view of the
+    /// runtime, so the list cannot change under the cursor mid-navigation.
+    /// Re-taken by `/reload`, which is the moment a user who just wrote a
+    /// `SKILL.md` expects to see it.
+    pub skills: Vec<picogent_engine::skill::Skill>,
+    pub skill_index: usize,
+    /// How far the open diff is scrolled, in lines.
+    ///
+    /// Kept beside the mode rather than inside it for the reason above, but this
+    /// one is cleared on close, so a stale value cannot survive into the next
+    /// diff.
+    pub diff_scroll: usize,
+    pub scroll: usize,
+    /// Rows that fit on screen; the renderer keeps this current.
+    pub viewport: usize,
+    /// Text received for the in-flight assistant message.
+    streaming: String,
+    /// The assistant message currently being streamed into.
+    streaming_id: Option<String>,
+    /// What this view has spent, folded from `session.step.ended`.
+    ///
+    /// The *view's* total, not the session's: opening a session resets the
+    /// window, so what is on screen is what the user has watched happen. The
+    /// session row holds the lifetime figure.
+    pub spent: Spent,
+}
+
+/// Running totals for one view of a session.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Spent {
+    pub steps: u64,
+    pub tokens: u64,
+    pub cached: u64,
+    pub cost: f64,
+    pub duration_ms: u64,
+}
+
+impl Spent {
+    /// One line for the status bar.
+    ///
+    /// Cost is omitted below a cent: `$0.0001` on every turn is noise that
+    /// trains the eye to skip the number that matters.
+    #[must_use]
+    pub fn summary(&self) -> String {
+        if self.steps == 0 {
+            return "no steps yet".to_string();
+        }
+        let mut text = format!("{} steps · {} tokens", self.steps, self.tokens);
+        if self.cached > 0 {
+            write!(text, " · {} cached", self.cached).ok();
+        }
+        if self.cost > 0.0 {
+            write!(text, " · ${:.4}", self.cost).ok();
+        }
+        text
+    }
+}
+
+/// Reads a number out of a nested JSON object, treating anything missing as zero.
+///
+/// Zero rather than an error: a provider that reports partial usage is normal,
+/// and a step that spent an unknown amount should still be shown at its known
+/// part rather than dropped from the transcript.
+fn number(value: &serde_json::Value, key: &str) -> u64 {
+    value.get(key).and_then(serde_json::Value::as_u64).unwrap_or(0)
+}
+
+pub struct Ask {
+    pub id: String,
+    pub action: String,
+    pub resources: Vec<String>,
+}
+
+/// A question the model asked, waiting to be answered.
+///
+/// Separate from [`Ask`] because the two are answered differently: a permission
+/// is three keys, a question is a form with options and free text. Reusing the
+/// permission prompt would have meant either a menu with no way to type, or a
+/// text box with no way to pick — and both are worse than showing what the model
+/// actually asked.
+#[derive(Clone, Debug)]
+pub struct QuestionForm {
+    pub id: String,
+    /// One entry per question the model asked in this call.
+    pub questions: Vec<QuestionField>,
+    /// Which question this is. The model may ask several at once and they are
+    /// answered one at a time, because two forms stacked on one screen is how
+    /// one of them gets missed.
+    pub current: usize,
+    /// Option rows for the current question. Empty when the model offered none.
+    pub choice: usize,
+    /// What the user typed, when they are typing rather than picking.
+    pub typed: String,
+    pub typing: bool,
+}
+
+/// One question, with whatever the user has done to it so far.
+#[derive(Clone, Debug)]
+pub struct QuestionField {
+    pub question: String,
+    pub header: Option<String>,
+    pub options: Vec<String>,
+    pub multiple: bool,
+    /// Options ticked, for a `multiple` question.
+    pub picked: Vec<usize>,
+}
+
+impl QuestionField {
+    #[must_use]
+    pub fn new(prompt: &picogent_engine::interaction::Prompt) -> Self {
+        QuestionField {
+            question: prompt.question.clone(),
+            header: prompt.header.clone(),
+            options: prompt.options.iter().map(|option| option.label.clone()).collect(),
+            multiple: prompt.multiple,
+            picked: Vec::new(),
+        }
+    }
+
+    /// What the user chose, or typed.
+    ///
+    /// Precedence matters and is not arbitrary. Something typed beats something
+    /// merely *highlighted*: the highlight is wherever the arrow keys were left,
+    /// and answering with that instead of what the user wrote would silently
+    /// discard their words in favour of a cursor position. And on a
+    /// single-choice question the highlight does count, because otherwise the
+    /// whole option list is decorative and the arrow keys do nothing.
+    pub fn answer(&self, typed: &str, choice: usize) -> Option<String> {
+        if !typed.trim().is_empty() {
+            return Some(typed.trim().to_string());
+        }
+        if self.multiple {
+            let picked: Vec<&str> = self
+                .picked
+                .iter()
+                .filter_map(|i| self.options.get(*i))
+                .map(String::as_str)
+                .collect();
+            if !picked.is_empty() {
+                return Some(picked.join(", "));
+            }
+        } else if let Some(option) = self.options.get(choice) {
+            return Some(option.clone());
+        }
+        None
+    }
+}
+
+/// What you can do with a message you picked from the transcript.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MessageAction {
+    /// Copy the conversation up to and including this message into a new session.
+    ForkHere,
+    /// Delete this message and everything after it.
+    RevertHere,
+}
+
+impl MessageAction {
+    /// `(label, what it does)` in menu order.
+    #[must_use]
+    pub fn entries() -> [(&'static str, &'static str); 2] {
+        [
+            ("Fork from here", "copy this conversation up to here into a new session"),
+            ("Revert until here", "delete this message and everything after it"),
+        ]
+    }
+
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            MessageAction::ForkHere => "Fork from here",
+            MessageAction::RevertHere => "Revert until here",
+        }
+    }
+}
+
+/// The fork/revert menu, opened on a picked message.
+#[derive(Clone, Debug)]
+pub struct MessageMenu {
+    /// The message the action applies to.
+    pub message: String,
+    /// A short quote of it, so the user can see what they aimed at.
+    pub preview: String,
+    pub choice: usize,
+}
+
+impl MessageMenu {
+    #[must_use]
+    pub fn actions(&self) -> [MessageAction; 2] {
+        [MessageAction::ForkHere, MessageAction::RevertHere]
+    }
+
+    #[must_use]
+    pub fn selected(&self) -> MessageAction {
+        self.actions()[self.choice.min(1)]
+    }
+
+    pub fn move_by(&mut self, delta: isize) {
+        self.choice =
+            (self.choice as isize + delta).clamp(0, self.actions().len() as isize - 1) as usize;
+    }
+}
+
+/// What the confirm is asking about, so answering it can actually do the thing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ConfirmKind {
+    /// Revert this session from this message, with no way back.
+    RevertFrom { session: String, message: String },
+    /// Delete this session and everything in it.
+    ///
+    /// Carries the session's own title so the dialog names the thing rather than
+    /// saying "this session" — `/delete` on a session called `fix the parser`
+    /// should ask about the parser, not about an id.
+    DeleteSession { session: String, title: String },
+}
+
+/// A yes/no that defaults to **no**.
+///
+/// Defaulting to no is the whole point. Every other control here is Enter-to-
+/// confirm, and a user who reflexively presses Enter while reading should not
+/// delete their transcript. `y` is one keypress away for the ones who meant it.
+#[derive(Clone, Debug)]
+pub struct Confirm {
+    pub kind: ConfirmKind,
+    /// A short quote of what is about to go.
+    pub preview: String,
+    /// How much, in the user's terms: messages and parts.
+    pub removed_messages: usize,
+    pub removed_parts: usize,
+    /// 0 is Cancel, 1 is Do it.
+    pub choice: usize,
+}
+
+impl Confirm {
+    pub fn move_by(&mut self, delta: isize) {
+        self.choice = (self.choice as isize + delta).clamp(0, 1) as usize;
+    }
+
+    #[must_use]
+    pub fn is_confirmed(&self) -> bool {
+        self.choice == 1
+    }
+
+    /// What is about to happen, and what it will cost to get back.
+    ///
+    /// States *why* there is no way back rather than just asserting it: "you
+    /// have sent something since the last revert" is something the user can
+    /// check, and a rule they can check is a rule they can trust.
+    #[must_use]
+    pub fn headline(&self) -> String {
+        match &self.kind {
+            ConfirmKind::RevertFrom { .. } => {
+                format!("Revert {} of this conversation?", plural(self.removed_messages, "message"))
+            }
+            ConfirmKind::DeleteSession { title, .. } => format!("Delete `{title}`?"),
+        }
+    }
+
+    #[must_use]
+    pub fn warning(&self) -> String {
+        match &self.kind {
+            ConfirmKind::RevertFrom { .. } => {
+                // Deliberately *not* "this cannot be undone": right now it can,
+                // since nothing has been said since this revert. The dialog warns
+                // about the next message, and the phrase would be a false claim
+                // about a control that is one keystroke away and does work.
+                "Once you send another message, this cannot be taken back.".to_string()
+            }
+            ConfirmKind::DeleteSession { .. } => {
+                "The whole conversation goes, with no way to get it back.".to_string()
+            }
+        }
+    }
+
+    /// The reassurance, and the reason the dialog is worth reading: the undo
+    /// button is still there, and this is the last moment it will be.
+    ///
+    /// Only true of a revert. There is no `/undelete`, so for a deletion the
+    /// footnote is the absence of one — which the dialog has to say rather than
+    /// let the user assume the same button is there.
+    #[must_use]
+    pub fn footnote(&self) -> String {
+        match &self.kind {
+            ConfirmKind::RevertFrom { .. } => "You can still /undo this right now.".to_string(),
+            ConfirmKind::DeleteSession { .. } => "There is no way to undo this.".to_string(),
+        }
+    }
+}
+
+/// `1 message` / `3 messages`, so a count is never read as a bare number.
+#[must_use]
+pub fn plural(count: usize, noun: &str) -> String {
+    if count == 1 { format!("{count} {noun}") } else { format!("{count} {noun}s") }
+}
+
+/// An id short enough to sit in a dialog without being read as a paragraph.
+///
+/// By characters, not bytes: a slice at a byte offset would panic on any id
+/// carrying a multi-byte character, and an id is exactly the sort of string that
+/// has one.
+#[must_use]
+pub fn short_id(id: &str) -> String {
+    const LIMIT: usize = 12;
+    if id.chars().count() <= LIMIT {
+        return id.to_string();
+    }
+    let head: String = id.chars().take(LIMIT).collect();
+    format!("{head}\u{2026}")
+}
+
+impl App {
+    #[must_use]
+    pub fn new(runtime: &Runtime) -> Self {
+        let settings = runtime.settings.clone();
+        let sessions = runtime.sessions(settings.sessions);
+        let session_id = sessions.first().map(|session| session.id.clone());
+        let mut app = App {
+            theme: settings.theme,
+            settings,
+            sessions,
+            session_index: 0,
+            session_id,
+            // Taken once here rather than per `/skills`: the picker snapshots the
+            // list so it cannot change under the cursor, and an empty list at
+            // startup is corrected by `/reload`.
+            skills: runtime.skills(),
+            skill_index: 0,
+            rows: Vec::new(),
+            arrived: Vec::new(),
+            composer: String::new(),
+            running: HashSet::new(),
+            running_since: None,
+            status: String::new(),
+
+            status_is_notice: false,
+            ask: None,
+            question: None,
+            mode: Mode::Transcript,
+            palette_filter: String::new(),
+            palette_index: 0,
+            should_quit: false,
+            jobs: Vec::new(),
+            jobs_index: 0,
+            diff_scroll: 0,
+            scroll: 0,
+            viewport: 20,
+            streaming: String::new(),
+            streaming_id: None,
+            spent: Spent::default(),
+        };
+        app.load_current(runtime);
+        app
+    }
+
+    /// Whether the open session has a turn in flight.
+    ///
+    /// What most of the chrome wants: the composer is disabled, `Esc` interrupts.
+    /// Scoped to the open session on purpose — another session working is not a
+    /// reason to lock up the one you are typing into.
+    #[must_use]
+    pub fn running(&self) -> bool {
+        self.session_id.as_deref().is_some_and(|id| self.running.contains(id))
+    }
+
+    /// Which mode is in front, without the data it carries.
+    #[must_use]
+    pub fn mode(&self) -> ModeKind {
+        self.mode.kind()
+    }
+
+    /// Whether `kind` is in front.
+    #[must_use]
+    pub fn in_mode(&self, kind: ModeKind) -> bool {
+        self.mode.is(kind)
+    }
+
+    /// The row the picker is on, or `None` when it is not picking.
+    ///
+    /// A row *index*, because that is what the transcript draws. Returning an
+    /// index rather than a message id means the renderer cannot accidentally
+    /// compare against something the transcript is not showing.
+    #[must_use]
+    pub fn pick_at(&self) -> Option<usize> {
+        match self.mode {
+            Mode::Picking { at } => Some(at),
+            _ => None,
+        }
+    }
+
+    /// Puts `mode` in front, returning whatever was there.
+    ///
+    /// Every caller goes through this rather than assigning `self.mode`, so that
+    /// the scroll offsets belonging to the outgoing mode do not survive into the
+    /// incoming one. `diff_scroll` was the live case: closing a diff and opening
+    /// the next one left the new diff scrolled halfway down a file the user had
+    /// never seen.
+    pub fn enter(&mut self, mode: Mode) -> Mode {
+        self.diff_scroll = 0;
+        std::mem::replace(&mut self.mode, mode)
+    }
+
+    /// Closes whatever is in front, returning to the transcript.
+    ///
+    /// Not "whatever is in front" in the general case — `Esc` on a `Confirm`
+    /// means *cancel the revert*, which is a different thing from closing the
+    /// dialog, and `answer_confirm` is what does it. This is the honest version,
+    /// used where the mode really is being dismissed rather than answered.
+    pub fn close_mode(&mut self) {
+        self.enter(Mode::Transcript);
+    }
+
+    /// Whether this session has a turn in flight, whether or not it is open.
+    #[must_use]
+    pub fn is_running(&self, session: &str) -> bool {
+        self.running.contains(session)
+    }
+
+    /// Whether any session has a turn in flight.
+    ///
+    /// The question a single flag could not answer. Sessions work
+    /// independently, so leaving one and starting another is ordinary, and "did
+    /// I leave something burning?" is a question this program should be able to
+    /// answer rather than making the user go and look.
+    #[must_use]
+    pub fn any_running(&self) -> bool {
+        !self.running.is_empty()
+    }
+
+    /// Records a turn starting or ending, for whichever session it belongs to.
+    ///
+    /// An event with no session is taken as the open one, which is what it has
+    /// always meant here.
+    fn track_execution(&mut self, event: &Event) {
+        let Some(session) = event.session_id.as_deref().or(self.session_id.as_deref()) else {
+            return;
+        };
+        let session = session.to_string();
+        match event.kind.as_str() {
+            kind::SESSION_EXECUTION_STARTED => {
+                self.running.insert(session.clone());
+                if self.session_id.as_deref() == Some(session.as_str()) {
+                    self.running_since = Some(std::time::Instant::now());
+                }
+            }
+            kind::SESSION_EXECUTION_SUCCEEDED
+            | kind::SESSION_EXECUTION_FAILED
+            | kind::SESSION_EXECUTION_INTERRUPTED => {
+                self.running.remove(&session);
+                if self.session_id.as_deref() == Some(session.as_str()) {
+                    self.running_since = None;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// How long the open session's turn has been running.
+    ///
+    /// `Duration::ZERO` when nothing is running, which makes the spinner frame
+    /// deterministic at rest rather than depending on when the app started.
+    #[must_use]
+    pub fn running_for(&self, now: std::time::Instant) -> std::time::Duration {
+        match self.running_since {
+            Some(since) => now.duration_since(since),
+            None => std::time::Duration::ZERO,
+        }
+    }
+
+    /// Whether anything on screen is mid-transition.
+    ///
+    /// The loop uses this to decide it must redraw without being told anything
+    /// changed, so the answer decides whether an idle app costs bandwidth. Two
+    /// things can be in motion: a row whose arrival mark has not decayed, and a
+    /// running turn whose spinner is turning.
+    ///
+    /// Scans the arrival stamps rather than tracking a "newest row" index,
+    /// because `rows` only grows and the scan is over a window that is empty
+    /// within a second of anything happening — so the idle cost is a length check.
+    #[must_use]
+    pub fn needs_redraw_for_motion(&self) -> bool {
+        if !self.animations() {
+            return false;
+        }
+        if self.running_since.is_some() {
+            return true;
+        }
+        let now = std::time::Instant::now();
+        let window = std::time::Duration::from_millis(crate::tui::motion::ARRIVAL_MS);
+        self.arrived.iter().any(|at| now.duration_since(*at) < window)
+    }
+
+    /// Rebuilds the transcript from the store. Called on open and on switch.
+    pub fn load_current(&mut self, runtime: &Runtime) {
+        self.clear_rows();
+        self.streaming.clear();
+        self.streaming_id = None;
+        // Reset with the rows. Leaving the previous session's totals on screen
+        // under a new transcript is a number attached to the wrong thing.
+        self.spent = Spent::default();
+        let Some(session_id) = self.session_id.clone() else {
+            self.set_status("no session".to_string());
+            return;
+        };
+        let Ok(history) = runtime.store.messages_with_parts(&session_id, TRANSCRIPT_LIMIT) else {
+            self.set_status("could not read the transcript".to_string());
+            return;
+        };
+        // Fold the totals from the rows actually on screen: this is the *view's*
+        // figure, not the session's, since earlier messages are not loaded and
+        // the lifetime total would attribute spend the user cannot see. `Tab`
+        // shows the lifetime one.
+        for entry in &history {
+            if entry.message.role != Role::Assistant {
+                continue;
+            }
+            self.spent.steps += 1;
+            self.spent.tokens += entry.message.tokens.input
+                + entry.message.tokens.output
+                + entry.message.tokens.reasoning;
+            self.spent.cached += entry.message.tokens.cache_read;
+            self.spent.cost += entry.message.cost;
+        }
+        // A truncated transcript was silent: the view showed fewer steps, tokens
+        // and cost than the session list, with nothing on screen to say it was
+        // showing a window. Both totals were correct; the view did not say so.
+        let omitted = runtime
+            .store
+            .transcript_counts(&session_id)
+            .ok()
+            .map(|(messages, _)| messages.saturating_sub(history.len()))
+            .unwrap_or_default();
+        if omitted > 0 {
+            self.push_row(Row::Notice {
+                text: format!(
+                    "{omitted} earlier message(s) are not loaded. This is the most recent \
+                     {TRANSCRIPT_LIMIT}; the totals below cover what is shown, not the whole session."
+                ),
+            });
+        }
+        for entry in &history {
+            for part in &entry.parts {
+                match part.kind {
+                    PartKind::Text => {
+                        let text = part.text.clone().unwrap_or_default();
+                        if text.trim().is_empty() {
+                            continue;
+                        }
+                        match entry.message.role {
+                            Role::User => {
+                                self.push_row(Row::User { id: entry.message.id.clone(), text })
+                            }
+                            Role::Assistant => self
+                                .rows
+                                .push(Row::Assistant { id: entry.message.id.clone(), text }),
+                            Role::System => self.push_row(Row::Notice { text }),
+                        }
+                    }
+                    PartKind::Reasoning => {
+                        let text = part.text.clone().unwrap_or_default();
+                        // Dropped at ingest rather than at render, so the row
+                        // never exists to be drawn. `tui.showThinking` was
+                        // parsed and ignored for the life of the field.
+                        if self.settings.show_thinking && !text.trim().is_empty() {
+                            self.push_row(Row::Reasoning { text });
+                        }
+                    }
+                    PartKind::Tool => {
+                        let failed = part.tool_error.is_some();
+                        let detail = part
+                            .tool_error
+                            .clone()
+                            .or_else(|| part.tool_output.clone())
+                            .unwrap_or_default();
+                        // Key on the call id so live events update this row.
+                        let key = part.tool_call_id.clone().unwrap_or_else(|| part.id.clone());
+                        let source = tool_diff_source(part.tool_metadata.as_ref());
+                        self.push_row(Row::Tool {
+                            id: key,
+                            name: part.tool_name.clone().unwrap_or_else(|| "tool".into()),
+                            status: status_text(part.tool_status),
+                            detail: first_line(&detail),
+                            failed,
+                            diff: source.as_ref().map(|(before, after)| {
+                                self.settings.diff_view.render(before, after, 80)
+                            }),
+                            diff_path: part
+                                .tool_metadata
+                                .as_ref()
+                                .and_then(|m| m.get("path"))
+                                .and_then(serde_json::Value::as_str)
+                                .map(str::to_string),
+                            diff_before: source.as_ref().map(|(before, _)| before.clone()),
+                            diff_after: source.map(|(_, after)| after),
+                        });
+                    }
+                }
+            }
+        }
+        self.scroll_to_end();
+    }
+
+    /// Rebuilds the transcript after the event stream lost events.
+    ///
+    /// The dropped events are all durable, so they were recorded — what is
+    /// missing is on screen, not on disk. Re-reading is the only way to close
+    /// the gap, because this view does not replay from the log.
+    ///
+    /// Rebuilding discards the scroll position and the live streaming state, so
+    /// it is worth doing only when something was actually missed.
+    pub fn reload_transcript(&mut self, runtime: &Runtime) {
+        self.load_current(runtime);
+        self.set_status("some updates were dropped; transcript reloaded".to_string());
+    }
+
+    /// Folds one bus event into the view.
+    pub fn on_event(&mut self, runtime: &Runtime, event: &Event) {
+        // Before the filter below, not after. Everything else in this function is
+        // about the session on screen, but whether a turn is in flight is the one
+        // fact that must survive switching away — a turn you left running is
+        // exactly the turn you need to know is still running.
+        self.track_execution(event);
+
+        // `tui.toast` carries no session, so it is handled before the filter
+        // below — which would otherwise drop it, since `None` never equals an
+        // open session id.
+        //
+        // The bus publishes this kind and nothing read it. A "say this to the
+        // user" channel every subscriber ignores is worse than none, and the fix
+        // for an announcement nobody hears is not to delete the announcement.
+        if event.kind == kind::TOAST {
+            let message = event.data.get("message").and_then(|value| value.as_str()).unwrap_or("");
+            if !message.trim().is_empty() {
+                self.set_status(message.to_string());
+                self.status_is_notice = true;
+            }
+            return;
+        }
+
+        // Only the open session's events reach the transcript.
+        if event.session_id.as_deref() != self.session_id.as_deref() {
+            return;
+        }
+
+        // Background commands, folded in from the bus rather than read on demand.
+        // The status bar needs to know a build is running, and asking it to poll
+        // the registry on every frame would mean a filesystem walk to answer a
+        // question about something that announced itself.
+        if matches!(event.kind.as_str(), kind::SHELL_STARTED | kind::SHELL_FINISHED) {
+            self.remember_job(&event.data);
+        }
+
+        match event.kind.as_str() {
+            kind::STEP_STARTED => {
+                self.begin_step(&event.data);
+            }
+            kind::STEP_ENDED => self.end_step(&event.data),
+            kind::TEXT_DELTA => {
+                if let Some(delta) = event.data.get("delta").and_then(|value| value.as_str()) {
+                    self.push_text(delta);
+                }
+            }
+            kind::REASONING_DELTA => {
+                if let Some(delta) = event.data.get("delta").and_then(|value| value.as_str()) {
+                    self.push_reasoning(delta);
+                }
+            }
+            kind::MESSAGE_UPDATED => self.adopt_message(&event.data),
+            kind::MESSAGE_PART_UPDATED => self.on_part(&event.data),
+            kind::TOOL_CALLED => {
+                if let (Some(id), Some(name)) = (
+                    event.data.get("id").and_then(|v| v.as_str()),
+                    event.data.get("name").and_then(|v| v.as_str()),
+                ) {
+                    self.upsert_tool(id, name, "running", "", false, None);
+                }
+            }
+            kind::PERMISSION_ASKED => self.on_permission_ask(&event.data),
+            kind::QUESTION_ASKED => self.on_question_asked(&event.data),
+            kind::SESSION_EXECUTION_STARTED => {
+                // Already recorded by 	rack_execution, for whichever session it
+                // belongs to rather than only the open one.
+                self.set_status("working".to_string());
+            }
+            kind::SESSION_EXECUTION_SUCCEEDED => self.finish("done", true),
+            kind::SESSION_EXECUTION_FAILED => {
+                let error = event
+                    .data
+                    .get("error")
+                    .and_then(|value| value.as_str())
+                    .unwrap_or("failed")
+                    .to_string();
+                self.finish(&error, false);
+            }
+            kind::SESSION_EXECUTION_INTERRUPTED => self.finish("interrupted", false),
+            _ => {}
+        }
+        // Refresh the session list so titles and costs stay current.
+        if event.kind.starts_with("session.") {
+            self.sessions = runtime.sessions(20);
+        }
+    }
+
+    /// Gives the optimistic user row the id the store assigned it.
+    ///
+    /// `submit` pushes a user row the instant you press Enter, before the prompt has
+    /// been admitted and given an id. Without this the row stays un-selectable until
+    /// the app is reopened — so "revert from here" would be missing on the very
+    /// message you just asked, which is the one you are most likely to aim at.
+    fn adopt_message(&mut self, data: &serde_json::Value) {
+        let Some(info) = data.get("info") else { return };
+        if info.get("role").and_then(serde_json::Value::as_str) != Some("user") {
+            return;
+        }
+        let Some(id) = info.get("id").and_then(serde_json::Value::as_str) else { return };
+        if let Some(Row::User { id: row_id, .. }) = self.rows.last_mut()
+            && row_id.is_empty()
+        {
+            *row_id = id.to_string();
+        }
+    }
+
+    fn begin_step(&mut self, data: &serde_json::Value) {
+        let id = data
+            .get("assistantMessageID")
+            .and_then(|value| value.as_str())
+            .unwrap_or_default()
+            .to_string();
+        self.streaming_id = Some(id);
+        self.streaming.clear();
+    }
+
+    /// Records what one model call cost.
+    ///
+    /// Attached to the assistant message's own id, so a step whose text never
+    /// arrived — a failed call, a tool-only turn — still gets a row instead of
+    /// its numbers disappearing. A cost line that appears only when there was
+    /// also an answer is a cost line you cannot reconcile against the bill.
+    fn end_step(&mut self, data: &serde_json::Value) {
+        let tokens = data.get("tokens").cloned().unwrap_or(serde_json::Value::Null);
+        let input = number(&tokens, "input");
+        let output = number(&tokens, "output");
+        let reasoning = number(&tokens, "reasoning");
+        let cached = number(&tokens, "cacheRead");
+        let cost = data.get("cost").and_then(serde_json::Value::as_f64).unwrap_or(0.0);
+        let duration_ms = data.get("durationMs").and_then(serde_json::Value::as_u64).unwrap_or(0);
+
+        let total = input + output + reasoning;
+        if total == 0 && cost == 0.0 && duration_ms == 0 {
+            return;
+        }
+        self.spent.tokens += total;
+        self.spent.cached += cached;
+        self.spent.cost += cost;
+        self.spent.duration_ms += duration_ms;
+        self.spent.steps += 1;
+
+        let mut text = format!("{total} tokens in {:.1}s", duration_ms as f64 / 1000.0);
+        if cached > 0 {
+            write!(text, " · {cached} cached").ok();
+        }
+        if reasoning > 0 {
+            write!(text, " · {reasoning} reasoning").ok();
+        }
+        if cost > 0.0 {
+            write!(text, " · ${cost:.4}").ok();
+        }
+        self.push_row(Row::Step { text, tokens: total, cost, duration_ms });
+        self.scroll_to_end();
+    }
+
+    fn push_text(&mut self, delta: &str) {
+        self.streaming.push_str(delta);
+        if let Some(Row::Assistant { text, .. }) = self.rows.last_mut() {
+            text.push_str(delta);
+            self.scroll_to_end();
+            return;
+        }
+        if let Some(id) = self.streaming_id.clone() {
+            self.push_row(Row::Assistant { id, text: self.streaming.clone() });
+            self.scroll_to_end();
+        }
+    }
+
+    fn push_reasoning(&mut self, delta: &str) {
+        // Same rule as the replay path: if reasoning is not being shown, no
+        // row is created for it, so a long reasoning trace costs nothing.
+        if !self.settings.show_thinking {
+            return;
+        }
+        match self.rows.last_mut() {
+            Some(Row::Reasoning { text }) => text.push_str(delta),
+            _ => self.push_row(Row::Reasoning { text: delta.to_string() }),
+        }
+        self.scroll_to_end();
+    }
+
+    /// Opens the session panel, unless `tui.sidebar` removed it.
+    ///
+    /// Refusing says why. A `Tab` that silently does nothing is indistinguishable
+    /// from a broken key, and the reason is one config line away.
+    pub fn show_sessions(&mut self) {
+        if self.settings.sidebar == crate::settings::Sidebar::Hidden {
+            self.set_status("The session panel is hidden by `tui.sidebar`.".to_string());
+            return;
+        }
+        self.enter(Mode::Sessions);
+    }
+
+    /// Closes the session panel.
+    pub fn hide_sessions(&mut self) {
+        if self.mode.is(ModeKind::Sessions) {
+            self.close_mode();
+        }
+    }
+
+    /// Opens the command palette with an empty filter.
+    ///
+    /// Always starts empty rather than remembering the last one. A picker that
+    /// reopens showing a filter the user cannot see is a picker that looks empty,
+    /// and "the list is empty" is a thing they will believe rather than suspect.
+    pub fn show_palette(&mut self) {
+        self.palette_filter.clear();
+        self.palette_index = 0;
+        self.enter(Mode::Palette);
+    }
+
+    /// Closes the command palette, discarding the filter.
+    pub fn hide_palette(&mut self) {
+        if self.mode.is(ModeKind::Palette) {
+            self.palette_filter.clear();
+            self.palette_index = 0;
+            self.close_mode();
+        }
+    }
+
+    fn on_part(&mut self, data: &serde_json::Value) {
+        // Tool parts carry `tool_name`; text parts do not.
+        let Some(name) = data.get("tool_name").and_then(|value| value.as_str()) else {
+            return;
+        };
+        // `session.tool.called` identifies a call by its call id, while the part
+        // is keyed by part id. Prefer the call id so both events land on the
+        // same row instead of producing two.
+        let key = data
+            .get("tool_call_id")
+            .and_then(|value| value.as_str())
+            .or_else(|| data.get("id").and_then(|value| value.as_str()))
+            .unwrap_or_default();
+        let status = data.get("tool_status").and_then(|value| value.as_str()).unwrap_or("running");
+        let error = data.get("tool_error").and_then(|value| value.as_str());
+        let output = data.get("tool_output").and_then(|value| value.as_str());
+        let detail = first_line(error.or(output).unwrap_or_default());
+        let failed = error.is_some();
+        self.upsert_tool(key, name, status, &detail, failed, data.get("metadata"));
+    }
+
+    /// `Self::upsert_tool`, for a test that drives the same path an event would.
+    ///
+    /// Not a shim: `upsert_tool` is private because nothing outside `state` has
+    /// business folding a tool result in by hand, and a test that went through
+    /// the event would need to know which bus event carries the metadata.
+    pub fn upsert_tool_public(
+        &mut self,
+        id: &str,
+        name: &str,
+        status: &str,
+        detail: &str,
+        failed: bool,
+        metadata: Option<&serde_json::Value>,
+    ) {
+        self.upsert_tool(id, name, status, detail, failed, metadata);
+    }
+
+    fn upsert_tool(
+        &mut self,
+        id: &str,
+        name: &str,
+        status: &str,
+        detail: &str,
+        failed: bool,
+        metadata: Option<&serde_json::Value>,
+    ) {
+        let key = format!("tool:{id}");
+        let source = tool_diff_source(metadata);
+        let rendered = source
+            .as_ref()
+            .map(|(before, after)| self.settings.diff_view.render(before, after, 80));
+        let path = metadata
+            .and_then(|m| m.get("path"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string);
+        for row in self.rows.iter_mut() {
+            if row.set_tool_detail(&key, status, detail, failed, rendered.clone(), path.clone()) {
+                return;
+            }
+        }
+        self.push_row(Row::Tool {
+            id: key,
+            name: name.to_string(),
+            status: status.to_string(),
+            detail: detail.to_string(),
+            failed,
+            diff: rendered,
+            diff_path: path,
+            diff_before: source.as_ref().map(|(before, _)| before.clone()),
+            diff_after: source.map(|(_, after)| after),
+        });
+        self.scroll_to_end();
+    }
+
+    /// A `question` arrived. Build the form from it.
+    ///
+    /// A malformed question is ignored rather than shown as an empty box: a
+    /// blank form looks like a hung app, and the turn has already moved on.
+    fn on_question_asked(&mut self, data: &serde_json::Value) {
+        let id = data.get("id").and_then(|value| value.as_str()).unwrap_or_default().to_string();
+        if id.is_empty() {
+            return;
+        }
+        let Ok(questions) = serde_json::from_value::<Vec<picogent_engine::interaction::Prompt>>(
+            data.get("questions").cloned().unwrap_or(serde_json::Value::Null),
+        ) else {
+            self.rows
+                .push(Row::Notice { text: "a question arrived malformed and was ignored".into() });
+            return;
+        };
+        let fields: Vec<QuestionField> = questions
+            .iter()
+            .filter(|prompt| !prompt.question.trim().is_empty())
+            .map(QuestionField::new)
+            .collect();
+        if fields.is_empty() {
+            return;
+        }
+        self.question = Some(QuestionForm {
+            id,
+            questions: fields,
+            current: 0,
+            choice: 0,
+            typed: String::new(),
+            typing: true,
+        });
+    }
+
+    /// The question currently on screen.
+    #[must_use]
+    pub fn question_field(&self) -> Option<&QuestionField> {
+        self.question.as_ref().and_then(|form| form.questions.get(form.current))
+    }
+
+    /// Moves the option highlight.
+    pub fn move_question_choice(&mut self, delta: isize) {
+        let Some(form) = self.question.as_mut() else { return };
+        let Some(field) = form.questions.get(form.current) else { return };
+        if field.options.is_empty() {
+            return;
+        }
+        let last = field.options.len() as isize - 1;
+        form.choice = (form.choice as isize + delta).clamp(0, last) as usize;
+    }
+
+    /// Toggles the highlighted option, for a question that takes more than one.
+    pub fn toggle_question_choice(&mut self) {
+        let Some(form) = self.question.as_mut() else { return };
+        let Some(field) = form.questions.get_mut(form.current) else { return };
+        if !field.multiple {
+            form.typing = false;
+            return;
+        }
+        match field.picked.iter().position(|p| *p == form.choice) {
+            Some(at) => {
+                field.picked.remove(at);
+            }
+            None => field.picked.push(form.choice),
+        }
+        form.typing = false;
+    }
+
+    /// Switches between picking an option and typing.
+    pub fn toggle_question_typing(&mut self) {
+        let Some(form) = self.question.as_mut() else { return };
+        form.typing = !form.typing;
+        if form.typing {
+            form.typed.clear();
+        }
+    }
+
+    /// Records what the user typed.
+    pub fn question_typed(&mut self, text: &str) {
+        if let Some(form) = self.question.as_mut() {
+            form.typed.push_str(text);
+        }
+    }
+
+    /// Commits the current question's answer and moves to the next, or sends them
+    /// all when this was the last one.
+    pub fn submit_question(&mut self, runtime: &Runtime, tokio: &tokio::runtime::Handle) {
+        let Some(form) = self.question.as_ref() else { return };
+        let Some(field) = form.questions.get(form.current) else { return };
+        let answered = field.answer(&form.typed, form.choice).is_some();
+        if !answered {
+            // Nothing chosen and nothing typed. Stating that beats silently
+            // advancing, which would leave the user on the next question with
+            // the first one skipped and no idea why.
+            self.set_status("pick an option or type an answer first".to_string());
+            return;
+        }
+        let answers = self.answers_so_far();
+        let is_last = form.current + 1 >= form.questions.len();
+        let id = form.id.clone();
+        if is_last {
+            self.question = None;
+            let outcome = picogent_engine::interaction::Outcome::Answered(answers);
+            tokio.block_on(async move { runtime.manager.interaction.answer(&id, outcome).await });
+            self.set_status("answered".to_string());
+        } else {
+            let next = form.current + 1;
+            let total = form.questions.len();
+            let form = self.question.as_mut().expect("checked above");
+            form.current = next;
+            form.choice = 0;
+            form.typed.clear();
+            form.typing = true;
+            self.set_status(format!("{next} of {total} answered"));
+        }
+    }
+
+    /// Every answer collected so far, with the current one folded in.
+    fn answers_so_far(&self) -> Vec<String> {
+        let Some(form) = self.question.as_ref() else { return Vec::new() };
+        let mut answers = Vec::new();
+        for (index, field) in form.questions.iter().enumerate() {
+            if index < form.current {
+                if let Some(answer) = field.answer("", 0) {
+                    answers.push(answer);
+                }
+                continue;
+            }
+            if index == form.current {
+                if let Some(answer) = field.answer(&form.typed, form.choice) {
+                    answers.push(answer);
+                }
+                continue;
+            }
+            // A later question not yet reached: answer for it now, so the model
+            // is told what was asked rather than handed a short list.
+            if !field.options.is_empty() {
+                answers.push(field.options[0].clone());
+            } else {
+                answers.push("Unanswered".to_string());
+            }
+        }
+        answers
+    }
+
+    /// Dismisses the question without answering.
+    ///
+    /// Reported as a cancellation rather than a refusal, because the user did not
+    /// decline anything — they closed the form.
+    pub fn cancel_question(&mut self, runtime: &Runtime, tokio: &tokio::runtime::Handle) {
+        let Some(form) = self.question.take() else { return };
+        let id = form.id.clone();
+        let outcome = picogent_engine::interaction::Outcome::Cancelled;
+        tokio.block_on(async move { runtime.manager.interaction.answer(&id, outcome).await });
+        self.set_status("question dismissed — the model was told you did not answer".to_string());
+    }
+
+    fn on_permission_ask(&mut self, data: &serde_json::Value) {
+        let id = data.get("id").and_then(|value| value.as_str()).unwrap_or_default();
+        let action = data.get("action").and_then(|value| value.as_str()).unwrap_or("tool");
+        let resources = data
+            .get("resources")
+            .and_then(|value| value.as_array())
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| item.as_str())
+                    .map(str::to_string)
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        if id.is_empty() {
+            return;
+        }
+        self.ask = Some(Ask { id: id.to_string(), action: action.to_string(), resources });
+    }
+
+    fn finish(&mut self, message: &str, ok: bool) {
+        self.streaming.clear();
+        self.streaming_id = None;
+        self.set_status(message.to_string());
+        if !ok {
+            self.push_row(Row::Notice { text: message.to_string() });
+        }
+        self.scroll_to_end();
+    }
+
+    pub fn submit(&mut self, runtime: &Runtime, tokio: &tokio::runtime::Handle) {
+        let typed = self.composer.trim().to_string();
+        if typed.is_empty() || self.running() {
+            return;
+        }
+        // A leading `/name` is expanded here rather than in the engine, because
+        // the engine has the commands but not the user's intent, and `/review`
+        // only means the review command because someone typed it that way.
+        //
+        // A failure to expand is reported and nothing is sent. Falling back to
+        // sending the raw `/name` would put a line the model cannot act on into
+        // the conversation as though the command had run.
+        let expansion = picogent_engine::command::resolve(&typed, &runtime.commands());
+        let text = match &expansion {
+            Some(expansion) => expansion.text.clone(),
+            None => {
+                if let Err(err) =
+                    picogent_engine::command::check_expansion(&typed, &runtime.commands())
+                {
+                    self.push_row(Row::Notice { text: err });
+                    return;
+                }
+                typed.clone()
+            }
+        };
+        if self.session_id.is_none() {
+            match tokio.block_on(runtime.manager.create(CreateOptions::default())) {
+                Ok(session) => {
+                    self.session_id = Some(session.id.clone());
+                    self.sessions = runtime.sessions(20);
+                }
+                Err(err) => {
+                    self.set_status(format!("could not create a session: {err}"));
+                    return;
+                }
+            }
+        }
+        let Some(session_id) = self.session_id.clone() else { return };
+        // A command's `agent:` and `model:` are honoured rather than parsed and
+        // ignored, as frontmatter that did nothing. The switches are ordered
+        // agent-then-model so the model's resolution sees the agent it belongs to.
+        if let Some(expansion) = &expansion {
+            if let Some(agent) = &expansion.agent {
+                if let Err(err) = tokio.block_on(runtime.manager.switch_agent(&session_id, agent)) {
+                    self.push_row(Row::Notice {
+                        text: format!(
+                            "command `{name}` wants agent `{agent}`: {err}",
+                            name = expansion.command
+                        ),
+                    });
+                    return;
+                }
+                self.set_status(format!("agent: {agent}"));
+            }
+            if let Some(model) = &expansion.model {
+                if let Err(err) = tokio.block_on(runtime.manager.switch_model(&session_id, model)) {
+                    self.push_row(Row::Notice {
+                        text: format!(
+                            "command `{name}` wants model `{model}`: {err}",
+                            name = expansion.command
+                        ),
+                    });
+                    return;
+                }
+                self.set_status(format!("model: {model}"));
+            }
+        }
+        // Resolved here rather than in the engine: the engine has skills but not
+        // the *user's* intent, and an `@name` only means something because someone
+        // typed it. A message with no mention is sent untouched.
+        let (text, mentions) = picogent_engine::skill::resolve_mentions(&text, &runtime.skills());
+        for name in &mentions.unknown {
+            self.push_row(Row::Notice { text: format!("no skill named `@{name}`") });
+        }
+        let input = PromptInput::new(text.clone());
+        if let Err(err) = tokio.block_on(runtime.manager.prompt(&session_id, input)) {
+            self.set_status(format!("could not send the prompt: {err}"));
+            return;
+        }
+        self.push_row(Row::User { id: String::new(), text });
+        self.composer.clear();
+        self.running.insert(session_id);
+        self.set_status("working".to_string());
+        self.scroll_to_end();
+    }
+
+    pub fn interrupt(&mut self, runtime: &Runtime, tokio: &tokio::runtime::Handle) {
+        let Some(session_id) = self.session_id.clone() else { return };
+        if tokio.block_on(runtime.manager.interrupt(&session_id)).is_err() {
+            self.set_status("could not interrupt".to_string());
+        }
+    }
+
+    pub fn reply_permission(
+        &mut self,
+        runtime: &Runtime,
+        tokio: &tokio::runtime::Handle,
+        reply: &str,
+    ) {
+        let Some(ask) = self.ask.take() else { return };
+        if let Err(err) = tokio.block_on(runtime.permissions.reply(&ask.id, reply.to_string())) {
+            self.set_status(format!("could not reply: {err}"));
+        }
+    }
+
+    pub fn new_session(&mut self, runtime: &Runtime, tokio: &tokio::runtime::Handle) {
+        match tokio.block_on(runtime.manager.create(CreateOptions::default())) {
+            Ok(session) => {
+                self.session_id = Some(session.id.clone());
+                self.clear_rows();
+                self.composer.clear();
+                self.set_status("new session".to_string());
+                self.sessions = runtime.sessions(20);
+            }
+            Err(err) => self.set_status(format!("could not create a session: {err}")),
+        }
+    }
+
+    pub fn open(&mut self, runtime: &Runtime, index: usize) {
+        let Some(session) = self.sessions.get(index) else { return };
+        self.session_id = Some(session.id.clone());
+        self.session_index = index;
+        self.close_mode();
+        self.scroll = 0;
+        self.load_current(runtime);
+    }
+
+    /// Where the bottom of the transcript is.
+    ///
+    /// One answer to one question. Three places used to answer it and gave three
+    /// different numbers: `scroll_by` clamped against `rows.len() - 1`, the
+    /// renderer and `scroll_to_end` clamped against `rows.len() - viewport`, and
+    /// the renderer then re-clamped on every frame anyway. With 30 rows and a
+    /// 20-row viewport, scrolling down by hand stopped at 29 — the index of the
+    /// last row, ten rows short of the newest thing on screen.
+    ///
+    /// "The bottom" means "the newest row is the last one visible", which is why
+    /// the viewport is part of it and why this is not `rows.len() - 1`.
+    #[must_use]
+    pub fn scroll_max(&self) -> usize {
+        self.rows.len().saturating_sub(self.viewport.max(1))
+    }
+
+    /// Scrolls by `delta`, clamped to the transcript.
+    ///
+    /// A shorter transcript than the viewport scrolls to 0 rather than to a
+    /// negative offset: there is nothing above the first message.
+    pub fn scroll_by(&mut self, delta: isize) {
+        let max = self.scroll_max() as isize;
+        self.scroll = (self.scroll as isize + delta).clamp(0, max) as usize;
+    }
+
+    /// Scrolls so the newest row is the last one visible.
+    ///
+    /// The same answer as [`App::scroll_max`] reached from the other direction,
+    /// because the two disagreeing is exactly what the old code did.
+    pub fn scroll_to_end(&mut self) {
+        self.scroll = self.scroll_max();
+    }
+
+    /// Runs one palette command.
+    ///
+    /// On `App` rather than free-standing so every command reaches the same
+    /// session, the same status line and the same row list — and so the palette's
+    /// honesty test can compare the palette against this one match.
+    pub fn command(&mut self, runtime: &Runtime, tokio: &tokio::runtime::Handle, line: &str) {
+        let mut parts = line.splitn(2, char::is_whitespace);
+        let command = parts.next().unwrap_or_default().to_lowercase();
+        // `/rename <title>` is one command with an argument, so the rest of the
+        // line is the argument and not a second word.
+        let argument = parts.next().unwrap_or_default().trim();
+
+        match command.as_str() {
+            "/new" => self.new_session(runtime, tokio),
+            "/interrupt" => {
+                if !self.running() {
+                    self.push_row(Row::Notice { text: "nothing is running".into() });
+                } else {
+                    self.interrupt(runtime, tokio);
+                }
+            }
+            "/sessions" => self.show_sessions(),
+            "/jobs" => self.begin_jobs(runtime, tokio),
+            "/skills" => self.begin_skills(runtime),
+            "/commands" => self.list_commands(runtime),
+            "/rename" => self.rename(runtime, tokio, argument),
+            "/fork" => self.fork(runtime, tokio),
+            "/revert" => self.revert(runtime, tokio),
+            "/undo" => self.undo(runtime, tokio),
+            "/stats" => self.stats(runtime),
+            "/diff" => self.show_diff(),
+            "/reload" => self.reload(runtime, tokio),
+            "/agents" => self.agents(runtime, tokio, argument),
+            "/model" => self.model(runtime, tokio, argument),
+            "/compact" => self.compact(runtime, tokio),
+            "/delete" => self.delete(runtime, argument),
+            "/queue" => self.queue(runtime),
+            "/mcp" => tokio.block_on(self.mcp(runtime)),
+            "/context" => self.context(),
+            "/theme" => {
+                self.theme = match self.theme {
+                    Theme::Dark => Theme::Light,
+                    Theme::Light => Theme::Dark,
+                }
+            }
+            "/quit" | "/exit" => self.should_quit = true,
+            "" => {}
+            other => {
+                self.push_row(Row::Notice { text: format!("unknown command `{other}`") });
+            }
+        }
+    }
+
+    /// The current session's id, or a complaint.
+    fn current(&self) -> Result<String, String> {
+        self.session_id.clone().ok_or_else(|| "no session is open".to_string())
+    }
+
+    // Picking a message out of the transcript
+
+    /// Row indices a pick can land on.
+    ///
+    /// Only user and assistant rows. A tool row or a cost line has no message to
+    /// revert to, and letting the cursor stop there would mean aiming at
+    /// something and having nothing happen.
+    fn message_rows(&self) -> Vec<usize> {
+        self.rows
+            .iter()
+            .enumerate()
+            .filter_map(|(index, row)| match row {
+                Row::User { id, .. } | Row::Assistant { id, .. } if !id.is_empty() => Some(index),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Starts picking, landing on the last message.
+    ///
+    /// Returns false with a reason when there is nothing to pick, because
+    /// entering a mode where `↑`/`↓` do nothing is worse than saying so.
+    pub fn begin_pick(&mut self) -> Result<(), String> {
+        let rows = self.message_rows();
+        let Some(&last) = rows.last() else {
+            return Err("this session has no messages yet".to_string());
+        };
+        self.enter(Mode::Picking { at: last });
+        Ok(())
+    }
+
+    /// Leaves picking without doing anything to the message.
+    pub fn cancel_pick(&mut self) {
+        if matches!(self.mode, Mode::Picking { .. }) {
+            self.close_mode();
+        }
+    }
+
+    /// Moves the pick by `delta` message rows.
+    ///
+    /// Counts *messages*, not rows, so a tool line or a cost line between two
+    /// messages is skipped rather than landed on. `at` is a row index because
+    /// that is what the transcript draws, and converting on the way in and out
+    /// would be one more place to get wrong.
+    pub fn move_pick(&mut self, delta: isize) {
+        let Mode::Picking { at } = self.mode else { return };
+        let messages = self.message_rows();
+        if messages.is_empty() {
+            return;
+        }
+        let current = messages.iter().position(|&row| row == at).unwrap_or(0) as isize;
+        let next = (current + delta).clamp(0, messages.len() as isize - 1) as usize;
+        if let Mode::Picking { at } = &mut self.mode {
+            *at = messages[next];
+        }
+    }
+
+    // Background commands
+
+    /// Opens the list of this session's background commands.
+    ///
+    /// Scoped to the open session. Another conversation's build is not this
+    /// screen's business, and listing it would invite the user to stop someone
+    /// else's work by pressing `k`.
+    pub fn begin_jobs(&mut self, runtime: &Runtime, tokio: &tokio::runtime::Handle) {
+        let session = self.session_id.clone().unwrap_or_default();
+        self.jobs = tokio.block_on(runtime.manager.shell.list(Some(&session)));
+        self.jobs_index = 0;
+        self.enter(Mode::Jobs);
+    }
+
+    pub fn close_jobs(&mut self) {
+        if self.mode.is(ModeKind::Jobs) {
+            self.close_mode();
+        }
+    }
+
+    /// Folds a `shell.started` / `shell.finished` payload into the list.
+    ///
+    /// The bus carries JSON, so this deserializes a type the same process just
+    /// serialized. A parse failure would mean `Job` and the view have drifted,
+    /// and it is ignored here rather than surfaced: a notice in the transcript
+    /// for every frame of a build would be worse than the drift, and the shell
+    /// tests fail first if the two stop agreeing.
+    fn remember_job(&mut self, data: &serde_json::Value) {
+        let Ok(job) = serde_json::from_value::<picogent_engine::shell::Job>(data.clone()) else {
+            return;
+        };
+        match self.jobs.iter().position(|existing| existing.id == job.id) {
+            Some(at) => self.jobs[at] = job,
+            None => self.jobs.insert(0, job),
+        }
+    }
+
+    pub fn move_job(&mut self, delta: isize) {
+        if self.jobs.is_empty() {
+            return;
+        }
+        let next =
+            (self.jobs_index as isize + delta).clamp(0, self.jobs.len().saturating_sub(1) as isize);
+        self.jobs_index = next as usize;
+    }
+
+    /// Opens the chosen command's output, already reading what it has written.
+    ///
+    /// The viewport is set by the renderer rather than here, because the screen
+    /// is the only thing that knows how many lines fit and it changes when the
+    /// terminal is resized.
+    pub fn open_job(&mut self, runtime: &Runtime, tokio: &tokio::runtime::Handle) {
+        let Some(job) = self.jobs.get(self.jobs_index).cloned() else { return };
+        let mut view = crate::tui::jobs::OutputView::open(&job);
+        view.refresh(&runtime.manager.shell, tokio);
+        // The list is how you choose one; the view is what you chose. One mode,
+        // so choosing replaces rather than stacks.
+        self.enter(Mode::Output(Box::new(view)));
+    }
+
+    pub fn close_output(&mut self) {
+        if self.mode.is(ModeKind::Output) {
+            self.close_mode();
+        }
+    }
+
+    /// The command whose output is on screen, if any.
+    #[must_use]
+    pub fn output(&self) -> Option<&crate::tui::jobs::OutputView> {
+        match &self.mode {
+            Mode::Output(view) => Some(view),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub fn output_mut(&mut self) -> Option<&mut crate::tui::jobs::OutputView> {
+        match &mut self.mode {
+            Mode::Output(view) => Some(view),
+            _ => None,
+        }
+    }
+
+    /// Opens the newest file the session changed, in the configured style.
+    ///
+    /// `edit` and `write` both record `before` and `after` in their metadata, so
+    /// this reads what is already durable rather than reaching for the working
+    /// tree: the question is "what did *this session* change", and the working
+    /// tree has moved on since.
+    pub fn show_diff(&mut self) {
+        let Some(latest) = self.rows.iter().rev().find_map(|row| match row {
+            Row::Tool { diff: Some(body), diff_path: Some(path), .. } => {
+                Some((path.clone(), body.clone()))
+            }
+            _ => None,
+        }) else {
+            self.set_status("no file changes in this session".to_string());
+            return;
+        };
+        self.enter(Mode::Diff(Box::new(DiffOverlay { path: latest.0, body: latest.1 })));
+    }
+
+    /// The open diff, if any.
+    #[must_use]
+    pub fn diff(&self) -> Option<&DiffOverlay> {
+        match &self.mode {
+            Mode::Diff(diff) => Some(diff),
+            _ => None,
+        }
+    }
+
+    /// Re-renders the open diff at the terminal's real width.
+    ///
+    /// Called on resize. `Auto` resolves against the width, so a diff rendered
+    /// for the old one would keep a layout that no longer fits — and a diff
+    /// clipped to a stale width is a diff the reader cannot trust.
+    pub fn rerender_diff(&mut self, width: u16) {
+        let Some(path) = self.diff().map(|diff| diff.path.clone()) else { return };
+        let Some((before, after)) =
+            self.diff_source_for(&path).map(|(a, b)| (a.clone(), b.clone()))
+        else {
+            return;
+        };
+        let body = self.settings.diff_view.render(&before, &after, width);
+        if let Mode::Diff(diff) = &mut self.mode {
+            diff.body = body;
+        }
+    }
+
+    /// The raw pair behind an open diff.
+    ///
+    /// Held on the row as well as the rendered form so a resize can re-render
+    /// without re-reading the transcript. `before`/`after` are what the tool
+    /// recorded; the rendered form is derived from them and is cheap to rebuild.
+    fn diff_source_for(&self, path: &str) -> Option<(&String, &String)> {
+        self.rows.iter().rev().find_map(|row| match row {
+            Row::Tool { diff_path: Some(p), diff_before, diff_after, .. } if p == path => {
+                Some((diff_before.as_ref()?, diff_after.as_ref()?))
+            }
+            _ => None,
+        })
+    }
+
+    /// Reads anything new. Called on a timer while the view is open, which is
+    /// what makes it live rather than a snapshot taken when it opened.
+    pub fn refresh_output(&mut self, runtime: &Runtime, tokio: &tokio::runtime::Handle) {
+        let Some(view) = self.output_mut() else { return };
+        view.refresh(&runtime.manager.shell, tokio);
+    }
+
+    /// Stops the command on screen.
+    ///
+    /// Reports what happened rather than assuming: a job that finished between
+    /// the keypress and the kill is not stopped, and saying so would be a lie
+    /// about the one thing the user just asked for.
+    pub fn stop_job(&mut self, runtime: &Runtime, tokio: &tokio::runtime::Handle) {
+        let Some(id) = self.output().map(|view| view.id.clone()) else { return };
+        let stopped = tokio.block_on(runtime.manager.shell.kill(&id));
+        self.status =
+            if stopped { "stopping".to_string() } else { "it had already finished".to_string() };
+        self.refresh_output(runtime, tokio);
+    }
+
+    /// What the status bar says about background work.
+    ///
+    /// Only while something is running. A finished job is in the transcript as
+    /// its completion notice, and repeating it in the status bar would be one
+    /// more number for the user to keep track of.
+    #[must_use]
+    pub fn jobs_hint(&self) -> Option<String> {
+        let running = self.jobs.iter().filter(|job| job.running()).count();
+        match (running, self.jobs.len()) {
+            (0, 0) => None,
+            (1, 1) => Some("/jobs · 1 running".to_string()),
+            (0, _) => Some("/jobs".to_string()),
+            (running, _) => Some(format!("/jobs · {running} running")),
+        }
+    }
+
+    /// Lists the user-defined commands, or says there are none.
+    ///
+    /// Rows rather than a mode, for the same reason `/agents` and `/mcp` are rows:
+    /// they report, and a mode showing only text is a mode you have to dismiss
+    /// before reading the transcript again.
+    pub fn list_commands(&mut self, runtime: &Runtime) {
+        let commands = runtime.commands();
+        if commands.is_empty() {
+            self.push_row(Row::Notice {
+                text: "no commands defined -- put a .md file in ./commands/ and run /reload".into(),
+            });
+            return;
+        }
+        self.push_row(Row::Notice { text: format!("{} command(s):", commands.len()) });
+        for command in commands {
+            self.push_row(Row::Notice { text: format!("  {}", command.summary()) });
+        }
+    }
+
+    /// Opens the skill picker.
+    ///
+    /// Entering a mode whose list is empty is worse than saying there is nothing
+    /// there, so an empty workspace reports instead of opening. The status bar
+    /// says the same thing, and this is the path a user takes when they did not
+    /// believe it.
+    pub fn begin_skills(&mut self, runtime: &Runtime) {
+        self.skills = runtime.skills();
+        self.skill_index = 0;
+        if self.skills.is_empty() {
+            self.push_row(Row::Notice {
+                text: "no skills found — put a SKILL.md in ./skills/ and run /reload".into(),
+            });
+            return;
+        }
+        self.enter(Mode::Skills);
+    }
+
+    /// Moves the picker's selection.
+    ///
+    /// Clamped, like every other list: wrapping in a short list means `↓` at the
+    /// end silently selects something else, and a picker that moves the cursor
+    /// somewhere you did not ask for is worse than one that stops.
+    pub fn move_skill(&mut self, delta: isize) {
+        if self.skills.is_empty() {
+            return;
+        }
+        let len = self.skills.len() as isize;
+        self.skill_index = (self.skill_index as isize + delta).clamp(0, len - 1) as usize;
+    }
+
+    /// The skill under the cursor.
+    #[must_use]
+    pub fn chosen_skill(&self) -> Option<&picogent_engine::skill::Skill> {
+        self.skills.get(self.skill_index)
+    }
+
+    /// Names the chosen skill in the composer and closes the picker.
+    ///
+    /// The mention is inserted rather than the body, so the composer still shows
+    /// what the user is about to send and can delete it. That matters because
+    /// `@name` is resolved at submit: the transcript shows the token, the model
+    /// gets the body, and neither has to guess what the other meant.
+    pub fn use_skill(&mut self) {
+        let Some(skill) = self.chosen_skill().map(|skill| skill.name.clone()) else {
+            self.close_mode();
+            return;
+        };
+        self.insert_mention(&skill);
+        self.close_mode();
+    }
+
+    /// Puts `@name` in the composer, with the spacing a word needs.
+    fn insert_mention(&mut self, name: &str) {
+        if !self.composer.is_empty() && !self.composer.ends_with(char::is_whitespace) {
+            self.composer.push(' ');
+        }
+        self.composer.push('@');
+        self.composer.push_str(name);
+    }
+
+    /// The picked message, with a short quote of it.
+    #[must_use]
+    pub fn picked(&self) -> Option<(String, String)> {
+        let Mode::Picking { at } = self.mode else { return None };
+        let row = self.rows.get(at)?;
+        match row {
+            Row::User { id, text } | Row::Assistant { id, text } if !id.is_empty() => {
+                let preview = crate::tui::ui::preview(text);
+                Some((id.clone(), preview))
+            }
+            _ => None,
+        }
+    }
+
+    pub fn open_menu(&mut self) -> Result<(), String> {
+        if self.running() {
+            return Err("interrupt the turn before changing the transcript".to_string());
+        }
+        let Some((message, preview)) = self.picked() else {
+            return Err("select a message first".to_string());
+        };
+        self.enter(Mode::Menu(Box::new(MessageMenu { message, preview, choice: 0 })));
+        Ok(())
+    }
+
+    pub fn close_menu(&mut self) {
+        if self.mode.is(ModeKind::Menu) {
+            self.close_mode();
+        }
+    }
+
+    /// The open fork/revert menu, if any.
+    #[must_use]
+    pub fn menu(&self) -> Option<&MessageMenu> {
+        match &self.mode {
+            Mode::Menu(menu) => Some(menu),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub fn menu_mut(&mut self) -> Option<&mut MessageMenu> {
+        match &mut self.mode {
+            Mode::Menu(menu) => Some(menu),
+            _ => None,
+        }
+    }
+
+    /// Applies the menu's choice.
+    ///
+    /// A revert that cannot be undone opens a confirm instead of happening. The
+    /// check is made *here*, before the menu closes, so the user still sees what
+    /// they aimed at in the dialog that asks about it.
+    pub fn apply_menu(
+        &mut self,
+        runtime: &Runtime,
+        tokio: &tokio::runtime::Handle,
+        action: MessageAction,
+    ) {
+        let Mode::Menu(menu) = std::mem::replace(&mut self.mode, Mode::Transcript) else {
+            return;
+        };
+        match action {
+            MessageAction::ForkHere => {
+                if let Err(err) = self.fork_at(runtime, tokio, &menu.message) {
+                    self.push_row(Row::Notice { text: err });
+                }
+            }
+            MessageAction::RevertHere => {
+                let session = match self.current() {
+                    Ok(session) => session,
+                    Err(err) => {
+                        self.push_row(Row::Notice { text: err });
+                        return;
+                    }
+                };
+                let guard = runtime.manager.revert_guard(&session);
+                if guard.undoable {
+                    if let Err(err) = self.revert_from(runtime, tokio, &session, &menu.message) {
+                        self.push_row(Row::Notice { text: err });
+                    }
+                    return;
+                }
+                // Counted now, while the messages are still there to count.
+                let removed =
+                    runtime.store.count_from(&session, Some(&menu.message)).unwrap_or((0, 0));
+                self.enter(Mode::Confirm(Box::new(Confirm {
+                    kind: ConfirmKind::RevertFrom { session, message: menu.message },
+                    preview: menu.preview,
+                    removed_messages: removed.0,
+                    removed_parts: removed.1,
+                    choice: 0,
+                })));
+            }
+        }
+    }
+
+    /// Answers the confirm dialog. `None` means the dialog is not open.
+    pub fn answer_confirm(
+        &mut self,
+        runtime: &Runtime,
+        tokio: &tokio::runtime::Handle,
+        confirmed: bool,
+    ) {
+        let Mode::Confirm(confirm) = std::mem::replace(&mut self.mode, Mode::Transcript) else {
+            return;
+        };
+        if !confirmed {
+            self.set_status(match &confirm.kind {
+                ConfirmKind::RevertFrom { .. } => "revert cancelled".to_string(),
+                ConfirmKind::DeleteSession { .. } => "delete cancelled".to_string(),
+            });
+            return;
+        }
+        match &confirm.kind {
+            ConfirmKind::RevertFrom { session, message } => {
+                if let Err(err) = self.revert_from(runtime, tokio, session, message) {
+                    self.push_row(Row::Notice { text: err });
+                }
+            }
+            ConfirmKind::DeleteSession { session, title } => {
+                if let Err(err) = runtime.store.delete_session(session) {
+                    self.push_row(Row::Notice { text: format!("delete failed: {err}") });
+                    return;
+                }
+                // The sessions list is the only place the deleted one lived, so it
+                // is refreshed rather than patched -- and the open session is moved
+                // off the one that no longer exists rather than left pointing at it.
+                self.sessions = runtime.sessions(self.settings.sessions);
+                if self.session_id.as_deref() == Some(session.as_str()) {
+                    self.session_id = self.sessions.first().map(|open| open.id.clone());
+                    self.session_index = 0;
+                    self.clear_rows();
+                }
+                self.push_row(Row::Notice { text: format!("deleted `{title}`") });
+            }
+        }
+    }
+
+    /// The open confirm dialog, if any.
+    #[must_use]
+    pub fn confirm(&self) -> Option<&Confirm> {
+        match &self.mode {
+            Mode::Confirm(confirm) => Some(confirm),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub fn confirm_mut(&mut self) -> Option<&mut Confirm> {
+        match &mut self.mode {
+            Mode::Confirm(confirm) => Some(confirm),
+            _ => None,
+        }
+    }
+
+    fn fork_at(
+        &mut self,
+        runtime: &Runtime,
+        tokio: &tokio::runtime::Handle,
+        message: &str,
+    ) -> Result<(), String> {
+        let session = self.current()?;
+        // A fork takes you somewhere else, and the event filter drops every
+        // later event for this session. Forking mid-turn would leave it running
+        // with nothing on screen and no way back to it — so, like reverting,
+        // this refuses while a turn is in flight.
+        if self.is_running(&session) {
+            return Err("interrupt the turn before forking".to_string());
+        }
+        let fork = tokio
+            .block_on(runtime.manager.fork(&session, Some(message)))
+            .map_err(|err| format!("fork failed: {err}"))?;
+        self.session_id = Some(fork.id.clone());
+        self.close_mode();
+        self.clear_rows();
+        self.load_current(runtime);
+        self.sessions = runtime.sessions(20);
+        self.session_index = self.sessions.iter().position(|s| s.id == fork.id).unwrap_or(0);
+        self.set_status(format!("forked into {}", fork.id));
+        Ok(())
+    }
+
+    fn revert_from(
+        &mut self,
+        runtime: &Runtime,
+        tokio: &tokio::runtime::Handle,
+        session: &str,
+        message: &str,
+    ) -> Result<(), String> {
+        if self.is_running(session) {
+            return Err("interrupt the turn before reverting".to_string());
+        }
+        let report = tokio
+            .block_on(runtime.manager.revert(session, Some(message)))
+            .map_err(|err| format!("revert failed: {err}"))?;
+        self.clear_rows();
+        self.load_current(runtime);
+        self.set_status(format!("reverted — {} message(s) removed", report.removed_messages));
+        if !report.undoable {
+            self.push_row(Row::Notice { text: "this revert cannot be undone".into() });
+        }
+        if report.pending_prompts > 0 {
+            self.push_row(Row::Notice {
+                text: format!(
+                    "{} queued prompt(s) were composed for the removed transcript",
+                    report.pending_prompts
+                ),
+            });
+        }
+        Ok(())
+    }
+
+    /// Takes back the last revert, if the window is still open.
+    fn undo(&mut self, runtime: &Runtime, tokio: &tokio::runtime::Handle) {
+        let session = match self.current() {
+            Ok(session) => session,
+            Err(err) => {
+                self.push_row(Row::Notice { text: err });
+                return;
+            }
+        };
+        let Some(undoable) = runtime.store.undoable_revert(&session).ok().flatten() else {
+            // The two reasons are different problems, so name both rather than
+            // leaving the user to guess which one they hit.
+            self.push_row(Row::Notice {
+                text: "nothing to undo: no revert, or something has been sent since the last one"
+                    .to_string(),
+            });
+            return;
+        };
+        if self.is_running(&session) {
+            self.push_row(Row::Notice { text: "interrupt the turn before undoing".into() });
+            return;
+        }
+        match tokio.block_on(runtime.manager.undo_revert(&session)) {
+            Ok(report) => {
+                self.clear_rows();
+                self.load_current(runtime);
+                self.set_status(format!("restored {} message(s)", report.restored_messages));
+                let _ = undoable;
+            }
+            Err(err) => self.push_row(Row::Notice { text: format!("undo failed: {err}") }),
+        }
+    }
+
+    /// Whether `/undo` would do anything, read fresh from the log.
+    #[must_use]
+    pub fn can_undo(&self, runtime: &Runtime) -> bool {
+        self.session_id
+            .as_ref()
+            .and_then(|id| runtime.store.undoable_revert(id).ok().flatten())
+            .is_some()
+    }
+
+    fn rename(&mut self, runtime: &Runtime, tokio: &tokio::runtime::Handle, title: &str) {
+        let title = title.trim();
+        if title.is_empty() {
+            self.push_row(Row::Notice { text: "usage: /rename <title>".into() });
+            return;
+        }
+        let session = match self.current() {
+            Ok(session) => session,
+            Err(err) => {
+                self.push_row(Row::Notice { text: err });
+                return;
+            }
+        };
+        match tokio.block_on(runtime.manager.rename(&session, title)) {
+            Ok(renamed) => {
+                self.set_status(format!("renamed to {}", renamed.title.as_deref().unwrap_or("")));
+                self.sessions = runtime.sessions(20);
+            }
+            Err(err) => self.push_row(Row::Notice { text: format!("rename failed: {err}") }),
+        }
+    }
+
+    /// Forks the open session and switches to the fork.
+    ///
+    /// Switching rather than staying put: a fork exists to be worked in, and
+    /// leaving the user in the session they were already in would make `/fork`
+    /// look like it did nothing.
+    fn fork(&mut self, runtime: &Runtime, tokio: &tokio::runtime::Handle) {
+        let session = match self.current() {
+            Ok(session) => session,
+            Err(err) => {
+                self.push_row(Row::Notice { text: err });
+                return;
+            }
+        };
+        match tokio.block_on(runtime.manager.fork(&session, None)) {
+            Ok(fork) => {
+                self.session_id = Some(fork.id.clone());
+                self.clear_rows();
+                self.scroll = 0;
+                self.load_current(runtime);
+                self.sessions = runtime.sessions(20);
+                self.session_index =
+                    self.sessions.iter().position(|s| s.id == fork.id).unwrap_or(0);
+                self.set_status(format!("forked into {}", fork.id));
+            }
+            Err(err) => self.push_row(Row::Notice { text: format!("fork failed: {err}") }),
+        }
+    }
+
+    /// Empties the open session's transcript.
+    ///
+    /// The whole thing, with no confirmation and no message id to aim at: the TUI
+    /// does not surface message ids, so a "revert to message N" command here
+    /// would be a command the user cannot use. `/revert` therefore does the one
+    /// thing it can name exactly, and `picogent revert --at` is the precise one.
+    fn revert(&mut self, runtime: &Runtime, tokio: &tokio::runtime::Handle) {
+        let session = match self.current() {
+            Ok(session) => session,
+            Err(err) => {
+                self.push_row(Row::Notice { text: err });
+                return;
+            }
+        };
+        if self.is_running(&session) {
+            // A live step is reading the transcript. Cutting it out from under
+            // one leaves a conversation with a hole in it.
+            self.push_row(Row::Notice { text: "interrupt the turn before reverting".into() });
+            return;
+        }
+        match tokio.block_on(runtime.manager.revert(&session, None)) {
+            Ok(report) => {
+                self.clear_rows();
+                self.load_current(runtime);
+                self.set_status(format!(
+                    "reverted — {} message(s) removed",
+                    report.removed_messages
+                ));
+                if report.pending_prompts > 0 {
+                    self.push_row(Row::Notice {
+                        text: format!(
+                            "{} queued prompt(s) were composed for the removed transcript",
+                            report.pending_prompts
+                        ),
+                    });
+                }
+            }
+            Err(err) => self.push_row(Row::Notice { text: format!("revert failed: {err}") }),
+        }
+    }
+
+    /// Spend for this project, pushed as a notice rather than a new screen.
+    fn stats(&mut self, runtime: &Runtime) {
+        let project = match runtime.project_id() {
+            Ok(project) => project,
+            Err(err) => {
+                self.push_row(Row::Notice { text: format!("stats failed: {err}") });
+                return;
+            }
+        };
+        let report = match runtime.store.usage_report(Some(&project), 30) {
+            Ok(report) => report,
+            Err(err) => {
+                self.push_row(Row::Notice { text: format!("stats failed: {err}") });
+                return;
+            }
+        };
+        let mut text = format!(
+            "last 30 days · {} in · {} out · ${:.4}",
+            report.input, report.output, report.cost
+        );
+        for row in report.by_model.iter().take(3) {
+            write!(text, "\n  {} · ${:.4}", row.key, row.cost).ok();
+        }
+        self.push_row(Row::Notice { text });
+    }
+
+    // Commands the engine could do and the TUI never asked for
+    //
+    // Each of these existed on `SessionManager` and had no way to be reached.
+    // They are transcript rows rather than new modes on purpose: all seven
+    // report something, and a mode that only shows text is a mode the user has
+    // to dismiss before reading the transcript again.
+    //
+    // `/delete` is the exception and opens the confirm dialog, because it is the
+    // only one of the seven that destroys anything.
+
+    /// `/agents` — lists the agents, or switches to the named one.
+    ///
+    /// Reads the current agent off the *session* rather than tracking it in the
+    /// UI, so `/agents` cannot disagree with what is actually running: a session
+    /// created before this command existed, or switched by something else, still
+    /// reports correctly.
+    fn agents(&mut self, runtime: &Runtime, tokio: &tokio::runtime::Handle, argument: &str) {
+        let agents = runtime.manager.agents();
+        if agents.is_empty() {
+            self.push_row(Row::Notice { text: "no agents are configured".into() });
+            return;
+        }
+        let current = self.current_agent_id();
+
+        if !argument.is_empty() {
+            let Some(target) = agents.iter().find(|agent| agent.id == argument) else {
+                self.push_row(Row::Notice {
+                    text: format!(
+                        "no agent named `{argument}`; /agents lists the {} available",
+                        agents.len()
+                    ),
+                });
+                return;
+            };
+            if !target.is_selectable() {
+                // A subagent is not something a user switches a session to.
+                self.push_row(Row::Notice {
+                    text: format!("`{}` runs inside another agent, not as a session", argument),
+                });
+                return;
+            }
+            match self.switch_agent(runtime, tokio, argument) {
+                Ok(()) => {
+                    self.push_row(Row::Notice { text: format!("switched to agent `{argument}`") })
+                }
+                Err(err) => {
+                    self.push_row(Row::Notice { text: format!("could not switch agent: {err}") })
+                }
+            }
+            return;
+        }
+
+        let mut text = format!("{} agent(s) available", agents.len());
+        for agent in &agents {
+            let marker = if Some(&agent.id) == current.as_ref() { "*" } else { " " };
+            // What the agent *cannot* do, which is the part a name never tells
+            // you. One line each, because `plan` reading as free-running is
+            // exactly the mistake this is here to prevent.
+            let off: Vec<&str> =
+                agent.tools.iter().filter(|(_, on)| !**on).map(|(name, _)| name.as_str()).collect();
+            let tools =
+                if off.is_empty() { String::new() } else { format!(" — no {}", off.join(", ")) };
+            let kind = if agent.is_selectable() { "" } else { " (subagent)" };
+            write!(text, "\n{marker} {}{kind}{tools}", agent.name).ok();
+        }
+        text.push_str("\n/agents <name> to switch");
+        self.push_row(Row::Notice { text });
+    }
+
+    /// Appends a row and stamps when it arrived.
+    ///
+    /// The only way a row enters the transcript. `rows` is `pub` so tests and the
+    /// renderer can read it, but every mutation goes through here or
+    /// [`App::clear_rows`] — the arrival clock is as much a part of a row as its
+    /// text, and a row that arrived without a stamp would simply never be marked.
+    pub fn push_row(&mut self, row: Row) {
+        self.arrived.push(std::time::Instant::now());
+        self.rows.push(row);
+    }
+
+    /// Empties the transcript, and its arrival times with it.
+    ///
+    /// Both, because the two are parallel: leaving stale times behind would mark
+    /// whatever row landed in the same slot next as if it had just arrived — which
+    /// is true, but would then be *wrong* for the rows after it, shifted by however
+    /// many were cleared.
+    pub fn clear_rows(&mut self) {
+        self.arrived.clear();
+        self.rows.clear();
+    }
+
+    /// Sets the status line.
+    ///
+    /// One method for a field that is read from the renderer and written from
+    /// twenty-odd places, so that "what the bar says" has a single entry point.
+    /// The twenty-six assignments this replaced were all of them, and
+    /// `no_code_reaches_past_push_row_or_set_status` keeps it that way.
+    ///
+    /// It takes no timestamp. There was one, for a toast expiry that is not built
+    /// — a status line that clears itself destroys a message the user may have
+    /// been reading, and a terminal has nowhere to put it instead.
+    pub fn set_status(&mut self, text: impl Into<String>) {
+        self.status = text.into();
+    }
+
+    /// How many rows have an arrival stamp.
+    ///
+    /// Exposed so a test can assert the two vectors have not drifted. Making the
+    /// field readable would defeat the point; this says exactly as much and no
+    /// more.
+    #[must_use]
+    pub fn arrived_len(&self) -> usize {
+        self.arrived.len()
+    }
+
+    /// Re-stamps a row that was updated in place.
+    ///
+    /// A tool row goes from "running" to "completed" without being a new row, and
+    /// that change is exactly the thing worth marking: it is the reason the user
+    /// looked at the bottom of the screen.
+    pub fn restamp_row(&mut self, index: usize) {
+        if let Some(slot) = self.arrived.get_mut(index) {
+            *slot = std::time::Instant::now();
+        }
+    }
+
+    /// How long ago row `index` arrived, if it has a stamp.
+    ///
+    /// `None` for an index past the end, which after a drift means "do not mark"
+    /// rather than "panic".
+    #[must_use]
+    pub fn row_age(&self, index: usize, now: std::time::Instant) -> Option<std::time::Duration> {
+        Some(now.duration_since(*self.arrived.get(index)?))
+    }
+
+    /// Whether motion is on.
+    ///
+    /// A method rather than reading `settings.animations` at each call site,
+    /// because there are four of them and the question "is this app allowed to
+    /// move" should have one answer.
+    #[must_use]
+    pub fn animations(&self) -> bool {
+        self.settings.animations
+    }
+
+    /// Which agent the open session is actually running.
+    ///
+    /// `None` rather than a default when there is no session, because "the
+    /// default agent" and "no agent" are different states and the list should not
+    /// mark one as current when the other is true.
+    fn current_agent_id(&self) -> Option<String> {
+        self.open_session().and_then(|session| session.agent_id.clone())
+    }
+
+    /// The open session, from the list already held on the app.
+    ///
+    /// Not a fresh read: `sessions` is refreshed on every `session.*` event, so a
+    /// session created or switched a moment ago is already here. Re-reading from
+    /// the store would be a second source, and the one that can lag.
+    fn open_session(&self) -> Option<&picogent_store::Session> {
+        let id = self.session_id.as_ref()?;
+        self.sessions.iter().find(|session| &session.id == id)
+    }
+
+    /// `/model` — lists the models in the catalog, or switches to the named one.
+    fn model(&mut self, runtime: &Runtime, tokio: &tokio::runtime::Handle, argument: &str) {
+        let catalog = picogent_engine::catalog::Catalog::bundled();
+        let all = catalog.all_models();
+        if !argument.is_empty() {
+            match self.switch_model(runtime, tokio, argument) {
+                Ok(()) => {
+                    self.push_row(Row::Notice { text: format!("switched to model `{argument}`") })
+                }
+                Err(err) => {
+                    let offered: Vec<String> =
+                        all.iter().take(6).map(|(p, m)| format!("{}/{}", p.id, m.id)).collect();
+                    self.push_row(Row::Notice {
+                        text: format!(
+                            "could not switch to `{argument}`: {err}\navailable: {}",
+                            offered.join(", ")
+                        ),
+                    });
+                }
+            }
+            return;
+        }
+        let current = self.open_session().and_then(|session| session.model_ref.clone());
+        let mut text = format!("{} model(s) in the catalog", all.len());
+        for (provider, model) in all.iter().take(24) {
+            let id = format!("{}/{}", provider.id, model.id);
+            let marker = if Some(&id) == current.as_ref() { "*" } else { " " };
+            write!(text, "\n{marker} {id}").ok();
+        }
+        if all.len() > 24 {
+            write!(text, "\n… and {} more", all.len() - 24).ok();
+        }
+        text.push_str("\n/model <id> to switch");
+        self.push_row(Row::Notice { text });
+    }
+
+    fn switch_agent(
+        &mut self,
+        runtime: &Runtime,
+        tokio: &tokio::runtime::Handle,
+        agent: &str,
+    ) -> Result<(), String> {
+        let session = self.current()?;
+        tokio.block_on(runtime.manager.switch_agent(&session, agent)).map_err(|err| err.to_string())
+    }
+
+    fn switch_model(
+        &mut self,
+        runtime: &Runtime,
+        tokio: &tokio::runtime::Handle,
+        model: &str,
+    ) -> Result<(), String> {
+        let session = self.current()?;
+        tokio.block_on(runtime.manager.switch_model(&session, model)).map_err(|err| err.to_string())
+    }
+
+    /// `/compact` — summarises the transcript now.
+    ///
+    /// Refuses while a turn is in flight, rather than compacting a transcript
+    /// the model is partway through writing.
+    fn compact(&mut self, runtime: &Runtime, tokio: &tokio::runtime::Handle) {
+        let session = match self.current() {
+            Ok(session) => session,
+            Err(err) => {
+                self.push_row(Row::Notice { text: err });
+                return;
+            }
+        };
+        if self.is_running(&session) {
+            self.push_row(Row::Notice { text: "interrupt the turn before compacting".into() });
+            return;
+        }
+        match tokio.block_on(runtime.manager.compact(&session)) {
+            Ok(()) => self.push_row(Row::Notice { text: "compacted".into() }),
+            Err(err) => self.push_row(Row::Notice { text: format!("compact failed: {err}") }),
+        }
+    }
+
+    /// `/delete` — asks before deleting, then does.
+    ///
+    /// Always asks. `/revert` only asks when it cannot be undone, because
+    /// `/undo` exists; there is no `/undelete`, so every delete is permanent and
+    /// the dialog is the only place that fact can be stated.
+    ///
+    /// Only the open session. `/delete <id>` would mean the dialog has to name
+    /// something the user did not open, and a confirm dialog about a session
+    /// that is not on screen is a good way to delete the wrong one.
+    fn delete(&mut self, runtime: &Runtime, argument: &str) {
+        let session = match self.current() {
+            Ok(session) => session,
+            Err(err) => {
+                self.push_row(Row::Notice { text: err });
+                return;
+            }
+        };
+        if !argument.is_empty() {
+            self.push_row(Row::Notice {
+                text: "/delete takes no argument; open the session you want gone first".into(),
+            });
+            return;
+        }
+        if self.is_running(&session) {
+            self.push_row(Row::Notice { text: "interrupt the turn before deleting".into() });
+            return;
+        }
+        let title = self.open_session().map_or_else(
+            || "this session".to_string(),
+            |session| match session.title.as_deref() {
+                Some(title) if !title.trim().is_empty() => title.to_string(),
+                _ => short_id(&session.id),
+            },
+        );
+        let (messages, parts) = runtime.store.count_from(&session, None).unwrap_or((0, 0));
+        self.enter(Mode::Confirm(Box::new(Confirm {
+            kind: ConfirmKind::DeleteSession { session, title },
+            preview: String::new(),
+            removed_messages: messages,
+            removed_parts: parts,
+            choice: 0,
+        })));
+    }
+
+    /// `/queue` — what is waiting to be said.
+    ///
+    /// Shown rather than editable: cancelling an inbox item is `cancel_inbox_item`,
+    /// and a list where pressing a key does nothing would be worse than a list
+    /// that says what it is.
+    fn queue(&mut self, runtime: &Runtime) {
+        let session = match self.current() {
+            Ok(session) => session,
+            Err(err) => {
+                self.push_row(Row::Notice { text: err });
+                return;
+            }
+        };
+        match runtime.manager.inbox(&session) {
+            Ok(items) => {
+                let pending: Vec<_> = items.iter().filter(|item| item.is_pending()).collect();
+                if pending.is_empty() {
+                    self.push_row(Row::Notice { text: "nothing queued".into() });
+                    return;
+                }
+                let mut text = format!("{} queued", plural(pending.len(), "message"));
+                for item in pending {
+                    let head: String = item.payload.chars().take(60).collect();
+                    write!(text, "\n  {}", item.payload.lines().next().unwrap_or(&head)).ok();
+                }
+                self.push_row(Row::Notice { text });
+            }
+            Err(err) => {
+                self.push_row(Row::Notice { text: format!("could not read the queue: {err}") })
+            }
+        }
+    }
+
+    /// `/mcp` — which configured servers are connected and which are not.
+    async fn mcp(&mut self, runtime: &Runtime) {
+        // Cloned out of the mutex rather than held across the `rows.push`, so a redraw
+        // cannot block on a lock this method is holding.
+        let registry = runtime.mcp.lock().await.clone();
+        let names = registry.server_names();
+        let failures = registry.failures();
+        let mut text = if names.is_empty() {
+            "no MCP servers are connected".to_string()
+        } else {
+            format!("{} MCP server(s) connected", names.len())
+        };
+        for name in &names {
+            write!(text, "\n  {name}").ok();
+        }
+        // Failures are listed even when nothing connected, because "no servers"
+        // and "every server you configured failed" are different situations and
+        // the second is the one worth knowing about.
+        for failure in failures {
+            write!(text, "\n  {} — {}", failure.server, failure.reason).ok();
+        }
+        if !names.is_empty() {
+            write!(text, "\n{} tool(s) offered", registry.tools().len()).ok();
+        }
+        self.push_row(Row::Notice { text });
+    }
+
+    /// `/context` — how much of the model's context window this session is using.
+    ///
+    /// The number the model cannot see and compaction is decided by. `/stats` is
+    /// about money over 30 days; this is about the next request.
+    fn context(&mut self) {
+        let Some(limit) = self.context_limit() else {
+            self.push_row(Row::Notice {
+                text: "the current model's context size is not in the catalog".into(),
+            });
+            return;
+        };
+        let used = self.spent.tokens;
+        if used == 0 {
+            self.push_row(Row::Notice { text: "nothing has been sent yet".into() });
+            return;
+        }
+        let percent = (used as f64 / limit as f64 * 100.0).clamp(0.0, 100.0);
+        let mut text = format!(
+            "{used} of {limit} tokens ({percent:.0}%) — {} left",
+            limit.saturating_sub(used)
+        );
+        if used as f64 >= limit as f64 * 0.8 {
+            // Said out loud because it is the thing the user would otherwise have
+            // to compute from two numbers to notice.
+            text.push_str("\n/compact to summarise the transcript");
+        }
+        self.push_row(Row::Notice { text });
+    }
+
+    /// The context window of the model's current session, if the catalog knows it.
+    fn context_limit(&self) -> Option<u64> {
+        let model = self.open_session()?.model_ref.as_deref()?;
+        let (provider, model) = model.split_once('/')?;
+        picogent_engine::catalog::Catalog::bundled().context_limit(provider, model)
+    }
+
+    fn reload(&mut self, runtime: &Runtime, tokio: &tokio::runtime::Handle) {
+        // Re-reads config and reconnects MCP servers. Without this a server that
+        // failed to start stays broken for the whole process, and editing config
+        // means restarting.
+        match tokio.block_on(runtime.reload()) {
+            Ok(report) => {
+                let mut lines = Vec::new();
+                if !report.reconnected.is_empty() {
+                    lines.push(format!("reconnected {}", report.reconnected.join(", ")));
+                }
+                if !report.removed.is_empty() {
+                    lines.push(format!("removed {}", report.removed.join(", ")));
+                }
+                for (server, reason) in &report.failed {
+                    lines.push(format!("{server}: {reason}"));
+                }
+                if lines.is_empty() {
+                    lines.push(format!("{} tools, unchanged", report.tools.len()));
+                }
+                for line in lines {
+                    self.push_row(Row::Notice { text: line });
+                }
+            }
+            Err(err) => {
+                self.push_row(Row::Notice { text: format!("reload failed: {err}") });
+            }
+        }
+    }
+}
+
+fn status_text(status: Option<picogent_store::ToolStatus>) -> String {
+    match status {
+        Some(picogent_store::ToolStatus::Pending) => "pending",
+        Some(picogent_store::ToolStatus::Running) => "running",
+        Some(picogent_store::ToolStatus::Completed) => "done",
+        Some(picogent_store::ToolStatus::Error) => "failed",
+        None => "unknown",
+    }
+    .to_string()
+}
+
+fn first_line(text: &str) -> String {
+    let line = text.lines().find(|line| !line.trim().is_empty()).unwrap_or("").trim();
+    if line.chars().count() > 120 {
+        let head: String = line.chars().take(117).collect();
+        format!("{head}…")
+    } else {
+        line.to_string()
+    }
+}
+
+#[cfg(test)]
+mod mode_tests {
+    use super::{Confirm, ConfirmKind, DiffOverlay, MessageMenu, Mode, ModeKind};
+    use crate::tui::jobs::OutputView;
+
+    /// Every variant, in the order the enum declares them.
+    ///
+    /// One list, so the tests below walk the same shapes rather than each
+    /// inventing its own — and so a new variant has to be added in exactly one
+    /// place to be covered.
+    fn every_mode() -> Vec<Mode> {
+        vec![
+            Mode::Transcript,
+            Mode::Picking { at: 0 },
+            Mode::Sessions,
+            Mode::Skills,
+            Mode::Jobs,
+            Mode::Output(Box::new(output_view())),
+            Mode::Diff(Box::new(DiffOverlay { path: String::new(), body: String::new() })),
+            Mode::Palette,
+            Mode::Menu(Box::new(MessageMenu {
+                message: String::new(),
+                preview: String::new(),
+                choice: 0,
+            })),
+            Mode::Confirm(Box::new(Confirm {
+                kind: ConfirmKind::RevertFrom { session: String::new(), message: String::new() },
+                preview: String::new(),
+                removed_messages: 0,
+                removed_parts: 0,
+                choice: 0,
+            })),
+        ]
+    }
+
+    /// `OutputView::open` needs a `Job`. All of `Job`'s fields are public, so this
+    /// builds one directly rather than growing a constructor for a value nothing
+    /// outside a test will ever want. The spool file does not exist and is never
+    /// read: what is asked of this view is which mode it is, not what a log says.
+    fn output_view() -> OutputView {
+        OutputView::open(&picogent_engine::shell::Job {
+            id: "sh_test".into(),
+            session_id: "ses_test".into(),
+            command: "cargo build".into(),
+            workdir: std::path::PathBuf::from("/w"),
+            path: std::path::PathBuf::from("/tmp/sh_test.out"),
+            started_at: 0,
+            sequence: 0,
+            elapsed_ms: None,
+            outcome: picogent_engine::shell::Outcome::Running,
+            bytes: 0,
+        })
+    }
+
+    /// `Mode::kind` is a hand-written mirror of the enum, and nothing in the type
+    /// system ties the two together.
+    ///
+    /// If they drift, a variant added to the enum and forgotten in `kind` becomes
+    /// unrecognisable: `handle_key` dispatches on `kind`, so the new mode would
+    /// have no arm, and `handle_event`'s exhaustive match would not fire either
+    /// because it matches on `ModeKind`. The failure is a mode that silently
+    /// falls through to nothing — for an overlay, a keystroke reaching the
+    /// composer behind it.
+    #[test]
+    fn mode_kinds_agree_with_the_variants() {
+        let all = every_mode();
+        assert_eq!(
+            all.len(),
+            ModeKind::ALL.len(),
+            "ModeKind::ALL has {} entries but the enum has {} variants",
+            ModeKind::ALL.len(),
+            all.len()
+        );
+        let kinds: Vec<ModeKind> = all.iter().map(Mode::kind).collect();
+        assert_eq!(
+            kinds,
+            ModeKind::ALL.to_vec(),
+            "ModeKind::ALL lists the kinds in a different order to the variants"
+        );
+        for mode in &all {
+            let kind = mode.kind();
+            assert!(mode.is(kind), "{kind:?} does not recognise its own variant: {mode:?}");
+            // And nothing else does, which is the property `is` exists to give.
+            for other in ModeKind::ALL.into_iter().filter(|other| *other != kind) {
+                assert!(!mode.is(other), "{mode:?} also claims to be {other:?}");
+            }
+        }
+    }
+
+    /// The names are for diagnostics and tests, so two of them being equal would
+    /// make a failure message lie about which mode failed.
+    #[test]
+    fn every_kind_has_its_own_name() {
+        for kind in ModeKind::ALL {
+            for other in ModeKind::ALL.into_iter().filter(|other| *other != kind) {
+                assert_ne!(kind.name(), other.name(), "{kind:?} and {other:?} share a name");
+            }
+        }
+    }
+
+    /// Only the transcript types. Everything else is a decision, a list, a viewer
+    /// or a picker, and each of those would be wrong to type a character into.
+    #[test]
+    fn only_the_transcript_takes_text() {
+        for mode in every_mode() {
+            assert_eq!(
+                mode.types_into_composer(),
+                mode.is(ModeKind::Transcript),
+                "{} disagrees with itself about taking text",
+                mode.kind().name()
+            );
+        }
+    }
+
+    /// The two viewers take the whole screen and are `Clear`ed; the rest are
+    /// panels drawn over a transcript that stays legible behind them.
+    #[test]
+    fn only_the_viewers_are_full_screen() {
+        for mode in every_mode() {
+            let expected = matches!(mode.kind(), ModeKind::Output | ModeKind::Diff);
+            assert_eq!(
+                mode.is_full_screen(),
+                expected,
+                "{} disagrees about being full screen",
+                mode.kind().name()
+            );
+        }
+    }
+
+    /// The transcript is the default.
+    ///
+    /// Worth pinning because `Default` is what `App::new` relies on to mean "the
+    /// user has not opened anything yet", and the only way that stays true is if
+    /// someone remembers to update it when a variant is added.
+    #[test]
+    fn the_default_mode_is_the_transcript() {
+        assert!(Mode::default().is(ModeKind::Transcript));
+        assert!(Mode::default().is_transcript());
+    }
+}

@@ -1098,14 +1098,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 
 [[package]]
-name = "picogent-cli"
+name = "picogent"
 version = "1.0.0"
 dependencies = [
  "anyhow",
  "clap",
+ "crossterm",
  "futures-util",
  "picogent-engine",
  "picogent-store",
+ "ratatui",
  "serde",
  "serde_json",
  "tempfile",
@@ -1144,21 +1146,6 @@ dependencies = [
  "serde_json",
  "tempfile",
  "thiserror",
- "tracing",
-]
-
-[[package]]
-name = "picogent-tui"
-version = "1.0.0"
-dependencies = [
- "crossterm",
- "picogent-engine",
- "picogent-store",
- "ratatui",
- "serde",
- "serde_json",
- "tempfile",
- "tokio",
  "tracing",
 ]
 

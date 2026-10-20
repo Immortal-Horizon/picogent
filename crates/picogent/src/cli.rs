@@ -1,0 +1,207 @@
+//! CLI command tree.
+
+use crate::runtime::FrontEnd;
+use clap::{Parser, Subcommand};
+use picogent_engine::permission::Mode;
+use std::path::PathBuf;
+
+#[derive(Parser, Debug, Clone)]
+#[command(name = "picogent", version = env!("CARGO_PKG_VERSION"), about = "Picogent: a tiny agentic harness")]
+pub struct Cli {
+    /// The command to run. With none, the terminal interface opens.
+    #[command(subcommand)]
+    pub command: Option<Commands>,
+    /// The workspace to act on, relative to the current directory.
+    #[arg(long, global = true, default_value = ".")]
+    pub directory: String,
+}
+
+#[derive(Subcommand, Debug, Clone)]
+pub enum Commands {
+    /// Run a session, headless
+    Run {
+        /// Prompt text
+        message: Vec<String>,
+        /// Resume a session
+        #[arg(short, long)]
+        session: Option<String>,
+        /// Continue from the latest session
+        #[arg(short, long)]
+        r#continue: bool,
+        /// Model reference (provider/model#variant)
+        #[arg(long)]
+        model: Option<String>,
+        /// Agent id
+        #[arg(long)]
+        agent: Option<String>,
+        /// Output format: default | json | silent
+        #[arg(long, value_enum, default_value_t = Format::Default)]
+        format: Format,
+        /// Auto-approve all permission requests
+        #[arg(long)]
+        auto: bool,
+        /// Skip all permission checks
+        #[arg(long)]
+        yolo: bool,
+    },
+    /// List sessions
+    Sessions {
+        #[arg(long, default_value = "10")]
+        limit: usize,
+        #[arg(long, default_value_t = Format::Table)]
+        format: Format,
+    },
+    /// Show a session's transcript
+    Session {
+        id: String,
+        /// Output format: default | json
+        #[arg(long, value_enum, default_value_t = Format::Table)]
+        format: Format,
+    },
+    /// Fork a session at a message boundary and print the new session's id
+    Fork {
+        /// Session to fork
+        id: String,
+        /// Copy up to and including this message; omit to copy everything
+        #[arg(long)]
+        at: Option<String>,
+    },
+    /// Truncate a session's transcript from a message onward
+    Revert {
+        /// Session to revert
+        id: String,
+        /// Delete this message and everything after it; omit to empty the session
+        #[arg(long)]
+        from: Option<String>,
+    },
+    /// Take back the last revert, if nothing has been said since
+    Undo {
+        /// Session to undo in
+        id: String,
+    },
+    /// Rename a session
+    Rename {
+        /// Session to rename
+        id: String,
+        /// New title
+        title: String,
+    },
+    /// Show token and cost usage
+    Stats {
+        /// Days back to include; 0 means everything
+        #[arg(long, default_value = "30")]
+        days: u32,
+        /// Across every project rather than just this one
+        #[arg(long)]
+        all: bool,
+        /// Output format: default | json
+        #[arg(long, value_enum, default_value_t = Format::Table)]
+        format: Format,
+    },
+    /// List the subagent sessions a session delegated to
+    Tasks {
+        /// Parent session
+        id: String,
+    },
+    /// Print a session's durable event log
+    Replay {
+        id: String,
+        /// Resume after this sequence number
+        #[arg(long, default_value_t = 0)]
+        after: i64,
+        /// Output format: default | json
+        #[arg(long, value_enum, default_value_t = Format::Table)]
+        format: Format,
+    },
+    /// Inspect / update agent settings
+    Agent {
+        /// Agent id (build | plan | general)
+        id: Option<String>,
+        /// List available agents
+        #[arg(long)]
+        list: bool,
+    },
+    /// Inspect / update configuration
+    Config {
+        /// Set default agent id
+        #[arg(long)]
+        agent: Option<String>,
+        /// Set default model reference
+        #[arg(long)]
+        model: Option<String>,
+        /// Print current configuration (default)
+        #[arg(long, default_value_t = true)]
+        show: bool,
+    },
+    /// Open the terminal interface
+    Tui {},
+    /// Show version
+    Version {},
+}
+
+impl Cli {
+    /// The front end this invocation selects.
+    ///
+    /// No command at all opens the terminal interface, because that is what a
+    /// program called `picogent` with no arguments should do. `picogent tui`
+    /// says the same thing out loud.
+    #[must_use]
+    pub fn front_end(&self) -> FrontEnd {
+        match &self.command {
+            None | Some(Commands::Tui {}) => FrontEnd::Terminal,
+            Some(Commands::Run { auto, yolo, .. }) => {
+                FrontEnd::Headless(permission_mode(*auto, *yolo))
+            }
+            // Every other command is headless and runs no tools, so it denies
+            // by default: a command with nobody to answer it must not block.
+            Some(_) => FrontEnd::Headless(Mode::DenyAll),
+        }
+    }
+
+    /// The workspace to act on.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message naming the problem if the directory does not exist or
+    /// cannot be read.
+    pub fn cwd(&self) -> Result<PathBuf, String> {
+        let current = std::env::current_dir()
+            .map_err(|err| format!("cannot read the working directory: {err}"))?;
+        let chosen = current.join(&self.directory);
+        if !chosen.is_dir() {
+            return Err(format!("{} is not a directory", chosen.display()));
+        }
+        Ok(chosen)
+    }
+}
+
+/// `--yolo` skips permission handling, `--auto` auto-accepts, and plain
+/// headless runs deny by default: there is nobody there to answer a prompt.
+fn permission_mode(auto: bool, yolo: bool) -> Mode {
+    if yolo {
+        Mode::Bypass
+    } else if auto {
+        Mode::AutoAccept
+    } else {
+        Mode::DenyAll
+    }
+}
+
+impl std::fmt::Display for Format {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Format::Default => write!(f, "default"),
+            Format::Table => write!(f, "table"),
+            Format::Json => write!(f, "json"),
+            Format::Silent => write!(f, "silent"),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum Format {
+    Default,
+    Table,
+    Json,
+    Silent,
+}

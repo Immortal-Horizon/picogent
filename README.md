@@ -4,7 +4,7 @@ A tiny, fast agentic coding harness in Rust. It runs a coding agent in a termina
 against your own providers, remembers every session, and shows its work.
 
 ```
-cargo install --path crates/picogent-cli
+cargo install --path crates/picogent
 picogent run
 ```
 
@@ -105,11 +105,14 @@ run finds, and this project was developed on it.
 ## Project layout
 
 ```
-crates/picogent-core/    engine: session loop, tools, providers, storage, TUI state
-crates/picogent-tui/     terminal front end
-crates/picogent-cli/     the `picogent` binary
+crates/picogent/         the product: the `picogent` binary, and the terminal
+                         interface and headless commands it contains
+crates/picogent-engine/  the engine: session loop, tools, providers, permissions
 crates/picogent-store/   SQLite schema and migrations
 ```
+
+There is one binary. `picogent` with no arguments opens the terminal interface;
+`picogent run "..."` is headless. They are the same program, wired the same way.
 
 There is **no `unsafe`** anywhere in the tree and CI enforces that, along with
 `clippy -D warnings`, `rustfmt`, and a declared minimum supported Rust version

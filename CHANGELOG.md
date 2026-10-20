@@ -10,7 +10,42 @@ with one departure, stated below.
 
 ## Unreleased
 
-Nothing yet.
+### Changed
+
+**One binary.** The terminal interface and the command-line interface were two
+programs with two wirings. They are now one program with one wiring: `picogent`
+with no arguments opens the terminal interface, and `picogent run "..."` is
+headless. The released binary grows by about a megabyte, because the terminal
+interface's dependencies are linked into it rather than into a second
+executable nobody downloaded.
+
+**The terminal interface now honours the configuration.** It built its tools
+with the built-in defaults, so five sections of the user's configuration were
+parsed, validated, serialised and then discarded: `websearch`, `sandbox`,
+`shell`, `tools` and `formatter`. A setting that looks like it works is worse
+than one that is refused. All five now reach the tools they name.
+
+**`--directory` now does something.** It named a workspace and was ignored;
+the working directory was always the process's own.
+
+### Removed
+
+**`picogent-tui` and `picogent-cli` are no longer published crates.** Both are
+gone as crates: the terminal interface is `picogent/src/tui/`, and the
+headless commands are `picogent/src/commands/`. Anyone depending on
+`picogent_tui` or `picogent_cli` as a library has to move to `picogent`.
+
+**`picogent-core` is now `picogent-engine`.** The crate is not a domain core;
+it is the part of the system that knows how to run a turn.
+
+### Fixed
+
+**The crates could not be published.** The internal dependencies were path
+dependencies with no version, which `cargo publish` refuses, and the release
+workflow ran `cargo publish` at a virtual workspace root, which it also
+refuses. The dependencies now carry a version, the workflow publishes each
+crate in dependency order, and `tests/versioning.rs` fails if the two ever
+disagree.
 
 ---
 
