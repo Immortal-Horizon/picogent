@@ -1123,7 +1123,6 @@ dependencies = [
  "futures-util",
  "globset",
  "ignore",
- "picogent-store",
  "rand 0.9.5",
  "regex",
  "reqwest",
@@ -1140,6 +1139,7 @@ dependencies = [
 name = "picogent-store"
 version = "1.0.0"
 dependencies = [
+ "picogent-engine",
  "rand 0.9.5",
  "rusqlite",
  "serde",

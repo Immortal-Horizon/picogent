@@ -12,6 +12,57 @@ with one departure, stated below.
 
 ### Changed
 
+**The engine depends on no storage.** It used to name `picogent_store::Store`
+in its public API, call two dozen methods on it, and read the projected rows
+out of it directly. A product that wanted its own persistence could not have
+it: it got Picogent's schema, Picogent's SQL and Picogent's database file,
+whether it wanted them or not.
+
+The seam is now four traits, and the engine names none of the
+implementation's types:
+
+- `EventLog` — the durable, ordered record. `append` writes a fact and the
+  projection it implies in one transaction, so a read model can never disagree
+  with the log.
+- `Transcript` — the read model. A projection of the log, and reconstructible
+  from it.
+- `Inbox` — the durable prompt queue. The one thing here that is *not* a
+  projection.
+- `State` — the engine's own small persisted state: the permission rules the
+  user saved, whether they consented to a hosted search provider, and which
+  instruction blobs have already been sent.
+
+A consumer of the engine compiles no SQLite, and
+`crates/picogent-engine/tests/no_store.rs` fails the build if it starts to.
+
+**The engine carries the vocabulary.** `Message`, `Part`, `MessageWithParts`,
+`Session`, `TokenUsage`, `Role`, `PartKind`, `ToolStatus`, `Project`,
+`SavedPermission` and `Stats` were the store's types, and
+`SessionManager::create` returned a `picogent_store::Session`. They are the
+engine's now, and the store re-exports them.
+
+**The projection is typed.** The store used to match on an event's kind and
+read its payload field by field — the engine's *meaning* wearing the store's
+*clothes*. The engine now says what a fact means, as a typed `Projection`, and
+the store says how to write that meaning down. A typed delta cannot be
+mismatched with its payload.
+
+**The engine carries an in-memory implementation of the four ports.** A host
+that wants no persistence gets one, and the engine's own tests use it — which
+is also what lets the engine depend on no store at all, dev-dependencies
+included: a dev-dependency cycle makes Cargo build the engine twice, so a
+trait from one copy is not a trait from the other.
+
+**The `Tx` associated type moved off the trait the engine holds.** A trait
+with an associated type cannot be held as `dyn Trait` without the holder
+naming the implementation's transaction type — which is exactly what the
+engine must not do. So the transaction type lives on a second trait,
+`ProjectionSink`, which the implementation writes its projection code against,
+and the guarantee it expressed — a fact and its projection are one write — is
+now expressed in `EventLog::append`'s contract and checked by the store's
+tests. The guarantee did not weaken; it moved from a type the engine could
+not hold to a contract the engine can hold.
+
 **The engine is branding-agnostic.** It does not know its own name, its own
 file layout, or its own configuration file names. The host tells it — the
 name, the version, where its files go, and which files to look for — and

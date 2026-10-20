@@ -511,7 +511,7 @@ async fn saying_no_stops_the_search_for_the_session() {
 async fn yes_always_survives_a_new_process() {
     let store = Arc::new(picogent_store::Store::memory().expect("store"));
     let provider = Counting::hosted("hosted");
-    let gate = Arc::new(ConsentGate::new(Some(Arc::clone(&store)), false));
+    let gate = Arc::new(ConsentGate::new(Some(picogent_store::ports::state(&store)), false));
     let (ctx, chat) = answerable();
     let answering = tokio::spawn(answer_with(chat, "Yes, always"));
     hosted_tool(Arc::clone(&provider), Arc::clone(&gate))

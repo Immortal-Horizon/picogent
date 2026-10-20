@@ -329,18 +329,19 @@ fn manager_with_permissions(
     let registry =
         Registry::build(&config, &catalog, &picogent_engine::identity::Identity::anonymous());
     let store = Arc::new(picogent_store::Store::memory().unwrap());
-    let bus = Bus::with_store(1024, Arc::clone(&store));
+    let storage = picogent_store::ports::storage(&store);
+    let bus = Bus::with_log(1024, storage.log().clone());
     let permissions = Arc::new(Permissions::new(
         &config,
         "prj_test",
         &workspace.to_string_lossy(),
         mode,
         bus.clone(),
-        Arc::clone(&store),
+        storage.state().clone(),
     ));
     let manager = SessionManager::new(
         Arc::new(config),
-        Arc::clone(&store),
+        Arc::clone(&storage),
         bus.clone(),
         Arc::new(registry),
         Arc::new(ToolRegistry::builtin()),
@@ -507,8 +508,7 @@ async fn manager_history(
     // The manager owns the store; read through a fresh session fetch.
     let session = manager.get(session_id).await.unwrap();
     assert!(!session.id.is_empty());
-    let store = Arc::clone(&manager.store);
-    store.messages_with_parts(session_id, 100).unwrap()
+    manager.storage.transcript().messages_with_parts(session_id, 100).unwrap()
 }
 
 // Durable event log
@@ -524,18 +524,19 @@ fn durable_manager(
     let registry =
         Registry::build(&config, &catalog, &picogent_engine::identity::Identity::anonymous());
     let store = Arc::new(picogent_store::Store::open(db_path).unwrap());
-    let bus = Bus::with_store(1024, Arc::clone(&store));
+    let storage = picogent_store::ports::storage(&store);
+    let bus = Bus::with_log(1024, storage.log().clone());
     let permissions = Arc::new(Permissions::new(
         &config,
         "prj_durable",
         &workspace.to_string_lossy(),
         Mode::DenyAll,
         bus.clone(),
-        Arc::clone(&store),
+        storage.state().clone(),
     ));
     let manager = SessionManager::new(
         Arc::new(config),
-        Arc::clone(&store),
+        Arc::clone(&storage),
         bus.clone(),
         Arc::new(registry),
         Arc::new(ToolRegistry::builtin()),

@@ -41,18 +41,19 @@ async fn harness() -> Harness {
     let cwd = dir.path().to_path_buf();
     let config = Arc::new(Config::default());
     let store = Arc::new(Store::memory().expect("store"));
-    let bus = Bus::with_store(1024, Arc::clone(&store));
+    let storage = picogent_store::ports::storage(&store);
+    let bus = Bus::with_log(1024, storage.log().clone());
     let permissions = Arc::new(Permissions::new(
         &config,
         "prj_s",
         &cwd.to_string_lossy(),
         Mode::AutoAccept,
         bus.clone(),
-        Arc::clone(&store),
+        storage.state().clone(),
     ));
     let manager = SessionManager::new(
         Arc::clone(&config),
-        Arc::clone(&store),
+        Arc::clone(&storage),
         bus.clone(),
         Arc::new(Registry::build(
             &config,

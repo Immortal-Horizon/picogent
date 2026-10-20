@@ -164,13 +164,16 @@ impl Runtime {
         }
 
         let store = Arc::new(store);
-        // One store handle shared by the bus and the session manager.
-        let bus = Bus::with_store(4096, Arc::clone(&store));
+        // The engine's handle over the store: four ports, one database.
+        let storage = picogent_store::ports::storage(&store);
+        // One log behind the bus, so a durable fact is recorded before it is
+        // broadcast.
+        let bus = Bus::with_log(4096, storage.log().clone());
         let project =
             store.ensure_project(&cwd.to_string_lossy()).map_err(|err| err.to_string())?;
 
         let consent =
-            Arc::new(ConsentGate::new(Some(Arc::clone(&store)), config.websearch.consent));
+            Arc::new(ConsentGate::new(Some(storage.state().clone()), config.websearch.consent));
         // Built from the configuration, so `websearch`, `sandbox`, `shell`,
         // `tools` and `formatter` are the user's settings rather than the
         // defaults. The terminal interface used to build the default set and
@@ -194,12 +197,12 @@ impl Runtime {
             &cwd.to_string_lossy(),
             front_end.mode(),
             bus.clone(),
-            Arc::clone(&store),
+            storage.state().clone(),
         ));
 
         let manager = SessionManager::new(
             Arc::new(config.clone()),
-            Arc::clone(&store),
+            Arc::clone(&storage),
             bus.clone(),
             Arc::new(Registry::build(&config, Catalog::bundled(), &identity)),
             Arc::clone(&tools),

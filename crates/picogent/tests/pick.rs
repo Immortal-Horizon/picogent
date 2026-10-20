@@ -52,7 +52,6 @@ fn seeded_with(harness: &support::Harness, app: &mut App, prior_revert: bool) {
                 "ses_p",
                 "session.reverted",
                 &json!({"at": null, "removedMessages": 0, "removedParts": 0}).to_string(),
-                picogent_store::project::project,
             )
             .expect("prior revert");
     }
@@ -96,12 +95,7 @@ fn publish_message(store: &picogent_store::Store, id: &str, created_at: i64) {
         cost: 0.0,
     };
     store
-        .append_event_and_project(
-            "ses_p",
-            "message.updated",
-            &json!({"info": message}).to_string(),
-            picogent_store::project::project,
-        )
+        .append_event_and_project("ses_p", "message.updated", &json!({"info": message}).to_string())
         .expect("message event");
 }
 

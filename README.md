@@ -120,6 +120,12 @@ names a product, reads a product's environment variables, or looks for a
 product's configuration files. Two hosts in one process get two identities:
 two user agents, two sets of paths, two temporary directories.
 
+The engine also does not know how to store anything. It persists through four
+traits — the log, the read model, the prompt queue, and its own small state —
+and a test fails the build if it names a store. A consumer of the engine
+compiles no SQLite, and a host that wants no persistence at all can use the
+in-memory implementation the engine carries.
+
 There is **no `unsafe`** anywhere in the tree and CI enforces that, along with
 `clippy -D warnings`, `rustfmt`, and a declared minimum supported Rust version
 that is actually tested rather than merely declared.

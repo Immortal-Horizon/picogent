@@ -73,7 +73,6 @@ fn publish_message(store: &picogent_store::Store, id: &str, created_at: i64) {
             "ses_b",
             "message.updated",
             &json!({ "info": message }).to_string(),
-            picogent_store::project::project,
         )
         .expect("message event");
 }

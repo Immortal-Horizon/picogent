@@ -26,8 +26,8 @@
 //! them so that a release and a schema bump happen together — would quietly break
 //! every existing database.
 
-use picogent_engine::DATA_VERSION;
 use picogent_engine::config::{Config, REMOVED_KEYS, STABLE_KEYS, STABLE_NESTED_KEYS};
+use picogent_store::VERSION as DATA_VERSION;
 use std::path::{Path, PathBuf};
 
 /// The configuration keys frozen at 1.0.0.

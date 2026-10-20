@@ -152,19 +152,20 @@ fn manager(
     let registry =
         Registry::build(&config, &catalog, &picogent_engine::identity::Identity::anonymous());
     let store = Arc::new(picogent_store::Store::memory().unwrap());
-    let bus = Bus::with_store(1024, Arc::clone(&store));
+    let storage = picogent_store::ports::storage(&store);
+    let bus = Bus::with_log(1024, storage.log().clone());
     let permissions = Arc::new(Permissions::new(
         &config,
         "prj_test",
         &workspace.to_string_lossy(),
         Mode::DenyAll,
         bus.clone(),
-        Arc::clone(&store),
+        storage.state().clone(),
     ));
     (
         SessionManager::new(
             Arc::new(config),
-            Arc::clone(&store),
+            Arc::clone(&storage),
             bus.clone(),
             Arc::new(registry),
             Arc::new(ToolRegistry::builtin()),

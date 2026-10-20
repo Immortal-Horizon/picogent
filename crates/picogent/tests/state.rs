@@ -403,9 +403,7 @@ fn the_view_total_matches_the_session_row() {
         .append_event_and_project(
             "ses_cost",
             "session.step.ended",
-            "{\"assistantMessageID\":\"msg_a1\",\"sessionID\":\"ses_cost\",\"finish\":\"stop\",\"cost\":0.25,\"tokens\":{\"input\":1000,\"output\":500,\"reasoning\":100,\"cacheRead\":200}}",
-            picogent_store::project::project,
-        )
+            "{\"assistantMessageID\":\"msg_a1\",\"sessionID\":\"ses_cost\",\"finish\":\"stop\",\"cost\":0.25,\"tokens\":{\"input\":1000,\"output\":500,\"reasoning\":100,\"cacheRead\":200}}")
         .expect("step");
 
     let mut app = harness.app();

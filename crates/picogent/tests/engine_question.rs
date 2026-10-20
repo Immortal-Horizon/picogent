@@ -179,7 +179,8 @@ fn harness(url: &str) -> Harness {
     };
     let config = Arc::new(config);
     let store = Arc::new(Store::memory().unwrap());
-    let bus = Bus::with_store(1024, Arc::clone(&store));
+    let storage = picogent_store::ports::storage(&store);
+    let bus = Bus::with_log(1024, storage.log().clone());
     // AutoAccept, so a permission prompt is not what these tests exercise.
     let permissions = Arc::new(Permissions::new(
         &config,
@@ -187,11 +188,11 @@ fn harness(url: &str) -> Harness {
         "/w",
         Mode::AutoAccept,
         bus.clone(),
-        Arc::clone(&store),
+        storage.state().clone(),
     ));
     let manager = SessionManager::new(
         Arc::clone(&config),
-        Arc::clone(&store),
+        Arc::clone(&storage),
         bus.clone(),
         Arc::new(Registry::build(
             &config,
