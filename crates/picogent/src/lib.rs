@@ -15,6 +15,8 @@
 
 pub mod cli;
 pub mod commands;
+pub mod identity;
+pub mod paths;
 pub mod runtime;
 pub mod settings;
 pub mod theme;

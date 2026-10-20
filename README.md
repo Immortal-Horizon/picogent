@@ -114,6 +114,12 @@ crates/picogent-store/   SQLite schema and migrations
 There is one binary. `picogent` with no arguments opens the terminal interface;
 `picogent run "..."` is headless. They are the same program, wired the same way.
 
+The engine does not know its own name. The product tells it — the name, the
+version, and where its files go — and a test fails the build if the engine
+names a product, reads a product's environment variables, or looks for a
+product's configuration files. Two hosts in one process get two identities:
+two user agents, two sets of paths, two temporary directories.
+
 There is **no `unsafe`** anywhere in the tree and CI enforces that, along with
 `clippy -D warnings`, `rustfmt`, and a declared minimum supported Rust version
 that is actually tested rather than merely declared.

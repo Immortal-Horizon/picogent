@@ -12,6 +12,31 @@ with one departure, stated below.
 
 ### Changed
 
+**The engine is branding-agnostic.** It does not know its own name, its own
+file layout, or its own configuration file names. The host tells it — the
+name, the version, where its files go, and which files to look for — and
+everything that used to be hardcoded follows: the user agent, the container
+name and label, the browser profile directory, the spill directory, the MCP
+client handshake, the system prompt's opening line, the project's dot-directory
+for commands and skills, and the instruction file names.
+
+The identity is *carried*, not global. `ToolContext` and `SessionManager` hold
+an `Arc<Identity>`, so two hosts in one process get two user agents, two sets
+of paths, and two temporary directories. A `static` would have passed the same
+tests and broken the promise.
+
+`picogent-engine`'s public surface changes accordingly: `SessionManager::new`,
+`Config::load`, `Config::load_with_global`, `ToolRegistry::from_config`,
+`ToolRegistry::from_config_with_consent`, `provider::Registry::build`,
+`search::from_config`, `McpRegistry::connect_all`, `McpClient::connect`,
+`prompt::system`, `agent::load`, `agent::builtins`, `discover_skills`,
+`discover_commands`, `command::load`, `instructions::discover`,
+`instructions::discover_in`, `tool::resolve_path`, `tool::expand_home`, and
+the `tool::spill` functions all take the identity or the host's paths.
+
+`picogent_engine::USER_AGENT` is gone: the user agent is the host's, and a
+constant in the engine is a name in the engine.
+
 **One binary.** The terminal interface and the command-line interface were two
 programs with two wirings. They are now one program with one wiring: `picogent`
 with no arguments opens the terminal interface, and `picogent run "..."` is
@@ -28,6 +53,20 @@ than one that is refused. All five now reach the tools they name.
 **`--directory` now does something.** It named a workspace and was ignored;
 the working directory was always the process's own.
 
+### Fixed
+
+**An agent written as a markdown file was never found.** `Config::load`
+built the list of directories to search and then dropped it, so `config.dirs`
+was always empty. An `AGENTS.md`-style agent definition and a relative
+`instructions` entry both depended on it.
+
+**The crates could not be published.** The internal dependencies were path
+dependencies with no version, which `cargo publish` refuses, and the release
+workflow ran `cargo publish` at a virtual workspace root, which it also
+refuses. The dependencies now carry a version, the workflow publishes each
+crate in dependency order, and `tests/versioning.rs` fails if the two ever
+disagree.
+
 ### Removed
 
 **`picogent-tui` and `picogent-cli` are no longer published crates.** Both are
@@ -38,14 +77,8 @@ headless commands are `picogent/src/commands/`. Anyone depending on
 **`picogent-core` is now `picogent-engine`.** The crate is not a domain core;
 it is the part of the system that knows how to run a turn.
 
-### Fixed
-
-**The crates could not be published.** The internal dependencies were path
-dependencies with no version, which `cargo publish` refuses, and the release
-workflow ran `cargo publish` at a virtual workspace root, which it also
-refuses. The dependencies now carry a version, the workflow publishes each
-crate in dependency order, and `tests/versioning.rs` fails if the two ever
-disagree.
+**`picogent_engine::paths` is gone.** The engine has no file layout of its
+own. The layout moved to the product, where it belongs.
 
 ---
 

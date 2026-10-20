@@ -59,6 +59,12 @@ impl FrontEnd {
 pub struct Runtime {
     /// The workspace this runtime acts on.
     pub cwd: PathBuf,
+    /// Who this process is.
+    ///
+    /// The engine does not know its own name; this says it. Carried rather
+    /// than read from a global so that two hosts in one process have two
+    /// identities.
+    pub identity: Arc<picogent_engine::Identity>,
     /// The configuration, resolved once.
     pub config: Config,
     /// The database handle.
@@ -122,10 +128,10 @@ impl Runtime {
     /// read, the database cannot be opened, or the workspace cannot be
     /// resolved to a project.
     pub async fn new(cwd: PathBuf, front_end: FrontEnd) -> Result<Self, String> {
-        let config = Config::load(&cwd)?;
-        let path = picogent_engine::paths::database();
-        let store = Store::open(&path).map_err(|err| err.to_string())?;
-        Self::with_config(cwd, config, store, front_end).await
+        let identity = Arc::new(crate::identity::identity());
+        let config = Config::load(&identity, &cwd)?;
+        let store = Store::open(&identity.paths().database).map_err(|err| err.to_string())?;
+        Self::with_config(cwd, config, store, front_end, identity).await
     }
 
     /// Builds a runtime over an existing store, so tests can inject one.
@@ -139,8 +145,9 @@ impl Runtime {
         store: Store,
         front_end: FrontEnd,
     ) -> Result<Self, String> {
-        let config = Config::load(&cwd)?;
-        Self::with_config(cwd, config, store, front_end).await
+        let identity = Arc::new(crate::identity::identity());
+        let config = Config::load(&identity, &cwd)?;
+        Self::with_config(cwd, config, store, front_end, identity).await
     }
 
     /// The wiring, given everything it needs.
@@ -149,6 +156,7 @@ impl Runtime {
         config: Config,
         store: Store,
         front_end: FrontEnd,
+        identity: Arc<picogent_engine::Identity>,
     ) -> Result<Self, String> {
         let (settings, settings_problems) = Settings::from_config(&config);
         for problem in &settings_problems {
@@ -167,11 +175,13 @@ impl Runtime {
         // `tools` and `formatter` are the user's settings rather than the
         // defaults. The terminal interface used to build the default set and
         // ignore all five.
-        let tools = Arc::new(ToolRegistry::from_config_with_consent(&config, Some(consent)));
+        let tools =
+            Arc::new(ToolRegistry::from_config_with_consent(&config, Some(consent), &identity));
 
-        let mcp = Arc::new(Mutex::new(Arc::new(McpRegistry::connect_all(&config.mcp).await)));
-        let skills = Arc::new(std::sync::Mutex::new(discover_skills(&cwd, &cwd)));
-        let commands = Arc::new(std::sync::Mutex::new(discover_commands(&cwd, &cwd)));
+        let mcp =
+            Arc::new(Mutex::new(Arc::new(McpRegistry::connect_all(&config.mcp, &identity).await)));
+        let skills = Arc::new(std::sync::Mutex::new(discover_skills(&cwd, &cwd, &identity)));
+        let commands = Arc::new(std::sync::Mutex::new(discover_commands(&cwd, &cwd, &identity)));
         {
             let registry = mcp.lock().await.clone();
             let skills = skills.lock().unwrap_or_else(|err| err.into_inner()).clone();
@@ -191,11 +201,12 @@ impl Runtime {
             Arc::new(config.clone()),
             Arc::clone(&store),
             bus.clone(),
-            Arc::new(Registry::build(&config, Catalog::bundled())),
+            Arc::new(Registry::build(&config, Catalog::bundled(), &identity)),
             Arc::clone(&tools),
             Arc::clone(&permissions),
             cwd.clone(),
             cwd.clone(),
+            Arc::clone(&identity),
         );
         // The channel starts unanswerable and every front end has to say it can
         // take questions, because the failure for forgetting is a headless run
@@ -206,6 +217,7 @@ impl Runtime {
 
         Ok(Runtime {
             cwd,
+            identity,
             config,
             store,
             bus,
@@ -277,8 +289,8 @@ impl Runtime {
     ///
     /// Returns a message naming the problem if the configuration cannot be read.
     pub async fn reload(&self) -> Result<ReloadReport, String> {
-        let config = Config::load(&self.cwd).map_err(|err| err.to_string())?;
-        Ok(self.apply_reload(&config, discover_skills(&self.cwd, &self.cwd)).await)
+        let config = Config::load(&self.identity, &self.cwd).map_err(|err| err.to_string())?;
+        Ok(self.apply_reload(&config, discover_skills(&self.cwd, &self.cwd, &self.identity)).await)
     }
 
     /// The reload itself, with discovery passed in rather than done here, so a
@@ -293,11 +305,11 @@ impl Runtime {
         self.tools.register(ToolEdit::Apply(Arc::new(picogent_engine::registry::remove_mcp_tools)));
         *self.skills.lock().unwrap_or_else(|err| err.into_inner()) = skills;
         *self.commands.lock().unwrap_or_else(|err| err.into_inner()) =
-            discover_commands(&self.cwd, &self.cwd);
+            discover_commands(&self.cwd, &self.cwd, &self.identity);
         let skills = self.skills.lock().unwrap_or_else(|err| err.into_inner()).clone();
         register_skill_tool(&self.tools, &skills);
 
-        let reconnected = McpRegistry::connect_all(&config.mcp).await;
+        let reconnected = McpRegistry::connect_all(&config.mcp, &self.identity).await;
         let mut report = ReloadReport {
             reconnected: reconnected.server_names(),
             failed: reconnected

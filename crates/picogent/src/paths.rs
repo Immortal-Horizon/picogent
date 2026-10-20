@@ -1,7 +1,10 @@
-//! Global path resolution. Everything lives under one directory tree so an
-//! uninstall is a single folder deletion.
+//! Where Picogent's files go.
+//!
+//! Everything lives under one directory tree so an uninstall is a single
+//! folder deletion. The engine knows none of this: it is told, through the
+//! identity it is given.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 pub fn home() -> PathBuf {
     std::env::var_os("PICOGENT_HOME")
@@ -94,17 +97,6 @@ pub fn database() -> PathBuf {
 #[must_use]
 pub fn global_config_root() -> PathBuf {
     config_dir()
-}
-
-pub fn ensure(path: &Path) -> std::io::Result<()> {
-    std::fs::create_dir_all(path)
-}
-
-pub fn ensure_parent(path: &Path) -> std::io::Result<()> {
-    match path.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => std::fs::create_dir_all(parent),
-        _ => Ok(()),
-    }
 }
 
 #[cfg(test)]

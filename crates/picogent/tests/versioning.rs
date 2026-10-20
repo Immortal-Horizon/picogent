@@ -220,12 +220,15 @@ fn the_declared_version_is_a_plain_semver_triple() {
 }
 
 /// The version the binary prints and the version Cargo published have to be the
-/// same string, and `USER_AGENT` is the only place that is on the wire. If it
+/// same string, and the user agent is the only place that is on the wire. If it
 /// drifts, provider logs attribute a request to a version that does not exist.
+///
+/// The user agent is the *product's*, not the crate's: the engine is told what
+/// to call itself. So this checks the identity Picogent builds.
 #[test]
 fn the_user_agent_carries_the_declared_version() {
     let expected = format!("picogent/{}", declared_version());
-    assert_eq!(picogent_engine::USER_AGENT, expected);
+    assert_eq!(picogent::identity::identity().user_agent(), expected);
 }
 
 /// The version the crates of this project depend on each other under.

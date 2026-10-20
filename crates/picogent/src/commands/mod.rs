@@ -63,7 +63,7 @@ pub async fn run(runtime: &Runtime, args: Cli) -> Result<(), String> {
 }
 
 fn agents(runtime: &Runtime, id: Option<String>, list: bool) -> Result<(), String> {
-    let agents = picogent_engine::agent::load(&runtime.config);
+    let agents = picogent_engine::agent::load(&runtime.config, &runtime.identity);
     if agents.is_empty() {
         return Err("no agents are defined".to_string());
     }
@@ -101,7 +101,7 @@ fn config(
 ) -> Result<(), String> {
     use std::fs;
 
-    let path = picogent_engine::paths::config_dir().join("picogent.json");
+    let path = crate::paths::config_dir().join("picogent.json");
     let mut value: serde_json::Value = match fs::read_to_string(&path) {
         Ok(text) => serde_json::from_str(&text).unwrap_or_else(|_| json!({})),
         Err(_) => json!({}),

@@ -36,10 +36,15 @@ pub struct McpClient {
 
 impl McpClient {
     /// Runs the initialize handshake and reports the server's protocol version.
+    ///
+    /// The handshake names the client, and the client is whoever is running
+    /// this — the host, not the crate the host was built from. Two hosts in one
+    /// process introduce themselves as two different clients.
     pub async fn connect(
         name: impl Into<String>,
         transport: Box<dyn Transport>,
         call_timeout: Duration,
+        identity: &crate::identity::Identity,
     ) -> std::result::Result<Self, String> {
         let name = name.into();
         let client = McpClient { name, transport, next_id: AtomicU64::new(1), call_timeout };
@@ -47,10 +52,7 @@ impl McpClient {
         let result = client
             .request(
                 "initialize",
-                Some(protocol::initialize_params(
-                    crate::USER_AGENT.trim_start_matches("picogent/"),
-                    env!("CARGO_PKG_VERSION"),
-                )),
+                Some(protocol::initialize_params(identity.name(), identity.version())),
             )
             .await?;
         client.notify("notifications/initialized", None).await;
@@ -186,7 +188,10 @@ impl McpRegistry {
     ///
     /// Concurrent because one unreachable server must not delay the rest past
     /// their own usefulness; each is bounded by its own timeout.
-    pub async fn connect_all(config: &HashMap<String, McpServerConfig>) -> Self {
+    pub async fn connect_all(
+        config: &HashMap<String, McpServerConfig>,
+        identity: &crate::identity::Identity,
+    ) -> Self {
         let mut registry = McpRegistry::new();
         let mut pending = Vec::new();
 
@@ -202,6 +207,9 @@ impl McpRegistry {
             }
             let name = name.to_string();
             let entry = entry.clone();
+            // Cloned into the task: the registry outlives the call, and the
+            // handshake has to name the host that is making it.
+            let identity = identity.clone();
             pending.push(async move {
                 let reason = match transport::transport_for(&entry, DEFAULT_CONNECT_TIMEOUT) {
                     Ok(transport) => match transport.await {
@@ -213,7 +221,7 @@ impl McpRegistry {
                                 .unwrap_or(DEFAULT_CALL_TIMEOUT);
                             match tokio::time::timeout(
                                 DEFAULT_CONNECT_TIMEOUT,
-                                McpClient::connect(name.clone(), transport, timeout),
+                                McpClient::connect(name.clone(), transport, timeout, &identity),
                             )
                             .await
                             {
@@ -251,7 +259,7 @@ impl McpRegistry {
                     registry.clients.push(client);
                 }
                 Err(failure) => {
-                    tracing::warn!(target: "picogent::mcp", "MCP server unavailable: {failure}");
+                    tracing::warn!(target: "engine::mcp", "MCP server unavailable: {failure}");
                     registry.failures.push(failure);
                 }
             }
@@ -442,7 +450,7 @@ impl Tool for McpTool {
                         }
                     }
                     Content::Other => {
-                        tracing::debug!(target: "picogent::mcp", "skipping an unrecognised content block");
+                        tracing::debug!(target: "engine::mcp", "skipping an unrecognised content block");
                     }
                 }
             }
@@ -612,11 +620,20 @@ mod tests {
     }
 
     async fn connect(transport: Arc<FakeTransport>) -> std::result::Result<Arc<McpClient>, String> {
-        Ok(Arc::new(McpClient::connect("fake", Box::new(transport), Duration::from_secs(5)).await?))
+        Ok(Arc::new(
+            McpClient::connect(
+                "fake",
+                Box::new(transport),
+                Duration::from_secs(5),
+                &crate::identity::Identity::anonymous(),
+            )
+            .await?,
+        ))
     }
 
     fn context() -> ToolContext {
         ToolContext {
+            identity: std::sync::Arc::new(crate::identity::Identity::anonymous()),
             subagent: None,
             interaction: None,
             interrupt: None,
@@ -705,8 +722,13 @@ mod tests {
     async fn a_protocol_mismatch_is_refused_at_the_handshake() {
         let transport = FakeTransport::new(&[]);
         transport.set_protocol("1999-01-01").await;
-        let Err(err) =
-            McpClient::connect("fake", Box::new(transport), Duration::from_secs(5)).await
+        let Err(err) = McpClient::connect(
+            "fake",
+            Box::new(transport),
+            Duration::from_secs(5),
+            &crate::identity::Identity::anonymous(),
+        )
+        .await
         else {
             panic!("a protocol mismatch must be refused");
         };
@@ -795,11 +817,12 @@ mod tests {
         config.insert(
             "broken".to_string(),
             McpServerConfig {
-                command: Some(vec!["picogent-no-such-binary-xyz".into()]),
+                command: Some(vec!["no-such-binary-xyz".into()]),
                 ..Default::default()
             },
         );
-        let registry = McpRegistry::connect_all(&config).await;
+        let registry =
+            McpRegistry::connect_all(&config, &crate::identity::Identity::anonymous()).await;
 
         assert!(registry.tools().is_empty());
         assert_eq!(registry.failures().len(), 1);
@@ -815,12 +838,13 @@ mod tests {
         config.insert(
             "off".to_string(),
             McpServerConfig {
-                command: Some(vec!["picogent-no-such-binary-xyz".into()]),
+                command: Some(vec!["no-such-binary-xyz".into()]),
                 disabled: true,
                 ..Default::default()
             },
         );
-        let registry = McpRegistry::connect_all(&config).await;
+        let registry =
+            McpRegistry::connect_all(&config, &crate::identity::Identity::anonymous()).await;
         assert!(registry.failures().is_empty());
         assert_eq!(registry.server_count(), 0);
     }
