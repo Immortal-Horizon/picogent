@@ -3,15 +3,17 @@
 //! `picogent` with no arguments opens the terminal interface; `picogent run
 //! "..."` is headless. They are the same program, built the same way, and
 //! they differ only in what they do with the runtime.
+//!
+//! The dispatch itself is in the library, so that the wiring is testable and
+//! the binary is only the shell around it.
 
 use clap::Parser;
 use picogent::cli::Cli;
-use picogent::runtime::{FrontEnd, Runtime};
 
 fn main() {
     init_tracing();
 
-    match dispatch(Cli::parse()) {
+    match picogent::dispatch(Cli::parse()) {
         Ok(()) => {}
         Err(message) => {
             eprintln!("picogent: {message}");
@@ -20,29 +22,11 @@ fn main() {
     }
 }
 
-/// Builds the runtime, then hands it to the front end the arguments select.
-fn dispatch(args: Cli) -> Result<(), String> {
-    let front_end = args.front_end();
-    let cwd = args.cwd()?;
-
-    // One async runtime and one product runtime for the whole process. The
-    // terminal interface used to build its own and the headless commands built
-    // another, which is how the two ended up disagreeing about the tool set.
-    let tokio = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .map_err(|err| format!("cannot start the async runtime: {err}"))?;
-    let runtime = tokio.block_on(Runtime::new(cwd, front_end)).map_err(|err| err.to_string())?;
-
-    match front_end {
-        FrontEnd::Terminal => {
-            picogent::tui::run(&runtime, tokio.handle()).map_err(|err| err.to_string())
-        }
-        FrontEnd::Headless(_) => tokio.block_on(picogent::commands::run(&runtime, args)),
-    }
-}
-
 /// `PICOGENT_LOG` enables diagnostics; stdout stays reserved for output.
+///
+/// The subscriber is installed here and not in the library: a library that
+/// installs one takes the choice away from whoever uses it, and two libraries
+/// in one process both installing one is a panic at startup.
 fn init_tracing() {
     let Ok(filter) = std::env::var("PICOGENT_LOG") else {
         return;

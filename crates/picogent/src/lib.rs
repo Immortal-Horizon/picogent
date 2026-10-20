@@ -21,3 +21,30 @@ pub mod runtime;
 pub mod settings;
 pub mod theme;
 pub mod tui;
+
+use cli::Cli;
+use runtime::{FrontEnd, Runtime};
+
+/// Builds the runtime, then hands it to the front end the arguments select.
+///
+/// The one place the two front ends are told apart. Everything else — the
+/// configuration, the store, the tools, the skills — is shared, so a setting
+/// that reaches one reaches both.
+pub fn dispatch(args: Cli) -> Result<(), String> {
+    let front_end = args.front_end();
+    let cwd = args.cwd()?;
+
+    // One async runtime and one product runtime for the whole process. The
+    // terminal interface used to build its own and the headless commands built
+    // another, which is how the two ended up disagreeing about the tool set.
+    let tokio = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|err| format!("cannot start the async runtime: {err}"))?;
+    let runtime = tokio.block_on(Runtime::new(cwd, front_end)).map_err(|err| err.to_string())?;
+
+    match front_end {
+        FrontEnd::Terminal => tui::run(&runtime, tokio.handle()).map_err(|err| err.to_string()),
+        FrontEnd::Headless(_) => tokio.block_on(commands::run(&runtime, args)),
+    }
+}
