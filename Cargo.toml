@@ -24,6 +24,7 @@ description = "A tiny, fast, agentic coding harness in Rust"
 # version still has one home, and the check moved rather than disappeared.
 picogent-engine = { path = "crates/picogent-engine", version = "1.0.0" }
 picogent-store = { path = "crates/picogent-store", version = "1.0.0" }
+picogent-tools = { path = "crates/picogent-tools", version = "1.0.0" }
 
 anyhow = "1"
 clap = { version = "4", features = ["derive", "wrap_help"] }

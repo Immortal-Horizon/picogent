@@ -8,14 +8,13 @@
 //! query, twice, and conclude the topic is undocumented. A model told the
 //! instance has `json` missing from `search.formats` fixes one line.
 
+use picogent_engine::config::SearchProviderConfig as Config;
 use picogent_engine::config::{WebSearchConfig, WebSearchSelection};
 use picogent_engine::interaction::Outcome;
-use picogent_engine::search::consent::{Consent, ConsentGate};
-use picogent_engine::search::searxng::Config;
-use picogent_engine::search::{self, Query, Registry};
-use picogent_engine::tool::ToolRegistry;
-use picogent_engine::tool::websearch::WebSearchTool;
 use picogent_engine::tool::{Tool, ToolContext};
+use picogent_tools::search::consent::{Consent, ConsentGate};
+use picogent_tools::search::{self, Query, Registry};
+use picogent_tools::tool::websearch::WebSearchTool;
 use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -276,14 +275,14 @@ async fn count_is_honoured_up_to_the_configured_ceiling() {
 /// Advertising a tool that can only refuse spends a turn to discover it.
 #[tokio::test]
 async fn an_unconfigured_search_is_not_offered_as_a_tool() {
-    let tools = ToolRegistry::builtin_with_search(Registry::new());
+    let tools = picogent_tools::builtin_with_search(Registry::new());
     assert!(tools.get("websearch").is_none(), "websearch is advertised with nowhere to search");
 }
 
 #[tokio::test]
 async fn a_configured_search_is_offered() {
     let (url, _seen) = serve("200 OK", "application/json", ANSWER).await;
-    let tools = ToolRegistry::builtin_with_search(registry_for(&url));
+    let tools = picogent_tools::builtin_with_search(registry_for(&url));
     assert!(tools.get("websearch").is_some(), "a working search is not offered");
 }
 
@@ -300,7 +299,7 @@ async fn turning_search_off_removes_the_tool() {
     let registry = search::from_config(&config, "host/1.0");
     assert!(!registry.enabled());
 
-    let tools = ToolRegistry::builtin_with_search(registry);
+    let tools = picogent_tools::builtin_with_search(registry);
     assert!(tools.get("websearch").is_none(), "a disabled search is still advertised");
 }
 

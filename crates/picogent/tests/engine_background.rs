@@ -12,7 +12,7 @@ use picogent_engine::bus::Bus;
 use picogent_engine::permission::{Mode, Permissions};
 use picogent_engine::provider::registry::Registry;
 use picogent_engine::session::{CreateOptions, PromptInput, SessionManager};
-use picogent_engine::tool::{ToolContext, ToolOutput, ToolRegistry};
+use picogent_engine::tool::{ToolContext, ToolOutput};
 use picogent_engine::{Catalog, Config};
 use picogent_store::Store;
 use serde_json::{Value, json};
@@ -60,7 +60,7 @@ async fn harness() -> Harness {
             Catalog::bundled(),
             &picogent_engine::identity::Identity::anonymous(),
         )),
-        Arc::new(ToolRegistry::builtin()),
+        Arc::new(picogent_tools::builtin()),
         permissions,
         cwd.clone(),
         cwd.clone(),

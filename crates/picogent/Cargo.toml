@@ -18,6 +18,7 @@ path = "src/main.rs"
 [dependencies]
 picogent-engine.workspace = true
 picogent-store.workspace = true
+picogent-tools.workspace = true
 anyhow.workspace = true
 clap.workspace = true
 crossterm = "0.27"

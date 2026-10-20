@@ -17,11 +17,11 @@ use picogent_engine::mcp::McpRegistry;
 use picogent_engine::permission::{Mode, Permissions};
 use picogent_engine::provider::registry::Registry;
 use picogent_engine::registry::{ReloadReport, ToolEdit};
-use picogent_engine::search::consent::ConsentGate;
 use picogent_engine::session::{Recovery, SessionManager, discover_commands, discover_skills};
 use picogent_engine::skill::Skill;
 use picogent_engine::tool::ToolRegistry;
 use picogent_store::Store;
+use picogent_tools::search::consent::ConsentGate;
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::Mutex;
@@ -179,7 +179,7 @@ impl Runtime {
         // defaults. The terminal interface used to build the default set and
         // ignore all five.
         let tools =
-            Arc::new(ToolRegistry::from_config_with_consent(&config, Some(consent), &identity));
+            Arc::new(picogent_tools::from_config_with_consent(&config, Some(consent), &identity));
 
         let mcp =
             Arc::new(Mutex::new(Arc::new(McpRegistry::connect_all(&config.mcp, &identity).await)));
@@ -394,7 +394,7 @@ fn register_mcp_tools(tools: &ToolRegistry, mcp: &McpRegistry, skills: &[Skill])
 fn register_skill_tool(tools: &ToolRegistry, skills: &[Skill]) {
     tools.register(ToolEdit::Remove("skill"));
     if !skills.is_empty() {
-        tools.register(ToolEdit::Add(Arc::new(picogent_engine::tool::skill::SkillTool::new(
+        tools.register(ToolEdit::Add(Arc::new(picogent_tools::tool::skill::SkillTool::new(
             skills.to_vec(),
         ))));
     }

@@ -1107,6 +1107,7 @@ dependencies = [
  "futures-util",
  "picogent-engine",
  "picogent-store",
+ "picogent-tools",
  "ratatui",
  "serde",
  "serde_json",
@@ -1146,6 +1147,25 @@ dependencies = [
  "serde_json",
  "tempfile",
  "thiserror",
+ "tracing",
+]
+
+[[package]]
+name = "picogent-tools"
+version = "1.0.0"
+dependencies = [
+ "anyhow",
+ "futures-util",
+ "globset",
+ "ignore",
+ "picogent-engine",
+ "regex",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "tokio",
  "tracing",
 ]
 

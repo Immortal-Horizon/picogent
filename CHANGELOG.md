@@ -12,6 +12,21 @@ with one departure, stated below.
 
 ### Changed
 
+**The built-in tools moved to their own crate.** `picogent-tools` holds
+`read`, `write`, `edit`, `patch`, `glob`, `grep`, `shell`, `webfetch`,
+`browser`, `sandbox`, `websearch`, `skill`, `question` and `task` — and the
+search machinery `websearch` needs. The engine knows the *protocol* — the
+`Tool` trait, the context a tool runs in, the configuration the host wrote —
+and nothing about which tools exist. So a host that wants a filesystem and a
+shell takes the toolbox; a host that wants an agent that talks to its own
+service does not, and gets an engine with no tools in it at all.
+
+The *schema* of the configuration stayed with the engine, because a host's
+configuration describes the tools it wants: the formatter's configuration, the
+sandbox's limits, a search provider's configuration, and the shell's helpers
+all moved into the engine's own `config` and `shell` modules. The toolbox reads
+them; it does not define them.
+
 **The engine depends on no storage.** It used to name `picogent_store::Store`
 in its public API, call two dozen methods on it, and read the projected rows
 out of it directly. A product that wanted its own persistence could not have

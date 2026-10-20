@@ -107,7 +107,8 @@ run finds, and this project was developed on it.
 ```
 crates/picogent/         the product: the `picogent` binary, and the terminal
                          interface and headless commands it contains
-crates/picogent-engine/  the engine: session loop, tools, providers, permissions
+crates/picogent-engine/  the engine: session loop, providers, permissions, ports
+crates/picogent-tools/   the built-in tools: read, write, edit, shell, and the rest
 crates/picogent-store/   SQLite schema and migrations
 ```
 
@@ -119,6 +120,10 @@ version, and where its files go — and a test fails the build if the engine
 names a product, reads a product's environment variables, or looks for a
 product's configuration files. Two hosts in one process get two identities:
 two user agents, two sets of paths, two temporary directories.
+
+The engine also does not know which tools exist. The built-in set is a
+separate crate, so a host that wants an agent that talks to its own service
+takes neither the toolbox nor anything that can touch the disk.
 
 The engine also does not know how to store anything. It persists through four
 traits — the log, the read model, the prompt queue, and its own small state —

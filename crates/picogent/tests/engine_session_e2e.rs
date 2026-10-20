@@ -8,7 +8,6 @@ use picogent_engine::config::Config;
 use picogent_engine::permission::{Mode, Permissions};
 use picogent_engine::provider::registry::Registry;
 use picogent_engine::session::{CreateOptions, PromptInput, SessionManager};
-use picogent_engine::tool::ToolRegistry;
 use picogent_store::inbox::Delivery;
 use serde_json::{Value, json};
 use std::fmt::Write;
@@ -344,7 +343,7 @@ fn manager_with_permissions(
         Arc::clone(&storage),
         bus.clone(),
         Arc::new(registry),
-        Arc::new(ToolRegistry::builtin()),
+        Arc::new(picogent_tools::builtin()),
         permissions,
         workspace.to_path_buf(),
         workspace.to_path_buf(),
@@ -539,7 +538,7 @@ fn durable_manager(
         Arc::clone(&storage),
         bus.clone(),
         Arc::new(registry),
-        Arc::new(ToolRegistry::builtin()),
+        Arc::new(picogent_tools::builtin()),
         permissions,
         workspace.to_path_buf(),
         workspace.to_path_buf(),

@@ -4,8 +4,8 @@
 use picogent_engine::Bus;
 use picogent_engine::config::{AgentMode, Config, Effect, PermissionRule, PermissionSpec};
 use picogent_engine::permission::{Mode, Permissions, SessionPolicy};
-use picogent_engine::tool::shell::shell_permission_resource;
 use picogent_engine::util::wildcard_match;
+use picogent_tools::tool::shell::shell_permission_resource;
 use std::sync::Arc;
 
 /// Builds a real scoped permission set and asks it for a verdict.
