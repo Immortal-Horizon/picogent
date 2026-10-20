@@ -30,6 +30,23 @@ use runtime::{FrontEnd, Runtime};
 /// The one place the two front ends are told apart. Everything else — the
 /// configuration, the store, the tools, the skills — is shared, so a setting
 /// that reaches one reaches both.
+///
+/// # Examples
+///
+/// The dispatch opens the database Picogent uses, so this example is compiled
+/// but not run: a test must not touch the reader's own sessions.
+///
+/// ```no_run
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// use clap::Parser;
+/// use picogent::cli::Cli;
+///
+/// // No arguments opens the terminal interface.
+/// let args = Cli::parse_from(["picogent"]);
+/// assert!(matches!(args.front_end(), picogent::runtime::FrontEnd::Terminal));
+/// # Ok(())
+/// # }
+/// ```
 pub fn dispatch(args: Cli) -> Result<(), String> {
     let front_end = args.front_end();
     let cwd = args.cwd()?;

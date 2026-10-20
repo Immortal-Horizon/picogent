@@ -145,6 +145,32 @@ impl Cli {
     /// No command at all opens the terminal interface, because that is what a
     /// program called `picogent` with no arguments should do. `picogent tui`
     /// says the same thing out loud.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// use clap::Parser;
+    /// use picogent::cli::Cli;
+    /// use picogent::runtime::FrontEnd;
+    /// use picogent_engine::permission::Mode;
+    ///
+    /// assert!(matches!(Cli::parse_from(["picogent"]).front_end(), FrontEnd::Terminal));
+    /// assert!(matches!(Cli::parse_from(["picogent", "tui"]).front_end(), FrontEnd::Terminal));
+    ///
+    /// // A headless run denies by default: nobody is there to answer a
+    /// // permission prompt.
+    /// assert!(matches!(
+    ///     Cli::parse_from(["picogent", "run"]).front_end(),
+    ///     FrontEnd::Headless(Mode::DenyAll)
+    /// ));
+    /// assert!(matches!(
+    ///     Cli::parse_from(["picogent", "run", "--auto"]).front_end(),
+    ///     FrontEnd::Headless(Mode::AutoAccept)
+    /// ));
+    /// # Ok(())
+    /// # }
+    /// ```
     #[must_use]
     pub fn front_end(&self) -> FrontEnd {
         match &self.command {

@@ -11,6 +11,22 @@
 use picogent_engine::identity::{Identity, Paths};
 
 /// The identity every part of Picogent runs under.
+///
+/// The one place in the project that says "picogent" on purpose. The engine
+/// asks the host who it is, and this is the answer.
+///
+/// # Examples
+///
+/// ```
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// let identity = picogent::identity::identity();
+///
+/// assert_eq!(identity.name(), "picogent");
+/// assert_eq!(identity.project_dir(), ".picogent");
+/// assert!(identity.user_agent().starts_with("picogent/"));
+/// # Ok(())
+/// # }
+/// ```
 #[must_use]
 pub fn identity() -> Identity {
     Identity::new(

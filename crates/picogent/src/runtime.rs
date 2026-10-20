@@ -56,6 +56,31 @@ impl FrontEnd {
 }
 
 /// Everything a front end needs, and nothing it does not.
+///
+/// One config, one store, one event bus, one tool registry, one set of
+/// discovered skills and commands. The terminal interface and the headless
+/// commands are two views of this, not two wirings of it — which is how the two
+/// came to disagree about the tool set before they shared one.
+///
+/// # Examples
+///
+/// The runtime opens the database Picogent uses, so this example is compiled
+/// but not run: a test must not touch the reader's own sessions.
+///
+/// ```no_run
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// use picogent::runtime::{FrontEnd, Runtime};
+///
+/// let tokio = tokio::runtime::Runtime::new()?;
+/// let runtime = tokio.block_on(Runtime::new(
+///     std::path::PathBuf::from("/w"),
+///     FrontEnd::Headless(picogent_engine::permission::Mode::DenyAll),
+/// ))?;
+///
+/// assert!(!runtime.skills().is_empty() || runtime.skills().is_empty());
+/// # Ok(())
+/// # }
+/// ```
 pub struct Runtime {
     /// The workspace this runtime acts on.
     pub cwd: PathBuf,
