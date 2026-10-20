@@ -158,9 +158,7 @@ fn every_row_type_renders() {
     }
 }
 
-// ---------------------------------------------------------------------------
 // Session tabs
-// ---------------------------------------------------------------------------
 
 /// Builds a view over titled sessions, with the one at `open` current.
 ///
@@ -384,9 +382,7 @@ fn the_strip_replaces_the_old_header() {
     );
 }
 
-// ---------------------------------------------------------------------------
 // Notices that span several lines
-// ---------------------------------------------------------------------------
 
 /// The display column `word` starts at, counting characters.
 ///

@@ -72,6 +72,7 @@ impl Palette {
     /// available in every terminal worth running this in, while truecolor is not,
     /// and a precise value here is what makes the contrast targets in
     /// `tests/theme.rs` hold everywhere rather than only on the developer's.
+    #[must_use]
     pub fn of(theme: Theme) -> Self {
         match theme {
             Theme::Dark => Self {
@@ -108,6 +109,7 @@ impl Palette {
     }
 
     /// The style every widget inherits.
+    #[must_use]
     pub fn base(&self) -> ratatui::style::Style {
         ratatui::style::Style::default().fg(self.text).bg(self.bg)
     }

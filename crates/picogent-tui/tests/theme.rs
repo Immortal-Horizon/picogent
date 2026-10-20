@@ -120,9 +120,7 @@ fn assert_legible(theme: Theme, label: &str) {
     );
 }
 
-// ---------------------------------------------------------------------------
 // The two themes
-// ---------------------------------------------------------------------------
 
 #[test]
 fn the_dark_theme_is_legible() {
@@ -153,9 +151,7 @@ fn a_picked_row_is_legible() {
     }
 }
 
-// ---------------------------------------------------------------------------
 // A theme has to actually be a theme
-// ---------------------------------------------------------------------------
 
 /// The defect this whole exercise exists to fix: `accent()` returned `Color::Blue`
 /// for both themes, so the only thing `/theme` changed was the background.
@@ -302,9 +298,7 @@ fn marks_are_visible() {
     }
 }
 
-// ---------------------------------------------------------------------------
 // Titles
-// ---------------------------------------------------------------------------
 
 /// A panel that says "transcript" twice is a panel with two titles.
 ///
@@ -338,9 +332,7 @@ fn a_panel_has_one_title() {
     }
 }
 
-// ---------------------------------------------------------------------------
 // The tab strip
-// ---------------------------------------------------------------------------
 
 /// The strip is new surface, and surface is where legibility is lost. The brand
 /// name, the open tab, the closed tabs, the running marker and the `+N more`

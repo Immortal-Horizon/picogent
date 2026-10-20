@@ -41,9 +41,7 @@ fn notice(app: &App) -> String {
     text
 }
 
-// ---------------------------------------------------------------------------
 // The palette must not lie
-// ---------------------------------------------------------------------------
 
 /// Every command in the palette is one `App::command` actually handles.
 ///
@@ -92,9 +90,7 @@ fn every_handled_command_is_reachable_from_the_palette() {
     }
 }
 
-// ---------------------------------------------------------------------------
 // /agents
-// ---------------------------------------------------------------------------
 
 /// `/agents` lists what there is, and marks the one running.
 ///
@@ -152,9 +148,7 @@ fn agents_refuses_an_agent_that_does_not_exist() {
     assert!(text.contains("/agents lists"), "and a way to find the real ones: {text}");
 }
 
-// ---------------------------------------------------------------------------
 // /model
-// ---------------------------------------------------------------------------
 
 #[test]
 fn model_lists_the_catalog() {
@@ -180,9 +174,7 @@ fn a_model_that_does_not_exist_lists_the_ones_that_do() {
     assert!(text.contains("available:"), "{text}");
 }
 
-// ---------------------------------------------------------------------------
 // /delete — the only one that destroys anything
-// ---------------------------------------------------------------------------
 
 /// `/delete` asks first.
 ///
@@ -297,9 +289,7 @@ fn delete_refuses_an_argument() {
     assert!(notice(&app).contains("takes no argument"), "{}", last_notice(&app));
 }
 
-// ---------------------------------------------------------------------------
 // /queue, /mcp, /context
-// ---------------------------------------------------------------------------
 
 #[test]
 fn queue_says_when_nothing_is_waiting() {
@@ -358,9 +348,7 @@ fn context_says_so_when_nothing_has_been_sent() {
     );
 }
 
-// ---------------------------------------------------------------------------
 // /compact
-// ---------------------------------------------------------------------------
 
 /// `/compact` refuses while a turn is in flight.
 ///
@@ -402,7 +390,6 @@ fn compact_reports_a_failure_rather_than_claiming_success() {
     let harness = harness();
     let mut app = harness.app();
     let session = open_session(&harness, &mut app);
-    harness.runtime.bus.subscribe();
 
     run(&harness, &mut app, "/compact");
     let text = notice(&app);
@@ -414,9 +401,7 @@ fn compact_reports_a_failure_rather_than_claiming_success() {
     let _ = session;
 }
 
-// ---------------------------------------------------------------------------
 // tui.toast
-// ---------------------------------------------------------------------------
 
 /// A toast reaches the status bar.
 ///
@@ -467,9 +452,7 @@ fn an_empty_toast_leaves_the_status_alone() {
     assert_eq!(app.status, "something useful");
 }
 
-// ---------------------------------------------------------------------------
 // Shared
-// ---------------------------------------------------------------------------
 
 /// A real session, opened on the app, so the commands that need one are testing
 /// the command rather than the absence of a session.

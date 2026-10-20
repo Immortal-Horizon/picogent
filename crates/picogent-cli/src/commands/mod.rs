@@ -76,27 +76,29 @@ fn agents(runtime: &Runtime, id: Option<String>, list: bool) -> Result<(), Strin
     if agents.is_empty() {
         return Err("no agents are defined".to_string());
     }
-    if list || id.is_none() {
-        for agent in &agents {
-            if agent.hidden && !list {
-                continue;
-            }
-            println!(
-                "{:<12} {:<10} steps={:<5} model={}",
-                agent.id,
-                format!("{:?}", agent.mode).to_lowercase(),
-                agent.steps.map(|n| n.to_string()).unwrap_or_else(|| "∞".to_string()),
-                agent.model.as_deref().unwrap_or("-")
-            );
+    match id {
+        Some(id) if !list => {
+            let agent = agents
+                .iter()
+                .find(|agent| agent.id == id)
+                .ok_or_else(|| format!("agent `{id}` not found"))?;
+            println!("{}", serde_json::to_string_pretty(agent).map_err(|err| err.to_string())?);
         }
-        return Ok(());
+        _ => {
+            for agent in &agents {
+                if agent.hidden && !list {
+                    continue;
+                }
+                println!(
+                    "{:<12} {:<10} steps={:<5} model={}",
+                    agent.id,
+                    format!("{:?}", agent.mode).to_lowercase(),
+                    agent.steps.map(|n| n.to_string()).unwrap_or_else(|| "∞".to_string()),
+                    agent.model.as_deref().unwrap_or("-")
+                );
+            }
+        }
     }
-    let id = id.expect("checked above");
-    let agent = agents
-        .iter()
-        .find(|agent| agent.id == id)
-        .ok_or_else(|| format!("agent `{id}` not found"))?;
-    println!("{}", serde_json::to_string_pretty(agent).map_err(|err| err.to_string())?);
     Ok(())
 }
 

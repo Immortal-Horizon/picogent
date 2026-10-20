@@ -90,9 +90,7 @@ fn event(kind: &str, session: &str) -> Event {
     }
 }
 
-// ---------------------------------------------------------------------------
 // A turn belongs to its session, not to the window
-// ---------------------------------------------------------------------------
 
 /// A session that started working is still working after you switch away.
 ///
@@ -160,9 +158,7 @@ fn two_sessions_can_be_running_at_once() {
     assert!(app.is_running("ses_c"), "finishing one cleared the other");
 }
 
-// ---------------------------------------------------------------------------
 // Forking walks away from a live turn
-// ---------------------------------------------------------------------------
 
 /// Forking mid-turn is how you lose a running session.
 ///

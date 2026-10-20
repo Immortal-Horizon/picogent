@@ -14,7 +14,8 @@
 //! Two rules hold everywhere:
 //!
 //! * A `Rect` handed to a widget is inside the `Rect` it was derived from.
-//!   [`Rect::inset`] and [`popup`] are the only ways to make a smaller one, and
+//!   [`crate::layout::inset`] and [`crate::layout::popup`] are the only ways to make a
+//!   smaller one, and
 //!   both clamp.
 //! * A region that does not fit is truncated, not wrapped. Wrapping overflows
 //!   into the region below it and paints over the composer.

@@ -111,6 +111,7 @@ impl OutputView {
     ///
     /// Starts at the end. Someone opening a running build wants the last thing
     /// it said, not the twelve-thousandth line from the top.
+    #[must_use]
     pub fn open(job: &Job) -> Self {
         OutputView {
             id: job.id.clone(),
@@ -201,16 +202,19 @@ impl OutputView {
         }
     }
 
+    #[must_use]
     pub fn lines(&self) -> &[String] {
         &self.rows
     }
 
     /// Lines dropped off the front to stay within `MAX_ROWS`.
+    #[must_use]
     pub fn dropped(&self) -> usize {
         self.dropped
     }
 
     /// The rows to draw, tail-first when following.
+    #[must_use]
     pub fn visible(&self) -> &[String] {
         if self.following {
             let start = self.rows.len().saturating_sub(self.viewport);
@@ -221,6 +225,7 @@ impl OutputView {
         &self.rows[start..end]
     }
 
+    #[must_use]
     pub fn following(&self) -> bool {
         self.following
     }

@@ -68,9 +68,7 @@ fn with_running_job(harness: &support::Harness) -> App {
     app
 }
 
-// ---------------------------------------------------------------------------
 // Knowing there is something to watch
-// ---------------------------------------------------------------------------
 
 /// The whole point. A ten-minute build that says nothing on screen is
 /// indistinguishable from a hang, and the user has no way to find out otherwise.
@@ -156,9 +154,7 @@ fn another_sessions_build_is_not_advertised() {
     );
 }
 
-// ---------------------------------------------------------------------------
 // Watching it
-// ---------------------------------------------------------------------------
 
 /// The command has to be on screen with its state. A viewer showing one line of
 /// text and no idea which build it belongs to is not usable with more than one
@@ -209,9 +205,7 @@ fn an_empty_command_list_says_there_is_nothing() {
     );
 }
 
-// ---------------------------------------------------------------------------
 // The output view
-// ---------------------------------------------------------------------------
 
 /// A view over real spool output, so the test exercises the reader rather than
 /// a hand-built string that always parses.

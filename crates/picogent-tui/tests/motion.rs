@@ -131,9 +131,7 @@ fn settled() {
     std::thread::sleep(std::time::Duration::from_millis(motion::ARRIVAL_MS + 300));
 }
 
-// ---------------------------------------------------------------------------
 // The setting
-// ---------------------------------------------------------------------------
 
 /// `tui.animations` reaches the app.
 ///
@@ -188,9 +186,7 @@ fn a_fresh_row_asks_for_a_redraw() {
     assert!(app.needs_redraw_for_motion(), "a new row needs a frame to be marked in");
 }
 
-// ---------------------------------------------------------------------------
 // The loop actually consults any of this
-// ---------------------------------------------------------------------------
 
 /// A clean idle screen is not redrawn.
 ///
@@ -263,9 +259,7 @@ fn motion_still_obeys_the_frame_rate_limit() {
     );
 }
 
-// ---------------------------------------------------------------------------
 // The working indicator
-// ---------------------------------------------------------------------------
 
 /// A running turn keeps the loop redrawing, because a spinner that does not turn
 /// is a static dot.
@@ -335,9 +329,7 @@ fn with_motion_off_the_indicator_is_still_present() {
     );
 }
 
-// ---------------------------------------------------------------------------
 // Arriving rows
-// ---------------------------------------------------------------------------
 
 /// A row that has just arrived is painted differently from one that has not.
 ///
@@ -405,9 +397,7 @@ fn the_arrival_mark_does_not_repaint_a_failure_as_new() {
     );
 }
 
-// ---------------------------------------------------------------------------
 // The bookkeeping that makes this work
-// ---------------------------------------------------------------------------
 
 /// `rows` and `arrived` stay the same length.
 ///
@@ -489,9 +479,7 @@ fn no_code_reaches_past_push_row_or_set_status() {
     }
 }
 
-// ---------------------------------------------------------------------------
 // Toasts
-// ---------------------------------------------------------------------------
 
 /// A toast reaches the bar and stays there.
 ///

@@ -64,9 +64,7 @@ fn open(harness: &support::Harness) -> App {
     app
 }
 
-// ---------------------------------------------------------------------------
 // It renders
-// ---------------------------------------------------------------------------
 
 /// The question, the header, and both options, all on screen.
 ///
@@ -136,9 +134,7 @@ fn a_narrow_terminal_still_shows_the_form() {
     }
 }
 
-// ---------------------------------------------------------------------------
 // It answers
-// ---------------------------------------------------------------------------
 
 /// A typed answer wins even though options were offered.
 ///
@@ -286,9 +282,7 @@ fn a_malformed_question_is_ignored() {
     assert!(app.question.is_none(), "a blank question was rendered as a form");
 }
 
-// ---------------------------------------------------------------------------
 // The form has to be readable in both themes
-// ---------------------------------------------------------------------------
 
 /// The question form is new surface, and surface is where legibility is lost.
 ///

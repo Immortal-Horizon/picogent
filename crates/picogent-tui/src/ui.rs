@@ -9,6 +9,7 @@ use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap};
+use std::fmt::Write;
 
 pub fn draw(frame: &mut Frame, app: &mut App) {
     draw_with(frame, app, None)
@@ -43,10 +44,8 @@ pub fn draw_with(frame: &mut Frame, app: &mut App, runtime: Option<&crate::runti
     draw_status(frame, bands.status, app, runtime, &palette);
 
     // Exactly one of these can be true, so this is a match rather than four
-    // `if`s. It used to be four `if`s in an order nothing checked, while the key
-    // handler checked the same order reversed — and `begin_jobs` never cleared
-    // `show_sessions`, so a job list opened over the session panel drew the
-    // transcript underneath because the session branch came first.
+    // `if`s. The order matches the key handler's, or a job list opened over the
+    // session panel draws the transcript underneath.
     //
     // `whole` vs `overlay` is decided by `ModeKind` rather than each draw function
     // deciding for itself, so a viewer cannot accidentally be half-height.
@@ -73,11 +72,10 @@ pub fn draw_with(frame: &mut Frame, app: &mut App, runtime: Option<&crate::runti
     }
 
     // Above every mode, in this order. These are the only two things that can be
-    // open at once, and they are what the turn is waiting *for* — an overlay
-    // drawn over either is a hang with no cause on screen. The question is on
-    // top of the permission for the same reason the key handler reads it first:
-    // a question is the model asking, a permission is a decision already asked
-    // for, and answering the permission first would strand the question.
+    // open at once, and they are what the turn waits *for*: an overlay over either
+    // is a hang with no cause on screen. The question is on top because the key
+    // handler reads it first: a question is the model asking, a permission is a
+    // decision already asked for, so answering the permission strands the question.
     if let Some(ask) = &app.ask {
         draw_permission(frame, area, app, ask, &palette);
     }
@@ -310,12 +308,9 @@ fn draw_header(frame: &mut Frame, area: Rect, app: &App, palette: &Palette) {
     }
 
     let mut hidden = 0usize;
-    // Room for the "+N more" is reserved *before* the tabs are laid out, not
-    // after. Adding it opportunistically meant that on a terminal just wide
-    // enough for the tabs but not the notice, tabs were dropped in silence —
-    // which is the one thing a strip that exists to keep you informed must not
-    // do. `+N more` is nine columns at its widest; eleven leaves room for the
-    // number to grow.
+    // Room for the "+N more" is reserved *before* the tabs are laid out, so a
+    // terminal too narrow for both drops the notice rather than a tab. It is
+    // nine columns at its widest; eleven leaves room for the number to grow.
     const MORE: usize = 11;
     let room = width.saturating_sub(MORE);
     for session in &app.sessions {
@@ -589,6 +584,7 @@ fn lift_muted(span: Span<'static>, palette: &Palette) -> Span<'static> {
 /// Collapses whitespace so a multi-line paste does not blow the popup open, and
 /// cuts on a word boundary — a preview ending mid-word reads as a truncation
 /// bug rather than a design decision.
+#[must_use]
 pub fn preview(text: &str) -> String {
     const LIMIT: usize = 56;
     let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -709,13 +705,11 @@ fn render_row_lines(
         Row::Notice { text } => {
             // Split on newlines rather than embedding them in one `Line`.
             //
-            // A `Span` holds a `String`, and ratatui writes it to the grid as
-            // characters — a `\n` in the middle is a control character painted
-            // into a cell, not a line break. `/stats` builds one `Notice` holding
-            // a total and a per-model breakdown separated by `\n`, so its
-            // breakdown rendered as three lines of mojibake on one row. Anything
-            // else that puts a newline in a notice has the same problem, so the
-            // split belongs here rather than in each caller.
+            // A `Span` holds a `String` and ratatui paints it as characters, so a
+            // `\n` in the middle is a control character in a cell, not a line
+            // break. `/stats` put a total and a breakdown in one notice, and it
+            // rendered as mojibake. The split belongs here rather than in each
+            // caller.
             let style = Style::default().fg(palette.muted).add_modifier(Modifier::ITALIC);
             let lines: Vec<Line> = text
                 .lines()
@@ -966,10 +960,10 @@ fn draw_output(frame: &mut Frame, area: Rect, app: &mut App, palette: &Palette) 
     let mut title = format!(" {} · {} · {outcome} ", view.command, short(&view.id));
     if view.dropped() > 0 {
         // Said out loud, because a log missing its start looks complete.
-        title.push_str(&format!("· {} earlier lines dropped ", view.dropped()));
+        write!(title, "· {} earlier lines dropped ", view.dropped()).ok();
     }
     if view.behind > 0 {
-        title.push_str(&format!("· {} unread ", view.behind));
+        write!(title, "· {} unread ", view.behind).ok();
     }
 
     let lines: Vec<Line> = view
@@ -1202,6 +1196,7 @@ pub fn palette_matches(filter: &str) -> Vec<(&'static str, &'static str)> {
 
 /// Commands that actually do something. The previous palette advertised
 /// `/delete`, `/export` and `/provider`, none of which existed.
+#[must_use]
 pub fn palette_entries() -> Vec<(&'static str, &'static str)> {
     vec![
         ("/new", "start a new session"),

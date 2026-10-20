@@ -129,16 +129,19 @@ impl Runtime {
     /// Cloned rather than borrowed because the caller outlives the lock: the
     /// picker holds its list across frames, and holding a `MutexGuard` in `App`
     /// would make a `/reload` deadlock the event loop from the drawing side.
+    #[must_use]
     pub fn skills(&self) -> Vec<picogent_core::skill::Skill> {
         self.skills.lock().unwrap_or_else(|err| err.into_inner()).clone()
     }
 
     /// A snapshot of the user-defined commands for this workspace.
+    #[must_use]
     pub fn commands(&self) -> Vec<picogent_core::command::Command> {
         self.commands.lock().unwrap_or_else(|err| err.into_inner()).clone()
     }
 
     /// Recent sessions, newest first.
+    #[must_use]
     pub fn sessions(&self, limit: usize) -> Vec<picogent_store::Session> {
         let Ok(project) = self.project_id() else { return Vec::new() };
         self.store.sessions(&project, limit).unwrap_or_default()
@@ -223,6 +226,7 @@ impl Runtime {
 ///
 /// Not a constructor argument: tools arrive after startup, and a later
 /// `/reload` must be able to add and remove them without a new registry.
+#[must_use]
 pub fn register_mcp_tools(mcp: &McpRegistry) -> Arc<Tools> {
     let tools = Arc::new(Tools::builtin());
     for tool in mcp.tools() {

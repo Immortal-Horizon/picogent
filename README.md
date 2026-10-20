@@ -91,7 +91,7 @@ under your data directory, and a `--directory` chooses the workspace.
 
 ```sh
 cargo build --workspace --release    # -> target/release/picogent
-cargo test  --workspace             # 1206 tests
+cargo test  --workspace             # 1209 tests
 ```
 
 The release build is a single 9.4 MB binary. TLS is `rustls`, so there is no
@@ -130,6 +130,7 @@ on this list is a document nobody can find, and a pointer that does not resolve
 is a document that was renamed and never followed.
 
   what is deliberately still open.
+  portable crate, and to fold the two front ends into one binary.
   every finding.
   against the reference implementation, with the gaps ranked honestly.
   comparisons, kept for the reasoning it records.

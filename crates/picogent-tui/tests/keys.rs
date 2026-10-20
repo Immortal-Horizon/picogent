@@ -60,9 +60,7 @@ fn with_transcript(harness: &support::Harness) -> App {
     app
 }
 
-// ---------------------------------------------------------------------------
 // The base mode: typing
-// ---------------------------------------------------------------------------
 
 /// Ordinary characters reach the composer.
 #[test]
@@ -205,9 +203,7 @@ fn a_transcript_shorter_than_the_screen_scrolls_to_zero() {
     assert_eq!(app.scroll, 0, "there is nothing below three rows");
 }
 
-// ---------------------------------------------------------------------------
 // Mode precedence: which thing gets the key
-// ---------------------------------------------------------------------------
 
 /// A permission prompt takes every key until answered.
 ///
@@ -373,9 +369,7 @@ fn a_palette_filter_matching_only_help_runs_the_row_it_shows() {
     assert!(ran_stats, "Enter ran {:?}, not /stats", app.rows.last());
 }
 
-// ---------------------------------------------------------------------------
 // The base mode's special keys
-// ---------------------------------------------------------------------------
 
 /// `:` and `/` both open the palette — vi and emacs muscle memory.
 #[test]

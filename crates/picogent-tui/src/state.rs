@@ -6,6 +6,7 @@ use picogent_core::bus::{Event, kind};
 use picogent_core::session::{CreateOptions, PromptInput};
 use picogent_store::{PartKind, Role};
 use std::collections::HashSet;
+use std::fmt::Write;
 
 /// Messages loaded into the transcript when a session is opened.
 ///
@@ -150,9 +151,9 @@ pub struct DiffOverlay {
 /// background-first) but with nothing tying them together, so adding one mode
 /// meant remembering to update two lists in opposite orders.
 ///
-/// An enum makes the invalid state unrepresentable rather than merely unlikely,
-/// and puts the order in one place: [`Mode::from_front`] for keys and
-/// [`Mode::paint_order`] for painting, both derived from the same ranking.
+/// An enum makes the invalid state unrepresentable rather than merely unlikely:
+/// there is one value to order, and the key handler and the renderer both match
+/// on it rather than each consulting a list of flags.
 ///
 /// A `question` and a permission `ask` are deliberately *not* here. They can be
 /// open simultaneously — the model asked a question while a permission was still
@@ -442,16 +443,17 @@ impl Spent {
     ///
     /// Cost is omitted below a cent: `$0.0001` on every turn is noise that
     /// trains the eye to skip the number that matters.
+    #[must_use]
     pub fn summary(&self) -> String {
         if self.steps == 0 {
             return "no steps yet".to_string();
         }
         let mut text = format!("{} steps · {} tokens", self.steps, self.tokens);
         if self.cached > 0 {
-            text.push_str(&format!(" · {} cached", self.cached));
+            write!(text, " · {} cached", self.cached).ok();
         }
         if self.cost > 0.0 {
-            text.push_str(&format!(" · ${:.4}", self.cost));
+            write!(text, " · ${:.4}", self.cost).ok();
         }
         text
     }
@@ -507,6 +509,7 @@ pub struct QuestionField {
 }
 
 impl QuestionField {
+    #[must_use]
     pub fn new(prompt: &picogent_core::interaction::Prompt) -> Self {
         QuestionField {
             question: prompt.question.clone(),
@@ -557,6 +560,7 @@ pub enum MessageAction {
 
 impl MessageAction {
     /// `(label, what it does)` in menu order.
+    #[must_use]
     pub fn entries() -> [(&'static str, &'static str); 2] {
         [
             ("Fork from here", "copy this conversation up to here into a new session"),
@@ -564,6 +568,7 @@ impl MessageAction {
         ]
     }
 
+    #[must_use]
     pub fn label(self) -> &'static str {
         match self {
             MessageAction::ForkHere => "Fork from here",
@@ -583,10 +588,12 @@ pub struct MessageMenu {
 }
 
 impl MessageMenu {
+    #[must_use]
     pub fn actions(&self) -> [MessageAction; 2] {
         [MessageAction::ForkHere, MessageAction::RevertHere]
     }
 
+    #[must_use]
     pub fn selected(&self) -> MessageAction {
         self.actions()[self.choice.min(1)]
     }
@@ -632,6 +639,7 @@ impl Confirm {
         self.choice = (self.choice as isize + delta).clamp(0, 1) as usize;
     }
 
+    #[must_use]
     pub fn is_confirmed(&self) -> bool {
         self.choice == 1
     }
@@ -641,6 +649,7 @@ impl Confirm {
     /// States *why* there is no way back rather than just asserting it: "you
     /// have sent something since the last revert" is something the user can
     /// check, and a rule they can check is a rule they can trust.
+    #[must_use]
     pub fn headline(&self) -> String {
         match &self.kind {
             ConfirmKind::RevertFrom { .. } => {
@@ -650,13 +659,13 @@ impl Confirm {
         }
     }
 
+    #[must_use]
     pub fn warning(&self) -> String {
         match &self.kind {
             ConfirmKind::RevertFrom { .. } => {
-                // Deliberately *not* "this cannot be undone". Right now it can —
-                // nothing has been said since this revert, so /undo still works.
-                // What the dialog is really warning about is the next message,
-                // and saying "this cannot be undone" would be a false claim
+                // Deliberately *not* "this cannot be undone": right now it can,
+                // since nothing has been said since this revert. The dialog warns
+                // about the next message, and the phrase would be a false claim
                 // about a control that is one keystroke away and does work.
                 "Once you send another message, this cannot be taken back.".to_string()
             }
@@ -672,6 +681,7 @@ impl Confirm {
     /// Only true of a revert. There is no `/undelete`, so for a deletion the
     /// footnote is the absence of one — which the dialog has to say rather than
     /// let the user assume the same button is there.
+    #[must_use]
     pub fn footnote(&self) -> String {
         match &self.kind {
             ConfirmKind::RevertFrom { .. } => "You can still /undo this right now.".to_string(),
@@ -681,6 +691,7 @@ impl Confirm {
 }
 
 /// `1 message` / `3 messages`, so a count is never read as a bare number.
+#[must_use]
 pub fn plural(count: usize, noun: &str) -> String {
     if count == 1 { format!("{count} {noun}") } else { format!("{count} {noun}s") }
 }
@@ -690,6 +701,7 @@ pub fn plural(count: usize, noun: &str) -> String {
 /// By characters, not bytes: a slice at a byte offset would panic on any id
 /// carrying a multi-byte character, and an id is exactly the sort of string that
 /// has one.
+#[must_use]
 pub fn short_id(id: &str) -> String {
     const LIMIT: usize = 12;
     if id.chars().count() <= LIMIT {
@@ -700,6 +712,7 @@ pub fn short_id(id: &str) -> String {
 }
 
 impl App {
+    #[must_use]
     pub fn new(runtime: &Runtime) -> Self {
         let settings = runtime.settings.clone();
         let sessions = runtime.sessions(settings.sessions);
@@ -747,6 +760,7 @@ impl App {
     /// What most of the chrome wants: the composer is disabled, `Esc` interrupts.
     /// Scoped to the open session on purpose — another session working is not a
     /// reason to lock up the one you are typing into.
+    #[must_use]
     pub fn running(&self) -> bool {
         self.session_id.as_deref().is_some_and(|id| self.running.contains(id))
     }
@@ -799,6 +813,7 @@ impl App {
     }
 
     /// Whether this session has a turn in flight, whether or not it is open.
+    #[must_use]
     pub fn is_running(&self, session: &str) -> bool {
         self.running.contains(session)
     }
@@ -809,6 +824,7 @@ impl App {
     /// independently, so leaving one and starting another is ordinary, and "did
     /// I leave something burning?" is a question this program should be able to
     /// answer rather than making the user go and look.
+    #[must_use]
     pub fn any_running(&self) -> bool {
         !self.running.is_empty()
     }
@@ -892,11 +908,10 @@ impl App {
             self.set_status("could not read the transcript".to_string());
             return;
         };
-        // Fold the totals from the rows actually on screen. This is the *view's*
-        // figure, not the session's: a long session's earlier messages are not
-        // loaded, so folding them would be impossible, and folding the session
-        // row's lifetime total would attribute spend the user cannot see here.
-        // The two legitimately differ, and `Tab` shows the lifetime one.
+        // Fold the totals from the rows actually on screen: this is the *view's*
+        // figure, not the session's, since earlier messages are not loaded and
+        // the lifetime total would attribute spend the user cannot see. `Tab`
+        // shows the lifetime one.
         for entry in &history {
             if entry.message.role != Role::Assistant {
                 continue;
@@ -908,11 +923,9 @@ impl App {
             self.spent.cached += entry.message.tokens.cache_read;
             self.spent.cost += entry.message.cost;
         }
-        // A truncated transcript was silent: the view showed fewer steps, fewer
-        // tokens and less cost than the session list reported for the same
-        // session, with nothing on screen to explain why. The totals above and
-        // the lifetime figure it was compared against were both correct; the
-        // view just did not say it was showing a window.
+        // A truncated transcript was silent: the view showed fewer steps, tokens
+        // and cost than the session list, with nothing on screen to say it was
+        // showing a window. Both totals were correct; the view did not say so.
         let omitted = runtime
             .store
             .transcript_counts(&session_id)
@@ -1014,11 +1027,9 @@ impl App {
         // below — which would otherwise drop it, since `None` never equals an
         // open session id.
         //
-        // The bus publishes this kind and, until now, nothing read it. A
-        // front-end-neutral "say this to the user" channel that every subscriber
-        // ignores is worse than no channel: a tool that announces something and
-        // is heard by nobody looks like a bug in the announcing code, and the
-        // right place to fix that is not to delete the announcement.
+        // The bus publishes this kind and nothing read it. A "say this to the
+        // user" channel every subscriber ignores is worse than none, and the fix
+        // for an announcement nobody hears is not to delete the announcement.
         if event.kind == kind::TOAST {
             let message = event.data.get("message").and_then(|value| value.as_str()).unwrap_or("");
             if !message.trim().is_empty() {
@@ -1148,13 +1159,13 @@ impl App {
 
         let mut text = format!("{total} tokens in {:.1}s", duration_ms as f64 / 1000.0);
         if cached > 0 {
-            text.push_str(&format!(" · {cached} cached"));
+            write!(text, " · {cached} cached").ok();
         }
         if reasoning > 0 {
-            text.push_str(&format!(" · {reasoning} reasoning"));
+            write!(text, " · {reasoning} reasoning").ok();
         }
         if cost > 0.0 {
-            text.push_str(&format!(" · ${cost:.4}"));
+            write!(text, " · ${cost:.4}").ok();
         }
         self.push_row(Row::Step { text, tokens: total, cost, duration_ms });
         self.scroll_to_end();
@@ -1246,7 +1257,7 @@ impl App {
         self.upsert_tool(key, name, status, &detail, failed, data.get("metadata"));
     }
 
-    /// [`Self::upsert_tool`], for a test that drives the same path an event would.
+    /// `Self::upsert_tool`, for a test that drives the same path an event would.
     ///
     /// Not a shim: `upsert_tool` is private because nothing outside `state` has
     /// business folding a tool result in by hand, and a test that went through
@@ -1335,6 +1346,7 @@ impl App {
     }
 
     /// The question currently on screen.
+    #[must_use]
     pub fn question_field(&self) -> Option<&QuestionField> {
         self.question.as_ref().and_then(|form| form.questions.get(form.current))
     }
@@ -1525,10 +1537,8 @@ impl App {
         }
         let Some(session_id) = self.session_id.clone() else { return };
         // A command's `agent:` and `model:` are honoured rather than parsed and
-        // ignored. They were shipped as frontmatter that did nothing, which is
-        // the same shape as the plugin module: a field that reads as set, is set,
-        // and changes nothing. The switches are ordered agent-then-model so the
-        // model's resolution sees the agent it belongs to.
+        // ignored, as frontmatter that did nothing. The switches are ordered
+        // agent-then-model so the model's resolution sees the agent it belongs to.
         if let Some(expansion) = &expansion {
             if let Some(agent) = &expansion.agent {
                 if let Err(err) = tokio.block_on(runtime.manager.switch_agent(&session_id, agent)) {
@@ -1706,9 +1716,7 @@ impl App {
         self.session_id.clone().ok_or_else(|| "no session is open".to_string())
     }
 
-    // -----------------------------------------------------------------------
     // Picking a message out of the transcript
-    // -----------------------------------------------------------------------
 
     /// Row indices a pick can land on.
     ///
@@ -1765,9 +1773,7 @@ impl App {
         }
     }
 
-    // -----------------------------------------------------------------------
     // Background commands
-    // -----------------------------------------------------------------------
 
     /// Opens the list of this session's background commands.
     ///
@@ -1935,6 +1941,7 @@ impl App {
     /// Only while something is running. A finished job is in the transcript as
     /// its completion notice, and repeating it in the status bar would be one
     /// more number for the user to keep track of.
+    #[must_use]
     pub fn jobs_hint(&self) -> Option<String> {
         let running = self.jobs.iter().filter(|job| job.running()).count();
         match (running, self.jobs.len()) {
@@ -1996,6 +2003,7 @@ impl App {
     }
 
     /// The skill under the cursor.
+    #[must_use]
     pub fn chosen_skill(&self) -> Option<&picogent_core::skill::Skill> {
         self.skills.get(self.skill_index)
     }
@@ -2025,6 +2033,7 @@ impl App {
     }
 
     /// The picked message, with a short quote of it.
+    #[must_use]
     pub fn picked(&self) -> Option<(String, String)> {
         let Mode::Picking { at } = self.mode else { return None };
         let row = self.rows.get(at)?;
@@ -2270,6 +2279,7 @@ impl App {
     }
 
     /// Whether `/undo` would do anything, read fresh from the log.
+    #[must_use]
     pub fn can_undo(&self, runtime: &Runtime) -> bool {
         self.session_id
             .as_ref()
@@ -2389,14 +2399,12 @@ impl App {
             report.input, report.output, report.cost
         );
         for row in report.by_model.iter().take(3) {
-            text.push_str(&format!("\n  {} · ${:.4}", row.key, row.cost));
+            write!(text, "\n  {} · ${:.4}", row.key, row.cost).ok();
         }
         self.push_row(Row::Notice { text });
     }
 
-    // -----------------------------------------------------------------------
     // Commands the engine could do and the TUI never asked for
-    // -----------------------------------------------------------------------
     //
     // Each of these existed on `SessionManager` and had no way to be reached.
     // They are transcript rows rather than new modes on purpose: all seven
@@ -2459,7 +2467,7 @@ impl App {
             let tools =
                 if off.is_empty() { String::new() } else { format!(" — no {}", off.join(", ")) };
             let kind = if agent.is_selectable() { "" } else { " (subagent)" };
-            text.push_str(&format!("\n{marker} {}{kind}{tools}", agent.name));
+            write!(text, "\n{marker} {}{kind}{tools}", agent.name).ok();
         }
         text.push_str("\n/agents <name> to switch");
         self.push_row(Row::Notice { text });
@@ -2587,10 +2595,10 @@ impl App {
         for (provider, model) in all.iter().take(24) {
             let id = format!("{}/{}", provider.id, model.id);
             let marker = if Some(&id) == current.as_ref() { "*" } else { " " };
-            text.push_str(&format!("\n{marker} {id}"));
+            write!(text, "\n{marker} {id}").ok();
         }
         if all.len() > 24 {
-            text.push_str(&format!("\n… and {} more", all.len() - 24));
+            write!(text, "\n… and {} more", all.len() - 24).ok();
         }
         text.push_str("\n/model <id> to switch");
         self.push_row(Row::Notice { text });
@@ -2705,7 +2713,7 @@ impl App {
                 let mut text = format!("{} queued", plural(pending.len(), "message"));
                 for item in pending {
                     let head: String = item.payload.chars().take(60).collect();
-                    text.push_str(&format!("\n  {}", item.payload.lines().next().unwrap_or(&head)));
+                    write!(text, "\n  {}", item.payload.lines().next().unwrap_or(&head)).ok();
                 }
                 self.push_row(Row::Notice { text });
             }
@@ -2728,16 +2736,16 @@ impl App {
             format!("{} MCP server(s) connected", names.len())
         };
         for name in &names {
-            text.push_str(&format!("\n  {name}"));
+            write!(text, "\n  {name}").ok();
         }
         // Failures are listed even when nothing connected, because "no servers"
         // and "every server you configured failed" are different situations and
         // the second is the one worth knowing about.
         for failure in failures {
-            text.push_str(&format!("\n  {} — {}", failure.server, failure.reason));
+            write!(text, "\n  {} — {}", failure.server, failure.reason).ok();
         }
         if !names.is_empty() {
-            text.push_str(&format!("\n{} tool(s) offered", registry.tools().len()));
+            write!(text, "\n{} tool(s) offered", registry.tools().len()).ok();
         }
         self.push_row(Row::Notice { text });
     }

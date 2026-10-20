@@ -34,11 +34,10 @@ pub fn run(cwd: std::path::PathBuf) -> std::io::Result<()> {
     enable_raw_mode()?;
     let mut stdout = std::io::stdout();
     execute!(stdout, EnterAlternateScreen)?;
-    // Capture is a terminal mode, so this is the only moment `tui.mouse` can
-    // be honoured — which is why the resolved settings have to be kept on the
-    // runtime rather than re-read from a file mid-loop. Without capture the
-    // terminal swallows clicks for its own selection; with it, the app is
-    // responsible for what they mean.
+    // Capture is a terminal mode and the only moment `tui.mouse` can be
+    // honoured, so the resolved settings stay on the runtime rather than being
+    // re-read mid-loop. Without capture the terminal swallows clicks for its
+    // own selection; with it, the app owns what they mean.
     //
     // No view consumes clicks yet, so today this only affects whether the
     // terminal's own mouse handling is disabled.
@@ -69,12 +68,9 @@ fn event_loop(
     let mut app = App::new(runtime);
     // Reopen anything a previous process left mid-turn, and say what happened.
     //
-    // `Runtime::recover` existed and was never called, so a session interrupted
-    // by a crash or a closed laptop was simply never reopened — it sat in the
-    // list looking like any other finished conversation. The events it publishes
-    // arrive on the subscription below, so the rows would appear anyway; what
-    // needs this call is the *reopening*, and the reason text is what a user
-    // needs to know why their session looks different from how they left it.
+    // `Runtime::recover` was never called, so a session interrupted by a crash
+    // was never reopened. Its events reach the subscription below, so the rows
+    // appear anyway; what needs this call is the reopening, and the reason text.
     recover(tokio, &mut app, runtime);
     let mut events = runtime.bus.subscribe();
     let mut last_redraw = Instant::now();
@@ -95,13 +91,9 @@ fn event_loop(
 
         // Drain everything the engine published since the last tick.
         //
-        // `Lagged` is a real outcome and not an error to discard. It means the
-        // ring overwrote events this subscriber never read, so the view on
-        // screen has a hole in it — the durable log still has them, but the UI
-        // never replays, so "replayable" is a property of the log and not of
-        // what the user is looking at. The transcript is reloaded instead, which
-        // is the only way to close the gap: the dropped events were already
-        // recorded, so what is missing is on screen, not on disk.
+        // `Lagged` is a real outcome, not an error to discard: the ring overwrote
+        // events this subscriber never read, so the view has a hole in it. The
+        // durable log still has them, so the transcript is reloaded to close it.
         let mut changed = false;
         let mut lagged = 0u64;
         loop {

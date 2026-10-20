@@ -13,12 +13,13 @@
 //! happened here.
 //!
 //! Unknown values fall back to the default and are reported in
-//! [`Settings::problems`], so `/config` or a warning can name them. Silently
+//! `Settings::resolve`, so `/config` or a warning can name them. Silently
 //! substituting a default for `"sidebar": "narrow"` would leave the user
 //! hunting for a setting that appears to be set.
 
 use crate::state::Theme;
 use picogent_core::config::{Config, TuiConfig};
+use std::fmt::Write;
 
 /// Whether the session list can be opened at all.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -42,6 +43,7 @@ pub enum DiffView {
 
 impl DiffView {
     /// Renders a change in this style, resolving `Auto` against the width.
+    #[must_use]
     pub fn render(self, before: &str, after: &str, width: u16) -> String {
         self.resolve(width).render_fixed(before, after, width)
     }
@@ -99,12 +101,14 @@ fn render_split(before: &str, after: &str, width: u16) -> String {
             DiffOp::Delete => (line.text.clone(), String::new()),
             DiffOp::Insert => (String::new(), line.text.clone()),
         };
-        out.push_str(&format!(
-            "{:<width$} | {:<width$}\n",
+        writeln!(
+            out,
+            "{:<width$} | {:<width$}",
             clip(&old_text, half),
             clip(&new_text, half),
             width = half
-        ));
+        )
+        .ok();
     }
     if out.trim().is_empty() {
         out.push_str("(no change)\n");
@@ -171,6 +175,7 @@ impl Settings {
     /// existed and were both dead, so deleting one is a schema change and
     /// honouring both is a bug fix. The precedence is documented here so it is
     /// not a surprise.
+    #[must_use]
     pub fn from_config(config: &Config) -> (Settings, Vec<String>) {
         Self::resolve(&config.tui, config.theme.as_deref())
     }

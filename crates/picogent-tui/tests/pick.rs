@@ -416,9 +416,7 @@ fn render_with(
         .join("\n")
 }
 
-// ---------------------------------------------------------------------------
 // Confirming a permanent revert
-// ---------------------------------------------------------------------------
 
 /// What the store holds, as ids.
 fn stored(harness: &support::Harness) -> Vec<String> {
