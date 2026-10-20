@@ -175,10 +175,12 @@ jobs:
         #
         # So each crate is published on its own, and the order is the
         # dependency order: the store, then the engine that uses it, then the
-        # product that uses both.
+        # toolbox that is built on the engine, then the product that uses all
+        # three.
         run: |
           cargo publish --locked -p picogent-store
           cargo publish --locked -p picogent-engine
+          cargo publish --locked -p picogent-tools
           cargo publish --locked -p picogent
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
