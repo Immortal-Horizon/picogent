@@ -6,6 +6,7 @@
 
 use std::path::PathBuf;
 
+#[must_use]
 pub fn home() -> PathBuf {
     std::env::var_os("PICOGENT_HOME")
         .or_else(|| std::env::var_os("HOME"))
@@ -14,6 +15,7 @@ pub fn home() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
+#[must_use]
 pub fn env_dir(key: &str, default: impl FnOnce() -> PathBuf) -> PathBuf {
     std::env::var_os(key)
         .filter(|value| !value.is_empty())

@@ -133,6 +133,7 @@ fn config(
 }
 
 /// Formats a session for machine consumption.
+#[must_use]
 pub fn session_json(session: &picogent_store::Session) -> serde_json::Value {
     json!({
         "id": session.id,

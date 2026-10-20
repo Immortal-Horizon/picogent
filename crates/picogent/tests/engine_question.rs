@@ -235,7 +235,7 @@ async fn turn(
                 if event.kind == kind::QUESTION_ASKED {
                     let id = event.data["id"].as_str().unwrap_or_default().to_string();
                     asked.push(event.data.clone());
-                    harness.chat.answer(&id, reply(&id)).await;
+                    let _ = harness.chat.answer(&id, reply(&id)).await;
                 } else if event.kind == kind::SESSION_EXECUTION_SUCCEEDED {
                     return asked;
                 } else if event.kind == kind::SESSION_EXECUTION_FAILED {
