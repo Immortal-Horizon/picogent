@@ -12,6 +12,21 @@ with one departure, stated below.
 
 ### Changed
 
+**The core is documented with examples that run.** Twenty-nine examples across
+the four crates, every one of them a doctest, so `cargo test` checks them. An
+example that is not run is a comment that is not checked; writing the
+projection example caught that the payload shape it assumed was not the one the
+code reads.
+
+The engine's example shows the whole of what a host provides: an identity, four
+ports, a tool set and a workspace. The store's shows opening the database and
+running the conformance suite against it. The toolbox's shows building the
+built-in set. The product's shows the identity, the runtime and the dispatch.
+The ports each have one, and the log has a working implementation of it.
+
+The engine's crate doc also said "Picogent core" and named a CLI and a TUI that
+are now one binary. It says what the crate is now.
+
 **The built-in tools moved to their own crate.** `picogent-tools` holds
 `read`, `write`, `edit`, `patch`, `glob`, `grep`, `shell`, `webfetch`,
 `browser`, `sandbox`, `websearch`, `skill`, `question` and `task` — and the
