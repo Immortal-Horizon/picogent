@@ -105,15 +105,9 @@ fn read_request(stream: &mut std::net::TcpStream) -> Value {
 }
 
 fn binary() -> std::path::PathBuf {
-    let mut path = std::env::current_exe().expect("test binary path");
-    path.pop();
-    if path.ends_with("deps") {
-        path.pop();
-    }
-    // The platform's executable suffix: `.exe` on Windows, nothing on Unix.
-    // See the same helper in `cli.rs` - a fixed spelling meant this lookup
-    // could never succeed off Windows.
-    path.join(format!("picogent{}", std::env::consts::EXE_SUFFIX))
+    // Cargo sets `CARGO_BIN_EXE_picogent` for integration tests, pointing at the
+    // binary it just built. See the same helper in `cli.rs`.
+    std::path::PathBuf::from(env!("CARGO_BIN_EXE_picogent"))
 }
 
 struct Fixture {

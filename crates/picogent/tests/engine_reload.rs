@@ -87,11 +87,9 @@ async fn a_reload_connects_a_server_that_failed_the_first_time() {
     let broken = vec!["picogent-no-such-binary-xyz".to_string()];
     let mut first = HashMap::new();
     first.insert("fixture".to_string(), config(broken));
-    let first = neurust::mcp::McpRegistry::connect_all(
-        &first,
-        &neurust::identity::Identity::anonymous(),
-    )
-    .await;
+    let first =
+        neurust::mcp::McpRegistry::connect_all(&first, &neurust::identity::Identity::anonymous())
+            .await;
     assert!(!first.failures().is_empty(), "the first attempt should fail");
 
     // Reload: the real fixture.
@@ -105,11 +103,9 @@ async fn a_reload_connects_a_server_that_failed_the_first_time() {
             ..Default::default()
         },
     );
-    let second = neurust::mcp::McpRegistry::connect_all(
-        &second,
-        &neurust::identity::Identity::anonymous(),
-    )
-    .await;
+    let second =
+        neurust::mcp::McpRegistry::connect_all(&second, &neurust::identity::Identity::anonymous())
+            .await;
     assert!(second.failures().is_empty(), "the reload should connect: {:?}", second.failures());
     assert_eq!(second.server_names(), vec!["fixture".to_string()]);
     assert_eq!(second.tools().len(), 1);

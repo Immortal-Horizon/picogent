@@ -28,8 +28,7 @@ async fn the_model_can_read_back_what_it_was_told_it_saved() {
 
     let body = "needle\n".repeat(20_000);
     let full = body.len();
-    let spilled =
-        neurust::spill::bounded(dir.path(), &body, 30_000, &ctx.session_id, &ctx.call_id);
+    let spilled = neurust::spill::bounded(dir.path(), &body, 30_000, &ctx.session_id, &ctx.call_id);
     let mut sent = spilled.text.clone();
     if let Some(note) = spilled.note() {
         sent.push_str(&note);

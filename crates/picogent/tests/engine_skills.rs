@@ -245,8 +245,7 @@ fn naming_a_skill_in_the_message_injects_it() {
         &neurust::identity::Identity::anonymous(),
     );
 
-    let (text, found) =
-        neurust::skill::resolve_mentions("ship it with @release please", &skills);
+    let (text, found) = neurust::skill::resolve_mentions("ship it with @release please", &skills);
     assert_eq!(found.matched, vec!["release".to_string()]);
     assert!(text.contains("Bump the version before tagging."), "{text}");
     assert!(text.contains("@release"), "the user must still see what they typed: {text}");

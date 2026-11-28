@@ -6,24 +6,12 @@
 use std::process::{Command, Output};
 
 fn binary() -> std::path::PathBuf {
-    // The integration test binary lives next to the CLI binary.
-    let mut path = std::env::current_exe().expect("test binary path");
-    path.pop();
-    if path.ends_with("deps") {
-        path.pop();
-    }
-    // The binary's name carries the platform's executable suffix: `.exe` on
-    // Windows, nothing on Unix. Looking for one spelling meant this helper
-    // could never find the binary on Linux or macOS, so **every CLI test in
-    // this file failed there** with "No such file or directory" — which reads
-    // like a broken build rather than a broken lookup, and is why the suite
-    // was green on the machine that wrote it and red everywhere else.
-    let exe = format!("picogent{}", std::env::consts::EXE_SUFFIX);
-    if path.join("picogent").join(&exe).exists() {
-        path.join("picogent").join(exe)
-    } else {
-        path.join(exe)
-    }
+    // Cargo sets `CARGO_BIN_EXE_picogent` for integration tests, pointing at the
+    // binary it just built. That path does not depend on where the build
+    // directory puts things, which a hand-rolled sibling lookup did: it assumed
+    // the test binary sat in `deps/`, and broke when the layout moved test
+    // binaries under `build/<pkg>/<hash>/out/`.
+    std::path::PathBuf::from(env!("CARGO_BIN_EXE_picogent"))
 }
 
 /// Runs the CLI with an isolated config + data directory.

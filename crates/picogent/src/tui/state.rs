@@ -1512,9 +1512,7 @@ impl App {
         let text = match &expansion {
             Some(expansion) => expansion.text.clone(),
             None => {
-                if let Err(err) =
-                    neurust::command::check_expansion(&typed, &runtime.commands())
-                {
+                if let Err(err) = neurust::command::check_expansion(&typed, &runtime.commands()) {
                     self.push_row(Row::Notice { text: err });
                     return;
                 }

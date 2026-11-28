@@ -17,9 +17,9 @@
 //! tools whichever front end is driving, and each of those five sections must
 //! be visible in what the tool actually holds.
 
-use picogent::runtime::{FrontEnd, Runtime};
 use neurust::tool::Tool;
 use neurust_store::Store;
+use picogent::runtime::{FrontEnd, Runtime};
 use std::sync::Arc;
 
 /// A runtime over a temporary workspace, with exactly this configuration.
@@ -96,12 +96,11 @@ async fn the_sandbox_tool_is_built_from_the_configuration() {
     )
     .await;
 
-    let read = with_tool::<neurust_tools::tool::sandbox::SandboxTool, _>(
-        &runtime,
-        "sandbox",
-        |sandbox| (sandbox.config().runtime.clone(), sandbox.config().image.clone()),
-    )
-    .expect("the sandbox tool is always offered");
+    let read =
+        with_tool::<neurust_tools::tool::sandbox::SandboxTool, _>(&runtime, "sandbox", |sandbox| {
+            (sandbox.config().runtime.clone(), sandbox.config().image.clone())
+        })
+        .expect("the sandbox tool is always offered");
     assert_eq!(read.0.as_deref(), Some("podman"));
     assert_eq!(read.1, "python:3.12-slim");
 }
@@ -132,12 +131,11 @@ async fn the_tools_section_reaches_the_tools_it_names() {
     )
     .await;
 
-    let webfetch = with_tool::<neurust_tools::tool::webfetch::WebFetchTool, _>(
-        &runtime,
-        "webfetch",
-        |tool| tool.timeout_ms(),
-    )
-    .expect("the webfetch tool is always offered");
+    let webfetch =
+        with_tool::<neurust_tools::tool::webfetch::WebFetchTool, _>(&runtime, "webfetch", |tool| {
+            tool.timeout_ms()
+        })
+        .expect("the webfetch tool is always offered");
     assert_eq!(webfetch, 5000);
 
     let browser =

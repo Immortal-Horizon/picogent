@@ -120,12 +120,11 @@ impl Mock {
 fn config_for(url: &str) -> Config {
     let mut config = Config::default();
     config.model = Some("mock/test-model".to_string());
-    config.permissions =
-        neurust::config::PermissionSpec(vec![neurust::config::PermissionRule {
-            action: "*".to_string(),
-            resource: "*".to_string(),
-            effect: neurust::config::Effect::Allow,
-        }]);
+    config.permissions = neurust::config::PermissionSpec(vec![neurust::config::PermissionRule {
+        action: "*".to_string(),
+        resource: "*".to_string(),
+        effect: neurust::config::Effect::Allow,
+    }]);
     config.provider.insert(
         "mock".to_string(),
         neurust::config::ProviderConfig {
@@ -148,8 +147,7 @@ fn manager(
     workspace: &std::path::Path,
 ) -> (SessionManager, Bus, Arc<neurust_store::Store>) {
     let catalog = Catalog::bundled().clone();
-    let registry =
-        Registry::build(&config, &catalog, &neurust::identity::Identity::anonymous());
+    let registry = Registry::build(&config, &catalog, &neurust::identity::Identity::anonymous());
     let store = Arc::new(neurust_store::Store::memory().unwrap());
     let storage = neurust_store::ports::storage(&store);
     let bus = Bus::with_log(1024, storage.log().clone());

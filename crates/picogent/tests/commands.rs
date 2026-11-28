@@ -311,10 +311,12 @@ fn queue_lists_only_what_is_still_pending() {
     let session = open_session(&harness, &mut app);
     harness
         .tokio
-        .block_on(harness.runtime.manager.queue(
-            &session.id,
-            neurust::session::PromptInput::new(String::from("second thing")),
-        ))
+        .block_on(
+            harness.runtime.manager.queue(
+                &session.id,
+                neurust::session::PromptInput::new(String::from("second thing")),
+            ),
+        )
         .expect("queue a prompt");
 
     run(&harness, &mut app, "/queue");
@@ -470,9 +472,7 @@ fn open_session(harness: &support::Harness, app: &mut App) -> neurust_store::Ses
 /// struct has a dozen fields, a hand-built one that missed one would be a
 /// different kind of test, and this is the same call the app makes.
 fn make_session(harness: &support::Harness, title: &str) -> neurust_store::Session {
-    let options = neurust::session::CreateOptions {
-        title: Some(title.to_string()),
-        ..Default::default()
-    };
+    let options =
+        neurust::session::CreateOptions { title: Some(title.to_string()), ..Default::default() };
     harness.tokio.block_on(harness.runtime.manager.create(options)).expect("create a session")
 }

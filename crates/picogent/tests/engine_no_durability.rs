@@ -107,8 +107,7 @@ fn the_in_memory_log_holds_what_was_written() {
         .expect("a fact is appended");
     assert_eq!(log.cursor("ses_memory").expect("a cursor"), 1);
     assert_eq!(
-        log.count_of_kind("ses_memory", neurust::bus::kind::SESSION_CREATED)
-            .expect("a count"),
+        log.count_of_kind("ses_memory", neurust::bus::kind::SESSION_CREATED).expect("a count"),
         1
     );
 }

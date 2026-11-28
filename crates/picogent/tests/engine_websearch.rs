@@ -394,8 +394,7 @@ fn hosted_tool(provider: Arc<Counting>, gate: Arc<ConsentGate>) -> WebSearchTool
 
 /// A context with a front end attached, and one without.
 fn answerable() -> (ToolContext, Arc<neurust::interaction::Interaction>) {
-    let chat =
-        Arc::new(neurust::interaction::Interaction::new(neurust::Bus::new(64)));
+    let chat = Arc::new(neurust::interaction::Interaction::new(neurust::Bus::new(64)));
     chat.set_answerable(true);
     let mut ctx = context();
     ctx.interaction = Some(Arc::clone(&chat));
@@ -533,9 +532,7 @@ async fn nobody_to_ask_reports_rather_than_waits() {
     let tool = hosted_tool(Arc::clone(&provider), Arc::clone(&gate));
     // An `Interaction` with no front end attached: present, but deaf.
     let mut ctx = context();
-    ctx.interaction = Some(Arc::new(neurust::interaction::Interaction::new(
-        neurust::Bus::new(8),
-    )));
+    ctx.interaction = Some(Arc::new(neurust::interaction::Interaction::new(neurust::Bus::new(8))));
 
     let outcome = tokio::time::timeout(
         std::time::Duration::from_secs(5),

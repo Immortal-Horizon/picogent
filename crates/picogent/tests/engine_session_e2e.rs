@@ -284,12 +284,11 @@ async fn wait_for_event(bus: &Bus, session_id: &str, kind: &str) -> Value {
 fn config_for(url: &str) -> Config {
     let mut config = Config::default();
     config.model = Some("mock/test-model".to_string());
-    config.permissions =
-        neurust::config::PermissionSpec(vec![neurust::config::PermissionRule {
-            action: "*".to_string(),
-            resource: "*".to_string(),
-            effect: neurust::config::Effect::Allow,
-        }]);
+    config.permissions = neurust::config::PermissionSpec(vec![neurust::config::PermissionRule {
+        action: "*".to_string(),
+        resource: "*".to_string(),
+        effect: neurust::config::Effect::Allow,
+    }]);
     config.provider.insert(
         "mock".to_string(),
         neurust::config::ProviderConfig {
@@ -325,8 +324,7 @@ fn manager_with_permissions(
     mode: Mode,
 ) -> (SessionManager, Bus, Arc<neurust_store::Store>) {
     let catalog = Catalog::bundled().clone();
-    let registry =
-        Registry::build(&config, &catalog, &neurust::identity::Identity::anonymous());
+    let registry = Registry::build(&config, &catalog, &neurust::identity::Identity::anonymous());
     let store = Arc::new(neurust_store::Store::memory().unwrap());
     let storage = neurust_store::ports::storage(&store);
     let bus = Bus::with_log(1024, storage.log().clone());
@@ -423,12 +421,11 @@ async fn denied_permissions_surface_as_tool_errors() {
 
     let mut config = config_for(&server.url);
     // Only reads are permitted.
-    config.permissions =
-        neurust::config::PermissionSpec(vec![neurust::config::PermissionRule {
-            action: "read".to_string(),
-            resource: "*".to_string(),
-            effect: neurust::config::Effect::Allow,
-        }]);
+    config.permissions = neurust::config::PermissionSpec(vec![neurust::config::PermissionRule {
+        action: "read".to_string(),
+        resource: "*".to_string(),
+        effect: neurust::config::Effect::Allow,
+    }]);
     let (manager, bus, _store) = manager(config, dir.path());
     let session = manager.create(CreateOptions::default()).await.unwrap();
     manager.prompt(&session.id, PromptInput::new("run it".to_string())).await.unwrap();
@@ -520,8 +517,7 @@ fn durable_manager(
     workspace: &std::path::Path,
 ) -> (SessionManager, Bus, Arc<neurust_store::Store>) {
     let catalog = Catalog::bundled().clone();
-    let registry =
-        Registry::build(&config, &catalog, &neurust::identity::Identity::anonymous());
+    let registry = Registry::build(&config, &catalog, &neurust::identity::Identity::anonymous());
     let store = Arc::new(neurust_store::Store::open(db_path).unwrap());
     let storage = neurust_store::ports::storage(&store);
     let bus = Bus::with_log(1024, storage.log().clone());
@@ -1276,11 +1272,7 @@ async fn an_interrupted_session_is_reopened() {
     let session = manager.create(CreateOptions::default()).await.unwrap();
     // Exactly what a crash mid-turn leaves: the execution opened, nothing
     // closed it.
-    bus.publish(
-        neurust::bus::kind::SESSION_EXECUTION_STARTED,
-        Some(&session.id),
-        json!({}),
-    );
+    bus.publish(neurust::bus::kind::SESSION_EXECUTION_STARTED, Some(&session.id), json!({}));
     assert!(store.has_execution_claim(&session.id).unwrap());
 
     let recovered = manager.recover().await.unwrap();
@@ -1297,10 +1289,7 @@ async fn an_interrupted_session_is_reopened() {
     );
     assert_eq!(
         store
-            .count_events_of_kind(
-                &session.id,
-                neurust::bus::kind::SESSION_EXECUTION_RECOVERED
-            )
+            .count_events_of_kind(&session.id, neurust::bus::kind::SESSION_EXECUTION_RECOVERED)
             .unwrap(),
         1
     );
@@ -1609,17 +1598,14 @@ async fn a_tool_disabled_for_the_agent_is_refused() {
     // An agent that may read but may not shell.
     let mut tools = std::collections::HashMap::new();
     tools.insert("shell".to_string(), false);
-    config.agent.insert(
-        "reader".to_string(),
-        neurust::config::AgentConfig { tools, ..Default::default() },
-    );
+    config
+        .agent
+        .insert("reader".to_string(), neurust::config::AgentConfig { tools, ..Default::default() });
     // The configuration under test, checked here rather than inside the mock
     // server: the server's handler runs in its own task, so a failed assertion
     // in there panics that task and the test still reports success.
-    let loaded =
-        neurust::agent::load(&config, &neurust::identity::Identity::anonymous());
-    let reader =
-        neurust::agent::get(&loaded, "reader").expect("the configured agent is missing");
+    let loaded = neurust::agent::load(&config, &neurust::identity::Identity::anonymous());
+    let reader = neurust::agent::get(&loaded, "reader").expect("the configured agent is missing");
     assert_eq!(
         reader.tools.get("shell"),
         Some(&false),
@@ -1695,10 +1681,9 @@ async fn the_gate_is_per_agent_not_per_process() {
     let mut config = config_for(&server.url);
     let mut tools = std::collections::HashMap::new();
     tools.insert("shell".to_string(), false);
-    config.agent.insert(
-        "reader".to_string(),
-        neurust::config::AgentConfig { tools, ..Default::default() },
-    );
+    config
+        .agent
+        .insert("reader".to_string(), neurust::config::AgentConfig { tools, ..Default::default() });
     let (manager, bus, _store) = manager(config, dir.path());
 
     // The restricted agent first, so its offer is recorded before anything else.

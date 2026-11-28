@@ -10,8 +10,8 @@ mod support {
     include!("support/mod.rs");
 }
 
-use picogent::tui::state::{App, Mode};
 use neurust::shell::{Job, Outcome};
+use picogent::tui::state::{App, Mode};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use serde_json::Value;

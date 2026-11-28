@@ -10,8 +10,8 @@ mod support {
     include!("support/mod.rs");
 }
 
-use picogent::tui::state::{App, MessageAction, Row};
 use neurust::bus::{Event, kind};
+use picogent::tui::state::{App, MessageAction, Row};
 use serde_json::json;
 
 fn handle() -> tokio::runtime::Handle {
