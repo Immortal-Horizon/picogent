@@ -49,7 +49,7 @@ pub fn harness_configured<F: FnOnce(&std::path::Path)>(config: &str, seed: F) ->
     let root = dir.path().to_path_buf();
     std::fs::write(root.join("picogent.json"), config).expect("config");
     seed(&root);
-    let store = picogent_store::Store::memory().expect("store");
+    let store = neurust_store::Store::memory().expect("store");
     // Building a runtime contacts MCP servers, so it needs a runtime of its own.
     let tokio = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)

@@ -8,13 +8,13 @@
 //! query, twice, and conclude the topic is undocumented. A model told the
 //! instance has `json` missing from `search.formats` fixes one line.
 
-use picogent_engine::config::SearchProviderConfig as Config;
-use picogent_engine::config::{WebSearchConfig, WebSearchSelection};
-use picogent_engine::interaction::Outcome;
-use picogent_engine::tool::{Tool, ToolContext};
-use picogent_tools::search::consent::{Consent, ConsentGate};
-use picogent_tools::search::{self, Query, Registry};
-use picogent_tools::tool::websearch::WebSearchTool;
+use neurust::config::SearchProviderConfig as Config;
+use neurust::config::{WebSearchConfig, WebSearchSelection};
+use neurust::interaction::Outcome;
+use neurust::tool::{Tool, ToolContext};
+use neurust_tools::search::consent::{Consent, ConsentGate};
+use neurust_tools::search::{self, Query, Registry};
+use neurust_tools::tool::websearch::WebSearchTool;
 use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -22,7 +22,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 fn context() -> ToolContext {
     ToolContext {
-        identity: std::sync::Arc::new(picogent_engine::identity::Identity::anonymous()),
+        identity: std::sync::Arc::new(neurust::identity::Identity::anonymous()),
         subagent: None,
         interaction: None,
         interrupt: None,
@@ -30,10 +30,10 @@ fn context() -> ToolContext {
         session_id: "ses_1".into(),
         message_id: "msg_1".into(),
         call_id: "call_1".into(),
-        agent: picogent_engine::agent::Agent::fallback(),
+        agent: neurust::agent::Agent::fallback(),
         cwd: PathBuf::from("."),
         workspace_root: PathBuf::from("."),
-        bus: picogent_engine::Bus::new(8),
+        bus: neurust::Bus::new(8),
         permissions: None,
     }
 }
@@ -275,14 +275,14 @@ async fn count_is_honoured_up_to_the_configured_ceiling() {
 /// Advertising a tool that can only refuse spends a turn to discover it.
 #[tokio::test]
 async fn an_unconfigured_search_is_not_offered_as_a_tool() {
-    let tools = picogent_tools::builtin_with_search(Registry::new());
+    let tools = neurust_tools::builtin_with_search(Registry::new());
     assert!(tools.get("websearch").is_none(), "websearch is advertised with nowhere to search");
 }
 
 #[tokio::test]
 async fn a_configured_search_is_offered() {
     let (url, _seen) = serve("200 OK", "application/json", ANSWER).await;
-    let tools = picogent_tools::builtin_with_search(registry_for(&url));
+    let tools = neurust_tools::builtin_with_search(registry_for(&url));
     assert!(tools.get("websearch").is_some(), "a working search is not offered");
 }
 
@@ -299,7 +299,7 @@ async fn turning_search_off_removes_the_tool() {
     let registry = search::from_config(&config, "host/1.0");
     assert!(!registry.enabled());
 
-    let tools = picogent_tools::builtin_with_search(registry);
+    let tools = neurust_tools::builtin_with_search(registry);
     assert!(tools.get("websearch").is_none(), "a disabled search is still advertised");
 }
 
@@ -393,9 +393,9 @@ fn hosted_tool(provider: Arc<Counting>, gate: Arc<ConsentGate>) -> WebSearchTool
 }
 
 /// A context with a front end attached, and one without.
-fn answerable() -> (ToolContext, Arc<picogent_engine::interaction::Interaction>) {
+fn answerable() -> (ToolContext, Arc<neurust::interaction::Interaction>) {
     let chat =
-        Arc::new(picogent_engine::interaction::Interaction::new(picogent_engine::Bus::new(64)));
+        Arc::new(neurust::interaction::Interaction::new(neurust::Bus::new(64)));
     chat.set_answerable(true);
     let mut ctx = context();
     ctx.interaction = Some(Arc::clone(&chat));
@@ -407,7 +407,7 @@ fn answerable() -> (ToolContext, Arc<picogent_engine::interaction::Interaction>)
 /// Polls for the question rather than sleeping a guess, and gives up rather
 /// than hanging: a test that passes because the question never appeared is
 /// worse than one that fails.
-async fn answer_with(chat: Arc<picogent_engine::interaction::Interaction>, reply: &'static str) {
+async fn answer_with(chat: Arc<neurust::interaction::Interaction>, reply: &'static str) {
     for _ in 0..400 {
         if let Some(first) = chat.list().await.first() {
             let _ = chat.answer(&first.id, Outcome::Answered(vec![reply.into()])).await;
@@ -508,9 +508,9 @@ async fn saying_no_stops_the_search_for_the_session() {
 /// "Yes, always" is the difference between writing a row and not.
 #[tokio::test]
 async fn yes_always_survives_a_new_process() {
-    let store = Arc::new(picogent_store::Store::memory().expect("store"));
+    let store = Arc::new(neurust_store::Store::memory().expect("store"));
     let provider = Counting::hosted("hosted");
-    let gate = Arc::new(ConsentGate::new(Some(picogent_store::ports::state(&store)), false));
+    let gate = Arc::new(ConsentGate::new(Some(neurust_store::ports::state(&store)), false));
     let (ctx, chat) = answerable();
     let answering = tokio::spawn(answer_with(chat, "Yes, always"));
     hosted_tool(Arc::clone(&provider), Arc::clone(&gate))
@@ -533,8 +533,8 @@ async fn nobody_to_ask_reports_rather_than_waits() {
     let tool = hosted_tool(Arc::clone(&provider), Arc::clone(&gate));
     // An `Interaction` with no front end attached: present, but deaf.
     let mut ctx = context();
-    ctx.interaction = Some(Arc::new(picogent_engine::interaction::Interaction::new(
-        picogent_engine::Bus::new(8),
+    ctx.interaction = Some(Arc::new(neurust::interaction::Interaction::new(
+        neurust::Bus::new(8),
     )));
 
     let outcome = tokio::time::timeout(

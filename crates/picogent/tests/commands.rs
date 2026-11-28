@@ -313,7 +313,7 @@ fn queue_lists_only_what_is_still_pending() {
         .tokio
         .block_on(harness.runtime.manager.queue(
             &session.id,
-            picogent_engine::session::PromptInput::new(String::from("second thing")),
+            neurust::session::PromptInput::new(String::from("second thing")),
         ))
         .expect("queue a prompt");
 
@@ -364,10 +364,10 @@ fn compact_refuses_while_a_turn_is_running() {
     // sets it directly is testing a state the app can never be in.
     app.on_event(
         &harness.runtime,
-        &picogent_engine::bus::Event {
+        &neurust::bus::Event {
             id: "evt_1".into(),
             created: 0,
-            kind: picogent_engine::bus::kind::SESSION_EXECUTION_STARTED.into(),
+            kind: neurust::bus::kind::SESSION_EXECUTION_STARTED.into(),
             session_id: Some(session.id.clone()),
             data: json!({}),
             seq: None,
@@ -415,10 +415,10 @@ fn a_published_toast_reaches_the_status_bar() {
     let mut app = harness.app();
     app.on_event(
         &harness.runtime,
-        &picogent_engine::bus::Event {
+        &neurust::bus::Event {
             id: "evt_1".into(),
             created: 0,
-            kind: picogent_engine::bus::kind::TOAST.into(),
+            kind: neurust::bus::kind::TOAST.into(),
             // No session: a toast is not about a conversation, which is exactly
             // why it has to be handled before the session filter.
             session_id: None,
@@ -439,10 +439,10 @@ fn an_empty_toast_leaves_the_status_alone() {
     app.status = "something useful".into();
     app.on_event(
         &harness.runtime,
-        &picogent_engine::bus::Event {
+        &neurust::bus::Event {
             id: "evt_1".into(),
             created: 0,
-            kind: picogent_engine::bus::kind::TOAST.into(),
+            kind: neurust::bus::kind::TOAST.into(),
             session_id: None,
             data: json!({"message": "   "}),
             seq: None,
@@ -456,7 +456,7 @@ fn an_empty_toast_leaves_the_status_alone() {
 
 /// A real session, opened on the app, so the commands that need one are testing
 /// the command rather than the absence of a session.
-fn open_session(harness: &support::Harness, app: &mut App) -> picogent_store::Session {
+fn open_session(harness: &support::Harness, app: &mut App) -> neurust_store::Session {
     let session =
         harness.tokio.block_on(harness.runtime.manager.create(Default::default())).expect("create");
     app.sessions = harness.runtime.sessions(20);
@@ -469,8 +469,8 @@ fn open_session(harness: &support::Harness, app: &mut App) -> picogent_store::Se
 /// Through `manager.create` rather than by filling in a `Session` by hand: the
 /// struct has a dozen fields, a hand-built one that missed one would be a
 /// different kind of test, and this is the same call the app makes.
-fn make_session(harness: &support::Harness, title: &str) -> picogent_store::Session {
-    let options = picogent_engine::session::CreateOptions {
+fn make_session(harness: &support::Harness, title: &str) -> neurust_store::Session {
+    let options = neurust::session::CreateOptions {
         title: Some(title.to_string()),
         ..Default::default()
     };

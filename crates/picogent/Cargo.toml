@@ -17,9 +17,9 @@ name = "picogent"
 path = "src/main.rs"
 
 [dependencies]
-picogent-engine.workspace = true
-picogent-store.workspace = true
-picogent-tools.workspace = true
+neurust.workspace = true
+neurust-store.workspace = true
+neurust-tools.workspace = true
 anyhow.workspace = true
 clap.workspace = true
 crossterm = "0.27"

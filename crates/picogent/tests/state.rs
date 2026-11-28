@@ -259,7 +259,7 @@ fn palette_commands_survive_an_empty_app() {
     assert!(app.should_quit, "/quit should still work with no session open");
 }
 
-fn event(kind: &str, data: serde_json::Value) -> picogent_engine::bus::Event {
+fn event(kind: &str, data: serde_json::Value) -> neurust::bus::Event {
     event_with_session("ses_test", kind, data)
 }
 
@@ -267,8 +267,8 @@ fn event_with_session(
     session: &str,
     kind: &str,
     data: serde_json::Value,
-) -> picogent_engine::bus::Event {
-    picogent_engine::bus::Event {
+) -> neurust::bus::Event {
+    neurust::bus::Event {
         id: "evt_1".into(),
         created: 0,
         kind: kind.to_string(),
@@ -385,17 +385,17 @@ fn the_view_total_matches_the_session_row() {
         })
         .expect("seed");
 
-    let message = picogent_store::Message {
+    let message = neurust_store::Message {
         id: "msg_a1".to_string(),
         session_id: "ses_cost".to_string(),
-        role: picogent_store::Role::Assistant,
+        role: neurust_store::Role::Assistant,
         created_at: 1,
         completed_at: Some(1),
         agent_id: None,
         model_ref: None,
         finish: Some("stop".to_string()),
         error: None,
-        tokens: picogent_store::TokenUsage::default(),
+        tokens: neurust_store::TokenUsage::default(),
         cost: 0.0,
     };
     store.insert_message(&message).expect("message");
@@ -461,17 +461,17 @@ fn reopening_a_session_restores_its_totals() {
         .expect("seed");
 
     for (id, cost) in [("ses_a", 0.10), ("ses_b", 0.40)] {
-        let message = picogent_store::Message {
+        let message = neurust_store::Message {
             id: format!("msg_{id}"),
             session_id: id.to_string(),
-            role: picogent_store::Role::Assistant,
+            role: neurust_store::Role::Assistant,
             created_at: 1,
             completed_at: Some(1),
             agent_id: None,
             model_ref: None,
             finish: Some("stop".to_string()),
             error: None,
-            tokens: picogent_store::TokenUsage {
+            tokens: neurust_store::TokenUsage {
                 input: 100,
                 output: 50,
                 reasoning: 0,

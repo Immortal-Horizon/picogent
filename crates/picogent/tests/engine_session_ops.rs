@@ -1,17 +1,17 @@
 //! Fork, revert and rename, against a session that has actually run.
 //!
-//! The store-level projections are covered in `picogent-store`'s own tests. This
+//! The store-level projections are covered in `neurust-store`'s own tests. This
 //! file is about the things only a real manager can get wrong: a fork that is
 //! invisible in the session list, a revert that runs while a turn is in flight,
 //! a rename that the actor's stale copy silently undoes at the end of the turn.
 
-use picogent_engine::Bus;
-use picogent_engine::catalog::Catalog;
-use picogent_engine::config::Config;
-use picogent_engine::permission::{Mode, Permissions};
-use picogent_engine::provider::registry::Registry;
-use picogent_engine::session::{CreateOptions, PromptInput, SessionManager};
-use picogent_store::Session;
+use neurust::Bus;
+use neurust::catalog::Catalog;
+use neurust::config::Config;
+use neurust::permission::{Mode, Permissions};
+use neurust::provider::registry::Registry;
+use neurust::session::{CreateOptions, PromptInput, SessionManager};
+use neurust_store::Session;
 use serde_json::{Value, json};
 use std::fmt::Write;
 use std::sync::{Arc, Mutex};
@@ -121,14 +121,14 @@ fn config_for(url: &str) -> Config {
     let mut config = Config::default();
     config.model = Some("mock/test-model".to_string());
     config.permissions =
-        picogent_engine::config::PermissionSpec(vec![picogent_engine::config::PermissionRule {
+        neurust::config::PermissionSpec(vec![neurust::config::PermissionRule {
             action: "*".to_string(),
             resource: "*".to_string(),
-            effect: picogent_engine::config::Effect::Allow,
+            effect: neurust::config::Effect::Allow,
         }]);
     config.provider.insert(
         "mock".to_string(),
-        picogent_engine::config::ProviderConfig {
+        neurust::config::ProviderConfig {
             api: Some("anthropic".to_string()),
             base_url: Some(url.to_string()),
             ..Default::default()
@@ -146,12 +146,12 @@ fn config_for(url: &str) -> Config {
 fn manager(
     config: Config,
     workspace: &std::path::Path,
-) -> (SessionManager, Bus, Arc<picogent_store::Store>) {
+) -> (SessionManager, Bus, Arc<neurust_store::Store>) {
     let catalog = Catalog::bundled().clone();
     let registry =
-        Registry::build(&config, &catalog, &picogent_engine::identity::Identity::anonymous());
-    let store = Arc::new(picogent_store::Store::memory().unwrap());
-    let storage = picogent_store::ports::storage(&store);
+        Registry::build(&config, &catalog, &neurust::identity::Identity::anonymous());
+    let store = Arc::new(neurust_store::Store::memory().unwrap());
+    let storage = neurust_store::ports::storage(&store);
     let bus = Bus::with_log(1024, storage.log().clone());
     let permissions = Arc::new(Permissions::new(
         &config,
@@ -167,11 +167,11 @@ fn manager(
             Arc::clone(&storage),
             bus.clone(),
             Arc::new(registry),
-            Arc::new(picogent_tools::builtin()),
+            Arc::new(neurust_tools::builtin()),
             permissions,
             workspace.to_path_buf(),
             workspace.to_path_buf(),
-            std::sync::Arc::new(picogent_engine::identity::Identity::anonymous()),
+            std::sync::Arc::new(neurust::identity::Identity::anonymous()),
         ),
         bus,
         store,
@@ -206,7 +206,7 @@ async fn turn(manager: &SessionManager, bus: &Bus, session: &str, text: &str) {
     panic!("timed out waiting for the turn to finish");
 }
 
-fn transcript(store: &picogent_store::Store, session: &str) -> Vec<String> {
+fn transcript(store: &neurust_store::Store, session: &str) -> Vec<String> {
     store
         .transcript(session, None, 500)
         .unwrap()
@@ -219,7 +219,7 @@ fn transcript(store: &picogent_store::Store, session: &str) -> Vec<String> {
 ///
 /// Forked messages get fresh ids by design, so a fork can only be compared to
 /// its source by what it says — which is the thing anyone actually cares about.
-fn text_of(store: &picogent_store::Store, session: &str) -> Vec<String> {
+fn text_of(store: &neurust_store::Store, session: &str) -> Vec<String> {
     store
         .transcript(session, None, 500)
         .unwrap()
@@ -234,7 +234,7 @@ fn text_of(store: &picogent_store::Store, session: &str) -> Vec<String> {
 async fn converse(
     manager: &SessionManager,
     bus: &Bus,
-    store: &picogent_store::Store,
+    store: &neurust_store::Store,
     turns: u32,
 ) -> (Session, Vec<String>) {
     let session = manager.create(CreateOptions::default()).await.unwrap();
@@ -480,11 +480,11 @@ async fn a_revert_resets_the_instruction_epoch() {
     let (manager, bus, store) = manager(config_for(&mock.url), dir.path());
 
     let (session, _) = converse(&manager, &bus, &store, 1).await;
-    let before = picogent_engine::instructions::epoch(&session.id, store.as_ref()).unwrap();
+    let before = neurust::instructions::epoch(&session.id, store.as_ref()).unwrap();
     assert!(!before.initial_blob_ids.is_empty(), "the fixture recorded no instructions");
 
     manager.revert(&session.id, None).await.unwrap();
-    let after = picogent_engine::instructions::epoch(&session.id, store.as_ref()).unwrap();
+    let after = neurust::instructions::epoch(&session.id, store.as_ref()).unwrap();
     assert!(after.initial_blob_ids.is_empty(), "a revert kept the instruction baseline");
     assert!(after.updated_blob_ids.is_empty());
 }
@@ -530,7 +530,7 @@ async fn a_revert_reports_prompts_that_are_still_waiting() {
         .admit(
             &session.id,
             &PromptInput::queued("still waiting"),
-            picogent_store::inbox::Delivery::Queue,
+            neurust_store::inbox::Delivery::Queue,
         )
         .unwrap();
 

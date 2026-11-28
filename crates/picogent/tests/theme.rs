@@ -345,7 +345,7 @@ fn the_tab_strip_is_legible_in_both_themes() {
         app.sessions = ["alpha".into(), "beta".into(), "gamma".into()]
             .into_iter()
             .enumerate()
-            .map(|(index, title)| picogent_store::Session {
+            .map(|(index, title)| neurust_store::Session {
                 id: format!("ses_{index}"),
                 parent_id: None,
                 forked_from: None,

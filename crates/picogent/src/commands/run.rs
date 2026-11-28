@@ -5,8 +5,8 @@
 
 use crate::cli::Format;
 use crate::runtime::Runtime;
-use picogent_engine::bus::{Event, kind};
-use picogent_engine::session::{CreateOptions, PromptInput, SessionManager};
+use neurust::bus::{Event, kind};
+use neurust::session::{CreateOptions, PromptInput, SessionManager};
 use serde_json::json;
 
 /// Events that only drive the live text view; not interesting as records.
@@ -55,7 +55,7 @@ pub async fn execute(runtime: &Runtime, options: RunOptions) -> Result<(), Strin
         eprintln!("session {}", session.id);
         eprintln!("model   {}", runtime.describe_model(options.model.as_deref()));
         eprintln!("agent   {}", options.agent.as_deref().unwrap_or("build"));
-        if runtime.permissions.mode() == picogent_engine::permission::Mode::DenyAll {
+        if runtime.permissions.mode() == neurust::permission::Mode::DenyAll {
             eprintln!(
                 "note    tool permissions default to deny in headless mode; \
                  pass --auto or --yolo to allow them"
@@ -69,7 +69,7 @@ pub async fn execute(runtime: &Runtime, options: RunOptions) -> Result<(), Strin
     // command is not an error here: it is a message the user wants sent, and
     // `run` has always sent whatever it was given.
     let commands = runtime.commands();
-    let expansion = picogent_engine::command::resolve(&options.text, &commands);
+    let expansion = neurust::command::resolve(&options.text, &commands);
     let text = expansion.as_ref().map_or_else(|| options.text.clone(), |e| e.text.clone());
     // A command's `agent:` and `model:` are honoured, not parsed and ignored.
     // Ordered agent-then-model so the model resolves against the agent it
@@ -119,7 +119,7 @@ pub struct RunOptions {
 async fn resolve_session(
     manager: &SessionManager,
     options: &RunOptions,
-) -> Result<Option<picogent_store::Session>, String> {
+) -> Result<Option<neurust_store::Session>, String> {
     if let Some(id) = &options.session {
         return manager.get(id).await.map(Some).map_err(|err| err.to_string());
     }

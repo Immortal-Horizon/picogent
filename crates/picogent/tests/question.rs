@@ -16,7 +16,7 @@ mod contrast {
 }
 
 use picogent::tui::state::{App, Theme};
-use picogent_engine::bus::{Event, kind};
+use neurust::bus::{Event, kind};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use serde_json::json;

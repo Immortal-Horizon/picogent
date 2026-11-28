@@ -80,11 +80,11 @@ fn seeded(harness: &support::Harness, app: &mut App) {
 /// back. Using the shortcut here would make the undo tests pass against a
 /// transcript the real code could never have produced — or rather, fail, and
 /// look like a bug in the undo.
-fn publish_message(store: &picogent_store::Store, id: &str, created_at: i64) {
-    let message = picogent_store::Message {
+fn publish_message(store: &neurust_store::Store, id: &str, created_at: i64) {
+    let message = neurust_store::Message {
         id: id.to_string(),
         session_id: "ses_p".to_string(),
-        role: picogent_store::Role::User,
+        role: neurust_store::Role::User,
         created_at,
         completed_at: Some(created_at),
         agent_id: None,
@@ -380,7 +380,7 @@ fn an_optimistic_row_becomes_pickable_once_it_has_an_id() {
 
     app.on_event(
         &harness.runtime,
-        &picogent_engine::bus::Event {
+        &neurust::bus::Event {
             id: "evt_1".into(),
             created: 0,
             kind: "message.updated".into(),

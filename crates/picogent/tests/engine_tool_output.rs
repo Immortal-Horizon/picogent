@@ -11,8 +11,8 @@
 //! is written, so the suite does not need to redirect `PICOGENT_DATA` — which it
 //! could not anyway, `set_var` being `unsafe` in edition 2024.
 
-use picogent_engine::spill;
-use picogent_engine::tool::Tool;
+use neurust::spill;
+use neurust::tool::Tool;
 
 /// The exemption is keyed on the read action.
 ///
@@ -21,9 +21,9 @@ use picogent_engine::tool::Tool;
 /// is the assertion that says so before that happens.
 #[test]
 fn the_exemption_is_keyed_on_the_read_action() {
-    assert_eq!(picogent_tools::tool::read::ReadTool.permission_action(), "read");
+    assert_eq!(neurust_tools::tool::read::ReadTool.permission_action(), "read");
     assert_ne!(
-        picogent_tools::tool::write::WriteTool::new(Default::default()).permission_action(),
+        neurust_tools::tool::write::WriteTool::new(Default::default()).permission_action(),
         "read",
         "if writes claimed the read action, `is_readable_spill` would exempt them too"
     );
@@ -37,7 +37,7 @@ fn the_exemption_is_keyed_on_the_read_action() {
 /// file.
 #[test]
 fn only_the_spill_directory_is_exempt() {
-    let root = spill::root(&picogent_engine::identity::Identity::anonymous());
+    let root = spill::root(&neurust::identity::Identity::anonymous());
 
     assert!(
         spill::contains(&root, &root.join("ses_1").join("call_1.txt")),
@@ -64,7 +64,7 @@ fn only_the_spill_directory_is_exempt() {
 /// agree — and a `..` that climbs above the root does not come back in.
 #[test]
 fn containment_is_decided_on_the_resolved_path() {
-    let root = spill::root(&picogent_engine::identity::Identity::anonymous());
+    let root = spill::root(&neurust::identity::Identity::anonymous());
     let inside = root.join("ses_1").join("call_1.txt");
     let roundabout = root.join("ses_1").join("..").join("ses_1").join("call_1.txt");
     assert!(spill::contains(&root, &inside));

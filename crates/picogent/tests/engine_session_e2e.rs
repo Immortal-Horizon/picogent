@@ -2,13 +2,13 @@
 //! server speaks real SSE so the whole stack is exercised: provider streaming,
 //! tool execution, permission gating, persistence and event publication.
 
-use picogent_engine::Bus;
-use picogent_engine::catalog::Catalog;
-use picogent_engine::config::Config;
-use picogent_engine::permission::{Mode, Permissions};
-use picogent_engine::provider::registry::Registry;
-use picogent_engine::session::{CreateOptions, PromptInput, SessionManager};
-use picogent_store::inbox::Delivery;
+use neurust::Bus;
+use neurust::catalog::Catalog;
+use neurust::config::Config;
+use neurust::permission::{Mode, Permissions};
+use neurust::provider::registry::Registry;
+use neurust::session::{CreateOptions, PromptInput, SessionManager};
+use neurust_store::inbox::Delivery;
 use serde_json::{Value, json};
 use std::fmt::Write;
 use std::sync::{Arc, Mutex};
@@ -285,14 +285,14 @@ fn config_for(url: &str) -> Config {
     let mut config = Config::default();
     config.model = Some("mock/test-model".to_string());
     config.permissions =
-        picogent_engine::config::PermissionSpec(vec![picogent_engine::config::PermissionRule {
+        neurust::config::PermissionSpec(vec![neurust::config::PermissionRule {
             action: "*".to_string(),
             resource: "*".to_string(),
-            effect: picogent_engine::config::Effect::Allow,
+            effect: neurust::config::Effect::Allow,
         }]);
     config.provider.insert(
         "mock".to_string(),
-        picogent_engine::config::ProviderConfig {
+        neurust::config::ProviderConfig {
             api: Some("anthropic".to_string()),
             base_url: Some(url.to_string()),
             ..Default::default()
@@ -308,7 +308,7 @@ fn config_for(url: &str) -> Config {
 fn manager(
     config: Config,
     workspace: &std::path::Path,
-) -> (SessionManager, Bus, Arc<picogent_store::Store>) {
+) -> (SessionManager, Bus, Arc<neurust_store::Store>) {
     manager_with_permissions(config, workspace, Mode::DenyAll)
 }
 
@@ -323,12 +323,12 @@ fn manager_with_permissions(
     config: Config,
     workspace: &std::path::Path,
     mode: Mode,
-) -> (SessionManager, Bus, Arc<picogent_store::Store>) {
+) -> (SessionManager, Bus, Arc<neurust_store::Store>) {
     let catalog = Catalog::bundled().clone();
     let registry =
-        Registry::build(&config, &catalog, &picogent_engine::identity::Identity::anonymous());
-    let store = Arc::new(picogent_store::Store::memory().unwrap());
-    let storage = picogent_store::ports::storage(&store);
+        Registry::build(&config, &catalog, &neurust::identity::Identity::anonymous());
+    let store = Arc::new(neurust_store::Store::memory().unwrap());
+    let storage = neurust_store::ports::storage(&store);
     let bus = Bus::with_log(1024, storage.log().clone());
     let permissions = Arc::new(Permissions::new(
         &config,
@@ -343,11 +343,11 @@ fn manager_with_permissions(
         Arc::clone(&storage),
         bus.clone(),
         Arc::new(registry),
-        Arc::new(picogent_tools::builtin()),
+        Arc::new(neurust_tools::builtin()),
         permissions,
         workspace.to_path_buf(),
         workspace.to_path_buf(),
-        std::sync::Arc::new(picogent_engine::identity::Identity::anonymous()),
+        std::sync::Arc::new(neurust::identity::Identity::anonymous()),
     );
     (manager, bus, store)
 }
@@ -390,7 +390,7 @@ async fn runs_a_tool_and_reports_the_result() {
     // Two assistant messages: the tool-calling step and the final one.
     let assistants: Vec<_> = history
         .iter()
-        .filter(|entry| entry.message.role == picogent_store::Role::Assistant)
+        .filter(|entry| entry.message.role == neurust_store::Role::Assistant)
         .collect();
     let tool_step = assistants.first().expect("assistant message");
     let tool_part = tool_step
@@ -398,14 +398,14 @@ async fn runs_a_tool_and_reports_the_result() {
         .iter()
         .find(|part| part.tool_name.as_deref() == Some("read"))
         .expect("read tool part");
-    assert_eq!(tool_part.tool_status, Some(picogent_store::ToolStatus::Completed));
+    assert_eq!(tool_part.tool_status, Some(neurust_store::ToolStatus::Completed));
     assert!(tool_part.tool_output.as_deref().unwrap().contains("contents of the file"));
 
     let final_step = assistants.last().expect("final assistant message");
     let text_part = final_step
         .parts
         .iter()
-        .find(|part| part.kind == picogent_store::PartKind::Text)
+        .find(|part| part.kind == neurust_store::PartKind::Text)
         .expect("text part");
     assert_eq!(text_part.text.as_deref(), Some("The file contains the expected text."));
     assert!(final_step.message.tokens.input >= 20, "usage should be recorded");
@@ -424,10 +424,10 @@ async fn denied_permissions_surface_as_tool_errors() {
     let mut config = config_for(&server.url);
     // Only reads are permitted.
     config.permissions =
-        picogent_engine::config::PermissionSpec(vec![picogent_engine::config::PermissionRule {
+        neurust::config::PermissionSpec(vec![neurust::config::PermissionRule {
             action: "read".to_string(),
             resource: "*".to_string(),
-            effect: picogent_engine::config::Effect::Allow,
+            effect: neurust::config::Effect::Allow,
         }]);
     let (manager, bus, _store) = manager(config, dir.path());
     let session = manager.create(CreateOptions::default()).await.unwrap();
@@ -440,7 +440,7 @@ async fn denied_permissions_surface_as_tool_errors() {
         .flat_map(|entry| entry.parts.iter())
         .find(|part| part.tool_name.as_deref() == Some("shell"))
         .expect("shell part");
-    assert_eq!(tool_part.tool_status, Some(picogent_store::ToolStatus::Error));
+    assert_eq!(tool_part.tool_status, Some(neurust_store::ToolStatus::Error));
     let error_text = tool_part.tool_error.clone().unwrap_or_default();
     assert!(error_text.contains("permission denied"), "unexpected error: {error_text}");
     assert_eq!(tool_part.tool_metadata.as_ref().unwrap()["denied"], true);
@@ -466,7 +466,7 @@ async fn unknown_tools_are_reported_to_the_model() {
         .flat_map(|entry| entry.parts.iter())
         .find(|part| part.tool_name.as_deref() == Some("nonexistent"))
         .expect("tool part");
-    assert_eq!(tool_part.tool_status, Some(picogent_store::ToolStatus::Error));
+    assert_eq!(tool_part.tool_status, Some(neurust_store::ToolStatus::Error));
     assert!(tool_part.tool_error.as_deref().unwrap().contains("unknown tool"));
 }
 
@@ -503,7 +503,7 @@ async fn interrupts_stop_the_loop() {
 async fn manager_history(
     manager: &SessionManager,
     session_id: &str,
-) -> Vec<picogent_store::MessageWithParts> {
+) -> Vec<neurust_store::MessageWithParts> {
     // The manager owns the store; read through a fresh session fetch.
     let session = manager.get(session_id).await.unwrap();
     assert!(!session.id.is_empty());
@@ -518,12 +518,12 @@ fn durable_manager(
     config: Config,
     db_path: &std::path::Path,
     workspace: &std::path::Path,
-) -> (SessionManager, Bus, Arc<picogent_store::Store>) {
+) -> (SessionManager, Bus, Arc<neurust_store::Store>) {
     let catalog = Catalog::bundled().clone();
     let registry =
-        Registry::build(&config, &catalog, &picogent_engine::identity::Identity::anonymous());
-    let store = Arc::new(picogent_store::Store::open(db_path).unwrap());
-    let storage = picogent_store::ports::storage(&store);
+        Registry::build(&config, &catalog, &neurust::identity::Identity::anonymous());
+    let store = Arc::new(neurust_store::Store::open(db_path).unwrap());
+    let storage = neurust_store::ports::storage(&store);
     let bus = Bus::with_log(1024, storage.log().clone());
     let permissions = Arc::new(Permissions::new(
         &config,
@@ -538,16 +538,16 @@ fn durable_manager(
         Arc::clone(&storage),
         bus.clone(),
         Arc::new(registry),
-        Arc::new(picogent_tools::builtin()),
+        Arc::new(neurust_tools::builtin()),
         permissions,
         workspace.to_path_buf(),
         workspace.to_path_buf(),
-        std::sync::Arc::new(picogent_engine::identity::Identity::anonymous()),
+        std::sync::Arc::new(neurust::identity::Identity::anonymous()),
     );
     (manager, bus, store)
 }
 
-fn logged_kinds(store: &picogent_store::Store, session_id: &str) -> Vec<String> {
+fn logged_kinds(store: &neurust_store::Store, session_id: &str) -> Vec<String> {
     store
         .events_after(session_id, 0, 1000)
         .unwrap()
@@ -664,7 +664,7 @@ async fn the_log_survives_reopening_the_database() {
     }
 
     // A fresh handle on the same file: nothing in memory is involved.
-    let reopened = picogent_store::Store::open(&db).unwrap();
+    let reopened = neurust_store::Store::open(&db).unwrap();
     let after = logged_kinds(&reopened, &session_id);
     assert_eq!(before, after, "the log must survive the process");
     assert!(!after.is_empty(), "the turn should have left a record");
@@ -741,7 +741,7 @@ async fn the_transcript_rebuilds_from_the_log_alone() {
     assert_eq!(before.len(), after.len(), "rebuilt transcript has a different message count");
 
     // Compare the shapes, not the ids' incidental ordering.
-    let shape = |history: &[picogent_store::MessageWithParts]| -> Vec<(String, String, Option<String>, Option<String>)> {
+    let shape = |history: &[neurust_store::MessageWithParts]| -> Vec<(String, String, Option<String>, Option<String>)> {
         history
             .iter()
             .flat_map(|entry| {
@@ -839,7 +839,7 @@ async fn prompts_admitted_during_a_turn_arrive_in_the_documented_order() {
     let history = store.messages_with_parts(&session.id, 100).unwrap();
     let seen: Vec<String> = history
         .iter()
-        .filter(|entry| entry.message.role == picogent_store::Role::User)
+        .filter(|entry| entry.message.role == neurust_store::Role::User)
         .flat_map(|entry| entry.parts.iter())
         .filter_map(|part| part.text.clone())
         .collect();
@@ -900,7 +900,7 @@ async fn a_queued_prompt_waits_for_the_turn_to_end() {
         .messages_with_parts(&session.id, 100)
         .unwrap()
         .iter()
-        .filter(|entry| entry.message.role == picogent_store::Role::User)
+        .filter(|entry| entry.message.role == neurust_store::Role::User)
         .flat_map(|entry| entry.parts.iter())
         .filter_map(|part| part.text.clone())
         .collect();
@@ -936,7 +936,7 @@ async fn a_cancelled_prompt_is_never_sent() {
         .messages_with_parts(&session.id, 100)
         .unwrap()
         .iter()
-        .filter(|entry| entry.message.role == picogent_store::Role::User)
+        .filter(|entry| entry.message.role == neurust_store::Role::User)
         .flat_map(|entry| entry.parts.iter())
         .filter_map(|part| part.text.clone())
         .collect();
@@ -1000,7 +1000,7 @@ async fn resubmitting_a_prompt_id_does_not_duplicate_it() {
         .messages_with_parts(&session.id, 100)
         .unwrap()
         .iter()
-        .filter(|entry| entry.message.role == picogent_store::Role::User)
+        .filter(|entry| entry.message.role == neurust_store::Role::User)
         .flat_map(|entry| entry.parts.iter())
         .filter_map(|part| part.text.clone())
         .collect();
@@ -1149,7 +1149,7 @@ async fn a_retried_step_does_not_double_the_transcript() {
         .messages_with_parts(&session.id, 100)
         .unwrap()
         .iter()
-        .filter(|entry| entry.message.role == picogent_store::Role::Assistant)
+        .filter(|entry| entry.message.role == neurust_store::Role::Assistant)
         .flat_map(|entry| entry.parts.iter())
         .filter_map(|part| part.text.clone())
         .collect();
@@ -1161,7 +1161,7 @@ async fn a_retried_step_does_not_double_the_transcript() {
 }
 
 /// Step numbers in the order they were logged.
-fn step_numbers(store: &picogent_store::Store, session_id: &str) -> Vec<i64> {
+fn step_numbers(store: &neurust_store::Store, session_id: &str) -> Vec<i64> {
     store
         .events_after(session_id, 0, 1000)
         .unwrap()
@@ -1277,7 +1277,7 @@ async fn an_interrupted_session_is_reopened() {
     // Exactly what a crash mid-turn leaves: the execution opened, nothing
     // closed it.
     bus.publish(
-        picogent_engine::bus::kind::SESSION_EXECUTION_STARTED,
+        neurust::bus::kind::SESSION_EXECUTION_STARTED,
         Some(&session.id),
         json!({}),
     );
@@ -1299,7 +1299,7 @@ async fn an_interrupted_session_is_reopened() {
         store
             .count_events_of_kind(
                 &session.id,
-                picogent_engine::bus::kind::SESSION_EXECUTION_RECOVERED
+                neurust::bus::kind::SESSION_EXECUTION_RECOVERED
             )
             .unwrap(),
         1
@@ -1316,10 +1316,10 @@ async fn recovery_eventually_gives_up_on_a_poisoned_session() {
     let (manager, bus, store) = durable_manager(config_for(&server.url), &db, dir.path());
 
     let session = manager.create(CreateOptions::default()).await.unwrap();
-    let kind = picogent_engine::bus::kind::SESSION_EXECUTION_STARTED;
-    let recovered_kind = picogent_engine::bus::kind::SESSION_EXECUTION_RECOVERED;
+    let kind = neurust::bus::kind::SESSION_EXECUTION_STARTED;
+    let recovered_kind = neurust::bus::kind::SESSION_EXECUTION_RECOVERED;
 
-    for _ in 0..picogent_engine::session::MAX_RECOVERIES {
+    for _ in 0..neurust::session::MAX_RECOVERIES {
         bus.publish(kind, Some(&session.id), json!({}));
         let outcome = manager.recover().await.unwrap();
         assert!(outcome[0].resumed);
@@ -1335,13 +1335,13 @@ async fn recovery_eventually_gives_up_on_a_poisoned_session() {
     );
     assert_eq!(
         store.count_events_of_kind(&session.id, recovered_kind).unwrap(),
-        picogent_engine::session::MAX_RECOVERIES,
+        neurust::session::MAX_RECOVERIES,
         "recovery must not keep reopening it"
     );
     // The decision is on the record, not just in memory.
     assert_eq!(
         store
-            .count_events_of_kind(&session.id, picogent_engine::bus::kind::SESSION_EXECUTION_FAILED)
+            .count_events_of_kind(&session.id, neurust::bus::kind::SESSION_EXECUTION_FAILED)
             .unwrap(),
         1
     );
@@ -1369,15 +1369,15 @@ async fn log_sequences_are_dense() {
 
 /// Seeding helper: a text message plus its text part.
 fn seed_message(
-    store: &picogent_store::Store,
+    store: &neurust_store::Store,
     session_id: &str,
     id: &str,
-    role: picogent_store::Role,
+    role: neurust_store::Role,
     created_at: i64,
     text: &str,
     marker: bool,
 ) {
-    let message = picogent_store::Message {
+    let message = neurust_store::Message {
         id: id.to_string(),
         session_id: session_id.to_string(),
         role,
@@ -1391,12 +1391,12 @@ fn seed_message(
         cost: 0.0,
     };
     store.insert_message(&message).unwrap();
-    let mut part = picogent_store::Part {
+    let mut part = neurust_store::Part {
         id: format!("part_{id}"),
         message_id: id.to_string(),
         session_id: session_id.to_string(),
         ordinal: 0,
-        kind: picogent_store::PartKind::Text,
+        kind: neurust_store::PartKind::Text,
         text: Some(text.to_string()),
         tool_call_id: None,
         tool_name: None,
@@ -1439,7 +1439,7 @@ async fn a_compacted_transcript_is_not_sent_whole() {
     let session = manager.create(CreateOptions::default()).await.unwrap();
     let t = 1_700_000_000_000;
     for (index, role) in
-        [picogent_store::Role::User, picogent_store::Role::Assistant, picogent_store::Role::User]
+        [neurust_store::Role::User, neurust_store::Role::Assistant, neurust_store::Role::User]
             .into_iter()
             .enumerate()
     {
@@ -1457,7 +1457,7 @@ async fn a_compacted_transcript_is_not_sent_whole() {
         &store,
         &session.id,
         "msg_marker",
-        picogent_store::Role::System,
+        neurust_store::Role::System,
         t + 100,
         "THE-SUMMARY",
         true,
@@ -1466,7 +1466,7 @@ async fn a_compacted_transcript_is_not_sent_whole() {
         &store,
         &session.id,
         "msg_new_0",
-        picogent_store::Role::User,
+        neurust_store::Role::User,
         t + 200,
         "recent-one",
         false,
@@ -1475,7 +1475,7 @@ async fn a_compacted_transcript_is_not_sent_whole() {
         &store,
         &session.id,
         "msg_new_1",
-        picogent_store::Role::Assistant,
+        neurust_store::Role::Assistant,
         t + 201,
         "recent-two",
         false,
@@ -1611,15 +1611,15 @@ async fn a_tool_disabled_for_the_agent_is_refused() {
     tools.insert("shell".to_string(), false);
     config.agent.insert(
         "reader".to_string(),
-        picogent_engine::config::AgentConfig { tools, ..Default::default() },
+        neurust::config::AgentConfig { tools, ..Default::default() },
     );
     // The configuration under test, checked here rather than inside the mock
     // server: the server's handler runs in its own task, so a failed assertion
     // in there panics that task and the test still reports success.
     let loaded =
-        picogent_engine::agent::load(&config, &picogent_engine::identity::Identity::anonymous());
+        neurust::agent::load(&config, &neurust::identity::Identity::anonymous());
     let reader =
-        picogent_engine::agent::get(&loaded, "reader").expect("the configured agent is missing");
+        neurust::agent::get(&loaded, "reader").expect("the configured agent is missing");
     assert_eq!(
         reader.tools.get("shell"),
         Some(&false),
@@ -1648,7 +1648,7 @@ async fn a_tool_disabled_for_the_agent_is_refused() {
         .expect("the tool call should still be recorded, as refused");
     assert_eq!(
         error.tool_status,
-        Some(picogent_store::ToolStatus::Error),
+        Some(neurust_store::ToolStatus::Error),
         "a refused tool must be an error, not a silent success"
     );
     let reason = error.tool_error.as_deref().unwrap_or_default();
@@ -1697,7 +1697,7 @@ async fn the_gate_is_per_agent_not_per_process() {
     tools.insert("shell".to_string(), false);
     config.agent.insert(
         "reader".to_string(),
-        picogent_engine::config::AgentConfig { tools, ..Default::default() },
+        neurust::config::AgentConfig { tools, ..Default::default() },
     );
     let (manager, bus, _store) = manager(config, dir.path());
 

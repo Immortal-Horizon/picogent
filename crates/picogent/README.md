@@ -5,6 +5,10 @@ headless commands. It supports Anthropic, OpenAI, and Gemini providers, records
 sessions in SQLite, and includes file editing, shell, browser rendering, skills,
 and MCP tool support.
 
+This is the product crate. Its engine, toolbox and store are the
+[`neurust`](https://github.com/SurenaSKQ/neurust) crates, in their own
+repository, and this crate wires them into the `picogent` binary.
+
 ## Install
 
 From a Picogent checkout:

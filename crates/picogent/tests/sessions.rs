@@ -11,7 +11,7 @@ mod support {
 }
 
 use picogent::tui::state::{App, MessageAction, Row};
-use picogent_engine::bus::{Event, kind};
+use neurust::bus::{Event, kind};
 use serde_json::json;
 
 fn handle() -> tokio::runtime::Handle {
@@ -54,11 +54,11 @@ fn three_sessions(harness: &support::Harness, app: &mut App) {
     ];
 }
 
-fn publish_message(store: &picogent_store::Store, id: &str, created_at: i64) {
-    let message = picogent_store::Message {
+fn publish_message(store: &neurust_store::Store, id: &str, created_at: i64) {
+    let message = neurust_store::Message {
         id: id.to_string(),
         session_id: "ses_b".to_string(),
-        role: picogent_store::Role::User,
+        role: neurust_store::Role::User,
         created_at,
         completed_at: Some(created_at),
         agent_id: None,

@@ -63,7 +63,7 @@ pub async fn run(runtime: &Runtime, args: Cli) -> Result<(), String> {
 }
 
 fn agents(runtime: &Runtime, id: Option<String>, list: bool) -> Result<(), String> {
-    let agents = picogent_engine::agent::load(&runtime.config, &runtime.identity);
+    let agents = neurust::agent::load(&runtime.config, &runtime.identity);
     if agents.is_empty() {
         return Err("no agents are defined".to_string());
     }
@@ -134,7 +134,7 @@ fn config(
 
 /// Formats a session for machine consumption.
 #[must_use]
-pub fn session_json(session: &picogent_store::Session) -> serde_json::Value {
+pub fn session_json(session: &neurust_store::Session) -> serde_json::Value {
     json!({
         "id": session.id,
         "title": session.title,

@@ -131,22 +131,22 @@ pub fn show(runtime: &Runtime, id: &str, format: Format) -> Result<(), String> {
     for entry in &history {
         for part in &entry.parts {
             match part.kind {
-                picogent_store::PartKind::Text => {
+                neurust_store::PartKind::Text => {
                     if let Some(text) = part.text.as_deref().filter(|t| !t.trim().is_empty()) {
                         let role = match entry.message.role {
-                            picogent_store::Role::User => "user",
-                            picogent_store::Role::Assistant => "assistant",
-                            picogent_store::Role::System => "system",
+                            neurust_store::Role::User => "user",
+                            neurust_store::Role::Assistant => "assistant",
+                            neurust_store::Role::System => "system",
                         };
                         println!("{role}: {}", text.trim());
                     }
                 }
-                picogent_store::PartKind::Reasoning => {}
-                picogent_store::PartKind::Tool => {
+                neurust_store::PartKind::Reasoning => {}
+                neurust_store::PartKind::Tool => {
                     let name = part.tool_name.as_deref().unwrap_or("tool");
                     let status = format!(
                         "{:?}",
-                        part.tool_status.as_ref().unwrap_or(&picogent_store::ToolStatus::Pending)
+                        part.tool_status.as_ref().unwrap_or(&neurust_store::ToolStatus::Pending)
                     );
                     if let Some(error) = part.tool_error.as_deref() {
                         println!("  [{name}] {status}: {}", error.trim());

@@ -8,13 +8,13 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use picogent_engine::bus::Bus;
-use picogent_engine::permission::{Mode, Permissions};
-use picogent_engine::provider::registry::Registry;
-use picogent_engine::session::{CreateOptions, PromptInput, SessionManager};
-use picogent_engine::tool::{ToolContext, ToolOutput};
-use picogent_engine::{Catalog, Config};
-use picogent_store::Store;
+use neurust::bus::Bus;
+use neurust::permission::{Mode, Permissions};
+use neurust::provider::registry::Registry;
+use neurust::session::{CreateOptions, PromptInput, SessionManager};
+use neurust::tool::{ToolContext, ToolOutput};
+use neurust::{Catalog, Config};
+use neurust_store::Store;
 use serde_json::{Value, json};
 
 struct Harness {
@@ -22,7 +22,7 @@ struct Harness {
     /// Kept alive so the working directory outlasts the commands run in it.
     _dir: tempfile::TempDir,
     bus: Bus,
-    shell: Arc<picogent_engine::shell::Shell>,
+    shell: Arc<neurust::shell::Shell>,
     /// Where commands actually run.
     cwd: std::path::PathBuf,
     /// A real session, so a completion notice has somewhere to land.
@@ -41,7 +41,7 @@ async fn harness() -> Harness {
     let cwd = dir.path().to_path_buf();
     let config = Arc::new(Config::default());
     let store = Arc::new(Store::memory().expect("store"));
-    let storage = picogent_store::ports::storage(&store);
+    let storage = neurust_store::ports::storage(&store);
     let bus = Bus::with_log(1024, storage.log().clone());
     let permissions = Arc::new(Permissions::new(
         &config,
@@ -58,13 +58,13 @@ async fn harness() -> Harness {
         Arc::new(Registry::build(
             &config,
             Catalog::bundled(),
-            &picogent_engine::identity::Identity::anonymous(),
+            &neurust::identity::Identity::anonymous(),
         )),
-        Arc::new(picogent_tools::builtin()),
+        Arc::new(neurust_tools::builtin()),
         permissions,
         cwd.clone(),
         cwd.clone(),
-        std::sync::Arc::new(picogent_engine::identity::Identity::anonymous()),
+        std::sync::Arc::new(neurust::identity::Identity::anonymous()),
     );
     let shell = Arc::clone(&manager.shell);
     // Creating the session starts its actor, which is what registers the
@@ -78,11 +78,11 @@ async fn harness() -> Harness {
 /// Drives the shell tool directly, which is how a turn reaches it.
 async fn call(harness: &Harness, input: Value) -> Result<ToolOutput, String> {
     let context = ToolContext {
-        identity: std::sync::Arc::new(picogent_engine::identity::Identity::anonymous()),
+        identity: std::sync::Arc::new(neurust::identity::Identity::anonymous()),
         session_id: harness.session.clone(),
         message_id: "msg_1".to_string(),
         call_id: "call_1".to_string(),
-        agent: picogent_engine::agent::Agent::fallback(),
+        agent: neurust::agent::Agent::fallback(),
         cwd: harness.cwd.clone(),
         workspace_root: harness.cwd.clone(),
         bus: harness.bus.clone(),
@@ -96,7 +96,7 @@ async fn call(harness: &Harness, input: Value) -> Result<ToolOutput, String> {
     tool.execute(&context, input).await.map_err(|err| err.to_string())
 }
 
-async fn settle(harness: &Harness, id: &str) -> picogent_engine::shell::Job {
+async fn settle(harness: &Harness, id: &str) -> neurust::shell::Job {
     for _ in 0..400 {
         let job = harness.shell.get(id).await.expect("the job should be known");
         if !job.running() {
@@ -209,7 +209,7 @@ async fn a_failing_background_job_says_so() {
     let id = output.metadata["shellId"].as_str().expect("id").to_string();
 
     let job = settle(&harness, &id).await;
-    assert_eq!(job.outcome, picogent_engine::shell::Outcome::Exited(4));
+    assert_eq!(job.outcome, neurust::shell::Outcome::Exited(4));
     let read = call(&harness, json!({ "id": id })).await.expect("read");
     assert!(read.text.contains("exit code 4"), "{}", read.text);
 }
@@ -321,7 +321,7 @@ async fn interrupting_stops_the_session_s_background_jobs() {
 
     harness.manager.interrupt(&harness.session).await.expect("interrupt");
     let job = settle(&harness, &id).await;
-    assert_eq!(job.outcome, picogent_engine::shell::Outcome::Killed, "{}", job.describe());
+    assert_eq!(job.outcome, neurust::shell::Outcome::Killed, "{}", job.describe());
 }
 
 /// One session's jobs are not another's.

@@ -5,10 +5,10 @@
 //! newline-delimited JSON-RPC over real pipes, survives a server that prints a
 //! banner before it speaks, and shuts the process down on close.
 
-use picogent_engine::config::McpServerConfig;
-use picogent_engine::mcp::McpRegistry;
-use picogent_engine::mcp::transport::{StdioTransport, Transport};
-use picogent_engine::tool::ToolContext;
+use neurust::config::McpServerConfig;
+use neurust::mcp::McpRegistry;
+use neurust::mcp::transport::{StdioTransport, Transport};
+use neurust::tool::ToolContext;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -40,7 +40,7 @@ fn config() -> McpServerConfig {
 
 fn context() -> ToolContext {
     ToolContext {
-        identity: std::sync::Arc::new(picogent_engine::identity::Identity::anonymous()),
+        identity: std::sync::Arc::new(neurust::identity::Identity::anonymous()),
         subagent: None,
         interaction: None,
         interrupt: None,
@@ -48,10 +48,10 @@ fn context() -> ToolContext {
         session_id: "ses_1".into(),
         message_id: "msg_1".into(),
         call_id: "call_1".into(),
-        agent: picogent_engine::agent::Agent::fallback(),
+        agent: neurust::agent::Agent::fallback(),
         cwd: PathBuf::from("."),
         workspace_root: PathBuf::from("."),
-        bus: picogent_engine::Bus::new(8),
+        bus: neurust::Bus::new(8),
         permissions: None,
     }
 }
@@ -136,11 +136,11 @@ async fn a_real_subprocess_server_is_discovered_and_called() {
     .await
     .expect("the fixture server should start");
 
-    let client = picogent_engine::mcp::McpClient::connect(
+    let client = neurust::mcp::McpClient::connect(
         "fixture",
         Box::new(transport),
         Duration::from_secs(10),
-        &picogent_engine::identity::Identity::anonymous(),
+        &neurust::identity::Identity::anonymous(),
     )
     .await
     .expect("the handshake should complete");
@@ -154,7 +154,7 @@ async fn a_real_subprocess_server_is_discovered_and_called() {
         .content
         .iter()
         .filter_map(|block| match block {
-            picogent_engine::mcp::protocol::Content::Text { text } => Some(text.clone()),
+            neurust::mcp::protocol::Content::Text { text } => Some(text.clone()),
             _ => None,
         })
         .collect::<String>();
@@ -247,7 +247,7 @@ async fn an_mcp_tool_joins_the_registry_and_works() {
     let mut servers = HashMap::new();
     servers.insert("fixture".to_string(), McpServerConfig { environment, ..config() });
     let registry =
-        McpRegistry::connect_all(&servers, &picogent_engine::identity::Identity::anonymous()).await;
+        McpRegistry::connect_all(&servers, &neurust::identity::Identity::anonymous()).await;
 
     assert!(
         registry.failures().is_empty(),
@@ -256,9 +256,9 @@ async fn an_mcp_tool_joins_the_registry_and_works() {
     );
     assert_eq!(registry.server_count(), 1);
 
-    let tools = picogent_tools::builtin();
+    let tools = neurust_tools::builtin();
     for tool in registry.tools() {
-        tools.register(picogent_engine::registry::ToolEdit::add(tool));
+        tools.register(neurust::registry::ToolEdit::add(tool));
     }
     let discovered = tools
         .scope()

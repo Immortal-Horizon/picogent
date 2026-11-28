@@ -5,8 +5,8 @@
 //! reload that silently did nothing would pass — because there is nothing to
 //! observe on the way through.
 
-use picogent_engine::config::McpServerConfig;
-use picogent_engine::registry::ToolEdit;
+use neurust::config::McpServerConfig;
+use neurust::registry::ToolEdit;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -87,9 +87,9 @@ async fn a_reload_connects_a_server_that_failed_the_first_time() {
     let broken = vec!["picogent-no-such-binary-xyz".to_string()];
     let mut first = HashMap::new();
     first.insert("fixture".to_string(), config(broken));
-    let first = picogent_engine::mcp::McpRegistry::connect_all(
+    let first = neurust::mcp::McpRegistry::connect_all(
         &first,
-        &picogent_engine::identity::Identity::anonymous(),
+        &neurust::identity::Identity::anonymous(),
     )
     .await;
     assert!(!first.failures().is_empty(), "the first attempt should fail");
@@ -105,9 +105,9 @@ async fn a_reload_connects_a_server_that_failed_the_first_time() {
             ..Default::default()
         },
     );
-    let second = picogent_engine::mcp::McpRegistry::connect_all(
+    let second = neurust::mcp::McpRegistry::connect_all(
         &second,
-        &picogent_engine::identity::Identity::anonymous(),
+        &neurust::identity::Identity::anonymous(),
     )
     .await;
     assert!(second.failures().is_empty(), "the reload should connect: {:?}", second.failures());
@@ -115,7 +115,7 @@ async fn a_reload_connects_a_server_that_failed_the_first_time() {
     assert_eq!(second.tools().len(), 1);
 
     // And registering those tools adds them to the registry.
-    let tools = picogent_tools::builtin();
+    let tools = neurust_tools::builtin();
     for tool in second.tools().iter() {
         tools.register(ToolEdit::add(tool));
     }
@@ -132,12 +132,12 @@ async fn a_reload_connects_a_server_that_failed_the_first_time() {
 /// which is a different bug and just as wrong.
 #[tokio::test]
 async fn a_reload_does_not_accumulate_tools() {
-    let tools = picogent_tools::builtin();
+    let tools = neurust_tools::builtin();
 
     // Simulate a state where MCP tools are already registered.
-    let fake = picogent_engine::mcp::McpRegistry::connect_all(
+    let fake = neurust::mcp::McpRegistry::connect_all(
         &HashMap::new(),
-        &picogent_engine::identity::Identity::anonymous(),
+        &neurust::identity::Identity::anonymous(),
     )
     .await;
     assert!(fake.tools().is_empty());
@@ -147,7 +147,7 @@ async fn a_reload_does_not_accumulate_tools() {
     })));
 
     // A reload registers the removal it needs before adding anything back.
-    tools.register(ToolEdit::Apply(Arc::new(picogent_engine::registry::remove_mcp_tools)));
+    tools.register(ToolEdit::Apply(Arc::new(neurust::registry::remove_mcp_tools)));
     let scope = tools.scope();
     assert!(
         scope.names().iter().all(|name| !name.starts_with("mcp__")),
@@ -162,9 +162,9 @@ async fn a_reload_does_not_accumulate_tools() {
 /// mistake a no-op for a success.
 #[tokio::test]
 async fn a_reload_of_an_empty_config_changes_nothing() {
-    let none = picogent_engine::mcp::McpRegistry::connect_all(
+    let none = neurust::mcp::McpRegistry::connect_all(
         &HashMap::new(),
-        &picogent_engine::identity::Identity::anonymous(),
+        &neurust::identity::Identity::anonymous(),
     )
     .await;
     assert!(none.failures().is_empty());

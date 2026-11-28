@@ -116,7 +116,7 @@ jobs:
           rustup default stable
       - uses: Swatinem/rust-cache@v2
       - name: One version, one source
-        run: cargo test -p picogent-engine --test versioning
+        run: cargo test -p picogent --test versioning
 
   msrv:
     # `rust-version = "1.98"` is declared in Cargo.toml and nothing tested it, so

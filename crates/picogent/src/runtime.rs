@@ -9,19 +9,19 @@
 //! other.
 
 use crate::settings::Settings;
-use picogent_engine::bus::Bus;
-use picogent_engine::catalog::Catalog;
-use picogent_engine::command::Command;
-use picogent_engine::config::Config;
-use picogent_engine::mcp::McpRegistry;
-use picogent_engine::permission::{Mode, Permissions};
-use picogent_engine::provider::registry::Registry;
-use picogent_engine::registry::{ReloadReport, ToolEdit};
-use picogent_engine::session::{Recovery, SessionManager, discover_commands, discover_skills};
-use picogent_engine::skill::Skill;
-use picogent_engine::tool::ToolRegistry;
-use picogent_store::Store;
-use picogent_tools::search::consent::ConsentGate;
+use neurust::bus::Bus;
+use neurust::catalog::Catalog;
+use neurust::command::Command;
+use neurust::config::Config;
+use neurust::mcp::McpRegistry;
+use neurust::permission::{Mode, Permissions};
+use neurust::provider::registry::Registry;
+use neurust::registry::{ReloadReport, ToolEdit};
+use neurust::session::{Recovery, SessionManager, discover_commands, discover_skills};
+use neurust::skill::Skill;
+use neurust::tool::ToolRegistry;
+use neurust_store::Store;
+use neurust_tools::search::consent::ConsentGate;
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::Mutex;
@@ -74,7 +74,7 @@ impl FrontEnd {
 /// let tokio = tokio::runtime::Runtime::new()?;
 /// let runtime = tokio.block_on(Runtime::new(
 ///     std::path::PathBuf::from("/w"),
-///     FrontEnd::Headless(picogent_engine::permission::Mode::DenyAll),
+///     FrontEnd::Headless(neurust::permission::Mode::DenyAll),
 /// ))?;
 ///
 /// assert!(!runtime.skills().is_empty() || runtime.skills().is_empty());
@@ -89,7 +89,7 @@ pub struct Runtime {
     /// The engine does not know its own name; this says it. Carried rather
     /// than read from a global so that two hosts in one process have two
     /// identities.
-    pub identity: Arc<picogent_engine::Identity>,
+    pub identity: Arc<neurust::Identity>,
     /// The configuration, resolved once.
     pub config: Config,
     /// The database handle.
@@ -181,7 +181,7 @@ impl Runtime {
         config: Config,
         store: Store,
         front_end: FrontEnd,
-        identity: Arc<picogent_engine::Identity>,
+        identity: Arc<neurust::Identity>,
     ) -> Result<Self, String> {
         let (settings, settings_problems) = Settings::from_config(&config);
         for problem in &settings_problems {
@@ -190,7 +190,7 @@ impl Runtime {
 
         let store = Arc::new(store);
         // The engine's handle over the store: four ports, one database.
-        let storage = picogent_store::ports::storage(&store);
+        let storage = neurust_store::ports::storage(&store);
         // One log behind the bus, so a durable fact is recorded before it is
         // broadcast.
         let bus = Bus::with_log(4096, storage.log().clone());
@@ -204,7 +204,7 @@ impl Runtime {
         // defaults. The terminal interface used to build the default set and
         // ignore all five.
         let tools =
-            Arc::new(picogent_tools::from_config_with_consent(&config, Some(consent), &identity));
+            Arc::new(neurust_tools::from_config_with_consent(&config, Some(consent), &identity));
 
         let mcp =
             Arc::new(Mutex::new(Arc::new(McpRegistry::connect_all(&config.mcp, &identity).await)));
@@ -284,7 +284,7 @@ impl Runtime {
 
     /// Recent sessions of this project, newest first.
     #[must_use]
-    pub fn sessions(&self, limit: usize) -> Vec<picogent_store::Session> {
+    pub fn sessions(&self, limit: usize) -> Vec<neurust_store::Session> {
         self.store.sessions(&self.project, limit).unwrap_or_default()
     }
 
@@ -324,13 +324,13 @@ impl Runtime {
     /// The reload itself, with discovery passed in rather than done here, so a
     /// test can drive it without a config on disk.
     async fn apply_reload(&self, config: &Config, skills: Vec<Skill>) -> ReloadReport {
-        let before = picogent_engine::registry::tool_names(&self.tools.scope());
+        let before = neurust::registry::tool_names(&self.tools.scope());
 
         // Remove first, or a reload is a union of everything ever configured and
         // never a subtraction. Skills go with the MCP tools so a `SKILL.md` that
         // was deleted stops being offered — overwriting the tool would leave the
         // previous list in place whenever the new discovery found nothing.
-        self.tools.register(ToolEdit::Apply(Arc::new(picogent_engine::registry::remove_mcp_tools)));
+        self.tools.register(ToolEdit::Apply(Arc::new(neurust::registry::remove_mcp_tools)));
         *self.skills.lock().unwrap_or_else(|err| err.into_inner()) = skills;
         *self.commands.lock().unwrap_or_else(|err| err.into_inner()) =
             discover_commands(&self.cwd, &self.cwd, &self.identity);
@@ -360,7 +360,7 @@ impl Runtime {
         };
         tokio::spawn(async move { stale.shutdown().await });
 
-        let after = picogent_engine::registry::tool_names(&self.tools.scope());
+        let after = neurust::registry::tool_names(&self.tools.scope());
         report.removed = before.iter().filter(|name| !after.contains(name)).cloned().collect();
         report.tools = after;
         report
@@ -385,7 +385,7 @@ impl Runtime {
             .map(str::to_string)
             .or_else(|| self.config.model.clone())
             .or_else(|| {
-                picogent_engine::provider::registry::default_model(&self.config, Catalog::bundled())
+                neurust::provider::registry::default_model(&self.config, Catalog::bundled())
                     .map(|model| model.to_string_ref())
             })
             .unwrap_or_else(|| {
@@ -419,7 +419,7 @@ fn register_mcp_tools(tools: &ToolRegistry, mcp: &McpRegistry, skills: &[Skill])
 fn register_skill_tool(tools: &ToolRegistry, skills: &[Skill]) {
     tools.register(ToolEdit::Remove("skill"));
     if !skills.is_empty() {
-        tools.register(ToolEdit::Add(Arc::new(picogent_tools::tool::skill::SkillTool::new(
+        tools.register(ToolEdit::Add(Arc::new(neurust_tools::tool::skill::SkillTool::new(
             skills.to_vec(),
         ))));
     }

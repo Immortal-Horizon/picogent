@@ -2,9 +2,9 @@
 //! bus — nothing here invents content the model did not produce.
 
 use crate::runtime::Runtime;
-use picogent_engine::bus::{Event, kind};
-use picogent_engine::session::{CreateOptions, PromptInput};
-use picogent_store::{PartKind, Role};
+use neurust::bus::{Event, kind};
+use neurust::session::{CreateOptions, PromptInput};
+use neurust_store::{PartKind, Role};
 use std::collections::HashSet;
 use std::fmt::Write;
 
@@ -325,7 +325,7 @@ pub struct App {
     /// `showThinking` is a field the render path can consult.
     pub settings: crate::settings::Settings,
     /// Sessions available for switching, newest first.
-    pub sessions: Vec<picogent_store::Session>,
+    pub sessions: Vec<neurust_store::Session>,
     pub session_index: usize,
     pub session_id: Option<String>,
     pub rows: Vec<Row>,
@@ -386,7 +386,7 @@ pub struct App {
     /// The model can read their output through the tool; the user could not see
     /// them at all. A build that takes ten minutes and says nothing on screen is
     /// indistinguishable from a hang.
-    pub jobs: Vec<picogent_engine::shell::Job>,
+    pub jobs: Vec<neurust::shell::Job>,
     /// What the palette is filtering on, and which of the survivors is selected.
     ///
     /// Also deliberately outside `Mode::Palette`, for the same reason: they are
@@ -403,7 +403,7 @@ pub struct App {
     /// runtime, so the list cannot change under the cursor mid-navigation.
     /// Re-taken by `/reload`, which is the moment a user who just wrote a
     /// `SKILL.md` expects to see it.
-    pub skills: Vec<picogent_engine::skill::Skill>,
+    pub skills: Vec<neurust::skill::Skill>,
     pub skill_index: usize,
     /// How far the open diff is scrolled, in lines.
     ///
@@ -508,7 +508,7 @@ pub struct QuestionField {
 
 impl QuestionField {
     #[must_use]
-    pub fn new(prompt: &picogent_engine::interaction::Prompt) -> Self {
+    pub fn new(prompt: &neurust::interaction::Prompt) -> Self {
         QuestionField {
             question: prompt.question.clone(),
             header: prompt.header.clone(),
@@ -1318,7 +1318,7 @@ impl App {
         if id.is_empty() {
             return;
         }
-        let Ok(questions) = serde_json::from_value::<Vec<picogent_engine::interaction::Prompt>>(
+        let Ok(questions) = serde_json::from_value::<Vec<neurust::interaction::Prompt>>(
             data.get("questions").cloned().unwrap_or(serde_json::Value::Null),
         ) else {
             self.rows
@@ -1411,7 +1411,7 @@ impl App {
         let id = form.id.clone();
         if is_last {
             self.question = None;
-            let outcome = picogent_engine::interaction::Outcome::Answered(answers);
+            let outcome = neurust::interaction::Outcome::Answered(answers);
             tokio.block_on(async move { runtime.manager.interaction.answer(&id, outcome).await });
             self.set_status("answered".to_string());
         } else {
@@ -1461,7 +1461,7 @@ impl App {
     pub fn cancel_question(&mut self, runtime: &Runtime, tokio: &tokio::runtime::Handle) {
         let Some(form) = self.question.take() else { return };
         let id = form.id.clone();
-        let outcome = picogent_engine::interaction::Outcome::Cancelled;
+        let outcome = neurust::interaction::Outcome::Cancelled;
         tokio.block_on(async move { runtime.manager.interaction.answer(&id, outcome).await });
         self.set_status("question dismissed — the model was told you did not answer".to_string());
     }
@@ -1508,12 +1508,12 @@ impl App {
         // A failure to expand is reported and nothing is sent. Falling back to
         // sending the raw `/name` would put a line the model cannot act on into
         // the conversation as though the command had run.
-        let expansion = picogent_engine::command::resolve(&typed, &runtime.commands());
+        let expansion = neurust::command::resolve(&typed, &runtime.commands());
         let text = match &expansion {
             Some(expansion) => expansion.text.clone(),
             None => {
                 if let Err(err) =
-                    picogent_engine::command::check_expansion(&typed, &runtime.commands())
+                    neurust::command::check_expansion(&typed, &runtime.commands())
                 {
                     self.push_row(Row::Notice { text: err });
                     return;
@@ -1566,7 +1566,7 @@ impl App {
         // Resolved here rather than in the engine: the engine has skills but not
         // the *user's* intent, and an `@name` only means something because someone
         // typed it. A message with no mention is sent untouched.
-        let (text, mentions) = picogent_engine::skill::resolve_mentions(&text, &runtime.skills());
+        let (text, mentions) = neurust::skill::resolve_mentions(&text, &runtime.skills());
         for name in &mentions.unknown {
             self.push_row(Row::Notice { text: format!("no skill named `@{name}`") });
         }
@@ -1799,7 +1799,7 @@ impl App {
     /// for every frame of a build would be worse than the drift, and the shell
     /// tests fail first if the two stop agreeing.
     fn remember_job(&mut self, data: &serde_json::Value) {
-        let Ok(job) = serde_json::from_value::<picogent_engine::shell::Job>(data.clone()) else {
+        let Ok(job) = serde_json::from_value::<neurust::shell::Job>(data.clone()) else {
             return;
         };
         match self.jobs.iter().position(|existing| existing.id == job.id) {
@@ -2002,7 +2002,7 @@ impl App {
 
     /// The skill under the cursor.
     #[must_use]
-    pub fn chosen_skill(&self) -> Option<&picogent_engine::skill::Skill> {
+    pub fn chosen_skill(&self) -> Option<&neurust::skill::Skill> {
         self.skills.get(self.skill_index)
     }
 
@@ -2561,14 +2561,14 @@ impl App {
     /// Not a fresh read: `sessions` is refreshed on every `session.*` event, so a
     /// session created or switched a moment ago is already here. Re-reading from
     /// the store would be a second source, and the one that can lag.
-    fn open_session(&self) -> Option<&picogent_store::Session> {
+    fn open_session(&self) -> Option<&neurust_store::Session> {
         let id = self.session_id.as_ref()?;
         self.sessions.iter().find(|session| &session.id == id)
     }
 
     /// `/model` — lists the models in the catalog, or switches to the named one.
     fn model(&mut self, runtime: &Runtime, tokio: &tokio::runtime::Handle, argument: &str) {
-        let catalog = picogent_engine::catalog::Catalog::bundled();
+        let catalog = neurust::catalog::Catalog::bundled();
         let all = catalog.all_models();
         if !argument.is_empty() {
             match self.switch_model(runtime, tokio, argument) {
@@ -2781,7 +2781,7 @@ impl App {
     fn context_limit(&self) -> Option<u64> {
         let model = self.open_session()?.model_ref.as_deref()?;
         let (provider, model) = model.split_once('/')?;
-        picogent_engine::catalog::Catalog::bundled().context_limit(provider, model)
+        neurust::catalog::Catalog::bundled().context_limit(provider, model)
     }
 
     fn reload(&mut self, runtime: &Runtime, tokio: &tokio::runtime::Handle) {
@@ -2814,12 +2814,12 @@ impl App {
     }
 }
 
-fn status_text(status: Option<picogent_store::ToolStatus>) -> String {
+fn status_text(status: Option<neurust_store::ToolStatus>) -> String {
     match status {
-        Some(picogent_store::ToolStatus::Pending) => "pending",
-        Some(picogent_store::ToolStatus::Running) => "running",
-        Some(picogent_store::ToolStatus::Completed) => "done",
-        Some(picogent_store::ToolStatus::Error) => "failed",
+        Some(neurust_store::ToolStatus::Pending) => "pending",
+        Some(neurust_store::ToolStatus::Running) => "running",
+        Some(neurust_store::ToolStatus::Completed) => "done",
+        Some(neurust_store::ToolStatus::Error) => "failed",
         None => "unknown",
     }
     .to_string()
@@ -2875,7 +2875,7 @@ mod mode_tests {
     /// outside a test will ever want. The spool file does not exist and is never
     /// read: what is asked of this view is which mode it is, not what a log says.
     fn output_view() -> OutputView {
-        OutputView::open(&picogent_engine::shell::Job {
+        OutputView::open(&neurust::shell::Job {
             id: "sh_test".into(),
             session_id: "ses_test".into(),
             command: "cargo build".into(),
@@ -2884,7 +2884,7 @@ mod mode_tests {
             started_at: 0,
             sequence: 0,
             elapsed_ms: None,
-            outcome: picogent_engine::shell::Outcome::Running,
+            outcome: neurust::shell::Outcome::Running,
             bytes: 0,
         })
     }

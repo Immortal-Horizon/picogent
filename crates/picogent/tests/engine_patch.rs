@@ -15,14 +15,14 @@
 //! the model reasoning about a repository state it cannot see, and the tool
 //! result that tells it so is a single word.
 
-use picogent_engine::tool::{Tool, ToolContext};
-use picogent_tools::tool::patch::PatchTool;
+use neurust::tool::{Tool, ToolContext};
+use neurust_tools::tool::patch::PatchTool;
 use serde_json::json;
 use std::path::Path;
 
 fn ctx(cwd: &Path) -> ToolContext {
     ToolContext {
-        identity: std::sync::Arc::new(picogent_engine::identity::Identity::anonymous()),
+        identity: std::sync::Arc::new(neurust::identity::Identity::anonymous()),
         subagent: None,
         interaction: None,
         interrupt: None,
@@ -30,13 +30,13 @@ fn ctx(cwd: &Path) -> ToolContext {
         session_id: "ses_1".to_string(),
         message_id: "msg_1".to_string(),
         call_id: "call_1".to_string(),
-        agent: picogent_engine::agent::builtins(&picogent_engine::identity::Identity::anonymous())
+        agent: neurust::agent::builtins(&neurust::identity::Identity::anonymous())
             .into_iter()
             .next()
             .unwrap(),
         cwd: cwd.to_path_buf(),
         workspace_root: cwd.to_path_buf(),
-        bus: picogent_engine::bus::Bus::new(8),
+        bus: neurust::bus::Bus::new(8),
         permissions: None,
     }
 }
@@ -59,8 +59,8 @@ fn envelope(body: &str) -> String {
 /// contain a single quote, and this is the same exposure every shipped built-in
 /// has; it is a property of substituting a path into a command line, not of this
 /// fixture.
-fn upcaser() -> picogent_tools::tool::formatter::Entry {
-    picogent_tools::tool::formatter::Entry {
+fn upcaser() -> neurust_tools::tool::formatter::Entry {
+    neurust_tools::tool::formatter::Entry {
         command: Some(if cfg!(windows) {
             vec![
                 "powershell".into(),
@@ -319,7 +319,7 @@ async fn the_formatter_runs_on_every_written_file() {
         // built-in's — which is the behaviour being relied on here, so the
         // fixture has to respect it.
         entries.insert("gofmt".to_string(), upcaser());
-        picogent_tools::tool::formatter::Config::Named(entries)
+        neurust_tools::tool::formatter::Config::Named(entries)
     };
 
     let output = PatchTool::new(config)
@@ -397,7 +397,7 @@ fn a_move_is_authorised_at_both_ends() {
 fn patch_is_gated_as_edit() {
     assert_eq!(tool().permission_action(), "edit");
     assert_eq!(
-        picogent_tools::tool::edit::EditTool::new(Default::default()).permission_action(),
+        neurust_tools::tool::edit::EditTool::new(Default::default()).permission_action(),
         "edit"
     );
 }
@@ -446,6 +446,6 @@ async fn an_unparseable_patch_writes_nothing_however_few_paths_it_declared() {
 /// tool no model can reach.
 #[test]
 fn the_registry_ships_patch() {
-    let names = picogent_tools::builtin().scope().names();
+    let names = neurust_tools::builtin().scope().names();
     assert!(names.contains(&"patch"), "registered: {names:?}");
 }

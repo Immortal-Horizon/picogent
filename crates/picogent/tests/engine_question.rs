@@ -11,13 +11,13 @@ use std::fmt::Write;
 use std::sync::Arc;
 use std::time::Duration;
 
-use picogent_engine::bus::{Bus, kind};
-use picogent_engine::interaction::{Interaction, Outcome};
-use picogent_engine::permission::{Mode, Permissions};
-use picogent_engine::provider::registry::Registry;
-use picogent_engine::session::{CreateOptions, PromptInput, SessionManager};
-use picogent_engine::{Catalog, Config};
-use picogent_store::Store;
+use neurust::bus::{Bus, kind};
+use neurust::interaction::{Interaction, Outcome};
+use neurust::permission::{Mode, Permissions};
+use neurust::provider::registry::Registry;
+use neurust::session::{CreateOptions, PromptInput, SessionManager};
+use neurust::{Catalog, Config};
+use neurust_store::Store;
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
 
@@ -166,7 +166,7 @@ struct Harness {
 fn harness(url: &str) -> Harness {
     // A named provider rather than a `provider/model@url` suffix: the Anthropic
     // dialect requires an auth header, and a bare base_url does not add one.
-    let provider = picogent_engine::config::ProviderConfig {
+    let provider = neurust::config::ProviderConfig {
         api: Some("anthropic".to_string()),
         base_url: Some(url.to_string()),
         ..Default::default()
@@ -178,7 +178,7 @@ fn harness(url: &str) -> Harness {
     };
     let config = Arc::new(config);
     let store = Arc::new(Store::memory().unwrap());
-    let storage = picogent_store::ports::storage(&store);
+    let storage = neurust_store::ports::storage(&store);
     let bus = Bus::with_log(1024, storage.log().clone());
     // AutoAccept, so a permission prompt is not what these tests exercise.
     let permissions = Arc::new(Permissions::new(
@@ -196,13 +196,13 @@ fn harness(url: &str) -> Harness {
         Arc::new(Registry::build(
             &config,
             Catalog::bundled(),
-            &picogent_engine::identity::Identity::anonymous(),
+            &neurust::identity::Identity::anonymous(),
         )),
-        Arc::new(picogent_tools::builtin()),
+        Arc::new(neurust_tools::builtin()),
         permissions,
         std::path::PathBuf::from("/w"),
         std::path::PathBuf::from("/w"),
-        std::sync::Arc::new(picogent_engine::identity::Identity::anonymous()),
+        std::sync::Arc::new(neurust::identity::Identity::anonymous()),
     );
     let chat = Arc::clone(&manager.interaction);
     chat.set_answerable(true);
@@ -469,7 +469,7 @@ async fn a_headless_run_reports_that_nobody_was_there() {
 /// permission prompt puts "may I ask you something?" in front of every question.
 #[test]
 fn the_tool_is_offered_and_ungated() {
-    let registry = picogent_tools::builtin();
+    let registry = neurust_tools::builtin();
     let tool = registry.get("question").expect("`question` is not in the builtin registry");
     assert!(!tool.requires_permission(), "`question` is gated by a permission prompt");
     assert!(!tool.description().is_empty(), "the model has nothing to read");

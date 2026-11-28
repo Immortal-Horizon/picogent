@@ -11,7 +11,7 @@ picogent run
 ## What it is
 
 Picogent is a single-user, local agent harness. Its terminal interface and
-headless commands share one runtime. Sessions are stored in SQLite as an
+headless commands share one runtime. Sessions are stored in SQLite from an
 append-only event log, so you can inspect and replay what happened.
 
 
@@ -22,9 +22,9 @@ $ picogent run --continue                      # pick up the latest session
 $ picogent run -s ses_01H... --format json     # headless, machine-readable
 ```
 
-Everything a session does is recorded as a durable event log in SQLite, so a
-session survives the process and `picogent replay <id>` can print it back. That is
-the difference between an agent you can inspect and one you have to trust.
+Everything a session does is recorded as a durable event log, so a session
+survives the process and `picogent replay <id>` can print it back. That is the
+difference between an agent you can inspect and one you have to trust.
 
 | | |
 |---|---|
@@ -93,6 +93,10 @@ cargo build --workspace --release    # -> target/release/picogent
 cargo test  --workspace
 ```
 
+The build fetches the `neurust` core from GitHub. To work against a sibling
+checkout of the core instead, add an untracked `.cargo/config.toml` that patches
+the git source to that path; CI always builds the real git dependency.
+
 The release build is a single 9.4 MB binary. TLS is `rustls`, so there is no
 OpenSSL to install and no system TLS stack to agree with; there is no server, no
 daemon, and nothing to install beside the executable.
@@ -104,12 +108,14 @@ run finds, and this project was developed on it.
 ## Project layout
 
 ```
-crates/picogent/         the product: the `picogent` binary, and the terminal
-                         interface and headless commands it contains
-crates/picogent-engine/  the engine: session loop, providers, permissions, ports
-crates/picogent-tools/   the built-in tools: read, write, edit, shell, and the rest
-crates/picogent-store/   SQLite schema and migrations
+crates/picogent/   the product: the `picogent` binary, and the terminal
+                   interface and headless commands it contains
 ```
+
+The core is not in this repository. `neurust`, `neurust-tools` and
+`neurust-store` live at
+[github.com/SurenaSKQ/neurust](https://github.com/SurenaSKQ/neurust), and
+`Cargo.lock` records the commit Picogent builds against.
 
 There is one binary. `picogent` with no arguments opens the terminal interface;
 `picogent run "..."` is headless. They are the same program, wired the same way.
@@ -130,8 +136,8 @@ and a test fails the build if it names a store. A consumer of the engine
 compiles no SQLite, and a host that wants no persistence at all can use the
 in-memory implementation the engine carries.
 
-There is **no `unsafe`** anywhere in the tree and CI enforces that, along with
-`clippy -D warnings`, `rustfmt`, and a declared minimum supported Rust version
+There is **no `unsafe`** anywhere in either repository and CI enforces that, along
+with `clippy -D warnings`, `rustfmt`, and a declared minimum supported Rust version
 that is actually tested rather than merely declared.
 
 ## What this release guarantees
@@ -149,9 +155,8 @@ is listed and that the README's links resolve.
 
 - [`crates/picogent/README.md`](./crates/picogent/README.md) — package-specific
   installation and usage.
-  portable crate, and to fold the two front ends into one binary.
-  leaves this repository, becomes the shared Rust core, and Picogent becomes
-  its first consumer.
+  product into a portable crate, and the one phase that remains.
+  the `neurust` crates, and Picogent became their first consumer.
   every finding.
   against the reference implementation, retained as a historical snapshot.
 - [`CHANGELOG.md`](./CHANGELOG.md) — what changed in each release.

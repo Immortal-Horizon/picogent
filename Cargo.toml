@@ -15,29 +15,18 @@ repository = "https://github.com/SurenaSKQ/picogent"
 description = "A tiny, fast, agentic coding harness in Rust"
 
 [workspace.dependencies]
-# The crates of this project, with the version they are published under.
-#
-# A path dependency without a version cannot be published: `cargo publish`
-# refuses a manifest whose dependencies have no version to resolve to on the
-# registry. The version here is the same string as `[workspace.package]`, and
-# `tests/versioning.rs` fails the build if the two ever disagree — so the
-# version still has one home, and the check moved rather than disappeared.
-picogent-engine = { path = "crates/picogent-engine", version = "1.0.0" }
-picogent-store = { path = "crates/picogent-store", version = "1.0.0" }
-picogent-tools = { path = "crates/picogent-tools", version = "1.0.0" }
+# The core, built in its own repository. A developer points these at a sibling
+# checkout through an untracked `.cargo/config.toml`; CI builds the real git
+# dependency, because that is the path that has to work.
+neurust = { git = "https://github.com/SurenaSKQ/neurust" }
+neurust-store = { git = "https://github.com/SurenaSKQ/neurust" }
+neurust-tools = { git = "https://github.com/SurenaSKQ/neurust" }
 
 anyhow = "1"
 clap = { version = "4", features = ["derive", "wrap_help"] }
 futures-util = "0.3"
-ignore = "0.4"
-rand = "0.9"
-regex = "1"
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "json", "gzip", "http2"] }
-rusqlite = { version = "0.37", features = ["bundled", "modern_sqlite"] }
-sha2 = "0.10"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-thiserror = "2"
 tokio = { version = "1", features = ["full"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }

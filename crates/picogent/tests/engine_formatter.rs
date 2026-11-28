@@ -18,17 +18,17 @@
 //! formatter as a failed edit would teach the model to retry a write that
 //! succeeded, which is worse than a file that needs formatting.
 
-use picogent_engine::tool::{Tool, ToolContext};
-use picogent_tools::tool::edit::EditTool;
-use picogent_tools::tool::formatter::{self, Config, Entry};
-use picogent_tools::tool::write::WriteTool;
+use neurust::tool::{Tool, ToolContext};
+use neurust_tools::tool::edit::EditTool;
+use neurust_tools::tool::formatter::{self, Config, Entry};
+use neurust_tools::tool::write::WriteTool;
 use serde_json::json;
 use std::path::Path;
 use std::path::PathBuf;
 
 fn ctx(cwd: &Path) -> ToolContext {
     ToolContext {
-        identity: std::sync::Arc::new(picogent_engine::identity::Identity::anonymous()),
+        identity: std::sync::Arc::new(neurust::identity::Identity::anonymous()),
         subagent: None,
         interaction: None,
         interrupt: None,
@@ -36,13 +36,13 @@ fn ctx(cwd: &Path) -> ToolContext {
         session_id: "ses_1".to_string(),
         message_id: "msg_1".to_string(),
         call_id: "call_1".to_string(),
-        agent: picogent_engine::agent::builtins(&picogent_engine::identity::Identity::anonymous())
+        agent: neurust::agent::builtins(&neurust::identity::Identity::anonymous())
             .into_iter()
             .next()
             .unwrap(),
         cwd: cwd.to_path_buf(),
         workspace_root: cwd.to_path_buf(),
-        bus: picogent_engine::bus::Bus::new(8),
+        bus: neurust::bus::Bus::new(8),
         permissions: None,
     }
 }

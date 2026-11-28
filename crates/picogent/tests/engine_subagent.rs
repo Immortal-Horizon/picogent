@@ -6,13 +6,13 @@
 //! streams a real `task` tool call, a real child session runs a real turn, and
 //! the parent's next step has to carry the child's words back.
 
-use picogent_engine::Bus;
-use picogent_engine::catalog::Catalog;
-use picogent_engine::config::Config;
-use picogent_engine::permission::{Mode, Permissions};
-use picogent_engine::provider::registry::Registry;
-use picogent_engine::session::subagent::MAX_SUBAGENT_DEPTH;
-use picogent_engine::session::{CreateOptions, PromptInput, SessionManager};
+use neurust::Bus;
+use neurust::catalog::Catalog;
+use neurust::config::Config;
+use neurust::permission::{Mode, Permissions};
+use neurust::provider::registry::Registry;
+use neurust::session::subagent::MAX_SUBAGENT_DEPTH;
+use neurust::session::{CreateOptions, PromptInput, SessionManager};
 use serde_json::{Value, json};
 use std::fmt::Write;
 use std::sync::{Arc, Mutex};
@@ -160,14 +160,14 @@ fn config_for(url: &str) -> Config {
     let mut config = Config::default();
     config.model = Some("mock/test-model".to_string());
     config.permissions =
-        picogent_engine::config::PermissionSpec(vec![picogent_engine::config::PermissionRule {
+        neurust::config::PermissionSpec(vec![neurust::config::PermissionRule {
             action: "*".to_string(),
             resource: "*".to_string(),
-            effect: picogent_engine::config::Effect::Allow,
+            effect: neurust::config::Effect::Allow,
         }]);
     config.provider.insert(
         "mock".to_string(),
-        picogent_engine::config::ProviderConfig {
+        neurust::config::ProviderConfig {
             api: Some("anthropic".to_string()),
             base_url: Some(url.to_string()),
             ..Default::default()
@@ -179,12 +179,12 @@ fn config_for(url: &str) -> Config {
 fn manager(
     config: Config,
     workspace: &std::path::Path,
-) -> (SessionManager, Bus, Arc<picogent_store::Store>) {
+) -> (SessionManager, Bus, Arc<neurust_store::Store>) {
     let catalog = Catalog::bundled().clone();
     let registry =
-        Registry::build(&config, &catalog, &picogent_engine::identity::Identity::anonymous());
-    let store = Arc::new(picogent_store::Store::memory().unwrap());
-    let storage = picogent_store::ports::storage(&store);
+        Registry::build(&config, &catalog, &neurust::identity::Identity::anonymous());
+    let store = Arc::new(neurust_store::Store::memory().unwrap());
+    let storage = neurust_store::ports::storage(&store);
     let bus = Bus::with_log(2048, storage.log().clone());
     let permissions = Arc::new(Permissions::new(
         &config,
@@ -200,11 +200,11 @@ fn manager(
             Arc::clone(&storage),
             bus.clone(),
             Arc::new(registry),
-            Arc::new(picogent_tools::builtin()),
+            Arc::new(neurust_tools::builtin()),
             permissions,
             workspace.to_path_buf(),
             workspace.to_path_buf(),
-            std::sync::Arc::new(picogent_engine::identity::Identity::anonymous()),
+            std::sync::Arc::new(neurust::identity::Identity::anonymous()),
         ),
         bus,
         store,
@@ -236,7 +236,7 @@ async fn turn(manager: &SessionManager, bus: &Bus, session: &str, text: &str) {
 }
 
 fn tool_outputs(
-    store: &picogent_store::Store,
+    store: &neurust_store::Store,
     session: &str,
 ) -> Vec<(String, Option<String>, Option<String>)> {
     store
@@ -244,7 +244,7 @@ fn tool_outputs(
         .unwrap()
         .into_iter()
         .flat_map(|entry| entry.parts)
-        .filter(|part| part.kind == picogent_store::PartKind::Tool)
+        .filter(|part| part.kind == neurust_store::PartKind::Tool)
         .map(|part| (part.tool_name.unwrap_or_default(), part.tool_output, part.tool_error))
         .collect()
 }
@@ -413,7 +413,7 @@ async fn the_offered_task_schema_requires_a_description_and_a_prompt() {
 /// with no context in it.
 #[tokio::test]
 async fn the_task_guidance_warns_that_the_child_cannot_see_the_conversation() {
-    let guidance = picogent_tools::builtin().guidance(&picogent_engine::agent::Agent::fallback());
+    let guidance = neurust_tools::builtin().guidance(&neurust::agent::Agent::fallback());
     let task =
         guidance.iter().find(|entry| entry.name == "task").expect("no guidance for the task tool");
     assert!(

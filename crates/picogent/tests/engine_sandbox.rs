@@ -10,16 +10,16 @@
 //! the test: unconfined execution wearing the name of a sandbox is the failure
 //! mode this tool exists to avoid.
 
-use picogent_engine::config::SandboxConfig;
-use picogent_engine::config::SandboxLimits as Limits;
-use picogent_engine::tool::{Tool, ToolContext};
-use picogent_tools::tool::sandbox::SandboxTool;
+use neurust::config::SandboxConfig;
+use neurust::config::SandboxLimits as Limits;
+use neurust::tool::{Tool, ToolContext};
+use neurust_tools::tool::sandbox::SandboxTool;
 use serde_json::json;
 use std::path::{Path, PathBuf};
 
 fn context(dir: &Path) -> ToolContext {
     ToolContext {
-        identity: std::sync::Arc::new(picogent_engine::identity::Identity::anonymous()),
+        identity: std::sync::Arc::new(neurust::identity::Identity::anonymous()),
         subagent: None,
         interaction: None,
         interrupt: None,
@@ -27,10 +27,10 @@ fn context(dir: &Path) -> ToolContext {
         session_id: "ses_1".into(),
         message_id: "msg_1".into(),
         call_id: "call_1".into(),
-        agent: picogent_engine::agent::Agent::fallback(),
+        agent: neurust::agent::Agent::fallback(),
         cwd: dir.to_path_buf(),
         workspace_root: dir.to_path_buf(),
-        bus: picogent_engine::Bus::new(8),
+        bus: neurust::Bus::new(8),
         permissions: None,
     }
 }
@@ -251,7 +251,7 @@ fn the_workspace_path_is_the_one_mounted() {
         &argv,
         &Limits::default(),
         "test-container",
-        &picogent_engine::identity::Identity::anonymous(),
+        &neurust::identity::Identity::anonymous(),
     );
     assert!(args.contains(&format!("{}:/workspace:ro", workspace.to_string_lossy())));
     assert!(args.contains(&"-w".to_string()));
@@ -296,13 +296,13 @@ fn a_configured_relaxation_is_still_asked_for() {
         .map(|(action, _)| action)
         .collect();
     assert!(
-        actions.iter().any(|a| a == picogent_tools::tool::sandbox::ACTION_SANDBOX_NETWORK),
+        actions.iter().any(|a| a == neurust_tools::tool::sandbox::ACTION_SANDBOX_NETWORK),
         "a configured network default must still be asked for: {actions:?}"
     );
     assert!(
         actions
             .iter()
-            .any(|a| a == picogent_tools::tool::sandbox::ACTION_SANDBOX_READ_WRITE_WORKSPACE),
+            .any(|a| a == neurust_tools::tool::sandbox::ACTION_SANDBOX_READ_WRITE_WORKSPACE),
         "a configured writable workspace must still be asked for: {actions:?}"
     );
 }

@@ -9,8 +9,8 @@
 //! content type, a bot check — because a well-behaved page is the case where
 //! nothing has ever gone wrong.
 
-use picogent_engine::agent::Agent;
-use picogent_engine::tool::{Tool, ToolContext, ToolOutput};
+use neurust::agent::Agent;
+use neurust::tool::{Tool, ToolContext, ToolOutput};
 use serde_json::json;
 use std::path::PathBuf;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -23,7 +23,7 @@ const PAGE: &str = r#"<html><head><title>Guide</title></head><body>
 
 fn context() -> ToolContext {
     ToolContext {
-        identity: std::sync::Arc::new(picogent_engine::identity::Identity::anonymous()),
+        identity: std::sync::Arc::new(neurust::identity::Identity::anonymous()),
         subagent: None,
         interaction: None,
         interrupt: None,
@@ -34,13 +34,13 @@ fn context() -> ToolContext {
         agent: Agent::fallback(),
         cwd: PathBuf::from("."),
         workspace_root: PathBuf::from("."),
-        bus: picogent_engine::Bus::new(8),
+        bus: neurust::Bus::new(8),
         permissions: None,
     }
 }
 
 async fn fetch(_url: &str, input: serde_json::Value) -> Result<ToolOutput, String> {
-    let tool = picogent_tools::tool::webfetch::WebFetchTool::default();
+    let tool = neurust_tools::tool::webfetch::WebFetchTool::default();
     tool.execute(&context(), input).await.map_err(|err| err.to_string())
 }
 

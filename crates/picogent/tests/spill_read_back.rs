@@ -3,22 +3,22 @@
 //! The spill policy is the engine's; the `read` tool is the toolbox's. The
 //! test needs both, and the crate that has both is the product.
 
-use picogent_engine::tool::Tool;
-use picogent_tools::tool::read::ReadTool;
-use picogent_tools::tool::write::WriteTool;
+use neurust::tool::Tool;
+use neurust_tools::tool::read::ReadTool;
+use neurust_tools::tool::write::WriteTool;
 
 #[tokio::test]
 async fn the_model_can_read_back_what_it_was_told_it_saved() {
     let dir = tempfile::tempdir().unwrap();
-    let ctx = picogent_engine::tool::ToolContext {
-        identity: std::sync::Arc::new(picogent_engine::identity::Identity::anonymous()),
+    let ctx = neurust::tool::ToolContext {
+        identity: std::sync::Arc::new(neurust::identity::Identity::anonymous()),
         session_id: "ses_1".into(),
         message_id: "msg_1".into(),
         call_id: "call_1".into(),
-        agent: picogent_engine::agent::Agent::fallback(),
+        agent: neurust::agent::Agent::fallback(),
         cwd: dir.path().to_path_buf(),
         workspace_root: dir.path().to_path_buf(),
-        bus: picogent_engine::bus::Bus::new(4),
+        bus: neurust::bus::Bus::new(4),
         permissions: None,
         subagent: None,
         interaction: None,
@@ -29,7 +29,7 @@ async fn the_model_can_read_back_what_it_was_told_it_saved() {
     let body = "needle\n".repeat(20_000);
     let full = body.len();
     let spilled =
-        picogent_engine::spill::bounded(dir.path(), &body, 30_000, &ctx.session_id, &ctx.call_id);
+        neurust::spill::bounded(dir.path(), &body, 30_000, &ctx.session_id, &ctx.call_id);
     let mut sent = spilled.text.clone();
     if let Some(note) = spilled.note() {
         sent.push_str(&note);

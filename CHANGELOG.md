@@ -10,10 +10,14 @@ with one departure, stated below.
 
 ## Unreleased
 
+
+The entries below were written while the core still lived here, so they name
+crates and paths as they were then. The core's half of them moved with the code.
+
 ### Changed
 
 **The core is documented with examples that run.** Twenty-nine examples across
-the four crates, every one of them a doctest, so `cargo test` checks them. An
+the core's crates, every one of them a doctest, so `cargo test` checks them. An
 example that is not run is a comment that is not checked; writing the
 projection example caught that the payload shape it assumed was not the one the
 code reads.
@@ -62,8 +66,8 @@ implementation's types:
   user saved, whether they consented to a hosted search provider, and which
   instruction blobs have already been sent.
 
-A consumer of the engine compiles no SQLite, and
-`crates/picogent-engine/tests/no_store.rs` fails the build if it starts to.
+A consumer of the engine compiles no SQLite, and the core's `no_store.rs` test
+fails the build if it starts to.
 
 **The engine carries the vocabulary.** `Message`, `Part`, `MessageWithParts`,
 `Session`, `TokenUsage`, `Role`, `PartKind`, `ToolStatus`, `Project`,
@@ -144,9 +148,9 @@ was always empty. An `AGENTS.md`-style agent definition and a relative
 **The crates could not be published.** The internal dependencies were path
 dependencies with no version, which `cargo publish` refuses, and the release
 workflow ran `cargo publish` at a virtual workspace root, which it also
-refuses. The dependencies now carry a version, the workflow publishes each
-crate in dependency order, and `tests/versioning.rs` fails if the two ever
-disagree.
+refuses. The dependencies now carry a version, and `tests/versioning.rs` fails
+if the two ever disagree. Only `picogent` is published from this repository;
+the core publishes from its own.
 
 ### Removed
 

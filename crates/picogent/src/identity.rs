@@ -8,7 +8,7 @@
 //! two user agents, two sets of paths, two temporary directories. Picogent
 //! itself is one product, so it builds one.
 
-use picogent_engine::identity::{Identity, Paths};
+use neurust::identity::{Identity, Paths};
 
 /// The identity every part of Picogent runs under.
 ///

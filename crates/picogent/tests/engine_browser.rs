@@ -1,8 +1,8 @@
 //! `browser` against a real Chromium-family browser.
 //!
 
-use picogent_engine::agent::Agent;
-use picogent_engine::tool::{Tool, ToolContext};
+use neurust::agent::Agent;
+use neurust::tool::{Tool, ToolContext};
 use serde_json::json;
 use std::path::Path;
 
@@ -14,7 +14,7 @@ document.getElementById('root').innerHTML = \
 
 fn context(dir: &Path) -> ToolContext {
     ToolContext {
-        identity: std::sync::Arc::new(picogent_engine::identity::Identity::anonymous()),
+        identity: std::sync::Arc::new(neurust::identity::Identity::anonymous()),
         subagent: None,
         interaction: None,
         interrupt: None,
@@ -25,7 +25,7 @@ fn context(dir: &Path) -> ToolContext {
         agent: Agent::fallback(),
         cwd: dir.to_path_buf(),
         workspace_root: dir.to_path_buf(),
-        bus: picogent_engine::Bus::new(8),
+        bus: neurust::Bus::new(8),
         permissions: None,
     }
 }
@@ -58,12 +58,12 @@ async fn browser_sees_what_webfetch_cannot() {
     let dir = tempfile::tempdir().unwrap();
     let (url, _server) = serve().await;
 
-    let raw = picogent_tools::tool::webfetch::WebFetchTool::default()
+    let raw = neurust_tools::tool::webfetch::WebFetchTool::default()
         .execute(&context(dir.path()), json!({"url": url}))
         .await
         .expect("webfetch should fetch the page");
 
-    let rendered = picogent_tools::tool::browser::BrowserTool::default()
+    let rendered = neurust_tools::tool::browser::BrowserTool::default()
         .execute(&context(dir.path()), json!({"url": url}))
         .await;
     // A machine with no Chromium-family browser cannot run this, and the
@@ -125,7 +125,7 @@ async fn a_missing_browser_is_an_error_not_a_downgrade() {
     // message the tool produces when discovery fails, which is covered in the
     // unit tests. Here we assert the *positive* requirement: the tool returns
     // rendered content and labels it as such, so a downgrade would be visible.
-    let rendered = picogent_tools::tool::browser::BrowserTool::default()
+    let rendered = neurust_tools::tool::browser::BrowserTool::default()
         .execute(&context(dir.path()), json!({"url": url}))
         .await;
     match rendered {
@@ -164,7 +164,7 @@ async fn an_error_page_is_still_rendered_content() {
         }
     });
 
-    let output = picogent_tools::tool::browser::BrowserTool::default()
+    let output = neurust_tools::tool::browser::BrowserTool::default()
         .execute(&context(dir.path()), json!({"url": format!("http://127.0.0.1:{port}/")}))
         .await;
     // No browser, no render — skip with the reason named, as the sibling

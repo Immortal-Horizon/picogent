@@ -19,15 +19,15 @@
 //!
 //! ## The database schema version is a different number and stays that way
 //!
-//! `picogent_store::VERSION` is an integer counting migrations. It is not a
+//! `neurust_store::VERSION` is an integer counting migrations. It is not a
 //! version, it does not track releases, and `1.0.0` does not imply schema `1`.
 //! The two are separate on purpose and a test that pins their independence is
 //! worth more than a comment, because the failure mode — someone "harmonising"
 //! them so that a release and a schema bump happen together — would quietly break
 //! every existing database.
 
-use picogent_engine::config::{Config, REMOVED_KEYS, STABLE_KEYS, STABLE_NESTED_KEYS};
-use picogent_store::VERSION as DATA_VERSION;
+use neurust::config::{Config, REMOVED_KEYS, STABLE_KEYS, STABLE_NESTED_KEYS};
+use neurust_store::VERSION as DATA_VERSION;
 use std::path::{Path, PathBuf};
 
 /// The configuration keys frozen at 1.0.0.
@@ -178,7 +178,7 @@ fn declared_members(root: &Path) -> Vec<String> {
 #[test]
 fn no_member_declares_its_own_version() {
     let members = members();
-    assert!(members.len() >= 2, "found {} members, expected the whole workspace", members.len());
+    assert!(!members.is_empty(), "found no workspace members to check");
 
     for manifest in members {
         let text = read(&manifest);
@@ -231,41 +231,31 @@ fn the_user_agent_carries_the_declared_version() {
     assert_eq!(picogent::identity::identity().user_agent(), expected);
 }
 
-/// The version the crates of this project depend on each other under.
+/// The core is not built here.
 ///
-/// A path dependency without a version cannot be published — `cargo publish`
-/// refuses a manifest whose dependencies have no registry version to resolve
-/// to — so the internal dependencies carry one. That is a second place the
-/// version is written, and a second place is a second home. So it is checked
-/// against the one in `[workspace.package]`, which is what keeps it a copy
-/// rather than a source.
+/// The engine, the toolbox and the store are the `neurust` crates, in their own
+/// repository. A `picogent-engine` or a `crates/picogent-engine` reappearing
+/// here would mean a crate moved back in without the portability work being
+/// done again, so the guard names them rather than trusting the tree to stay
+/// put.
 #[test]
-fn the_internal_dependency_versions_match_the_declared_one() {
+fn the_core_is_not_built_here() {
     let root = workspace_root();
-    let version = declared_version();
     let manifest = read(&root.join("Cargo.toml"));
-    let workspace_dependencies = manifest
-        .split("[workspace.dependencies]")
-        .nth(1)
-        .expect("[workspace.dependencies] is declared");
-
-    let mut checked = 0usize;
-    for line in workspace_dependencies.lines() {
-        let line = line.trim();
-        if !line.starts_with("picogent-") {
-            continue;
-        }
-        let Some((_, rest)) = line.split_once("version = \"") else {
-            panic!("{line} is a path dependency with no version, so it cannot be published");
-        };
-        let quoted = rest.split('"').next().unwrap_or_default();
-        assert_eq!(
-            quoted, version,
-            "{line} names a different version from the workspace's {version}"
+    for gone in ["picogent-engine", "picogent-tools", "picogent-store"] {
+        assert!(
+            !manifest.contains(gone),
+            "the workspace manifest names {gone}, which lives in the core's repository now"
         );
-        checked += 1;
     }
-    assert!(checked >= 2, "found {checked} internal dependencies, expected the whole project's");
+    for member in declared_members(&root) {
+        assert!(
+            !member.contains("picogent-engine")
+                && !member.contains("picogent-tools")
+                && !member.contains("picogent-store"),
+            "the workspace still builds {member}"
+        );
+    }
 }
 
 /// Every document that quotes a version has to quote this one.
@@ -339,11 +329,11 @@ fn the_schema_version_is_not_the_crate_version() {
 
 // There is deliberately no test here for "the schema version matches the number
 // of migrations". It looks like the missing half of this file and it is not
-// missing: `DATA_VERSION` is defined as `picogent_store::VERSION`, so asserting
+// missing: `DATA_VERSION` is defined as `neurust_store::VERSION`, so asserting
 // they are equal asserts that a constant equals itself. The question that
-// actually matters — does a fresh database reach `VERSION`, and does every
-// earlier one upgrade cleanly to it — is answered in `picogent-store`'s own
-// tests, by `fresh_database_reaches_the_current_version` and
+// actually matters, whether a fresh database reaches `VERSION` and whether
+// every earlier one upgrades cleanly to it, is answered in the store's own
+// tests, beside the migrations, by `fresh_database_reaches_the_current_version` and
 // `every_prior_version_upgrades_to_the_current_version`, where the migrations
 // live and where a failure can point at a step.
 //

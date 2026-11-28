@@ -2,7 +2,7 @@
 
 use crate::runtime::FrontEnd;
 use clap::{Parser, Subcommand};
-use picogent_engine::permission::Mode;
+use neurust::permission::Mode;
 use std::path::PathBuf;
 
 #[derive(Parser, Debug, Clone)]
@@ -153,7 +153,7 @@ impl Cli {
     /// use clap::Parser;
     /// use picogent::cli::Cli;
     /// use picogent::runtime::FrontEnd;
-    /// use picogent_engine::permission::Mode;
+    /// use neurust::permission::Mode;
     ///
     /// assert!(matches!(Cli::parse_from(["picogent"]).front_end(), FrontEnd::Terminal));
     /// assert!(matches!(Cli::parse_from(["picogent", "tui"]).front_end(), FrontEnd::Terminal));

@@ -27,11 +27,11 @@
 //! matcher, and comes back on write because the file had it — not because
 //! anything in the turn asked for it.
 
-use picogent_engine::tool::{Tool, ToolContext};
-use picogent_tools::tool::edit::EditTool;
-use picogent_tools::tool::patch::PatchTool;
-use picogent_tools::tool::read::ReadTool;
-use picogent_tools::tool::write::WriteTool;
+use neurust::tool::{Tool, ToolContext};
+use neurust_tools::tool::edit::EditTool;
+use neurust_tools::tool::patch::PatchTool;
+use neurust_tools::tool::read::ReadTool;
+use neurust_tools::tool::write::WriteTool;
 use serde_json::json;
 use std::path::{Path, PathBuf};
 
@@ -39,7 +39,7 @@ const BOM: &str = "\u{feff}";
 
 fn ctx(cwd: &Path) -> ToolContext {
     ToolContext {
-        identity: std::sync::Arc::new(picogent_engine::identity::Identity::anonymous()),
+        identity: std::sync::Arc::new(neurust::identity::Identity::anonymous()),
         subagent: None,
         interaction: None,
         interrupt: None,
@@ -47,13 +47,13 @@ fn ctx(cwd: &Path) -> ToolContext {
         session_id: "ses_1".into(),
         message_id: "msg_1".into(),
         call_id: "call_1".into(),
-        agent: picogent_engine::agent::builtins(&picogent_engine::identity::Identity::anonymous())
+        agent: neurust::agent::builtins(&neurust::identity::Identity::anonymous())
             .into_iter()
             .next()
             .unwrap(),
         cwd: cwd.to_path_buf(),
         workspace_root: cwd.to_path_buf(),
-        bus: picogent_engine::bus::Bus::new(8),
+        bus: neurust::bus::Bus::new(8),
         permissions: None,
     }
 }
@@ -426,15 +426,15 @@ fn an_instruction_file_does_not_carry_a_marker_into_the_prompt() {
     bytes.extend_from_slice(b"Always run the tests.\n");
     std::fs::write(&path, bytes).unwrap();
 
-    let instruction = picogent_engine::instructions::read(&path).expect("loaded");
+    let instruction = neurust::instructions::read(&path).expect("loaded");
     assert!(!instruction.content.contains(BOM), "{:?}", instruction.content);
     assert_eq!(instruction.content, "Always run the tests.");
 
     // And the same through directory discovery, which is how it is actually
     // reached in a session.
-    let found = picogent_engine::instructions::discover_in(
+    let found = neurust::instructions::discover_in(
         &[dir.path().to_path_buf()],
-        &picogent_engine::identity::Identity::anonymous(),
+        &neurust::identity::Identity::anonymous(),
     );
     assert_eq!(found.len(), 1);
     assert!(!found[0].content.contains(BOM), "{:?}", found[0].content);
@@ -451,10 +451,10 @@ async fn a_formatter_that_strips_the_marker_has_it_put_back() {
     let dir = tempfile::tempdir().unwrap();
     let path = marked(dir.path(), "main.go", "package main\n");
 
-    let config = picogent_tools::tool::formatter::Config::Named(
+    let config = neurust_tools::tool::formatter::Config::Named(
         [(
             "gofmt".to_string(),
-            picogent_tools::tool::formatter::Entry {
+            neurust_tools::tool::formatter::Entry {
                 // Rewrites the file through a method that does not carry a BOM.
                 command: Some(if cfg!(windows) {
                     vec![
@@ -501,10 +501,10 @@ async fn a_formatter_that_adds_the_marker_to_an_unmarked_file_has_it_removed() {
     let dir = tempfile::tempdir().unwrap();
     let path = plain(dir.path(), "main.go", "package main\n");
 
-    let config = picogent_tools::tool::formatter::Config::Named(
+    let config = neurust_tools::tool::formatter::Config::Named(
         [(
             "gofmt".to_string(),
-            picogent_tools::tool::formatter::Entry {
+            neurust_tools::tool::formatter::Entry {
                 // Rewrites through a path that prepends a marker.
                 command: Some(if cfg!(windows) {
                     vec![

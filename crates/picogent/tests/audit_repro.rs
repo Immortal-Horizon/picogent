@@ -1,6 +1,6 @@
 //! Regression guards for the findings in the Rust audit (2026-10).
 
-use picogent_engine::shell::{Job, Outcome};
+use neurust::shell::{Job, Outcome};
 
 fn job() -> Job {
     Job {

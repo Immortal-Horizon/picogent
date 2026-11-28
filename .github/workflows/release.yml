@@ -61,7 +61,7 @@ jobs:
           echo "value=$declared" >> "$GITHUB_OUTPUT"
 
       - name: The version has one source
-        run: cargo test -p picogent-engine --test versioning
+        run: cargo test -p picogent --test versioning
 
       - name: Formatting
         run: cargo fmt --all --check
@@ -165,22 +165,13 @@ jobs:
           path: artifacts
 
       - name: Publish the crates
-        # One crate at a time, in dependency order.
+        # One crate, because this repository has one. The engine, the toolbox
+        # and the store are the `neurust` crates and are published from their
+        # own repository, on their own release train.
         #
         # `cargo publish` at the workspace root does not work: the root manifest
-        # is a virtual manifest, and publishing needs an actual package. It also
-        # does not work as a single command over the whole workspace, because
-        # the registry does not have the dependency yet when the dependent crate
-        # is uploaded — crates.io checks the dependency as it is published.
-        #
-        # So each crate is published on its own, and the order is the
-        # dependency order: the store, then the engine that uses it, then the
-        # toolbox that is built on the engine, then the product that uses all
-        # three.
+        # is a virtual manifest, and publishing needs an actual package.
         run: |
-          cargo publish --locked -p picogent-store
-          cargo publish --locked -p picogent-engine
-          cargo publish --locked -p picogent-tools
           cargo publish --locked -p picogent
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
