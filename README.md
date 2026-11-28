@@ -1,7 +1,7 @@
 # Picogent
 
-A tiny, fast agentic coding harness in Rust. It runs a coding agent in a terminal
-against your own providers, remembers every session, and shows its work.
+A local coding agent in Rust. Picogent runs in your terminal, works with your
+chosen model provider, and keeps a durable record of each session.
 
 ```
 cargo install --path crates/picogent
@@ -10,18 +10,10 @@ picogent run
 
 ## What it is
 
-> **This is an independent project.** It is
-> MIT-licensed; it has its own release train
-> (1.0.0, 2026-10-16) and its own non-goals:
-> no HTTP server, no SSE or WebSocket feed, no SDK crate or OpenAPI, no
-> desktop shell, no multi-user or remote access. Its reference is OpenCode, checked out
-> locally and never committed. It is referenced by nothing else and it
-> references nothing else.** It lives in the same workspace because they share a
-> workspace, not because one is part of the other. *(Recorded 2026-10-19, because a
-> reader of the workspace root could not tell it from an unrelated
-> project.)*
+Picogent is a single-user, local agent harness. Its terminal interface and
+headless commands share one runtime. Sessions are stored in SQLite as an
+append-only event log, so you can inspect and replay what happened.
 
-One process. One session. Your providers, your API keys, your machine.
 
 ```console
 $ picogent run
@@ -37,7 +29,7 @@ the difference between an agent you can inspect and one you have to trust.
 | | |
 |---|---|
 | **Providers** | Anthropic, OpenAI, Gemini — selected per message, not per session |
-| **Tools** | `read` `write` `edit` `patch` `glob` `grep` `shell` `webfetch` `sandbox` `browser` `task` `question`, plus `skill`, `websearch`, and anything MCP servers provide |
+| **Tools** | File and shell tools, patching, web fetch and browser rendering, sandbox, skills, subagents, and tools discovered from MCP servers |
 | **Front end** | A terminal UI, and a headless mode that speaks JSON |
 | **Permissions** | Per-action, per-resource rules with wildcards; every grant can be revoked |
 
@@ -62,10 +54,14 @@ formatter and re-reads the result, so the model is told what actually landed.
 Off by default — a feature that rewrites your files should be something you
 turn on.
 
-**Cache breakpoints where they help.** A system prompt split into a stable half
+**Cache breakpoints where they help.** The system prompt is split into a stable half
 and a volatile one, with `cache_control` placed on the breakpoints that are
 actually worth reusing. Most of a long session is stable, and a provider will
 re-read all of it every turn unless told otherwise.
+
+**Skills loaded when needed.** Picogent presents a skill catalog and loads a
+skill's instructions when the model requests it or the user names it with
+`@name`, keeping unrelated skill text out of each request.
 
 **Tools that shrink, rather than truncate.** When output is too large to send, it
 goes to a file under the data directory and the model is told the path, so the
@@ -74,24 +70,27 @@ seven days.
 
 ## Getting set up
 
-Picogent needs a provider key and a model catalog. Keys are read from the
-environment, conventionally:
-
-```sh
-export ANTHROPIC_API_KEY=...      # or OPENAI_API_KEY, GEMINI_API_KEY
-picogent run
-```
+Set the provider key for the provider in use, such as `ANTHROPIC_API_KEY`,
+`OPENAI_API_KEY`, or `GEMINI_API_KEY`, then choose a model in `picogent.json`.
+[`picogent.json`](./picogent.json) shows the configuration shape.
 
 `picogent config` inspects and edits configuration; `picogent agent` does the same
 for agents. Configuration lives in `picogent.json` in the workspace, or globally
 under your data directory, and a `--directory` chooses the workspace.
 
+Agents, commands and skills are Markdown files with frontmatter, discovered from
+the workspace and user directories. Use `/skills` in the TUI or refer to one by
+`@name` in a prompt. Anthropic prompt caching marks reusable prompt sections and
+eligible conversation history.
+
+See the [product README](./crates/picogent/README.md) for package installation
+and usage notes.
 
 ## Building from source
 
 ```sh
 cargo build --workspace --release    # -> target/release/picogent
-cargo test  --workspace             # 1209 tests
+cargo test  --workspace
 ```
 
 The release build is a single 9.4 MB binary. TLS is `rustls`, so there is no
@@ -144,18 +143,17 @@ exactly what is and is not covered, including the parts no test can enforce.
 
 ## Documents
 
-Every document in this repository, and what it is for. `cargo test` proves this
-list is complete and that every pointer in it resolves — a document that is not
-on this list is a document nobody can find, and a pointer that does not resolve
-is a document that was renamed and never followed.
+This index covers the repository's root-level documents and links to the
+package-specific README. The docs-index check verifies that each root document
+is listed and that the README's links resolve.
 
-  what is deliberately still open.
+- [`crates/picogent/README.md`](./crates/picogent/README.md) — package-specific
+  installation and usage.
   portable crate, and to fold the two front ends into one binary.
   leaves this repository, becomes the shared Rust core, and Picogent becomes
   its first consumer.
   every finding.
-  against the reference implementation, with the gaps ranked honestly.
-  comparisons, kept for the reasoning it records.
+  against the reference implementation, retained as a historical snapshot.
 - [`CHANGELOG.md`](./CHANGELOG.md) — what changed in each release.
 
 ## What this release is not

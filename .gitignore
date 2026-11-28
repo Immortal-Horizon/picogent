@@ -15,3 +15,11 @@
 # project: it changes under us, and a commit should only ever be our own work.
 .agents/
 skills-lock.json
+
+# Scratch space: the core split, its backups, and tooling checked out for it.
+# Never part of the project.
+/tmp/
+
+# Local cargo overrides, such as patching the core dependency to a sibling
+# checkout. Per-developer, never committed.
+/.cargo/
