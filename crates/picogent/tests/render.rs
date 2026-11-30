@@ -406,6 +406,10 @@ fn column_of(line: &str, word: &str) -> usize {
 /// painted into cells as control characters and the breakdown was unreadable
 /// rather than absent.
 ///
+/// Asserted on the screen because the defect was a rendering one: the row sat in
+/// `app.rows` either way, and only the buffer shows the difference. This is the
+/// The regression appeared again - the row was present, so a state-level test passed
+/// while the screen showed mojibake.
 #[test]
 fn a_notice_containing_newlines_becomes_several_rows() {
     let harness = support::harness();

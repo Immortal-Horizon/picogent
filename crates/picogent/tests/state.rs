@@ -275,6 +275,8 @@ fn event_with_session(session: &str, kind: &str, data: serde_json::Value) -> neu
     }
 }
 
+/// A step that spent nothing should not print a row of zeroes, and
+/// one that spent something should print all three of what it cost.
 #[test]
 fn a_step_reports_tokens_time_and_cost() {
     let harness = harness();

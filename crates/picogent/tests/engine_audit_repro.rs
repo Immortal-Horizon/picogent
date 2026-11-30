@@ -1,5 +1,7 @@
-//! Regression guards for the findings in the Rust audit (2026-10).
+//! Regression guards for security findings from the October 2026 review.
 //!
+//! Each test drives the real production path. This test exercises the path
+//! where a correct `window()` had never been called.
 
 use neurust::Bus;
 use neurust::config::{AgentMode, Config, Effect, PermissionRule, PermissionSpec};

@@ -1,4 +1,4 @@
-//! Regression guards for the findings in the Rust audit (2026-10).
+//! Regression guards for security findings from the October 2026 review.
 
 use neurust::shell::{Job, Outcome};
 

@@ -217,6 +217,8 @@ pub fn handle_event(
 
 /// Routes one key to whatever is currently in front.
 ///
+/// A prior review found that rendering and key handling had no tests.
+/// `tests/keys.rs` now pins the outcome of routing each key.
 ///
 /// Two things sit above the mode and are *not* modes:
 ///

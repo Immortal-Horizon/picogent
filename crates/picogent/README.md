@@ -5,9 +5,9 @@ headless commands. It supports Anthropic, OpenAI, and Gemini providers, records
 sessions in SQLite, and includes file editing, shell, browser rendering, skills,
 and MCP tool support.
 
-This is the product crate. Its engine, toolbox and store are the
-[`neurust`](https://github.com/SurenaSKQ/neurust) crates, in their own
-repository, and this crate wires them into the `picogent` binary.
+This is the product crate. It uses the [`neurust`](https://crates.io/crates/neurust),
+[`neurust-tools`](https://crates.io/crates/neurust-tools) and
+[`neurust-store`](https://crates.io/crates/neurust-store) crates.
 
 ## Install
 
@@ -42,3 +42,5 @@ Use `picogent sessions`, `picogent session <id>`, and `picogent replay <id>` to
 inspect saved work. In the terminal interface, `/skills` opens the discovered
 skill picker. You can also refer to a skill by its `@name` in a prompt.
 
+The [github workspace README](https://github.com/Immortal-Horizon/picogent/blob/master/README.md)
+has the architecture overview and links to the project documentation.

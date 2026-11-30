@@ -1,5 +1,10 @@
 //! `browser` against a real Chromium-family browser.
 //!
+//! The question is whether `browser` is a distinct capability
+//! or a `webfetch` mode. These tests answer it by pointing both tools at the
+//! same page and checking they see different things — because the whole claim
+//! is that `webfetch` returns what the server sent, and `browser` returns what
+//! the page became.
 
 use neurust::agent::Agent;
 use neurust::tool::{Tool, ToolContext};
@@ -53,6 +58,10 @@ async fn serve() -> (String, tokio::task::JoinHandle<()>) {
 
 /// The decision, made observable.
 ///
+/// `webfetch` returns the response body: it sees `LOADING` and the script
+/// source. `browser` renders: it sees the text the script produced. If `browser`
+/// were quietly a `webfetch` mode, this would fail — and it is precisely the
+/// failure mode noted in the original review.
 #[tokio::test]
 async fn browser_sees_what_webfetch_cannot() {
     let dir = tempfile::tempdir().unwrap();

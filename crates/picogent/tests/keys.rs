@@ -1,5 +1,10 @@
 //! The TUI's entire input contract, pinned.
 //!
+//! `handle_key` had no tests at all, and an earlier review recorded that as the
+//! least-verified surface in the project.
+//! A redesign reorders modes and changes what each key means, so the
+//! order in which keys are routed is the design itself, not an implementation
+//! detail that can be rearranged freely.
 //!
 //! Each test here states an outcome the current behaviour has, so that a change
 //! to it is a deliberate edit to a test rather than an invisible regression.

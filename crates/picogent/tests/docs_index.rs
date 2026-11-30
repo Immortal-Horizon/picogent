@@ -2,6 +2,9 @@
 //!
 //! ## Why this needs a test
 //!
+//! A document index maintained by hand is a convention, and conventions drift.
+//! The test checks that every root document appears in the README index and
+//! that every README link resolves.
 //!
 //! Nothing failed. An index is an assertion about the world that nothing
 //! checks, and the fix is to check it.
@@ -80,6 +83,8 @@ fn links(text: &str) -> Vec<(String, String)> {
 
 /// The links that are **index rows** — a link on a list item.
 ///
+/// A document may be linked in prose as well as in the list. Count only list
+/// rows to avoid duplicate entries.
 fn index_row_links(text: &str) -> Vec<String> {
     text.lines()
         .filter(|line| {
@@ -112,6 +117,8 @@ fn every_document_is_linked_from_the_readme() {
         "no documents found to check — a guard that looks at nothing must not report success",
     );
 
+    // On an index row, not anywhere in the file. Prose links do not
+    // satisfy the index check.
     let rows: Vec<&str> = readme
         .lines()
         .filter(|line| {
