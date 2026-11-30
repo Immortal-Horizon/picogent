@@ -344,6 +344,8 @@ pub struct App {
     /// the row, and a `HashMap` would need its own cleanup for the same fact.
     arrived: Vec<std::time::Instant>,
     pub composer: String,
+    /// Whether the activity inspector should share the transcript on wide terminals.
+    pub inspector_open: bool,
     /// Sessions with a turn in flight.
     ///
     /// This was one `running: bool`, which is only ever a true statement about
@@ -715,6 +717,7 @@ impl App {
         let settings = runtime.settings.clone();
         let sessions = runtime.sessions(settings.sessions);
         let session_id = sessions.first().map(|session| session.id.clone());
+        let inspector_open = crossterm::terminal::size().is_ok_and(|(width, _)| width >= 90);
         let mut app = App {
             theme: settings.theme,
             settings,
@@ -729,6 +732,7 @@ impl App {
             rows: Vec::new(),
             arrived: Vec::new(),
             composer: String::new(),
+            inspector_open,
             running: HashSet::new(),
             running_since: None,
             status: String::new(),

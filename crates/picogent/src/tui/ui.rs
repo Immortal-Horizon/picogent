@@ -5,7 +5,7 @@ use crate::tui::motion;
 use crate::tui::palette::Palette;
 use crate::tui::state::{App, ModeKind, Row};
 use ratatui::Frame;
-use ratatui::layout::Rect;
+use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap};
@@ -32,27 +32,42 @@ pub fn draw_with(frame: &mut Frame, app: &mut App, runtime: Option<&crate::runti
     let bands = Bands::of(area);
 
     draw_header(frame, bands.header, app, &palette);
-    // The session panel replaces the transcript rather than sitting over it: it
-    // is a list you navigate, and a list behind a half-covered transcript reads
-    // as a panel over a conversation you are no longer in.
-    if app.in_mode(ModeKind::Sessions) {
-        draw_sessions(frame, bands.body, app, &palette);
+    let panel_mode = matches!(app.mode(), ModeKind::Sessions | ModeKind::Jobs | ModeKind::Skills);
+    let split_panel = panel_mode && bands.body.width >= 90;
+    let split_inspector =
+        app.inspector_open && app.mode().types_into_composer() && bands.body.width >= 90;
+    if split_panel || split_inspector {
+        let panel_width = if split_panel { 38 } else { 32 };
+        let columns = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Min(48), Constraint::Length(panel_width)])
+            .split(bands.body);
+        draw_transcript(frame, columns[0], app, &palette);
+        if split_panel {
+            draw_navigation_panel(frame, columns[1], app, &palette);
+        } else {
+            draw_inspector(frame, columns[1], app, &palette, false);
+        }
     } else {
         draw_transcript(frame, bands.body, app, &palette);
+        if panel_mode {
+            let panel = sized_popup(bands.body, bands.body.height.saturating_sub(2), 8, 30);
+            frame.render_widget(Clear, panel);
+            draw_navigation_panel(frame, panel, app, &palette);
+        } else if app.inspector_open && app.mode().types_into_composer() {
+            let panel = sized_popup(bands.body, bands.body.height.saturating_sub(2), 4, 30);
+            draw_inspector(frame, panel, app, &palette, true);
+        }
     }
     draw_composer(frame, bands.composer, app, &palette);
     draw_status(frame, bands.status, app, runtime, &palette);
 
-    // Exactly one of these can be true, so this is a match rather than four
-    // `if`s. The order matches the key handler's, or a job list opened over the
-    // session panel draws the transcript underneath.
-    //
-    // `whole` vs `overlay` is decided by `ModeKind` rather than each draw function
-    // deciding for itself, so a viewer cannot accidentally be half-height.
+    // Modes that replace the shared work surface are drawn last. Sessions, jobs,
+    // and skills are handled above as navigation panels, leaving the transcript
+    // visible beside them.
     let whole = overlay_area(&bands, app.mode().is_full_screen());
     match app.mode() {
-        ModeKind::Jobs => draw_jobs(frame, whole, app, &palette),
-        ModeKind::Skills => draw_skills(frame, whole, app, &palette),
+        ModeKind::Jobs | ModeKind::Skills | ModeKind::Sessions => {}
         // Full screen, and `Clear`ed inside: a half-covered transcript behind a
         // log invites the reader to think the log ends where the panel does.
         ModeKind::Output => draw_output(frame, whole, app, &palette),
@@ -68,7 +83,7 @@ pub fn draw_with(frame: &mut Frame, app: &mut App, runtime: Option<&crate::runti
                 draw_confirm(frame, whole, confirm, &palette);
             }
         }
-        ModeKind::Transcript | ModeKind::Picking | ModeKind::Sessions => {}
+        ModeKind::Transcript | ModeKind::Picking => {}
     }
 
     // Above every mode, in this order. These are the only two things that can be
@@ -288,7 +303,8 @@ fn draw_header(frame: &mut Frame, area: Rect, app: &App, palette: &Palette) {
             Span::raw(" ".repeat(gap)),
             Span::styled(right, Style::default().fg(palette.muted)),
         ]);
-        frame.render_widget(Paragraph::new(line).style(palette.base()), area);
+        frame.render_widget(Paragraph::new(line).style(palette.base()), Rect { height: 1, ..area });
+        draw_session_context(frame, area, app, palette);
         return;
     }
 
@@ -333,7 +349,203 @@ fn draw_header(frame: &mut Frame, area: Rect, app: &App, palette: &Palette) {
     if hidden > 0 {
         spans.push(Span::styled(format!("+{hidden} more "), Style::default().fg(palette.border)));
     }
-    frame.render_widget(Paragraph::new(Line::from(spans)).style(palette.base()), area);
+    frame.render_widget(
+        Paragraph::new(Line::from(spans)).style(palette.base()),
+        Rect { height: 1, ..area },
+    );
+    draw_session_context(frame, area, app, palette);
+}
+
+fn draw_session_context(frame: &mut Frame, area: Rect, app: &App, palette: &Palette) {
+    if area.height < 2 {
+        return;
+    }
+    let session = app
+        .session_id
+        .as_deref()
+        .and_then(|id| app.sessions.iter().find(|session| session.id == id));
+    let agent = session.and_then(|session| session.agent_id.as_deref()).unwrap_or("default agent");
+    let model = session.and_then(|session| session.model_ref.as_deref()).unwrap_or("default model");
+    let state = if app.running() { "working" } else { "ready" };
+    let details = truncate(&format!(" {agent} · {model} · {state}"), area.width as usize);
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(details, Style::default().fg(palette.muted))))
+            .style(palette.base()),
+        Rect { y: area.y + 1, height: 1, ..area },
+    );
+}
+
+fn draw_inspector(frame: &mut Frame, area: Rect, app: &App, palette: &Palette, overlay: bool) {
+    let borders = if overlay { Borders::ALL } else { Borders::LEFT };
+    let block = Block::default()
+        .borders(borders)
+        .border_style(Style::default().fg(palette.border))
+        .title_style(Style::default().fg(palette.muted))
+        .title(" activity ");
+    let inner = block.inner(area);
+    if overlay {
+        frame.render_widget(Clear, area);
+    }
+    frame.render_widget(block, area);
+
+    let mut lines = Vec::new();
+    lines.push(Line::from(Span::styled(
+        if app.running() { "Turn · working" } else { "Turn · ready" },
+        Style::default()
+            .fg(if app.running() { palette.warn } else { palette.ok })
+            .add_modifier(Modifier::BOLD),
+    )));
+    if app.running() {
+        let elapsed = app.running_for(std::time::Instant::now());
+        lines.push(Line::from(Span::styled(
+            format!("  {} elapsed", elapsed_text(elapsed)),
+            Style::default().fg(palette.muted),
+        )));
+    }
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        "Current operation",
+        Style::default().add_modifier(Modifier::BOLD),
+    )));
+    let active_tool = app.rows.iter().rev().find_map(|row| {
+        if let Row::Tool { name, status, detail, .. } = row {
+            (status == "running").then_some((name, detail))
+        } else {
+            None
+        }
+    });
+    if let Some((name, detail)) = active_tool {
+        lines.push(Line::from(Span::styled(
+            format!("  {}", truncate(name, inner.width.saturating_sub(3) as usize)),
+            Style::default().fg(palette.warn),
+        )));
+        if !detail.is_empty() {
+            lines.push(Line::from(Span::styled(
+                format!("  {}", truncate(detail, inner.width.saturating_sub(3) as usize)),
+                Style::default().fg(palette.muted),
+            )));
+        }
+    } else {
+        lines.push(Line::from(Span::styled(
+            if app.running() { "  Waiting for next action" } else { "  Idle" },
+            Style::default().fg(palette.muted),
+        )));
+    }
+
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        "Recent activity",
+        Style::default().add_modifier(Modifier::BOLD),
+    )));
+    let recent_tools: Vec<_> = app
+        .rows
+        .iter()
+        .rev()
+        .filter_map(|row| {
+            if let Row::Tool { name, status, failed, .. } = row {
+                Some((name, status, failed))
+            } else {
+                None
+            }
+        })
+        .take(5)
+        .collect();
+    if recent_tools.is_empty() {
+        lines.push(Line::from(Span::styled(
+            "  No tool calls yet",
+            Style::default().fg(palette.muted),
+        )));
+    } else {
+        for (name, status, failed) in recent_tools.iter().rev() {
+            let color = if **failed {
+                palette.danger
+            } else if status.as_str() == "completed" {
+                palette.ok
+            } else {
+                palette.warn
+            };
+            lines.push(Line::from(vec![
+                Span::styled(
+                    if **failed {
+                        "× "
+                    } else if status.as_str() == "completed" {
+                        "✓ "
+                    } else {
+                        "· "
+                    },
+                    Style::default().fg(color),
+                ),
+                Span::styled(
+                    truncate(name, inner.width.saturating_sub(4) as usize),
+                    Style::default().fg(palette.text),
+                ),
+            ]));
+        }
+    }
+
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        "Changed files",
+        Style::default().add_modifier(Modifier::BOLD),
+    )));
+    let mut files = Vec::new();
+    for row in app.rows.iter().rev() {
+        if let Row::Tool { diff_path: Some(path), .. } = row {
+            if !files.iter().any(|existing: &String| existing == path) {
+                files.push(path.clone());
+            }
+            if files.len() == 4 {
+                break;
+            }
+        }
+    }
+    if files.is_empty() {
+        lines.push(Line::from(Span::styled("  No edits yet", Style::default().fg(palette.muted))));
+    } else {
+        for path in files.iter().rev() {
+            lines.push(Line::from(Span::styled(
+                format!("  {}", truncate(path, inner.width.saturating_sub(3) as usize)),
+                Style::default().fg(palette.text),
+            )));
+        }
+    }
+
+    if !app.jobs.is_empty() {
+        lines.push(Line::from(""));
+        let active = app.jobs.iter().filter(|job| job.running()).count();
+        lines.push(Line::from(Span::styled(
+            "Background jobs",
+            Style::default().add_modifier(Modifier::BOLD),
+        )));
+        lines.push(Line::from(Span::styled(
+            format!("  {active} running · {} total", app.jobs.len()),
+            Style::default().fg(if active > 0 { palette.warn } else { palette.muted }),
+        )));
+    }
+
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        "Session usage",
+        Style::default().add_modifier(Modifier::BOLD),
+    )));
+    for line in app.spent.summary().split(" · ") {
+        lines.push(Line::from(Span::styled(
+            format!("  {line}"),
+            Style::default().fg(palette.muted),
+        )));
+    }
+
+    let content = Paragraph::new(lines).style(palette.base()).wrap(Wrap { trim: true });
+    frame.render_widget(content, inner);
+}
+
+fn elapsed_text(duration: std::time::Duration) -> String {
+    let seconds = duration.as_secs();
+    if seconds >= 60 {
+        format!("{}m {:02}s", seconds / 60, seconds % 60)
+    } else {
+        format!("{seconds}s")
+    }
 }
 
 /// ` title `, plus a marker when the session has a turn in flight.
@@ -780,7 +992,17 @@ fn diff_line(line: &str, palette: &Palette) -> Line<'static> {
     Line::from(Span::styled(body.to_string(), style))
 }
 
+fn draw_navigation_panel(frame: &mut Frame, area: Rect, app: &App, palette: &Palette) {
+    match app.mode() {
+        ModeKind::Sessions => draw_sessions(frame, area, app, palette),
+        ModeKind::Jobs => draw_jobs(frame, area, app, palette),
+        ModeKind::Skills => draw_skills(frame, area, app, palette),
+        _ => {}
+    }
+}
+
 fn draw_sessions(frame: &mut Frame, area: Rect, app: &App, palette: &Palette) {
+    let compact = area.width < 52;
     let items: Vec<ListItem> = app
         .sessions
         .iter()
@@ -788,23 +1010,49 @@ fn draw_sessions(frame: &mut Frame, area: Rect, app: &App, palette: &Palette) {
         .map(|(index, session)| {
             let selected = index == app.session_index;
             let title = session.title.clone().unwrap_or_else(|| "(untitled)".into());
-            let line = Line::from(vec![
-                Span::styled(
-                    format!("{}  ", short(&session.id)),
-                    Style::default().fg(palette.muted),
-                ),
-                Span::styled(
-                    title,
-                    Style::default()
-                        .fg(if selected { palette.accent } else { palette.text })
-                        .add_modifier(if selected { Modifier::BOLD } else { Modifier::empty() }),
-                ),
-                Span::styled(
-                    format!("  {} in / {} out", session.tokens.input, session.tokens.output),
-                    Style::default().fg(palette.muted),
-                ),
-            ]);
-            ListItem::new(line)
+            let title_style = Style::default()
+                .fg(if selected { palette.accent } else { palette.text })
+                .add_modifier(if selected { Modifier::BOLD } else { Modifier::empty() });
+            if compact {
+                let running = app.is_running(&session.id);
+                ListItem::new(vec![
+                    Line::from(vec![
+                        Span::styled(
+                            if selected { "› " } else { "  " },
+                            Style::default().fg(palette.accent),
+                        ),
+                        Span::styled(
+                            truncate(&title, area.width.saturating_sub(5) as usize),
+                            title_style,
+                        ),
+                        Span::styled(
+                            if running { " ●" } else { "" },
+                            Style::default().fg(palette.warn),
+                        ),
+                    ]),
+                    Line::from(Span::styled(
+                        format!(
+                            "  {} · {} in / {} out",
+                            short(&session.id),
+                            session.tokens.input,
+                            session.tokens.output
+                        ),
+                        Style::default().fg(palette.muted),
+                    )),
+                ])
+            } else {
+                ListItem::new(Line::from(vec![
+                    Span::styled(
+                        format!("{}  ", short(&session.id)),
+                        Style::default().fg(palette.muted),
+                    ),
+                    Span::styled(title, title_style),
+                    Span::styled(
+                        format!("  {} in / {} out", session.tokens.input, session.tokens.output),
+                        Style::default().fg(palette.muted),
+                    ),
+                ]))
+            }
         })
         .collect();
 
@@ -822,18 +1070,21 @@ fn draw_sessions(frame: &mut Frame, area: Rect, app: &App, palette: &Palette) {
     }
     let mut state = ListState::default();
     state.select(Some(app.session_index.min(app.sessions.len() - 1)));
-    frame.render_widget(
+    frame.render_stateful_widget(
         List::new(items)
             .block(block)
-            .highlight_style(Style::default().bg(palette.muted).add_modifier(Modifier::BOLD)),
+            .highlight_style(Style::default().bg(palette.picked).add_modifier(Modifier::BOLD)),
         area,
+        &mut state,
     );
-    // Keep the selection visible.
-    let _ = &mut state;
 }
 
 fn draw_composer(frame: &mut Frame, area: Rect, app: &App, palette: &Palette) {
-    let hint = if app.running() { "running · Esc to interrupt" } else { "Enter to send" };
+    let hint = if app.running() {
+        "running · Esc stop · / commands · Ctrl+I activity"
+    } else {
+        "Enter send · / commands · Ctrl+I activity"
+    };
     let paragraph = Paragraph::new(Line::from(vec![
         Span::styled("› ", Style::default().fg(palette.accent).add_modifier(Modifier::BOLD)),
         Span::raw(app.composer.clone()),
@@ -862,25 +1113,47 @@ fn draw_composer(frame: &mut Frame, area: Rect, app: &App, palette: &Palette) {
 /// trailing whitespace.
 fn draw_skills(frame: &mut Frame, area: Rect, app: &App, palette: &Palette) {
     let width = app.skills.iter().map(|skill| skill.name.len()).max().unwrap_or(0);
+    let compact = area.width < 60;
     let items: Vec<ListItem> = app
         .skills
         .iter()
         .enumerate()
         .map(|(index, skill)| {
             let selected = index == app.skill_index;
-            let mut spans = vec![Span::styled(
-                format!("{:<width$}  ", skill.name),
-                Style::default()
-                    .fg(if selected { palette.accent } else { palette.text })
-                    .add_modifier(if selected { Modifier::BOLD } else { Modifier::empty() }),
-            )];
-            if !skill.description.trim().is_empty() {
-                spans.push(Span::styled(
-                    skill.description.clone(),
-                    Style::default().fg(palette.muted),
-                ));
+            let name_style = Style::default()
+                .fg(if selected { palette.accent } else { palette.text })
+                .add_modifier(if selected { Modifier::BOLD } else { Modifier::empty() });
+            if compact {
+                let description = skill.description.trim();
+                ListItem::new(vec![
+                    Line::from(vec![
+                        Span::styled(
+                            if selected { "› " } else { "  " },
+                            Style::default().fg(palette.accent),
+                        ),
+                        Span::styled(
+                            truncate(&skill.name, area.width.saturating_sub(4) as usize),
+                            name_style,
+                        ),
+                    ]),
+                    Line::from(Span::styled(
+                        format!(
+                            "  {}",
+                            truncate(description, area.width.saturating_sub(4) as usize)
+                        ),
+                        Style::default().fg(palette.muted),
+                    )),
+                ])
+            } else {
+                let mut spans = vec![Span::styled(format!("{:<width$}  ", skill.name), name_style)];
+                if !skill.description.trim().is_empty() {
+                    spans.push(Span::styled(
+                        skill.description.clone(),
+                        Style::default().fg(palette.muted),
+                    ));
+                }
+                ListItem::new(Line::from(spans))
             }
-            ListItem::new(Line::from(spans))
         })
         .collect();
 
@@ -889,15 +1162,21 @@ fn draw_skills(frame: &mut Frame, area: Rect, app: &App, palette: &Palette) {
         .border_style(Style::default().fg(palette.border))
         .title_style(Style::default().fg(palette.muted))
         .title(" skills · ↑↓ select · Enter name it · Esc back ");
-    frame.render_widget(
+    let mut state = ListState::default();
+    if !app.skills.is_empty() {
+        state.select(Some(app.skill_index.min(app.skills.len() - 1)));
+    }
+    frame.render_stateful_widget(
         List::new(items)
             .block(block)
-            .highlight_style(Style::default().bg(palette.muted).add_modifier(Modifier::BOLD)),
+            .highlight_style(Style::default().bg(palette.picked).add_modifier(Modifier::BOLD)),
         area,
+        &mut state,
     );
 }
 
 fn draw_jobs(frame: &mut Frame, area: Rect, app: &App, palette: &Palette) {
+    let compact = area.width < 60;
     let items: Vec<ListItem> = app
         .jobs
         .iter()
@@ -910,16 +1189,36 @@ fn draw_jobs(frame: &mut Frame, area: Rect, app: &App, palette: &Palette) {
                 neurust::shell::Outcome::Exited(_) => ("failed", palette.danger),
                 neurust::shell::Outcome::Killed => ("stopped", palette.warn),
             };
-            ListItem::new(Line::from(vec![
-                Span::styled(format!("{}  ", short(&job.id)), Style::default().fg(palette.muted)),
-                Span::styled(
-                    job.command.clone(),
-                    Style::default()
-                        .fg(if selected { palette.accent } else { palette.text })
-                        .add_modifier(if selected { Modifier::BOLD } else { Modifier::empty() }),
-                ),
-                Span::styled(format!("  {state}"), Style::default().fg(colour)),
-            ]))
+            let command_style = Style::default()
+                .fg(if selected { palette.accent } else { palette.text })
+                .add_modifier(if selected { Modifier::BOLD } else { Modifier::empty() });
+            if compact {
+                ListItem::new(vec![
+                    Line::from(vec![
+                        Span::styled(
+                            if selected { "› " } else { "  " },
+                            Style::default().fg(palette.accent),
+                        ),
+                        Span::styled(
+                            truncate(&job.command, area.width.saturating_sub(4) as usize),
+                            command_style,
+                        ),
+                    ]),
+                    Line::from(Span::styled(
+                        format!("  {} · {state}", short(&job.id)),
+                        Style::default().fg(colour),
+                    )),
+                ])
+            } else {
+                ListItem::new(Line::from(vec![
+                    Span::styled(
+                        format!("{}  ", short(&job.id)),
+                        Style::default().fg(palette.muted),
+                    ),
+                    Span::styled(job.command.clone(), command_style),
+                    Span::styled(format!("  {state}"), Style::default().fg(colour)),
+                ]))
+            }
         })
         .collect();
 
@@ -935,11 +1234,14 @@ fn draw_jobs(frame: &mut Frame, area: Rect, app: &App, palette: &Palette) {
         );
         return;
     }
-    frame.render_widget(
+    let mut state = ListState::default();
+    state.select(Some(app.jobs_index.min(app.jobs.len().saturating_sub(1))));
+    frame.render_stateful_widget(
         List::new(items)
             .block(block)
-            .highlight_style(Style::default().bg(palette.muted).add_modifier(Modifier::BOLD)),
+            .highlight_style(Style::default().bg(palette.picked).add_modifier(Modifier::BOLD)),
         area,
+        &mut state,
     );
 }
 

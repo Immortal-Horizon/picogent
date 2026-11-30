@@ -378,6 +378,10 @@ fn handle_transcript_key(
     key: KeyEvent,
     ctrl: bool,
 ) {
+    if ctrl && matches!(key.code, KeyCode::Char('i')) {
+        app.inspector_open = !app.inspector_open;
+        return;
+    }
     match key.code {
         KeyCode::Enter => {
             let text = app.composer.trim().to_string();
