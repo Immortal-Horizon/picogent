@@ -94,40 +94,23 @@ fn agents(runtime: &Runtime, id: Option<String>, list: bool) -> Result<(), Strin
 }
 
 fn config(
-    _runtime: &Runtime,
+    runtime: &Runtime,
     agent: Option<String>,
     model: Option<String>,
     show: bool,
 ) -> Result<(), String> {
-    use std::fs;
-
-    let path = crate::paths::config_dir().join("picogent.json");
-    let mut value: serde_json::Value = match fs::read_to_string(&path) {
-        Ok(text) => serde_json::from_str(&text).unwrap_or_else(|_| json!({})),
-        Err(_) => json!({}),
-    };
-
-    if agent.is_some() || model.is_some() {
-        let map = value
-            .as_object_mut()
-            .ok_or_else(|| format!("{} is not a JSON object", path.display()))?;
-        if let Some(agent) = agent {
-            map.insert("defaultAgent".to_string(), json!(agent));
-        }
-        if let Some(model) = model {
-            map.insert("model".to_string(), json!(model));
-        }
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|err| format!("cannot create {}: {err}", parent.display()))?;
-        }
-        let text = serde_json::to_string_pretty(&value).map_err(|err| err.to_string())?;
-        fs::write(&path, text).map_err(|err| format!("cannot write {}: {err}", path.display()))?;
-        eprintln!("updated {}", path.display());
+    let mut walk =
+        runtime.config_walk.lock().map_err(|_| "config lock is unavailable".to_string())?;
+    if let Some(agent) = agent {
+        walk.set(crate::config_model::ConfigArea::Global, "defaultAgent", json!(agent))
+            .map_err(|error| error.to_string())?;
     }
-
+    if let Some(model) = model {
+        walk.set(crate::config_model::ConfigArea::Global, "model", json!(model))
+            .map_err(|error| error.to_string())?;
+    }
     if show {
-        println!("{}", serde_json::to_string_pretty(&value).map_err(|err| err.to_string())?);
+        println!("{}", serde_json::to_string_pretty(&walk.tree).map_err(|err| err.to_string())?);
     }
     Ok(())
 }

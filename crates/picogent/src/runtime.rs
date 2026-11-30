@@ -8,6 +8,7 @@
 //! and saved permissions or sessions written through one are invisible to the
 //! other.
 
+use crate::config_model::ConfigWalk;
 use crate::settings::Settings;
 use neurust::bus::Bus;
 use neurust::catalog::Catalog;
@@ -92,6 +93,8 @@ pub struct Runtime {
     pub identity: Arc<neurust::Identity>,
     /// The configuration, resolved once.
     pub config: Config,
+    /// Ordered config layers and the mutable operational key/value tree.
+    pub config_walk: std::sync::Mutex<ConfigWalk>,
     /// The database handle.
     ///
     /// One handle for the process. Two would mean two databases, and anything
@@ -184,6 +187,7 @@ impl Runtime {
         identity: Arc<neurust::Identity>,
     ) -> Result<Self, String> {
         let (settings, settings_problems) = Settings::from_config(&config);
+        let config_walk = ConfigWalk::from_config(&config, &identity, &cwd)?;
         for problem in &settings_problems {
             tracing::warn!(target: "picogent::settings", "{problem}");
         }
@@ -247,6 +251,7 @@ impl Runtime {
             cwd,
             identity,
             config,
+            config_walk: std::sync::Mutex::new(config_walk),
             store,
             bus,
             project,

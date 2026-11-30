@@ -15,6 +15,7 @@
 
 pub mod cli;
 pub mod commands;
+pub mod config_model;
 pub mod identity;
 pub mod paths;
 pub mod runtime;
