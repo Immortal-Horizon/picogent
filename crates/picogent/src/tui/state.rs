@@ -1730,10 +1730,8 @@ impl App {
             "/mcp" => tokio.block_on(self.mcp(runtime)),
             "/context" => self.context(),
             "/theme" => {
-                self.theme = match self.theme {
-                    Theme::Dark => Theme::Light,
-                    Theme::Light => Theme::Dark,
-                }
+                self.theme = self.theme.next();
+                self.settings.theme = self.theme;
             }
             "/quit" | "/exit" => self.should_quit = true,
             "" => {}

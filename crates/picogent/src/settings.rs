@@ -168,13 +168,11 @@ impl Default for Settings {
 }
 
 impl Settings {
-    /// Resolves `tui` from config, falling back to the top-level `theme`.
+    /// Resolves the named TUI theme and preferences from config.
     ///
-    /// `tui.theme` wins, then the top-level `theme`, then dark. Two places to
-    /// name a theme looks redundant, and it is — but both fields already
-    /// existed and were both dead, so deleting one is a schema change and
-    /// honouring both is a bug fix. The precedence is documented here so it is
-    /// not a surprise.
+    /// A non-`auto` `tui.themeMode` wins, followed by `tui.theme`, then the
+    /// top-level `theme`. `themeMode` also accepts named palette IDs for
+    /// compatibility with the existing settings editor.
     #[must_use]
     pub fn from_config(config: &Config) -> (Settings, Vec<String>) {
         Self::resolve(&config.tui, config.theme.as_deref())
@@ -184,27 +182,24 @@ impl Settings {
         let mut problems = Vec::new();
         let mut settings = Settings::default();
 
-        // `theme_mode` names the same choice as `theme` and is the more explicit
-        // of the two, so it wins. "auto" means "no preference" and defers.
+        // `theme_mode` is the explicit override; "auto" means no preference.
         let mode = tui.theme_mode.as_deref().map(str::trim).filter(|m| !m.is_empty());
         let named =
             tui.theme.as_deref().or(top_level_theme).map(str::trim).filter(|t| !t.is_empty());
 
-        // "auto" and "absent" both mean "no preference expressed here", so both defer
-        // to the named theme. Treating "auto" as "use the default" instead would
-        // make it silently override an explicit `tui.theme`.
+        // "auto" and absent both defer to the named theme.
         let chosen = match mode {
             Some(value) if !value.eq_ignore_ascii_case("auto") => Some((value, "tui.themeMode")),
             _ => named.map(|value| (value, "tui.theme")),
         };
 
         if let Some((value, field)) = chosen {
-            match value.to_ascii_lowercase().as_str() {
-                "dark" => settings.theme = Theme::Dark,
-                "light" => settings.theme = Theme::Light,
-                other => problems.push(format!(
-                    "{field}: `{other}` is not a theme. Use \"dark\" or \"light\"; using dark."
-                )),
+            if let Some(theme) = Theme::from_name(value) {
+                settings.theme = theme;
+            } else {
+                problems.push(format!(
+                    "{field}: `{value}` is not a theme. Use dark, light, ayu-dark, ayu-mirage, ayu-light, gruvbox-dark, gruvbox-light, nord, solarized-dark or solarized-light; using dark."
+                ));
             }
         }
 

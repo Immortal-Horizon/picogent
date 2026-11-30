@@ -504,20 +504,9 @@ fn handle_settings_key(app: &mut App, runtime: &Runtime, key: KeyEvent) {
             let previous_theme = app.theme;
             let (key, value) = match app.settings_index {
                 2 => {
-                    app.theme = if app.theme == crate::theme::Theme::Dark {
-                        crate::theme::Theme::Light
-                    } else {
-                        crate::theme::Theme::Dark
-                    };
+                    app.theme = app.theme.next();
                     app.settings.theme = app.theme;
-                    (
-                        "tui.themeMode",
-                        json!(if app.theme == crate::theme::Theme::Dark {
-                            "dark"
-                        } else {
-                            "light"
-                        }),
-                    )
+                    ("tui.themeMode", json!(app.theme.name()))
                 }
                 3 => {
                     app.settings.mouse = !app.settings.mouse;

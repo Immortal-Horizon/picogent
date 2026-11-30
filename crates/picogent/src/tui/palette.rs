@@ -70,10 +70,9 @@ pub struct Palette {
 impl Palette {
     /// The palette for a theme.
     ///
-    /// Indexed colours rather than `Color::Rgb`: the 256-colour cube is
-    /// available in every terminal worth running this in, while truecolor is not,
-    /// and a precise value here is what makes the contrast targets in
-    /// `tests/theme.rs` hold everywhere rather than only on the developer's.
+    /// The original palettes use indexed colors to retain their established
+    /// appearance. Named palettes use RGB values to preserve their distinct
+    /// color relationships on truecolor terminals.
     #[must_use]
     pub fn of(theme: Theme) -> Self {
         match theme {
@@ -109,6 +108,110 @@ impl Palette {
                 border: indexed(244),
                 arriving: indexed(25),
             },
+            Theme::AyuDark => Self {
+                bg: rgb(0x0B0E14),
+                popup: rgb(0x131721),
+                text: rgb(0xBFBDB6),
+                muted: rgb(0x858B98),
+                accent: rgb(0xE6B450),
+                ok: rgb(0x7FD962),
+                danger: rgb(0xF07178),
+                warn: rgb(0xFFB454),
+                picked: rgb(0x606A79),
+                border: rgb(0x606A79),
+                arriving: rgb(0x59C2FF),
+            },
+            Theme::AyuMirage => Self {
+                bg: rgb(0x1F2430),
+                popup: rgb(0x242936),
+                text: rgb(0xCBCCC6),
+                muted: rgb(0x8A9199),
+                accent: rgb(0xFFCC66),
+                ok: rgb(0xBAE67E),
+                danger: rgb(0xF28779),
+                warn: rgb(0xFFD580),
+                picked: rgb(0x646E7D),
+                border: rgb(0x646E7D),
+                arriving: rgb(0x5CCFE6),
+            },
+            Theme::AyuLight => Self {
+                bg: rgb(0xFAFAFA),
+                popup: rgb(0xFFFFFF),
+                text: rgb(0x5C6166),
+                muted: rgb(0x6B7078),
+                accent: rgb(0xA65F00),
+                ok: rgb(0x587000),
+                danger: rgb(0xC73536),
+                warn: rgb(0x9B5A00),
+                picked: rgb(0xE5D8BD),
+                border: rgb(0x888880),
+                arriving: rgb(0x176B9A),
+            },
+            Theme::GruvboxDark => Self {
+                bg: rgb(0x282828),
+                popup: rgb(0x302E2C),
+                text: rgb(0xEBDBB2),
+                muted: rgb(0xBDAE93),
+                accent: rgb(0xFE8019),
+                ok: rgb(0xB8BB26),
+                danger: rgb(0xFF6B5A),
+                warn: rgb(0xFABD2F),
+                picked: rgb(0x8A7A6A),
+                border: rgb(0x8A7A6A),
+                arriving: rgb(0x83A598),
+            },
+            Theme::GruvboxLight => Self {
+                bg: rgb(0xFBF1C7),
+                popup: rgb(0xF9F5D7),
+                text: rgb(0x3C3836),
+                muted: rgb(0x665C54),
+                accent: rgb(0xAF3A03),
+                ok: rgb(0x6A6600),
+                danger: rgb(0x9D0006),
+                warn: rgb(0x8C5700),
+                picked: rgb(0xEBDBB2),
+                border: rgb(0x8C7A63),
+                arriving: rgb(0x076678),
+            },
+            Theme::Nord => Self {
+                bg: rgb(0x2E3440),
+                popup: rgb(0x252B35),
+                text: rgb(0xECEFF4),
+                muted: rgb(0xB8C1D1),
+                accent: rgb(0x88C0D0),
+                ok: rgb(0xA3BE8C),
+                danger: rgb(0xFF6B75),
+                warn: rgb(0xEBCB8B),
+                picked: rgb(0x79869A),
+                border: rgb(0x79869A),
+                arriving: rgb(0x81A1C1),
+            },
+            Theme::SolarizedDark => Self {
+                bg: rgb(0x002B36),
+                popup: rgb(0x001F29),
+                text: rgb(0x93A1A1),
+                muted: rgb(0x839496),
+                accent: rgb(0x4AA3DF),
+                ok: rgb(0x859900),
+                danger: rgb(0xFF514B),
+                warn: rgb(0xB58900),
+                picked: rgb(0x627B84),
+                border: rgb(0x627B84),
+                arriving: rgb(0x2AA198),
+            },
+            Theme::SolarizedLight => Self {
+                bg: rgb(0xFDF6E3),
+                popup: rgb(0xFFFEF7),
+                text: rgb(0x586E75),
+                muted: rgb(0x52676F),
+                accent: rgb(0x006AA6),
+                ok: rgb(0x627700),
+                danger: rgb(0xC8332E),
+                warn: rgb(0x856600),
+                picked: rgb(0xE6DFC9),
+                border: rgb(0x657B83),
+                arriving: rgb(0x007F77),
+            },
         }
     }
 
@@ -121,4 +224,8 @@ impl Palette {
 
 fn indexed(value: u8) -> Color {
     Color::Indexed(value)
+}
+
+fn rgb(hex: u32) -> Color {
+    Color::Rgb((hex >> 16) as u8, (hex >> 8) as u8, hex as u8)
 }

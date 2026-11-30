@@ -288,6 +288,21 @@ The nested sections with stable keys are `tui`, `shell`, `sandbox`, `limits`
 and `retry`. The exact key sets are frozen at 1.0.0 and checked by
 `tests/versioning.rs`, so an existing configuration keeps working.
 
+Choose a TUI palette with `tui.theme` (or the top-level `theme` key):
+`dark`, `light`, `ayu-dark`, `ayu-mirage`, `ayu-light`, `gruvbox-dark`,
+`gruvbox-light`, `nord`, `solarized-dark`, or `solarized-light`. Short family
+names such as `ayu` and `gruvbox` select their dark variants. A non-`auto`
+`tui.themeMode` takes precedence for compatibility; the interactive settings
+editor writes the selected palette there. For example:
+
+```json
+{
+  "tui": {
+    "themeMode": "gruvbox-dark"
+  }
+}
+```
+
 ## Providers and models
 
 Picogent speaks several provider dialects:
@@ -602,7 +617,7 @@ text field, arrows move, and `Enter` submits.
 | `/diff` | Read the last file this session changed. |
 | `/mcp` | Show which MCP servers are connected. |
 | `/reload` | Re-read config and reconnect MCP servers. |
-| `/theme` | Toggle light and dark. |
+| `/theme` | Cycle through color themes for this run. |
 | `/quit` | Leave Picogent. |
 
 The palette filters on both command names and descriptions, and the command it
@@ -622,7 +637,7 @@ and the headless commands.
      identity.rs     the name, version and paths the engine is told
      paths.rs        where Picogent's files go
      settings.rs     TUI preferences, resolved once from config
-     theme.rs        the product's theme
+     theme.rs        named color themes
      commands/       headless commands
      tui/            terminal interface
 ```

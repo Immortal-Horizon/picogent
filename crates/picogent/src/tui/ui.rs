@@ -1561,7 +1561,7 @@ pub fn palette_entries() -> Vec<(&'static str, &'static str)> {
         ("/diff", "read the last file this session changed"),
         ("/mcp", "which MCP servers are connected"),
         ("/reload", "re-read config and reconnect MCP servers"),
-        ("/theme", "toggle light and dark"),
+        ("/theme", "cycle through the color themes"),
         ("/settings", "edit global or project configuration"),
         ("/quit", "leave picogent"),
     ]
@@ -1627,10 +1627,7 @@ fn draw_settings(
     let values = [
         model,
         agent,
-        format!(
-            "{}",
-            if app.settings.theme == crate::theme::Theme::Dark { "dark" } else { "light" }
-        ),
+        app.settings.theme.label().to_string(),
         format!("{}", on_off(app.settings.mouse)),
         format!(
             "{}",
