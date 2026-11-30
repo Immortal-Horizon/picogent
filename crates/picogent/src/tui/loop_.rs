@@ -588,7 +588,7 @@ fn handle_palette_key(
         KeyCode::Esc => app.hide_palette(),
         KeyCode::Up => app.palette_index = app.palette_index.saturating_sub(1),
         KeyCode::Down => {
-            let last = ui::palette_matches(&app.palette_filter).len().saturating_sub(1);
+            let last = ui::command_palette_matches(&app.palette_filter).len().saturating_sub(1);
             app.palette_index = (app.palette_index + 1).min(last);
         }
         KeyCode::Backspace => {
@@ -600,7 +600,7 @@ fn handle_palette_key(
             // different lists: this filtered on the command's *name* and
             // `draw_palette` filtered on its *help text*, so a filter matching
             // only a description highlighted one row and ran another.
-            let command = ui::palette_matches(&app.palette_filter)
+            let command = ui::command_palette_matches(&app.palette_filter)
                 .get(app.palette_index)
                 .map(|(name, _)| *name);
             if let Some(command) = command {

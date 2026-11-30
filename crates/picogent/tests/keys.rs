@@ -351,7 +351,7 @@ fn a_palette_filter_matching_only_help_runs_the_row_it_shows() {
         typed(&harness, &mut app, c);
     }
 
-    let shown = picogent::tui::ui::palette_matches(&app.palette_filter);
+    let shown = picogent::tui::ui::command_palette_matches(&app.palette_filter);
     assert!(
         shown.iter().any(|(name, _)| *name == "/stats"),
         "`cost` matches only the help text of /stats, so a name-only filter \

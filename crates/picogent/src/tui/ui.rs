@@ -72,7 +72,7 @@ pub fn draw_with(frame: &mut Frame, app: &mut App, runtime: Option<&crate::runti
         // log invites the reader to think the log ends where the panel does.
         ModeKind::Output => draw_output(frame, whole, app, &palette),
         ModeKind::Diff => draw_diff(frame, whole, app, &palette),
-        ModeKind::Palette => draw_palette(frame, whole, app, &palette),
+        ModeKind::Palette => draw_command_palette(frame, whole, app, &palette),
         ModeKind::Menu => {
             if let Some(menu) = app.menu() {
                 draw_message_menu(frame, whole, app, menu, &palette);
@@ -1434,9 +1434,9 @@ fn draw_permission(
     );
 }
 
-fn draw_palette(frame: &mut Frame, area: Rect, app: &App, palette: &Palette) {
+fn draw_command_palette(frame: &mut Frame, area: Rect, app: &App, palette: &Palette) {
     // The same list `handle_palette_key` indexes. See `palette_matches`.
-    let matches = palette_matches(&app.palette_filter);
+    let matches = command_palette_matches(&app.palette_filter);
     let popup = sized_popup(area, (matches.len() as u16 + 3).max(5), 12, 40);
     let block = Block::default()
         .borders(Borders::ALL)
@@ -1511,7 +1511,7 @@ fn draw_palette(frame: &mut Frame, area: Rect, app: &App, palette: &Palette) {
     }
 }
 
-/// The palette entries that survive `filter`.
+/// The command palette entries that survive `filter`.
 ///
 /// One function, because the key handler and the renderer both need this list
 /// and they disagreed: the handler filtered on the command *name* while the
@@ -1524,7 +1524,7 @@ fn draw_palette(frame: &mut Frame, area: Rect, app: &App, palette: &Palette) {
 /// a command they cannot name, so ignoring them would make the help text
 /// decorative.
 #[must_use]
-pub fn palette_matches(filter: &str) -> Vec<(&'static str, &'static str)> {
+pub fn command_palette_matches(filter: &str) -> Vec<(&'static str, &'static str)> {
     let needle = filter.trim().to_lowercase();
     palette_entries()
         .into_iter()
