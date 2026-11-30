@@ -76,7 +76,7 @@ fn event_loop(
 
     while !app.should_quit {
         if should_draw(&app, dirty, last_redraw.elapsed()) {
-            terminal.draw(|frame| ui::draw(frame, &mut app))?;
+            terminal.draw(|frame| ui::draw_with(frame, &mut app, Some(runtime)))?;
             last_redraw = Instant::now();
             dirty = false;
         }
@@ -126,7 +126,7 @@ fn event_loop(
     }
 
     // Restore the cursor before the alternate screen is torn down.
-    terminal.draw(|frame| ui::draw(frame, &mut app))?;
+    terminal.draw(|frame| ui::draw_with(frame, &mut app, Some(runtime)))?;
     Ok(())
 }
 
@@ -269,6 +269,8 @@ pub fn handle_key(app: &mut App, runtime: &Runtime, tokio: &tokio::runtime::Hand
     match app.mode() {
         ModeKind::Confirm => handle_confirm_key(app, runtime, tokio, key),
         ModeKind::Palette => handle_palette_key(app, runtime, tokio, key),
+        ModeKind::Settings => handle_settings_key(app, runtime, key),
+        ModeKind::ConfigRecovery => handle_config_recovery_key(app, runtime, key),
         ModeKind::Menu => handle_menu_key(app, runtime, tokio, key),
         ModeKind::Picking => handle_pick_key(app, key),
         ModeKind::Sessions => handle_sessions_key(app, runtime, key),
@@ -378,6 +380,14 @@ fn handle_transcript_key(
     key: KeyEvent,
     ctrl: bool,
 ) {
+    if ctrl && matches!(key.code, KeyCode::Char(',')) {
+        app.settings_index = 0;
+        app.settings_notice.clear();
+        app.settings_input = None;
+        app.settings_path_scroll = 0;
+        app.enter(crate::tui::state::Mode::Settings);
+        return;
+    }
     if ctrl && matches!(key.code, KeyCode::Char('i')) {
         app.inspector_open = !app.inspector_open;
         return;
@@ -413,6 +423,231 @@ fn handle_transcript_key(
         KeyCode::Char('n') if ctrl => app.new_session(runtime, tokio),
         KeyCode::Char(':') | KeyCode::Char('/') => app.show_palette(),
         KeyCode::Char(c) if !ctrl => app.composer.push(c),
+        _ => {}
+    }
+}
+
+fn handle_settings_key(app: &mut App, runtime: &Runtime, key: KeyEvent) {
+    if let Some(input) = &mut app.settings_input {
+        match key.code {
+            KeyCode::Esc => app.settings_input = None,
+            KeyCode::Backspace => {
+                input.pop();
+            }
+            KeyCode::Char(c) if !ctrl(key) => input.push(c),
+            KeyCode::Enter => {
+                let value = input.clone();
+                let key = if app.settings_index == 0 { "model" } else { "defaultAgent" };
+                match persist_config_setting(app, runtime, key, serde_json::Value::String(value)) {
+                    Ok(()) => {
+                        app.settings_input = None;
+                        app.settings_notice =
+                            "Saved · the new default applies to new runs after restart".into();
+                    }
+                    Err(crate::config_model::ConfigEditError::MissingFile(edit)) => {
+                        request_config_recovery(app, edit);
+                    }
+                    Err(error) => app.settings_notice = format!("Save failed: {error}"),
+                }
+            }
+            _ => {}
+        }
+        return;
+    }
+    match key.code {
+        KeyCode::Esc => app.close_mode(),
+        KeyCode::Tab => {
+            app.settings_area = match app.settings_area {
+                crate::config_model::ConfigArea::Global => crate::config_model::ConfigArea::Project,
+                crate::config_model::ConfigArea::Project => crate::config_model::ConfigArea::Global,
+            };
+            app.settings_path_scroll = 0;
+        }
+        KeyCode::Left => app.settings_path_scroll = app.settings_path_scroll.saturating_sub(8),
+        KeyCode::Right => {
+            let path_len = runtime
+                .config_walk
+                .lock()
+                .ok()
+                .map(|walk| {
+                    walk.target_for(app.settings_area).display().to_string().chars().count()
+                })
+                .unwrap_or(0);
+            app.settings_path_scroll = app.settings_path_scroll.saturating_add(8).min(path_len);
+        }
+        KeyCode::Up | KeyCode::Char('k') => {
+            app.settings_index = app.settings_index.saturating_sub(1)
+        }
+        KeyCode::Down | KeyCode::Char('j') => app.settings_index = (app.settings_index + 1).min(8),
+        KeyCode::Enter | KeyCode::Char(' ') => {
+            use crate::config_model::ConfigArea;
+            use serde_json::json;
+            if app.settings_index < 2 {
+                let name = if app.settings_index == 0 { "model" } else { "defaultAgent" };
+                app.settings_input = Some(
+                    runtime
+                        .config_walk
+                        .lock()
+                        .ok()
+                        .and_then(|walk| {
+                            walk.tree
+                                .get(name)
+                                .and_then(serde_json::Value::as_str)
+                                .map(str::to_owned)
+                        })
+                        .unwrap_or_default(),
+                );
+                app.settings_notice = "Type a value · Enter save · Esc cancel".into();
+                return;
+            }
+            let previous_settings = app.settings.clone();
+            let previous_theme = app.theme;
+            let (key, value) = match app.settings_index {
+                2 => {
+                    app.theme = if app.theme == crate::theme::Theme::Dark {
+                        crate::theme::Theme::Light
+                    } else {
+                        crate::theme::Theme::Dark
+                    };
+                    app.settings.theme = app.theme;
+                    (
+                        "tui.themeMode",
+                        json!(if app.theme == crate::theme::Theme::Dark {
+                            "dark"
+                        } else {
+                            "light"
+                        }),
+                    )
+                }
+                3 => {
+                    app.settings.mouse = !app.settings.mouse;
+                    ("tui.mouse", json!(app.settings.mouse))
+                }
+                4 => {
+                    app.settings.sidebar = if app.settings.sidebar == crate::settings::Sidebar::Auto
+                    {
+                        crate::settings::Sidebar::Hidden
+                    } else {
+                        crate::settings::Sidebar::Auto
+                    };
+                    (
+                        "tui.sidebar",
+                        json!(if app.settings.sidebar == crate::settings::Sidebar::Auto {
+                            "auto"
+                        } else {
+                            "hidden"
+                        }),
+                    )
+                }
+                5 => {
+                    app.settings.diff_view = match app.settings.diff_view {
+                        crate::settings::DiffView::Auto => crate::settings::DiffView::Unified,
+                        crate::settings::DiffView::Unified => crate::settings::DiffView::Split,
+                        crate::settings::DiffView::Split => crate::settings::DiffView::Auto,
+                    };
+                    (
+                        "tui.diffView",
+                        json!(match app.settings.diff_view {
+                            crate::settings::DiffView::Auto => "auto",
+                            crate::settings::DiffView::Unified => "unified",
+                            crate::settings::DiffView::Split => "split",
+                        }),
+                    )
+                }
+                6 => {
+                    app.settings.show_thinking = !app.settings.show_thinking;
+                    ("tui.showThinking", json!(app.settings.show_thinking))
+                }
+                7 => {
+                    app.settings.animations = !app.settings.animations;
+                    ("tui.animations", json!(app.settings.animations))
+                }
+                _ => {
+                    app.settings.sessions =
+                        if app.settings.sessions >= 100 { 1 } else { app.settings.sessions + 1 };
+                    ("tui.sessions", json!(app.settings.sessions))
+                }
+            };
+            let result = persist_config_setting(app, runtime, key, value);
+            match result {
+                Ok(()) => {
+                    app.settings_notice = format!(
+                        "Saved to {} · theme and view preferences apply now; restart for mouse capture and session limit",
+                        if app.settings_area == ConfigArea::Global {
+                            "global config"
+                        } else {
+                            "project config"
+                        }
+                    )
+                }
+                Err(crate::config_model::ConfigEditError::MissingFile(edit)) => {
+                    app.settings = previous_settings;
+                    app.theme = previous_theme;
+                    request_config_recovery(app, edit);
+                }
+                Err(error) => {
+                    app.settings = previous_settings;
+                    app.theme = previous_theme;
+                    app.settings_notice = format!("Save failed: {error}");
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn persist_config_setting(
+    app: &mut App,
+    runtime: &Runtime,
+    key: &str,
+    value: serde_json::Value,
+) -> Result<(), crate::config_model::ConfigEditError> {
+    let mut walk = runtime.config_walk.lock().map_err(|_| {
+        crate::config_model::ConfigEditError::Other("config lock is unavailable".to_string())
+    })?;
+    walk.set(app.settings_area, key, value)?;
+    app.settings = crate::settings::Settings::from_config(&walk.structured).0;
+    app.theme = app.settings.theme;
+    Ok(())
+}
+
+fn request_config_recovery(app: &mut App, edit: crate::config_model::PendingConfigEdit) {
+    app.settings_input = None;
+    app.pending_config_edit = Some(edit);
+    app.settings_notice = "No changes have been written yet".into();
+    app.enter(crate::tui::state::Mode::ConfigRecovery);
+}
+
+fn handle_config_recovery_key(app: &mut App, runtime: &Runtime, key: KeyEvent) {
+    match key.code {
+        KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N') => {
+            app.pending_config_edit = None;
+            app.settings_notice = "Restore cancelled; the missing file was not recreated".into();
+            app.enter(crate::tui::state::Mode::Settings);
+        }
+        KeyCode::Char('y') | KeyCode::Char('Y') => {
+            let Some(edit) = app.pending_config_edit.clone() else { return };
+            let result = runtime
+                .config_walk
+                .lock()
+                .map_err(|_| "config lock is unavailable".to_string())
+                .and_then(|mut walk| walk.restore_and_set(&edit));
+            match result {
+                Ok(()) => {
+                    if let Ok(walk) = runtime.config_walk.lock() {
+                        app.settings = crate::settings::Settings::from_config(&walk.structured).0;
+                        app.theme = app.settings.theme;
+                    }
+                    app.pending_config_edit = None;
+                    app.settings_notice =
+                        "Restored the startup copy and saved the requested key".into();
+                    app.enter(crate::tui::state::Mode::Settings);
+                }
+                Err(error) => {
+                    app.settings_notice = format!("Restore failed: {error} · y retries, n cancels")
+                }
+            }
+        }
         _ => {}
     }
 }

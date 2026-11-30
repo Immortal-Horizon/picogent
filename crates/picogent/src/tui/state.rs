@@ -181,6 +181,10 @@ pub enum Mode {
     Diff(Box<DiffOverlay>),
     /// The command palette.
     Palette,
+    /// Interactive configuration editor.
+    Settings,
+    /// A selected config source vanished after startup; ask before restoring it.
+    ConfigRecovery,
     /// Fork or revert, over a picked message.
     Menu(Box<MessageMenu>),
     /// A decision before something irreversible happens.
@@ -231,6 +235,8 @@ impl Mode {
             Mode::Output(_) => ModeKind::Output,
             Mode::Diff(_) => ModeKind::Diff,
             Mode::Palette => ModeKind::Palette,
+            Mode::Settings => ModeKind::Settings,
+            Mode::ConfigRecovery => ModeKind::ConfigRecovery,
             Mode::Menu(_) => ModeKind::Menu,
             Mode::Confirm(_) => ModeKind::Confirm,
         }
@@ -255,6 +261,8 @@ pub enum ModeKind {
     Output,
     Diff,
     Palette,
+    Settings,
+    ConfigRecovery,
     Menu,
     Confirm,
 }
@@ -264,7 +272,7 @@ impl ModeKind {
     /// [`Mode::kind`], because `kind()` is a hand-written mirror of the enum and
     /// a variant added to one and forgotten in the other would become a mode
     /// that cannot be recognised — and so can never be closed.
-    pub const ALL: [ModeKind; 10] = [
+    pub const ALL: [ModeKind; 12] = [
         ModeKind::Transcript,
         ModeKind::Picking,
         ModeKind::Sessions,
@@ -273,6 +281,8 @@ impl ModeKind {
         ModeKind::Output,
         ModeKind::Diff,
         ModeKind::Palette,
+        ModeKind::Settings,
+        ModeKind::ConfigRecovery,
         ModeKind::Menu,
         ModeKind::Confirm,
     ];
@@ -288,6 +298,8 @@ impl ModeKind {
             ModeKind::Output => "output",
             ModeKind::Diff => "diff",
             ModeKind::Palette => "palette",
+            ModeKind::Settings => "settings",
+            ModeKind::ConfigRecovery => "config-recovery",
             ModeKind::Menu => "menu",
             ModeKind::Confirm => "confirm",
         }
@@ -397,6 +409,12 @@ pub struct App {
     /// once is a bug.
     pub palette_filter: String,
     pub palette_index: usize,
+    pub settings_index: usize,
+    pub settings_area: crate::config_model::ConfigArea,
+    pub settings_notice: String,
+    pub settings_input: Option<String>,
+    pub settings_path_scroll: usize,
+    pub pending_config_edit: Option<crate::config_model::PendingConfigEdit>,
     /// Where the jobs list's selection is.
     pub jobs_index: usize,
     /// Skills available to name, and where the picker's selection is.
@@ -743,6 +761,12 @@ impl App {
             mode: Mode::Transcript,
             palette_filter: String::new(),
             palette_index: 0,
+            settings_index: 0,
+            settings_area: crate::config_model::ConfigArea::Project,
+            settings_notice: String::new(),
+            settings_input: None,
+            settings_path_scroll: 0,
+            pending_config_edit: None,
             should_quit: false,
             jobs: Vec::new(),
             jobs_index: 0,
@@ -1680,6 +1704,14 @@ impl App {
                 }
             }
             "/sessions" => self.show_sessions(),
+            "/settings" => {
+                self.settings_index = 0;
+                self.settings_notice.clear();
+                self.settings_input = None;
+                self.pending_config_edit = None;
+                self.settings_path_scroll = 0;
+                self.enter(Mode::Settings);
+            }
             "/jobs" => self.begin_jobs(runtime, tokio),
             "/skills" => self.begin_skills(runtime),
             "/commands" => self.list_commands(runtime),
@@ -2857,6 +2889,8 @@ mod mode_tests {
             Mode::Output(Box::new(output_view())),
             Mode::Diff(Box::new(DiffOverlay { path: String::new(), body: String::new() })),
             Mode::Palette,
+            Mode::Settings,
+            Mode::ConfigRecovery,
             Mode::Menu(Box::new(MessageMenu {
                 message: String::new(),
                 preview: String::new(),

@@ -73,6 +73,8 @@ pub fn draw_with(frame: &mut Frame, app: &mut App, runtime: Option<&crate::runti
         ModeKind::Output => draw_output(frame, whole, app, &palette),
         ModeKind::Diff => draw_diff(frame, whole, app, &palette),
         ModeKind::Palette => draw_command_palette(frame, whole, app, &palette),
+        ModeKind::Settings => draw_settings(frame, whole, app, runtime, &palette),
+        ModeKind::ConfigRecovery => draw_config_recovery(frame, whole, app, &palette),
         ModeKind::Menu => {
             if let Some(menu) = app.menu() {
                 draw_message_menu(frame, whole, app, menu, &palette);
@@ -1560,8 +1562,214 @@ pub fn palette_entries() -> Vec<(&'static str, &'static str)> {
         ("/mcp", "which MCP servers are connected"),
         ("/reload", "re-read config and reconnect MCP servers"),
         ("/theme", "toggle light and dark"),
+        ("/settings", "edit global or project configuration"),
         ("/quit", "leave picogent"),
     ]
+}
+
+fn draw_settings(
+    frame: &mut Frame,
+    area: Rect,
+    app: &App,
+    runtime: Option<&crate::runtime::Runtime>,
+    palette: &Palette,
+) {
+    let popup = sized_popup(area, 26, 10, 76);
+    frame.render_widget(Clear, popup);
+    let block = Block::default()
+        .title(" Settings · config walk ")
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(palette.accent))
+        .style(Style::default().bg(palette.popup).fg(palette.text));
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
+    let area_name = match app.settings_area {
+        crate::config_model::ConfigArea::Global => "Global",
+        crate::config_model::ConfigArea::Project => "Project",
+    };
+    let target = runtime
+        .and_then(|r| {
+            r.config_walk
+                .lock()
+                .ok()
+                .map(|walk| walk.target_for(app.settings_area).display().to_string())
+        })
+        .unwrap_or_else(|| "config unavailable".into());
+    let (model, agent) = runtime
+        .and_then(|r| {
+            r.config_walk.lock().ok().map(|walk| {
+                (
+                    walk.tree
+                        .get("model")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("(unset)")
+                        .to_owned(),
+                    walk.tree
+                        .get("defaultAgent")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("(unset)")
+                        .to_owned(),
+                )
+            })
+        })
+        .unwrap_or_else(|| ("(unset)".into(), "(unset)".into()));
+    let labels = [
+        "Default model",
+        "Default agent",
+        "Theme",
+        "Mouse capture",
+        "Session sidebar",
+        "Diff view",
+        "Show reasoning",
+        "Animations",
+        "Recent sessions",
+    ];
+    let values = [
+        model,
+        agent,
+        format!(
+            "{}",
+            if app.settings.theme == crate::theme::Theme::Dark { "dark" } else { "light" }
+        ),
+        format!("{}", on_off(app.settings.mouse)),
+        format!(
+            "{}",
+            if app.settings.sidebar == crate::settings::Sidebar::Auto { "auto" } else { "hidden" }
+        ),
+        format!(
+            "{}",
+            match app.settings.diff_view {
+                crate::settings::DiffView::Auto => "auto",
+                crate::settings::DiffView::Unified => "unified",
+                crate::settings::DiffView::Split => "split",
+            }
+        ),
+        format!("{}", on_off(app.settings.show_thinking)),
+        format!("{}", on_off(app.settings.animations)),
+        app.settings.sessions.to_string(),
+    ];
+    let keys = [
+        "model",
+        "defaultAgent",
+        "tui.themeMode",
+        "tui.mouse",
+        "tui.sidebar",
+        "tui.diffView",
+        "tui.showThinking",
+        "tui.animations",
+        "tui.sessions",
+    ];
+    let items: Vec<ListItem> = labels
+        .iter()
+        .zip(values.iter())
+        .zip(keys.iter())
+        .enumerate()
+        .map(|(index, ((label, value), key))| {
+            let source = runtime
+                .and_then(|r| {
+                    r.config_walk
+                        .lock()
+                        .ok()
+                        .and_then(|walk| walk.source_for(key).map(|p| p.display().to_string()))
+                })
+                .unwrap_or_else(|| "default".into());
+            let marker = if index == app.settings_index { "›" } else { " " };
+            ListItem::new(Line::from(vec![
+                Span::styled(
+                    format!("{marker} {label:<20}"),
+                    Style::default()
+                        .fg(if index == app.settings_index { palette.accent } else { palette.text })
+                        .add_modifier(if index == app.settings_index {
+                            Modifier::BOLD
+                        } else {
+                            Modifier::empty()
+                        }),
+                ),
+                Span::styled(format!("{value:<12}"), Style::default().fg(palette.ok)),
+                Span::styled(format!("{source}"), Style::default().fg(palette.muted)),
+            ]))
+        })
+        .collect();
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Length(11),
+            Constraint::Min(2),
+        ])
+        .split(inner);
+    frame.render_widget(
+        Paragraph::new(format!("Area: {area_name}  ·  target config path (←/→ to scroll)"))
+            .style(Style::default().fg(palette.text)),
+        chunks[0],
+    );
+    let max_path_scroll = target.chars().count().saturating_sub(chunks[1].width as usize);
+    frame.render_widget(
+        Paragraph::new(target).style(Style::default().fg(palette.muted)).scroll((
+            0,
+            app.settings_path_scroll.min(max_path_scroll).min(u16::MAX as usize) as u16,
+        )),
+        chunks[1],
+    );
+    frame.render_widget(
+        List::new(items).style(Style::default().bg(palette.popup).fg(palette.text)),
+        chunks[2],
+    );
+    let help = if let Some(input) = &app.settings_input {
+        format!("Value: {input} · Enter save · Esc cancel")
+    } else if app.settings_notice.is_empty() {
+        "↑↓ select · Enter edit · ←→ path · Tab scope · Esc close".to_string()
+    } else {
+        app.settings_notice.clone()
+    };
+    frame.render_widget(
+        Paragraph::new(help)
+            .style(Style::default().fg(if app.settings_notice.starts_with("Saved") {
+                palette.ok
+            } else {
+                palette.muted
+            }))
+            .wrap(Wrap { trim: true }),
+        chunks[3],
+    );
+}
+
+fn on_off(value: bool) -> &'static str {
+    if value { "on" } else { "off" }
+}
+
+fn draw_config_recovery(frame: &mut Frame, area: Rect, app: &App, palette: &Palette) {
+    let popup = sized_popup(area, 10, 8, 68);
+    frame.render_widget(Clear, popup);
+    let (path, key) = app
+        .pending_config_edit
+        .as_ref()
+        .map(|edit| (edit.path.display().to_string(), edit.key.as_str()))
+        .unwrap_or_else(|| ("unknown config file".into(), "unknown key"));
+    let lines = vec![
+        Line::from(Span::styled(
+            "The selected config file disappeared",
+            Style::default().fg(palette.warn).add_modifier(Modifier::BOLD),
+        )),
+        Line::from(Span::raw("")),
+        Line::from(format!("{}", path)),
+        Line::from(format!("The startup copy is available. Restore it and apply `{key}`?")),
+        Line::from(Span::raw("")),
+        Line::from(vec![
+            Span::styled(" y ", Style::default().fg(palette.accent).add_modifier(Modifier::BOLD)),
+            Span::raw("restore and save    "),
+            Span::styled(" n ", Style::default().fg(palette.muted).add_modifier(Modifier::BOLD)),
+            Span::raw("cancel"),
+        ]),
+        Line::from(Span::styled(app.settings_notice.clone(), Style::default().fg(palette.muted))),
+    ];
+    let block = Block::default()
+        .title(" Restore config? ")
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(palette.accent))
+        .style(Style::default().bg(palette.popup).fg(palette.text));
+    frame.render_widget(Paragraph::new(lines).block(block).wrap(Wrap { trim: true }), popup);
 }
 
 fn short(id: &str) -> String {
