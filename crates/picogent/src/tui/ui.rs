@@ -1437,44 +1437,77 @@ fn draw_permission(
 fn draw_palette(frame: &mut Frame, area: Rect, app: &App, palette: &Palette) {
     // The same list `handle_palette_key` indexes. See `palette_matches`.
     let matches = palette_matches(&app.palette_filter);
-    // Two rows of border, and never fewer than three: a two-row palette is a
-    // filter line with no room to show what it filtered to.
-    let popup = sized_popup(area, (matches.len() as u16 + 2).max(3), 12, 30);
+    let popup = sized_popup(area, (matches.len() as u16 + 3).max(5), 12, 40);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(palette.accent))
+        .title_style(Style::default().fg(palette.accent).add_modifier(Modifier::BOLD))
+        .title(" command palette ")
+        .title_bottom(Line::from(Span::styled(
+            " ↑↓ move · Enter run · Esc close ",
+            Style::default().fg(palette.muted).bg(palette.popup),
+        )))
+        .style(Style::default().bg(palette.popup));
+    let inner = block.inner(popup);
+    let rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(1), Constraint::Min(0)])
+        .split(inner);
 
     let items: Vec<ListItem> = matches
         .iter()
         .enumerate()
         .map(|(index, (name, help))| {
+            let selected = index == app.palette_index;
             ListItem::new(Line::from(vec![
+                Span::styled(
+                    if selected { "› " } else { "  " },
+                    Style::default().fg(palette.accent),
+                ),
                 Span::styled(
                     name.to_string(),
                     Style::default()
-                        .fg(if index == app.palette_index { palette.accent } else { palette.text })
-                        .add_modifier(if index == app.palette_index {
-                            Modifier::BOLD
-                        } else {
-                            Modifier::empty()
-                        }),
+                        .fg(if selected { palette.accent } else { palette.text })
+                        .add_modifier(if selected { Modifier::BOLD } else { Modifier::empty() }),
                 ),
                 Span::styled(format!("  {help}"), Style::default().fg(palette.muted)),
             ]))
+            .style(Style::default().bg(palette.popup))
         })
         .collect();
 
     frame.render_widget(Clear, popup);
+    frame.render_widget(block, popup);
     frame.render_widget(
-        Paragraph::new(app.palette_filter.to_string()).style(palette.base()).block(
-            Block::default()
-                .borders(Borders::ALL)
-                .border_style(Style::default().fg(palette.accent))
-                .title_style(Style::default().fg(palette.muted))
-                .title(format!(" command: {} ", app.palette_filter)),
-        ),
-        Rect { x: popup.x, y: popup.y, width: popup.width, height: 1 },
+        Paragraph::new(Line::from(vec![
+            Span::styled("› ", Style::default().fg(palette.accent).bg(palette.popup)),
+            Span::styled(
+                app.palette_filter.clone(),
+                Style::default().fg(palette.text).bg(palette.popup),
+            ),
+        ]))
+        .style(Style::default().fg(palette.text).bg(palette.popup)),
+        rows[0],
     );
-    if !items.is_empty() {
-        let list_area = Rect { y: popup.y + 1, height: popup.height.saturating_sub(1), ..popup };
-        frame.render_widget(List::new(items), list_area);
+    if !items.is_empty() && !rows[1].is_empty() {
+        let mut state = ListState::default();
+        state.select(Some(app.palette_index.min(items.len() - 1)));
+        frame.render_stateful_widget(
+            List::new(items)
+                .style(Style::default().fg(palette.text).bg(palette.popup))
+                .highlight_style(Style::default().bg(palette.picked).add_modifier(Modifier::BOLD)),
+            rows[1],
+            &mut state,
+        );
+    } else if rows[1].height > 0 {
+        frame.render_widget(
+            Paragraph::new(Span::styled(
+                " No matching commands",
+                Style::default().fg(palette.muted).bg(palette.popup),
+            ))
+            .style(Style::default().fg(palette.muted).bg(palette.popup)),
+            rows[1],
+        );
     }
 }
 

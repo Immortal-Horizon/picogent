@@ -35,6 +35,8 @@ use crate::theme::Theme;
 pub struct Palette {
     /// The page. Everything is read against this.
     pub bg: Color,
+    /// An opaque surface for the command palette.
+    pub popup: Color,
     /// Body text: transcript, composer, anything you are here to read.
     pub text: Color,
     /// Structure that is not the subject: ids, hints, status, reasoning.
@@ -77,6 +79,7 @@ impl Palette {
         match theme {
             Theme::Dark => Self {
                 bg: indexed(235),
+                popup: indexed(236),
                 text: indexed(252),
                 muted: indexed(246),
                 accent: indexed(44),
@@ -95,6 +98,7 @@ impl Palette {
                 // family as the dark theme's, darker, so a light terminal reads
                 // as this program and not as a different one.
                 bg: indexed(231),
+                popup: indexed(255),
                 text: indexed(235),
                 muted: indexed(240),
                 accent: indexed(24),
