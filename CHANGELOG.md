@@ -10,6 +10,15 @@ with one departure, stated below.
 
 ## Unreleased
 
+Nothing yet.
+
+## 1.1.0 — 2026-11-30
+
+### Fixed
+
+Backspace now responds to repeated key events, so holding the key continues to
+clear characters from the prompt.
+
 **Moved to Neurust as an external core.** The engine, the built-in toolbox and
 the SQLite store were re-architectured into an AI SDK, and now picogent itself
 uses that same infrastructure.
@@ -316,5 +325,6 @@ that promise for three surfaces, and backs two of them with tests:
 
 ---
 
-[Unreleased]: https://github.com/SurenaSKQ/picogent/compare/v1.0.0...HEAD
+[Unreleased]: https://github.com/SurenaSKQ/picogent/compare/v1.1.0...HEAD
+[1.1.0]: https://github.com/SurenaSKQ/picogent/releases/tag/v1.1.0
 [1.0.0]: https://github.com/SurenaSKQ/picogent/releases/tag/v1.0.0
