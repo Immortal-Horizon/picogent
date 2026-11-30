@@ -69,7 +69,7 @@ impl ConfigWalk {
         identity: &neurust::Identity,
         cwd: &Path,
     ) -> Result<Self, String> {
-        let global_dir = identity.paths().config_dir.join(identity.name());
+        let global_dir = identity.paths().config_dir.clone();
         let project_root = neurust::config::project_dirs(cwd)
             .into_iter()
             .next()
@@ -82,11 +82,11 @@ impl ConfigWalk {
                 .map_err(|e| format!("cannot read config {}: {e}", path.display()))?;
             let values: Value = neurust::jsonc::from_str(&text)
                 .map_err(|e| format!("cannot parse config {}: {e}", path.display()))?;
-            let area = if path.starts_with(&global_dir) {
-                ConfigArea::Global
-            } else {
-                ConfigArea::Project
-            };
+            let is_global = path.parent() == Some(global_dir.as_path())
+                && identity.config_files().iter().any(|name| {
+                    path.file_name().and_then(|file| file.to_str()) == Some(name.as_str())
+                });
+            let area = if is_global { ConfigArea::Global } else { ConfigArea::Project };
             neurust::config::merge_into(&mut tree, values.clone());
             layers.push(ConfigLayer { area, path: path.clone(), values, contents: text });
         }
