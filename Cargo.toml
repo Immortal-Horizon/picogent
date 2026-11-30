@@ -15,12 +15,10 @@ repository = "https://github.com/SurenaSKQ/picogent"
 description = "Picogent: a tiny, fast, agentic coding harness"
 
 [workspace.dependencies]
-# The core, built in its own repository. A developer points these at a sibling
-# checkout through an untracked `.cargo/config.toml`; CI builds the real git
-# dependency, because that is the path that has to work.
-neurust = { git = "https://github.com/SurenaSKQ/neurust" }
-neurust-store = { git = "https://github.com/SurenaSKQ/neurust" }
-neurust-tools = { git = "https://github.com/SurenaSKQ/neurust" }
+# The core crates are published together at the same version.
+neurust = "1.0.0"
+neurust-store = "1.0.0"
+neurust-tools = "1.0.0"
 
 anyhow = "1"
 clap = { version = "4", features = ["derive", "wrap_help"] }
@@ -49,6 +47,9 @@ perf = { level = "warn", priority = -1 }
 # report zero on this tree before being added; a lint that needs a mass
 # `#[allow]` to turn on is a lint nobody will read.
 #
+# async-no-lock-await: a lock held across `.await` is the one concurrency bug
+#   that survives review, because it looks correct. This is what caught the
+#   `ToolRegistry::scope` deadlock.
 await_holding_lock = "deny"
 
 # mem-box-large-variant: a large variant makes every instance of the enum that

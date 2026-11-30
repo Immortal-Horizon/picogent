@@ -10,6 +10,9 @@ with one departure, stated below.
 
 ## Unreleased
 
+**Moved to Neurust as an external core.** The engine, the built-in toolbox and
+the SQLite store were re-architectured into an AI SDK, and now picogent itself
+uses that same infrastructure.
 
 The entries below were written while the core still lived here, so they name
 crates and paths as they were then. The core's half of them moved with the code.
@@ -271,7 +274,10 @@ would attach.
 
 ### Fixed, but the version had no single source
 
-
+The project version lived in `[workspace.package]` and was already inherited by
+every crate and read through `CARGO_PKG_VERSION` everywhere — but nothing
+*enforced* that. Cargo permits a member to declare its own version alongside
+inheriting one, and the literal silently wins for that crate alone.
 `tests/versioning.rs` now fails the build if any member declares a literal
 version, if the declared version is not a plain semver triple, if a document
 quotes a different one, if the `User-Agent` disagrees, or if the on-disk schema

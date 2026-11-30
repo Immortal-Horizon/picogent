@@ -1029,7 +1029,8 @@ dependencies = [
 [[package]]
 name = "neurust"
 version = "1.0.0"
-source = "git+https://github.com/SurenaSKQ/neurust#288c5d98ffda0f2e80380c0b356740f73ddad20d"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "127b6263ff9111171aeac38674104245503a47cbe8289b20dee957a8b25fcb82"
 dependencies = [
  "futures-util",
  "globset",
@@ -1048,7 +1049,8 @@ dependencies = [
 [[package]]
 name = "neurust-store"
 version = "1.0.0"
-source = "git+https://github.com/SurenaSKQ/neurust#288c5d98ffda0f2e80380c0b356740f73ddad20d"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "60c1a99d5c97ac099f3b00b14030059b5ad85da8e28848bba6f79ba001fb89fb"
 dependencies = [
  "neurust",
  "rand 0.9.5",
@@ -1062,7 +1064,8 @@ dependencies = [
 [[package]]
 name = "neurust-tools"
 version = "1.0.0"
-source = "git+https://github.com/SurenaSKQ/neurust#288c5d98ffda0f2e80380c0b356740f73ddad20d"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b6b103420cfed5a067e34b77944f4da3747edbc33837344c3ba93136441af6f4"
 dependencies = [
  "anyhow",
  "futures-util",

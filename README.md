@@ -632,12 +632,9 @@ select. Commands never open their own database: two handles mean two databases,
 and saved permissions or sessions written through one would be invisible to
 the other.
 
-The engine, the toolbox and the store are `neurust`, `neurust-tools` and
-`neurust-store`, in their own repository. Picogent depends on them by git URL,
-pinned by `Cargo.lock`. To work against a sibling checkout of the core, add an
-untracked `.cargo/config.toml` that patches the git source to that path. CI
-always builds the real git dependency, because that is the path that has to
-work.
+The engine, toolbox and store are the published `neurust`, `neurust-tools` and
+`neurust-store` crates. Picogent depends on their crates.io releases, with the
+resolved versions recorded in `Cargo.lock`.
 
 ### The four ports
 
@@ -672,7 +669,6 @@ Requirements:
 
 - Rust 1.98 or newer (edition 2024).
 - A C toolchain for the bundled SQLite build.
-- Git, because the core is a git dependency.
 
 ```sh
 cargo build --workspace --release
@@ -770,6 +766,7 @@ things are the way they are.
 
 ### Before you start
 
+Check [`CHANGELOG.md`](./CHANGELOG.md) for what changed recently.
 
 ### Development loop
 
