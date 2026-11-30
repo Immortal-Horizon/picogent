@@ -203,7 +203,9 @@ pub fn handle_event(
     event: Event,
 ) -> bool {
     match event {
-        Event::Key(key) if key.kind == KeyEventKind::Press => {
+        Event::Key(key)
+            if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) =>
+        {
             handle_key(app, runtime, tokio, key);
             true
         }
