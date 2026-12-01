@@ -1241,18 +1241,15 @@ impl App {
         if !self.settings.show_thinking {
             return;
         }
-        if let Some(id) = self.streaming_id.clone() {
-            if let Some(Row::Reasoning { text, .. }) = self
-                .rows
-                .iter_mut()
-                .find(|row| matches!(row, Row::Reasoning { id: row_id, .. } if row_id == &id))
-            {
-                text.push_str(delta);
-            } else {
-                self.push_row(Row::Reasoning { id, text: delta.to_string() });
-            }
-        } else if let Some(Row::Reasoning { text, .. }) = self.rows.last_mut() {
+        let id = self.streaming_id.clone().unwrap_or_default();
+        if let Some(Row::Reasoning { text, .. }) = self
+            .rows
+            .iter_mut()
+            .find(|row| matches!(row, Row::Reasoning { id: row_id, .. } if row_id == &id))
+        {
             text.push_str(delta);
+        } else {
+            self.push_row(Row::Reasoning { id, text: delta.to_string() });
         }
         self.scroll_to_end();
     }
