@@ -136,12 +136,15 @@ jobs:
           - target: x86_64-pc-windows-msvc
             os: windows-latest
             archive: picogent-windows-x86_64.zip
+            binary: picogent.exe
           - target: x86_64-unknown-linux-gnu
             os: ubuntu-latest
             archive: picogent-linux-x86_64.tar.gz
+            binary: picogent
           - target: aarch64-apple-darwin
             os: macos-latest
             archive: picogent-macos-aarch64.tar.gz
+            binary: picogent
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -161,23 +164,23 @@ jobs:
       - name: It is the binary we think it is
         shell: bash
         run: |
-          # The artifact has to answer for itself. `strip = true` is already in
-          # the release profile so there is nothing to strip here, but a release
-          # whose binary cannot print its own version is not a release, and the
-          # only moment anyone notices is after a user has installed it.
-          binary=$(ls target/${{ matrix.target }}/release/picogent*)
+          # Name the executable explicitly. Cargo also writes sidecars such as
+          # `.d` and, on Windows, `.pdb`; those are not release executables.
+          binary="target/${{ matrix.target }}/release/${{ matrix.binary }}"
           echo "built: $binary"
-          "$binary" --version
-          case "$("$binary" --version)" in
-            *"${{ needs.verify.outputs.version }}") ;;
-            *) echo "the binary does not report the released version"; exit 1 ;;
-          esac
+          output=$("$binary" --version)
+          echo "$output"
+          expected="picogent ${{ needs.verify.outputs.version }}"
+          if [ "$output" != "$expected" ]; then
+            echo "expected '$expected' from the release executable"
+            exit 1
+          fi
 
       - name: Archive
         shell: bash
         run: |
           mkdir -p staging
-          cp target/${{ matrix.target }}/release/picogent* staging/
+          cp "target/${{ matrix.target }}/release/${{ matrix.binary }}" staging/
           cp README.md LICENSE staging/
           case "${{ matrix.archive }}" in
             *.zip)      (cd staging && zip -r "../${{ matrix.archive }}" .) ;;
