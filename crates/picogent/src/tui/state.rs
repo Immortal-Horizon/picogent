@@ -32,6 +32,7 @@ pub enum Row {
         text: String,
     },
     Reasoning {
+        id: String,
         text: String,
     },
     Tool {
@@ -962,7 +963,7 @@ impl App {
                         // never exists to be drawn. `tui.showThinking` was
                         // parsed and ignored for the life of the field.
                         if self.settings.show_thinking && !text.trim().is_empty() {
-                            self.push_row(Row::Reasoning { text });
+                            self.push_row(Row::Reasoning { id: entry.message.id.clone(), text });
                         }
                     }
                     PartKind::Tool => {
@@ -1056,12 +1057,32 @@ impl App {
             }
             kind::STEP_ENDED => self.end_step(&event.data),
             kind::TEXT_DELTA => {
-                if let Some(delta) = event.data.get("delta").and_then(|value| value.as_str()) {
+                if let Some(text) = event.data.get("text").and_then(|value| value.as_str()) {
+                    let id = event
+                        .data
+                        .get("messageID")
+                        .and_then(|value| value.as_str())
+                        .map(str::to_string)
+                        .or_else(|| self.streaming_id.clone())
+                        .unwrap_or_default();
+                    self.replace_text(&id, text);
+                } else if let Some(delta) = event.data.get("delta").and_then(|value| value.as_str())
+                {
                     self.push_text(delta);
                 }
             }
             kind::REASONING_DELTA => {
-                if let Some(delta) = event.data.get("delta").and_then(|value| value.as_str()) {
+                if let Some(text) = event.data.get("text").and_then(|value| value.as_str()) {
+                    let id = event
+                        .data
+                        .get("messageID")
+                        .and_then(|value| value.as_str())
+                        .map(str::to_string)
+                        .or_else(|| self.streaming_id.clone())
+                        .unwrap_or_default();
+                    self.replace_reasoning(&id, text);
+                } else if let Some(delta) = event.data.get("delta").and_then(|value| value.as_str())
+                {
                     self.push_reasoning(delta);
                 }
             }
@@ -1171,15 +1192,47 @@ impl App {
 
     fn push_text(&mut self, delta: &str) {
         self.streaming.push_str(delta);
-        if let Some(Row::Assistant { text, .. }) = self.rows.last_mut() {
+        if let Some(id) = self.streaming_id.clone() {
+            self.replace_text(&id, &self.streaming.clone());
+        } else if let Some(Row::Assistant { text, .. }) = self.rows.last_mut() {
             text.push_str(delta);
             self.scroll_to_end();
+        }
+    }
+
+    fn replace_text(&mut self, id: &str, full_text: &str) {
+        if self.streaming_id.as_deref() == Some(id) {
+            self.streaming.clear();
+            self.streaming.push_str(full_text);
+        }
+        if let Some(Row::Assistant { text, .. }) = self
+            .rows
+            .iter_mut()
+            .find(|row| matches!(row, Row::Assistant { id: row_id, .. } if row_id == id))
+        {
+            text.clear();
+            text.push_str(full_text);
+        } else {
+            self.push_row(Row::Assistant { id: id.to_string(), text: full_text.to_string() });
+        }
+        self.scroll_to_end();
+    }
+
+    fn replace_reasoning(&mut self, id: &str, full_text: &str) {
+        if !self.settings.show_thinking {
             return;
         }
-        if let Some(id) = self.streaming_id.clone() {
-            self.push_row(Row::Assistant { id, text: self.streaming.clone() });
-            self.scroll_to_end();
+        if let Some(Row::Reasoning { text, .. }) = self
+            .rows
+            .iter_mut()
+            .find(|row| matches!(row, Row::Reasoning { id: row_id, .. } if row_id == id))
+        {
+            text.clear();
+            text.push_str(full_text);
+        } else {
+            self.push_row(Row::Reasoning { id: id.to_string(), text: full_text.to_string() });
         }
+        self.scroll_to_end();
     }
 
     fn push_reasoning(&mut self, delta: &str) {
@@ -1188,9 +1241,18 @@ impl App {
         if !self.settings.show_thinking {
             return;
         }
-        match self.rows.last_mut() {
-            Some(Row::Reasoning { text }) => text.push_str(delta),
-            _ => self.push_row(Row::Reasoning { text: delta.to_string() }),
+        if let Some(id) = self.streaming_id.clone() {
+            if let Some(Row::Reasoning { text, .. }) = self
+                .rows
+                .iter_mut()
+                .find(|row| matches!(row, Row::Reasoning { id: row_id, .. } if row_id == &id))
+            {
+                text.push_str(delta);
+            } else {
+                self.push_row(Row::Reasoning { id, text: delta.to_string() });
+            }
+        } else if let Some(Row::Reasoning { text, .. }) = self.rows.last_mut() {
+            text.push_str(delta);
         }
         self.scroll_to_end();
     }
@@ -1235,6 +1297,23 @@ impl App {
     }
 
     fn on_part(&mut self, data: &serde_json::Value) {
+        match data.get("kind").and_then(serde_json::Value::as_str) {
+            Some("text") => {
+                let id =
+                    data.get("message_id").and_then(serde_json::Value::as_str).unwrap_or_default();
+                let text = data.get("text").and_then(serde_json::Value::as_str).unwrap_or_default();
+                self.replace_text(id, text);
+                return;
+            }
+            Some("reasoning") if self.settings.show_thinking => {
+                let id =
+                    data.get("message_id").and_then(serde_json::Value::as_str).unwrap_or_default();
+                let text = data.get("text").and_then(serde_json::Value::as_str).unwrap_or_default();
+                self.replace_reasoning(id, text);
+                return;
+            }
+            _ => {}
+        }
         // Tool parts carry `tool_name`; text parts do not.
         let Some(name) = data.get("tool_name").and_then(|value| value.as_str()) else {
             return;

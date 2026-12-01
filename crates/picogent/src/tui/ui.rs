@@ -647,7 +647,7 @@ fn render_row_lines(
             picked,
             palette,
         ),
-        Row::Reasoning { text } => (
+        Row::Reasoning { text, .. } => (
             vec![
                 Line::from(Span::styled("think", Style::default().fg(palette.muted))),
                 Line::from(Span::styled(
