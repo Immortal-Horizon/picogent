@@ -3,7 +3,7 @@
 
 use crate::runtime::Runtime;
 use neurust::bus::{Event, kind};
-use neurust::session::{CreateOptions, PromptInput};
+use neurust::session::{Attachment, AttachmentKind, CreateOptions, PromptInput};
 use neurust_store::{PartKind, Role};
 use std::collections::HashSet;
 use std::fmt::Write;
@@ -173,6 +173,12 @@ pub enum Mode {
     /// what makes lazy loading safe: the user can always say "use this one" and
     /// have its body injected whether or not the model would have reached for it.
     Skills,
+    /// Workspace files available to attach to the next message.
+    Files,
+    /// A checklist extracted from the read-only planning agent's latest reply.
+    Plan,
+    /// Saved Git snapshots of workspace edits.
+    Checkpoints,
     /// This session's background commands.
     Jobs,
     /// A command's output, full screen.
@@ -231,6 +237,9 @@ impl Mode {
             Mode::Picking { .. } => ModeKind::Picking,
             Mode::Sessions => ModeKind::Sessions,
             Mode::Skills => ModeKind::Skills,
+            Mode::Files => ModeKind::Files,
+            Mode::Plan => ModeKind::Plan,
+            Mode::Checkpoints => ModeKind::Checkpoints,
             Mode::Jobs => ModeKind::Jobs,
             Mode::Output(_) => ModeKind::Output,
             Mode::Diff(_) => ModeKind::Diff,
@@ -257,6 +266,9 @@ pub enum ModeKind {
     Picking,
     Sessions,
     Skills,
+    Files,
+    Plan,
+    Checkpoints,
     Jobs,
     Output,
     Diff,
@@ -272,11 +284,14 @@ impl ModeKind {
     /// [`Mode::kind`], because `kind()` is a hand-written mirror of the enum and
     /// a variant added to one and forgotten in the other would become a mode
     /// that cannot be recognised — and so can never be closed.
-    pub const ALL: [ModeKind; 12] = [
+    pub const ALL: [ModeKind; 15] = [
         ModeKind::Transcript,
         ModeKind::Picking,
         ModeKind::Sessions,
         ModeKind::Skills,
+        ModeKind::Files,
+        ModeKind::Plan,
+        ModeKind::Checkpoints,
         ModeKind::Jobs,
         ModeKind::Output,
         ModeKind::Diff,
@@ -294,6 +309,9 @@ impl ModeKind {
             ModeKind::Picking => "picking",
             ModeKind::Sessions => "sessions",
             ModeKind::Skills => "skills",
+            ModeKind::Files => "files",
+            ModeKind::Plan => "plan",
+            ModeKind::Checkpoints => "checkpoints",
             ModeKind::Jobs => "jobs",
             ModeKind::Output => "output",
             ModeKind::Diff => "diff",
@@ -356,6 +374,11 @@ pub struct App {
     /// the row, and a `HashMap` would need its own cleanup for the same fact.
     arrived: Vec<std::time::Instant>,
     pub composer: String,
+    /// Byte offset of the composer caret; kept on a UTF-8 boundary.
+    pub composer_cursor: usize,
+    pub prompt_history: Vec<String>,
+    pub prompt_history_index: Option<usize>,
+    pub attachments: Vec<Attachment>,
     /// Whether the activity inspector should share the transcript on wide terminals.
     pub inspector_open: bool,
     /// Sessions with a turn in flight.
@@ -425,6 +448,15 @@ pub struct App {
     /// `SKILL.md` expects to see it.
     pub skills: Vec<neurust::skill::Skill>,
     pub skill_index: usize,
+    pub file_candidates: Vec<String>,
+    pub file_filter: String,
+    pub file_index: usize,
+    pub plan_steps: Vec<PlanStep>,
+    pub plan_index: usize,
+    pub checkpoints: Vec<crate::tui::checkpoints::Checkpoint>,
+    pub checkpoint_index: usize,
+    plan_active: bool,
+    previous_agent: Option<String>,
     /// How far the open diff is scrolled, in lines.
     ///
     /// Kept beside the mode rather than inside it for the reason above, but this
@@ -444,6 +476,12 @@ pub struct App {
     /// window, so what is on screen is what the user has watched happen. The
     /// session row holds the lifetime figure.
     pub spent: Spent,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlanStep {
+    pub text: String,
+    pub complete: bool,
 }
 
 /// Running totals for one view of a session.
@@ -633,6 +671,8 @@ pub enum ConfirmKind {
     /// saying "this session" — `/delete` on a session called `fix the parser`
     /// should ask about the parser, not about an id.
     DeleteSession { session: String, title: String },
+    /// Reapply a saved workspace checkpoint.
+    ApplyCheckpoint { checkpoint: crate::tui::checkpoints::Checkpoint },
 }
 
 /// A yes/no that defaults to **no**.
@@ -674,6 +714,9 @@ impl Confirm {
                 format!("Revert {} of this conversation?", plural(self.removed_messages, "message"))
             }
             ConfirmKind::DeleteSession { title, .. } => format!("Delete `{title}`?"),
+            ConfirmKind::ApplyCheckpoint { checkpoint } => {
+                format!("Apply checkpoint `{}`?", checkpoint.name)
+            }
         }
     }
 
@@ -690,6 +733,9 @@ impl Confirm {
             ConfirmKind::DeleteSession { .. } => {
                 "The whole conversation goes, with no way to get it back.".to_string()
             }
+            ConfirmKind::ApplyCheckpoint { .. } => {
+                "Changes will be merged into the worktree. Existing saved files may be overwritten; Git may report conflicts. The checkpoint stays saved.".to_string()
+            }
         }
     }
 
@@ -704,6 +750,9 @@ impl Confirm {
         match &self.kind {
             ConfirmKind::RevertFrom { .. } => "You can still /undo this right now.".to_string(),
             ConfirmKind::DeleteSession { .. } => "There is no way to undo this.".to_string(),
+            ConfirmKind::ApplyCheckpoint { .. } => {
+                "Use /checkpoints to apply it again.".to_string()
+            }
         }
     }
 }
@@ -729,6 +778,14 @@ pub fn short_id(id: &str) -> String {
     format!("{head}\u{2026}")
 }
 
+fn floor_char_boundary(text: &str, mut index: usize) -> usize {
+    index = index.min(text.len());
+    while !text.is_char_boundary(index) {
+        index -= 1;
+    }
+    index
+}
+
 impl App {
     #[must_use]
     pub fn new(runtime: &Runtime) -> Self {
@@ -747,9 +804,22 @@ impl App {
             // startup is corrected by `/reload`.
             skills: runtime.skills(),
             skill_index: 0,
+            file_candidates: Vec::new(),
+            file_filter: String::new(),
+            file_index: 0,
+            plan_steps: Vec::new(),
+            plan_index: 0,
+            checkpoints: Vec::new(),
+            checkpoint_index: 0,
+            plan_active: false,
+            previous_agent: None,
             rows: Vec::new(),
             arrived: Vec::new(),
             composer: String::new(),
+            composer_cursor: 0,
+            prompt_history: Vec::new(),
+            prompt_history_index: None,
+            attachments: Vec::new(),
             inspector_open,
             running: HashSet::new(),
             running_since: None,
@@ -789,6 +859,21 @@ impl App {
     #[must_use]
     pub fn running(&self) -> bool {
         self.session_id.as_deref().is_some_and(|id| self.running.contains(id))
+    }
+
+    /// Composer height, including its border, clamped to leave room for chat.
+    #[must_use]
+    pub fn composer_height(&self, width: u16) -> u16 {
+        let columns = usize::from(width.saturating_sub(4).max(1));
+        let mut lines = self
+            .composer
+            .split('\n')
+            .map(|line| line.chars().count().div_ceil(columns).max(1))
+            .sum::<usize>();
+        if !self.attachments.is_empty() {
+            lines += 1;
+        }
+        (lines.clamp(1, 4) as u16 + 2).min(6)
     }
 
     /// Which mode is in front, without the data it carries.
@@ -994,6 +1079,21 @@ impl App {
                         }
                     }
                     PartKind::Tool => {
+                        if entry.message.role == Role::User
+                            && part.tool_name.as_deref() == Some("attachment")
+                        {
+                            let metadata = part.tool_metadata.as_ref();
+                            let name = metadata
+                                .and_then(|value| value.get("name"))
+                                .and_then(serde_json::Value::as_str)
+                                .unwrap_or("attachment");
+                            let kind = metadata
+                                .and_then(|value| value.get("kind"))
+                                .and_then(serde_json::Value::as_str)
+                                .unwrap_or("file");
+                            self.push_row(Row::Notice { text: format!("attached {kind}: {name}") });
+                            continue;
+                        }
                         let failed = part.tool_error.is_some();
                         let detail = part
                             .tool_error
@@ -1515,9 +1615,28 @@ impl App {
     }
 
     fn finish(&mut self, message: &str, ok: bool) {
+        let mut plan_ready = false;
+        if ok && self.plan_active {
+            self.plan_steps = parse_plan_steps(&self.streaming);
+            self.plan_index = 0;
+            if self.plan_steps.is_empty() {
+                self.push_row(Row::Notice {
+                    text: "plan response had no numbered steps; the full response is in the transcript".into(),
+                });
+            } else {
+                plan_ready = true;
+            }
+        }
         self.streaming.clear();
         self.streaming_id = None;
-        self.set_status(message.to_string());
+        if plan_ready {
+            self.set_status(format!(
+                "plan ready · {} steps · /plan to track progress",
+                self.plan_steps.len()
+            ));
+        } else {
+            self.set_status(message.to_string());
+        }
         if !ok {
             self.push_row(Row::Notice { text: message.to_string() });
         }
@@ -1526,7 +1645,7 @@ impl App {
 
     pub fn submit(&mut self, runtime: &Runtime, tokio: &tokio::runtime::Handle) {
         let typed = self.composer.trim().to_string();
-        if typed.is_empty() || self.running() {
+        if typed.is_empty() && self.attachments.is_empty() {
             return;
         }
         // A leading `/name` is expanded here rather than in the engine, because
@@ -1537,7 +1656,7 @@ impl App {
         // sending the raw `/name` would put a line the model cannot act on into
         // the conversation as though the command had run.
         let expansion = neurust::command::resolve(&typed, &runtime.commands());
-        let text = match &expansion {
+        let expanded = match &expansion {
             Some(expansion) => expansion.text.clone(),
             None => {
                 if let Err(err) = neurust::command::check_expansion(&typed, &runtime.commands()) {
@@ -1589,22 +1708,69 @@ impl App {
                 self.set_status(format!("model: {model}"));
             }
         }
+        let (attachments, file_names) =
+            match crate::tui::context::resolve_mentions(&expanded, &runtime.cwd, &self.attachments)
+            {
+                Ok(value) => value,
+                Err(error) => {
+                    self.push_row(Row::Notice { text: error });
+                    return;
+                }
+            };
+        if attachments.iter().any(|attachment| attachment.kind == AttachmentKind::Image)
+            && !self.model_supports_images(runtime)
+        {
+            self.push_row(Row::Notice {
+                text: "the current model is not marked as supporting image input; switch models before sending".into(),
+            });
+            return;
+        }
+        let mut attachment_names =
+            file_names.iter().map(|name| format!("file: {name}")).collect::<Vec<_>>();
+        attachment_names.extend(self.attachments.iter().filter_map(|attachment| {
+            (attachment.kind == AttachmentKind::Image)
+                .then(|| format!("image: {}", attachment.name.as_deref().unwrap_or("image")))
+        }));
+        let display_text = if attachment_names.is_empty() {
+            expanded.clone()
+        } else if expanded.is_empty() {
+            format!("[{}]", attachment_names.join(" · "))
+        } else {
+            format!("{}\n[{}]", expanded, attachment_names.join(" · "))
+        };
         // Resolved here rather than in the engine: the engine has skills but not
         // the *user's* intent, and an `@name` only means something because someone
         // typed it. A message with no mention is sent untouched.
-        let (text, mentions) = neurust::skill::resolve_mentions(&text, &runtime.skills());
+        let (text, mentions) = neurust::skill::resolve_mentions(&expanded, &runtime.skills());
         for name in &mentions.unknown {
             self.push_row(Row::Notice { text: format!("no skill named `@{name}`") });
         }
-        let input = PromptInput::new(text.clone());
-        if let Err(err) = tokio.block_on(runtime.manager.prompt(&session_id, input)) {
+        let mut input = PromptInput::new(text);
+        input.attachments = attachments;
+        let queued = self.running();
+        let result = if queued {
+            tokio.block_on(runtime.manager.queue(&session_id, input))
+        } else {
+            tokio.block_on(runtime.manager.prompt(&session_id, input))
+        };
+        if let Err(err) = result {
             self.set_status(format!("could not send the prompt: {err}"));
             return;
         }
-        self.push_row(Row::User { id: String::new(), text });
+        self.push_row(Row::User { id: String::new(), text: display_text });
+        if self.prompt_history.last() != Some(&typed) {
+            self.prompt_history.push(typed);
+        }
+        self.prompt_history_index = None;
         self.composer.clear();
-        self.running.insert(session_id);
-        self.set_status("working".to_string());
+        self.composer_cursor = 0;
+        self.attachments.clear();
+        if queued {
+            self.set_status("prompt queued · it will run after the current turn".to_string());
+        } else {
+            self.running.insert(session_id);
+            self.set_status("working".to_string());
+        }
         self.scroll_to_end();
     }
 
@@ -1714,9 +1880,13 @@ impl App {
             }
             "/jobs" => self.begin_jobs(runtime, tokio),
             "/skills" => self.begin_skills(runtime),
+            "/plan" => self.start_plan(runtime, tokio, argument),
+            "/implement" => self.resume_implementation(runtime, tokio),
             "/commands" => self.list_commands(runtime),
             "/rename" => self.rename(runtime, tokio, argument),
             "/fork" => self.fork(runtime, tokio),
+            "/checkpoint" => self.create_checkpoint(runtime, argument),
+            "/checkpoints" => self.begin_checkpoints(runtime),
             "/revert" => self.revert(runtime, tokio),
             "/undo" => self.undo(runtime, tokio),
             "/stats" => self.stats(runtime),
@@ -2019,6 +2189,275 @@ impl App {
         self.enter(Mode::Skills);
     }
 
+    /// Opens a workspace-aware picker for attaching files to the next prompt.
+    pub fn begin_files(&mut self, runtime: &Runtime) {
+        self.file_candidates = crate::tui::context::workspace_files(&runtime.cwd);
+        self.file_filter.clear();
+        self.file_index = 0;
+        if self.file_candidates.is_empty() {
+            self.push_row(Row::Notice { text: "no workspace files found".into() });
+            return;
+        }
+        self.enter(Mode::Files);
+    }
+
+    /// Indices matching the current file query, in stable workspace order.
+    #[must_use]
+    pub fn matching_files(&self) -> Vec<usize> {
+        let query = self.file_filter.to_ascii_lowercase();
+        self.file_candidates
+            .iter()
+            .enumerate()
+            .filter_map(|(index, path)| path.to_ascii_lowercase().contains(&query).then_some(index))
+            .collect()
+    }
+
+    pub fn move_file(&mut self, delta: isize) {
+        let len = self.matching_files().len();
+        if len > 0 {
+            self.file_index =
+                (self.file_index as isize + delta).clamp(0, len as isize - 1) as usize;
+        }
+    }
+
+    /// Inserts an explicit file reference into the composer.
+    pub fn use_file(&mut self) {
+        let matches = self.matching_files();
+        let Some(path) = matches
+            .get(self.file_index)
+            .and_then(|index| self.file_candidates.get(*index))
+            .cloned()
+        else {
+            self.close_mode();
+            return;
+        };
+        self.insert_composer(&crate::tui::context::file_reference(&path));
+        self.insert_composer(" ");
+        self.close_mode();
+    }
+
+    pub fn add_attachment(&mut self, runtime: &Runtime, attachment: Attachment) {
+        if self.attachments.len() >= crate::tui::context::MAX_ATTACHMENTS {
+            self.set_status(format!(
+                "a prompt can include at most {} attachments",
+                crate::tui::context::MAX_ATTACHMENTS
+            ));
+            return;
+        }
+        if attachment.kind == AttachmentKind::Image && !self.model_supports_images(runtime) {
+            self.set_status("the current model is not marked as supporting image input");
+            return;
+        }
+        let total_bytes = self
+            .attachments
+            .iter()
+            .map(|existing| existing.data.len())
+            .sum::<usize>()
+            .saturating_add(attachment.data.len());
+        if total_bytes > crate::tui::context::MAX_TOTAL_ATTACHMENT_BYTES {
+            self.set_status("attachments exceed the 24 MiB total size limit");
+            return;
+        }
+        let name = attachment.name.as_deref().unwrap_or("attachment").to_string();
+        self.attachments.push(attachment);
+        self.set_status(format!("attached {name}"));
+    }
+
+    pub fn remove_last_attachment(&mut self) {
+        if let Some(attachment) = self.attachments.pop() {
+            self.set_status(format!(
+                "removed {}",
+                attachment.name.as_deref().unwrap_or("attachment")
+            ));
+        }
+    }
+
+    pub fn move_plan_step(&mut self, delta: isize) {
+        if self.plan_steps.is_empty() {
+            return;
+        }
+        self.plan_index = (self.plan_index as isize + delta)
+            .clamp(0, self.plan_steps.len() as isize - 1) as usize;
+    }
+
+    pub fn toggle_plan_step(&mut self) {
+        if let Some(step) = self.plan_steps.get_mut(self.plan_index) {
+            step.complete = !step.complete;
+        }
+    }
+
+    fn create_checkpoint(&mut self, runtime: &Runtime, name: &str) {
+        match crate::tui::checkpoints::create(&runtime.cwd, name) {
+            Ok(checkpoint) => self.push_row(Row::Notice {
+                text: format!(
+                    "checkpoint `{}` saved · {} untracked file(s) included · /checkpoints to apply",
+                    checkpoint.name,
+                    checkpoint.files.len()
+                ),
+            }),
+            Err(error) => {
+                self.push_row(Row::Notice { text: format!("checkpoint failed: {error}") })
+            }
+        }
+    }
+
+    fn begin_checkpoints(&mut self, runtime: &Runtime) {
+        match crate::tui::checkpoints::list(&runtime.cwd) {
+            Ok(checkpoints) if checkpoints.is_empty() => {
+                self.push_row(Row::Notice {
+                    text: "no checkpoints yet · use /checkpoint [name]".into(),
+                });
+            }
+            Ok(checkpoints) => {
+                self.checkpoints = checkpoints;
+                self.checkpoint_index = 0;
+                self.enter(Mode::Checkpoints);
+            }
+            Err(error) => {
+                self.push_row(Row::Notice { text: format!("could not list checkpoints: {error}") })
+            }
+        }
+    }
+
+    pub fn move_checkpoint(&mut self, delta: isize) {
+        if !self.checkpoints.is_empty() {
+            self.checkpoint_index = (self.checkpoint_index as isize + delta)
+                .clamp(0, self.checkpoints.len() as isize - 1)
+                as usize;
+        }
+    }
+
+    pub fn confirm_checkpoint(&mut self) {
+        let Some(checkpoint) = self.checkpoints.get(self.checkpoint_index).cloned() else {
+            self.close_mode();
+            return;
+        };
+        self.enter(Mode::Confirm(Box::new(Confirm {
+            kind: ConfirmKind::ApplyCheckpoint { checkpoint: checkpoint.clone() },
+            preview: format!(
+                "{} tracked snapshot · {} untracked file(s)",
+                if checkpoint.commit.is_some() { "includes" } else { "no" },
+                checkpoint.files.len()
+            ),
+            removed_messages: 0,
+            removed_parts: 0,
+            choice: 0,
+        })));
+    }
+
+    fn start_plan(&mut self, runtime: &Runtime, tokio: &tokio::runtime::Handle, task: &str) {
+        if task.trim().is_empty() {
+            if self.plan_steps.is_empty() {
+                self.push_row(Row::Notice {
+                    text: "use /plan <task> to ask for a read-only plan".into(),
+                });
+            } else {
+                self.plan_index = self.plan_index.min(self.plan_steps.len().saturating_sub(1));
+                self.enter(Mode::Plan);
+            }
+            return;
+        }
+        if self.running() {
+            self.push_row(Row::Notice {
+                text: "wait for the current turn before starting a plan".into(),
+            });
+            return;
+        }
+        if self.session_id.is_none() {
+            self.new_session(runtime, tokio);
+        }
+        if self.current_agent_id().as_deref() != Some("plan") {
+            self.previous_agent = self.current_agent_id().or_else(|| Some("general".into()));
+        }
+        if let Err(error) = self.switch_agent(runtime, tokio, "plan") {
+            self.push_row(Row::Notice { text: format!("could not start planning: {error}") });
+            return;
+        }
+        self.plan_steps.clear();
+        self.plan_index = 0;
+        self.plan_active = true;
+        self.composer = task.trim().to_string();
+        self.composer_cursor = self.composer.len();
+        self.submit(runtime, tokio);
+    }
+
+    fn resume_implementation(&mut self, runtime: &Runtime, tokio: &tokio::runtime::Handle) {
+        let agent = self.previous_agent.clone().unwrap_or_else(|| "general".into());
+        match self.switch_agent(runtime, tokio, &agent) {
+            Ok(()) => {
+                self.plan_active = false;
+                self.set_status(format!("implementation mode · agent {agent}"));
+            }
+            Err(error) => self.push_row(Row::Notice {
+                text: format!("could not resume implementation: {error}"),
+            }),
+        }
+    }
+
+    pub fn model_supports_images(&self, runtime: &Runtime) -> bool {
+        let model = self
+            .open_session()
+            .and_then(|session| session.model_ref.clone())
+            .or_else(|| runtime.config.model.clone());
+        let Some((provider, name)) = model.as_deref().and_then(|value| value.split_once('/'))
+        else {
+            return false;
+        };
+        neurust::catalog::Catalog::bundled()
+            .model(provider, name)
+            .is_some_and(|entry| entry.attachment)
+    }
+
+    #[must_use]
+    pub fn context_hint(&self) -> Option<String> {
+        let limit = self.context_limit()?;
+        Some(format!("{} tokens · {} limit", self.spent.tokens, limit))
+    }
+
+    pub fn insert_composer(&mut self, text: &str) {
+        let cursor = self.composer_cursor.min(self.composer.len());
+        let cursor = floor_char_boundary(&self.composer, cursor);
+        self.composer.insert_str(cursor, text);
+        self.composer_cursor = cursor + text.len();
+        self.prompt_history_index = None;
+    }
+
+    pub fn composer_backspace(&mut self) {
+        let cursor =
+            floor_char_boundary(&self.composer, self.composer_cursor.min(self.composer.len()));
+        if let Some((start, _)) = self.composer[..cursor].char_indices().next_back() {
+            self.composer.replace_range(start..cursor, "");
+            self.composer_cursor = start;
+        }
+    }
+
+    pub fn composer_left(&mut self) {
+        let cursor =
+            floor_char_boundary(&self.composer, self.composer_cursor.min(self.composer.len()));
+        self.composer_cursor =
+            self.composer[..cursor].char_indices().next_back().map_or(0, |(i, _)| i);
+    }
+
+    pub fn composer_right(&mut self) {
+        let cursor =
+            floor_char_boundary(&self.composer, self.composer_cursor.min(self.composer.len()));
+        self.composer_cursor = self.composer[cursor..]
+            .char_indices()
+            .nth(1)
+            .map_or(self.composer.len(), |(i, _)| cursor + i);
+    }
+
+    pub fn history_move(&mut self, delta: isize) {
+        if self.prompt_history.is_empty() {
+            return;
+        }
+        let current = self.prompt_history_index.unwrap_or(self.prompt_history.len());
+        let next = (current as isize + delta).clamp(0, self.prompt_history.len() as isize) as usize;
+        self.prompt_history_index = (next < self.prompt_history.len()).then_some(next);
+        self.composer = self.prompt_history.get(next).cloned().unwrap_or_default();
+        self.composer_cursor = self.composer.len();
+    }
+
     /// Moves the picker's selection.
     ///
     /// Clamped, like every other list: wrapping in a short list means `↓` at the
@@ -2173,6 +2612,7 @@ impl App {
             self.set_status(match &confirm.kind {
                 ConfirmKind::RevertFrom { .. } => "revert cancelled".to_string(),
                 ConfirmKind::DeleteSession { .. } => "delete cancelled".to_string(),
+                ConfirmKind::ApplyCheckpoint { .. } => "checkpoint apply cancelled".to_string(),
             });
             return;
         }
@@ -2197,6 +2637,16 @@ impl App {
                     self.clear_rows();
                 }
                 self.push_row(Row::Notice { text: format!("deleted `{title}`") });
+            }
+            ConfirmKind::ApplyCheckpoint { checkpoint } => {
+                match crate::tui::checkpoints::apply(&runtime.cwd, checkpoint) {
+                    Ok(()) => self.push_row(Row::Notice {
+                        text: format!("checkpoint `{}` applied", checkpoint.name),
+                    }),
+                    Err(error) => self.push_row(Row::Notice {
+                        text: format!("checkpoint apply failed: {error}"),
+                    }),
+                }
             }
         }
     }
@@ -2844,6 +3294,39 @@ impl App {
             }
         }
     }
+}
+
+fn parse_plan_steps(text: &str) -> Vec<PlanStep> {
+    text.lines()
+        .filter_map(|line| {
+            let line = line.trim();
+            let (mut body, complete) = if let Some(rest) = line.strip_prefix("- [ ] ") {
+                (rest, false)
+            } else if let Some(rest) =
+                line.strip_prefix("- [x] ").or_else(|| line.strip_prefix("- [X] "))
+            {
+                (rest, true)
+            } else if let Some(rest) = line.strip_prefix("- ").or_else(|| line.strip_prefix("* ")) {
+                (rest, false)
+            } else if let Some((number, rest)) = line.split_once('.')
+                && !number.is_empty()
+                && number.chars().all(|ch| ch.is_ascii_digit())
+                && rest.starts_with(' ')
+            {
+                (rest.trim_start(), false)
+            } else if let Some((number, rest)) = line.split_once(')')
+                && !number.is_empty()
+                && number.chars().all(|ch| ch.is_ascii_digit())
+                && rest.starts_with(' ')
+            {
+                (rest.trim_start(), false)
+            } else {
+                return None;
+            };
+            body = body.trim();
+            (!body.is_empty()).then(|| PlanStep { text: body.to_string(), complete })
+        })
+        .collect()
 }
 
 fn status_text(status: Option<neurust_store::ToolStatus>) -> String {

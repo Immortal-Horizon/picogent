@@ -203,10 +203,17 @@ pub fn handle_event(
     event: Event,
 ) -> bool {
     match event {
-        Event::Key(key)
-            if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) =>
-        {
+        Event::Key(key) if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) => {
             handle_key(app, runtime, tokio, key);
+            true
+        }
+        Event::Paste(text) if app.mode() == ModeKind::Transcript => {
+            app.insert_composer(&text);
+            true
+        }
+        Event::Paste(text) if app.mode() == ModeKind::Files => {
+            app.file_filter.push_str(&text);
+            app.file_index = 0;
             true
         }
         Event::Resize(width, _) => {
@@ -245,6 +252,19 @@ pub fn handle_key(app: &mut App, runtime: &Runtime, tokio: &tokio::runtime::Hand
         return;
     }
 
+    if ctrl && matches!(key.code, KeyCode::Char('v')) && app.mode() == ModeKind::Transcript {
+        paste_clipboard(app, runtime);
+        return;
+    }
+
+    if key.modifiers.contains(KeyModifiers::ALT)
+        && matches!(key.code, KeyCode::Backspace)
+        && app.mode() == ModeKind::Transcript
+    {
+        app.remove_last_attachment();
+        return;
+    }
+
     if app.question.is_some() {
         handle_question_key(app, runtime, tokio, key);
         return;
@@ -277,6 +297,9 @@ pub fn handle_key(app: &mut App, runtime: &Runtime, tokio: &tokio::runtime::Hand
         ModeKind::Picking => handle_pick_key(app, key),
         ModeKind::Sessions => handle_sessions_key(app, runtime, key),
         ModeKind::Skills => handle_skills_key(app, key),
+        ModeKind::Files => handle_files_key(app, key),
+        ModeKind::Plan => handle_plan_key(app, key),
+        ModeKind::Checkpoints => handle_checkpoints_key(app, key),
         ModeKind::Output => handle_output_key(app, runtime, tokio, key),
         ModeKind::Diff => handle_diff_key(app, key),
         ModeKind::Jobs => handle_jobs_key(app, runtime, tokio, key),
@@ -337,6 +360,66 @@ fn handle_skills_key(app: &mut App, key: KeyEvent) {
     }
 }
 
+fn handle_files_key(app: &mut App, key: KeyEvent) {
+    match key.code {
+        KeyCode::Up => app.move_file(-1),
+        KeyCode::Down => app.move_file(1),
+        KeyCode::Enter => app.use_file(),
+        KeyCode::Backspace => {
+            app.file_filter.pop();
+            app.file_index = 0;
+        }
+        KeyCode::Char(c) if !ctrl(key) => {
+            app.file_filter.push(c);
+            app.file_index = 0;
+        }
+        KeyCode::Esc | KeyCode::Tab => app.close_mode(),
+        _ => {}
+    }
+}
+
+fn handle_plan_key(app: &mut App, key: KeyEvent) {
+    match key.code {
+        KeyCode::Up => app.move_plan_step(-1),
+        KeyCode::Down => app.move_plan_step(1),
+        KeyCode::Enter | KeyCode::Char(' ') => app.toggle_plan_step(),
+        KeyCode::Esc | KeyCode::Tab => app.close_mode(),
+        _ => {}
+    }
+}
+
+fn handle_checkpoints_key(app: &mut App, key: KeyEvent) {
+    match key.code {
+        KeyCode::Up => app.move_checkpoint(-1),
+        KeyCode::Down => app.move_checkpoint(1),
+        KeyCode::Enter => app.confirm_checkpoint(),
+        KeyCode::Esc | KeyCode::Tab => app.close_mode(),
+        _ => {}
+    }
+}
+
+fn paste_clipboard(app: &mut App, runtime: &Runtime) {
+    let Ok(mut clipboard) = arboard::Clipboard::new() else {
+        app.set_status("could not open the system clipboard");
+        return;
+    };
+    if let Ok(image) = clipboard.get_image() {
+        match crate::tui::context::clipboard_attachment(
+            image.width,
+            image.height,
+            image.bytes.as_ref(),
+        ) {
+            Ok(attachment) => app.add_attachment(runtime, attachment),
+            Err(error) => app.set_status(format!("could not paste image: {error}")),
+        }
+        return;
+    }
+    match clipboard.get_text() {
+        Ok(text) => app.insert_composer(&text),
+        Err(_) => app.set_status("clipboard has no text or supported image"),
+    }
+}
+
 fn handle_jobs_key(
     app: &mut App,
     runtime: &Runtime,
@@ -394,7 +477,18 @@ fn handle_transcript_key(
         app.inspector_open = !app.inspector_open;
         return;
     }
+    if ctrl && matches!(key.code, KeyCode::Char('a')) {
+        app.composer_cursor = 0;
+        return;
+    }
+    if ctrl && matches!(key.code, KeyCode::Char('e')) {
+        app.composer_cursor = app.composer.len();
+        return;
+    }
     match key.code {
+        KeyCode::Enter if key.modifiers.contains(KeyModifiers::SHIFT) => {
+            app.insert_composer("\n");
+        }
         KeyCode::Enter => {
             let text = app.composer.trim().to_string();
             if text.starts_with('/') {
@@ -405,7 +499,32 @@ fn handle_transcript_key(
             }
         }
         KeyCode::Backspace => {
-            app.composer.pop();
+            app.composer_backspace();
+        }
+        KeyCode::Left => app.composer_left(),
+        KeyCode::Right => app.composer_right(),
+        KeyCode::Delete => {
+            let cursor = app.composer_cursor.min(app.composer.len());
+            if let Some((offset, _)) = app.composer[cursor..].char_indices().next() {
+                let end = cursor + offset;
+                if let Some((next, _)) = app.composer[end..].char_indices().nth(1) {
+                    app.composer.replace_range(end..end + next, "");
+                } else {
+                    app.composer.truncate(end);
+                }
+            }
+        }
+        KeyCode::Home => {
+            let start = app.composer[..app.composer_cursor.min(app.composer.len())]
+                .rfind('\n')
+                .map_or(0, |at| at + 1);
+            app.composer_cursor = start;
+        }
+        KeyCode::End => {
+            let cursor = app.composer_cursor.min(app.composer.len());
+            app.composer_cursor = app.composer[cursor..]
+                .find('\n')
+                .map_or(app.composer.len(), |offset| cursor + offset);
         }
         KeyCode::Esc => {
             // Esc is the way *out* of the app's modes and the way *in* to
@@ -418,13 +537,18 @@ fn handle_transcript_key(
             }
         }
         KeyCode::Tab => app.show_sessions(),
+        KeyCode::Up if app.composer.is_empty() || app.prompt_history_index.is_some() => {
+            app.history_move(-1)
+        }
+        KeyCode::Down if app.prompt_history_index.is_some() => app.history_move(1),
         KeyCode::Up => app.scroll_by(-1),
         KeyCode::Down => app.scroll_by(1),
         KeyCode::PageUp => app.scroll_by(-10),
         KeyCode::PageDown => app.scroll_by(10),
         KeyCode::Char('n') if ctrl => app.new_session(runtime, tokio),
         KeyCode::Char(':') | KeyCode::Char('/') => app.show_palette(),
-        KeyCode::Char(c) if !ctrl => app.composer.push(c),
+        KeyCode::Char('@') if !ctrl => app.begin_files(runtime),
+        KeyCode::Char(c) if !ctrl => app.insert_composer(&c.to_string()),
         _ => {}
     }
 }

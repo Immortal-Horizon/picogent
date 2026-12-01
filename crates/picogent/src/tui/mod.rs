@@ -9,6 +9,8 @@
 //! awkward ones — a terminal one row tall, a dialog wider than the screen — be
 //! tested directly rather than discovered by someone with a small window.
 
+pub mod checkpoints;
+pub mod context;
 pub mod jobs;
 pub mod layout;
 pub mod loop_;

@@ -66,7 +66,14 @@ impl Bands {
     /// with a huge `height` and a `y` past the buffer draws outside it.
     #[must_use]
     pub fn of(area: Rect) -> Self {
-        let fixed = HEADER_ROWS + COMPOSER_ROWS + STATUS_ROWS;
+        Self::with_composer(area, COMPOSER_ROWS)
+    }
+
+    /// Splits the frame with a composer sized to its current draft.
+    #[must_use]
+    pub fn with_composer(area: Rect, composer_rows: u16) -> Self {
+        let composer_rows = composer_rows.max(COMPOSER_ROWS);
+        let fixed = HEADER_ROWS + composer_rows + STATUS_ROWS;
         let body_rows = area.height.saturating_sub(fixed);
 
         let rows = Layout::default()
@@ -74,9 +81,9 @@ impl Bands {
             .constraints([
                 Constraint::Length(HEADER_ROWS.min(area.height)),
                 Constraint::Length(body_rows),
-                Constraint::Length(COMPOSER_ROWS.min(area.height.saturating_sub(HEADER_ROWS))),
+                Constraint::Length(composer_rows.min(area.height.saturating_sub(HEADER_ROWS))),
                 Constraint::Length(
-                    STATUS_ROWS.min(area.height.saturating_sub(HEADER_ROWS + COMPOSER_ROWS)),
+                    STATUS_ROWS.min(area.height.saturating_sub(HEADER_ROWS + composer_rows)),
                 ),
             ])
             .split(area);

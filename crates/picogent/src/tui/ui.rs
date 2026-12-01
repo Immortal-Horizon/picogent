@@ -29,10 +29,18 @@ pub fn draw_with(frame: &mut Frame, app: &mut App, runtime: Option<&crate::runti
     // `rows[0..4]` split inline, with the *meaning* of each row living at the
     // call site — so nothing stopped a caller drawing the transcript into the
     // status band, and the widths of five dialogs were five separate guesses.
-    let bands = Bands::of(area);
+    let bands = Bands::with_composer(area, app.composer_height(area.width));
 
     draw_header(frame, bands.header, app, &palette);
-    let panel_mode = matches!(app.mode(), ModeKind::Sessions | ModeKind::Jobs | ModeKind::Skills);
+    let panel_mode = matches!(
+        app.mode(),
+        ModeKind::Sessions
+            | ModeKind::Jobs
+            | ModeKind::Skills
+            | ModeKind::Files
+            | ModeKind::Plan
+            | ModeKind::Checkpoints
+    );
     let split_panel = panel_mode && bands.body.width >= 90;
     let split_inspector =
         app.inspector_open && app.mode().types_into_composer() && bands.body.width >= 90;
@@ -59,7 +67,7 @@ pub fn draw_with(frame: &mut Frame, app: &mut App, runtime: Option<&crate::runti
             draw_inspector(frame, panel, app, &palette, true);
         }
     }
-    draw_composer(frame, bands.composer, app, &palette);
+    draw_composer(frame, bands.composer, app, runtime, &palette);
     draw_status(frame, bands.status, app, runtime, &palette);
 
     // Modes that replace the shared work surface are drawn last. Sessions, jobs,
@@ -67,7 +75,12 @@ pub fn draw_with(frame: &mut Frame, app: &mut App, runtime: Option<&crate::runti
     // visible beside them.
     let whole = overlay_area(&bands, app.mode().is_full_screen());
     match app.mode() {
-        ModeKind::Jobs | ModeKind::Skills | ModeKind::Sessions => {}
+        ModeKind::Jobs
+        | ModeKind::Skills
+        | ModeKind::Sessions
+        | ModeKind::Files
+        | ModeKind::Plan
+        | ModeKind::Checkpoints => {}
         // Full screen, and `Clear`ed inside: a half-covered transcript behind a
         // log invites the reader to think the log ends where the panel does.
         ModeKind::Output => draw_output(frame, whole, app, &palette),
@@ -999,8 +1012,175 @@ fn draw_navigation_panel(frame: &mut Frame, area: Rect, app: &App, palette: &Pal
         ModeKind::Sessions => draw_sessions(frame, area, app, palette),
         ModeKind::Jobs => draw_jobs(frame, area, app, palette),
         ModeKind::Skills => draw_skills(frame, area, app, palette),
+        ModeKind::Files => draw_files(frame, area, app, palette),
+        ModeKind::Plan => draw_plan(frame, area, app, palette),
+        ModeKind::Checkpoints => draw_checkpoints(frame, area, app, palette),
         _ => {}
     }
+}
+
+fn draw_files(frame: &mut Frame, area: Rect, app: &App, palette: &Palette) {
+    let matching = app.matching_files();
+    if matching.is_empty() {
+        let title = format!(" @ files · {} ", app.file_filter);
+        frame.render_widget(
+            Paragraph::new("No matching files · Esc close · type to filter")
+                .style(palette.base())
+                .block(Block::default().borders(Borders::ALL).title(title)),
+            area,
+        );
+        return;
+    }
+    let items = matching
+        .iter()
+        .filter_map(|index| app.file_candidates.get(*index))
+        .enumerate()
+        .map(|(index, path)| {
+            let selected = index == app.file_index;
+            ListItem::new(Line::from(vec![
+                Span::styled(
+                    if selected { "› " } else { "  " },
+                    Style::default().fg(palette.accent),
+                ),
+                Span::styled(
+                    path.clone(),
+                    Style::default()
+                        .fg(if selected { palette.accent } else { palette.text })
+                        .add_modifier(if selected { Modifier::BOLD } else { Modifier::empty() }),
+                ),
+            ]))
+        })
+        .collect::<Vec<_>>();
+    let mut state = ListState::default();
+    state.select(Some(app.file_index.min(items.len().saturating_sub(1))));
+    frame.render_stateful_widget(
+        List::new(items)
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .border_style(Style::default().fg(palette.border))
+                    .title_style(Style::default().fg(palette.muted))
+                    .title(format!(" @ files · {} · Enter attach · type filter ", app.file_filter)),
+            )
+            .highlight_style(Style::default().bg(palette.picked).add_modifier(Modifier::BOLD)),
+        area,
+        &mut state,
+    );
+}
+
+fn draw_plan(frame: &mut Frame, area: Rect, app: &App, palette: &Palette) {
+    let complete = app.plan_steps.iter().filter(|step| step.complete).count();
+    let title = format!(" Plan · {complete}/{} done ", app.plan_steps.len());
+    if app.plan_steps.is_empty() {
+        frame.render_widget(
+            Paragraph::new("No plan yet · use /plan <task>")
+                .style(palette.base())
+                .block(Block::default().borders(Borders::ALL).title(title)),
+            area,
+        );
+        return;
+    }
+    let items = app
+        .plan_steps
+        .iter()
+        .enumerate()
+        .map(|(index, step)| {
+            let selected = index == app.plan_index;
+            let marker = if step.complete { "[x]" } else { "[ ]" };
+            ListItem::new(Line::from(vec![
+                Span::styled(
+                    if selected { "› " } else { "  " },
+                    Style::default().fg(palette.accent),
+                ),
+                Span::styled(
+                    format!("{marker} "),
+                    Style::default().fg(if step.complete { palette.ok } else { palette.muted }),
+                ),
+                Span::styled(
+                    step.text.clone(),
+                    Style::default()
+                        .fg(if selected { palette.accent } else { palette.text })
+                        .add_modifier(if selected { Modifier::BOLD } else { Modifier::empty() }),
+                ),
+            ]))
+        })
+        .collect::<Vec<_>>();
+    let mut state = ListState::default();
+    state.select(Some(app.plan_index.min(items.len().saturating_sub(1))));
+    frame.render_stateful_widget(
+        List::new(items)
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .border_style(Style::default().fg(palette.border))
+                    .title_style(Style::default().fg(palette.muted))
+                    .title(format!("{title} · Space toggle · Esc close")),
+            )
+            .highlight_style(Style::default().bg(palette.picked).add_modifier(Modifier::BOLD)),
+        area,
+        &mut state,
+    );
+}
+
+fn draw_checkpoints(frame: &mut Frame, area: Rect, app: &App, palette: &Palette) {
+    let items = app
+        .checkpoints
+        .iter()
+        .enumerate()
+        .map(|(index, checkpoint)| {
+            let selected = index == app.checkpoint_index;
+            ListItem::new(vec![
+                Line::from(vec![
+                    Span::styled(
+                        if selected { "› " } else { "  " },
+                        Style::default().fg(palette.accent),
+                    ),
+                    Span::styled(
+                        checkpoint.name.clone(),
+                        Style::default()
+                            .fg(if selected { palette.accent } else { palette.text })
+                            .add_modifier(if selected {
+                                Modifier::BOLD
+                            } else {
+                                Modifier::empty()
+                            }),
+                    ),
+                ]),
+                Line::from(Span::styled(
+                    format!(
+                        "  {} tracked · {} untracked file(s)",
+                        if checkpoint.commit.is_some() { "includes" } else { "no" },
+                        checkpoint.files.len()
+                    ),
+                    Style::default().fg(palette.muted),
+                )),
+            ])
+        })
+        .collect::<Vec<_>>();
+    if items.is_empty() {
+        frame.render_widget(
+            Paragraph::new("No checkpoints yet · /checkpoint [name]")
+                .style(palette.base())
+                .block(Block::default().borders(Borders::ALL).title(" Checkpoints ")),
+            area,
+        );
+        return;
+    }
+    let mut state = ListState::default();
+    state.select(Some(app.checkpoint_index.min(items.len().saturating_sub(1))));
+    frame.render_stateful_widget(
+        List::new(items)
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .border_style(Style::default().fg(palette.border))
+                    .title_style(Style::default().fg(palette.muted))
+                    .title(" Checkpoints · Enter apply · changes merge into worktree "),
+            )
+            .highlight_style(Style::default().bg(palette.picked).add_modifier(Modifier::BOLD)),
+        area,
+        &mut state,
+    );
 }
 
 fn draw_sessions(frame: &mut Frame, area: Rect, app: &App, palette: &Palette) {
@@ -1081,25 +1261,86 @@ fn draw_sessions(frame: &mut Frame, area: Rect, app: &App, palette: &Palette) {
     );
 }
 
-fn draw_composer(frame: &mut Frame, area: Rect, app: &App, palette: &Palette) {
+fn draw_composer(
+    frame: &mut Frame,
+    area: Rect,
+    app: &App,
+    runtime: Option<&crate::runtime::Runtime>,
+    palette: &Palette,
+) {
     let hint = if app.running() {
-        "running · Esc stop · / commands · Ctrl+I activity"
+        "working · Enter queue · Shift+Enter newline · @ files · Ctrl+V image · Alt+Backspace remove"
     } else {
-        "Enter send · / commands · Ctrl+I activity"
+        "Enter send · Shift+Enter newline · @ files · Ctrl+V image · Alt+Backspace remove · ↑ history"
     };
-    let paragraph = Paragraph::new(Line::from(vec![
-        Span::styled("› ", Style::default().fg(palette.accent).add_modifier(Modifier::BOLD)),
-        Span::raw(app.composer.clone()),
-    ]))
-    .block(
-        Block::default()
-            .borders(Borders::ALL)
-            .border_style(Style::default().fg(palette.border))
-            .title_style(Style::default().fg(palette.muted))
-            .title(format!(" {hint} ")),
-    )
-    .style(palette.base());
+    let context = app.context_hint().map(|hint| format!(" · {hint}")).unwrap_or_default();
+    let vision = runtime
+        .map(
+            |runtime| {
+                if app.model_supports_images(runtime) { " · vision" } else { " · text only" }
+            },
+        )
+        .unwrap_or("");
+    let title = format!(" {hint}{context}{vision} ");
+    let mut lines =
+        app.composer.split('\n').map(|line| Line::from(line.to_string())).collect::<Vec<_>>();
+    if lines.is_empty() {
+        lines.push(Line::from(""));
+    }
+    let first = lines.remove(0);
+    let mut first_spans =
+        vec![Span::styled("› ", Style::default().fg(palette.accent).add_modifier(Modifier::BOLD))];
+    first_spans.extend(first.spans);
+    lines.insert(0, Line::from(first_spans));
+    if !app.attachments.is_empty() {
+        let labels = app
+            .attachments
+            .iter()
+            .map(|attachment| {
+                let kind = if attachment.kind == neurust::session::AttachmentKind::Image {
+                    "image"
+                } else {
+                    "file"
+                };
+                format!("{kind}: {}", attachment.name.as_deref().unwrap_or("attachment"))
+            })
+            .collect::<Vec<_>>()
+            .join(" · ");
+        lines.push(Line::from(vec![
+            Span::styled("+ ", Style::default().fg(palette.accent).add_modifier(Modifier::BOLD)),
+            Span::styled(labels, Style::default().fg(palette.text)),
+        ]));
+    }
+    let paragraph = Paragraph::new(lines)
+        .wrap(Wrap { trim: false })
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(palette.border))
+                .title_style(Style::default().fg(palette.muted))
+                .title(title),
+        )
+        .style(palette.base());
     frame.render_widget(paragraph, area);
+    let width = usize::from(area.width.saturating_sub(2).max(1));
+    let cursor = app.composer_cursor.min(app.composer.len());
+    let prefix = app.composer[..cursor].to_string();
+    let (mut row, mut column) = (0usize, 2usize);
+    for ch in prefix.chars() {
+        if ch == '\n' {
+            row += 1;
+            column = 0;
+        } else {
+            column += 1;
+            if column >= width {
+                row += 1;
+                column = 0;
+            }
+        }
+    }
+    if row < usize::from(area.height.saturating_sub(2)) {
+        frame.set_cursor(area.x + 1 + column as u16, area.y + 1 + row as u16);
+    }
 }
 
 /// The list of background commands.
@@ -1545,10 +1786,14 @@ pub fn palette_entries() -> Vec<(&'static str, &'static str)> {
         ("/interrupt", "stop the running turn"),
         ("/jobs", "watch a background command's output"),
         ("/skills", "name a skill to use it on the next message"),
+        ("/plan", "ask the read-only planning agent, then track checklist progress"),
+        ("/implement", "switch back to the agent you used before planning"),
         ("/commands", "list the commands you have defined"),
         ("/sessions", "switch session"),
         ("/rename", "rename this session"),
         ("/fork", "copy this session and switch to the copy"),
+        ("/checkpoint", "save tracked edits and untracked files as a workspace snapshot"),
+        ("/checkpoints", "browse or apply a saved workspace snapshot"),
         ("/revert", "empty this session's transcript"),
         ("/undo", "take back the last revert"),
         ("/delete", "delete this session, after asking"),
