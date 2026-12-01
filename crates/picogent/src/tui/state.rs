@@ -1846,10 +1846,14 @@ impl App {
         }
         let mut attachment_names =
             file_names.iter().map(|name| format!("file: {name}")).collect::<Vec<_>>();
-        attachment_names.extend(self.attachments.iter().filter_map(|attachment| {
-            (attachment.kind == AttachmentKind::Image)
-                .then(|| format!("image: {}", attachment.name.as_deref().unwrap_or("image")))
-        }));
+        attachment_names.extend(
+            self.attachments
+                .iter()
+                .filter(|attachment| attachment.kind == AttachmentKind::Image)
+                .map(|attachment| {
+                    format!("image: {}", attachment.name.as_deref().unwrap_or("image"))
+                }),
+        );
         let display_text = if attachment_names.is_empty() {
             expanded.clone()
         } else if expanded.is_empty() {

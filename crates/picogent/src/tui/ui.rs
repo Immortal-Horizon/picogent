@@ -2027,22 +2027,18 @@ fn draw_settings(
         model,
         agent,
         app.settings.theme.label().to_string(),
-        format!("{}", on_off(app.settings.mouse)),
-        format!(
-            "{}",
-            if app.settings.sidebar == crate::settings::Sidebar::Auto { "auto" } else { "hidden" }
-        ),
-        format!(
-            "{}",
-            match app.settings.diff_view {
-                crate::settings::DiffView::Auto => "auto",
-                crate::settings::DiffView::Unified => "unified",
-                crate::settings::DiffView::Split => "split",
-            }
-        ),
-        format!("{}", on_off(app.settings.show_thinking)),
+        on_off(app.settings.mouse).to_string(),
+        (if app.settings.sidebar == crate::settings::Sidebar::Auto { "auto" } else { "hidden" })
+            .to_string(),
+        (match app.settings.diff_view {
+            crate::settings::DiffView::Auto => "auto",
+            crate::settings::DiffView::Unified => "unified",
+            crate::settings::DiffView::Split => "split",
+        })
+        .to_string(),
+        on_off(app.settings.show_thinking).to_string(),
         if app.settings.thinking_expanded { "expanded".into() } else { "collapsed".into() },
-        format!("{}", on_off(app.settings.animations)),
+        on_off(app.settings.animations).to_string(),
         app.settings.sessions.to_string(),
         runtime
             .and_then(|runtime| {
@@ -2097,7 +2093,7 @@ fn draw_settings(
                         }),
                 ),
                 Span::styled(format!("{value:<12}"), Style::default().fg(palette.ok)),
-                Span::styled(format!("{source}"), Style::default().fg(palette.muted)),
+                Span::styled(source.to_string(), Style::default().fg(palette.muted)),
             ]))
         })
         .collect();
@@ -2310,7 +2306,7 @@ fn draw_config_recovery(frame: &mut Frame, area: Rect, app: &App, palette: &Pale
             Style::default().fg(palette.warn).add_modifier(Modifier::BOLD),
         )),
         Line::from(Span::raw("")),
-        Line::from(format!("{}", path)),
+        Line::from(path),
         Line::from(format!(
             "The startup copy is available. Restore it and apply the requested change to `{key}`?"
         )),

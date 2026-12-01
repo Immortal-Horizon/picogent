@@ -222,7 +222,7 @@ impl ConfigWalk {
         value: Value,
         original: &str,
     ) -> Result<(), String> {
-        let updated = patch_jsonc(&original, key, &value)?;
+        let updated = patch_jsonc(original, key, &value)?;
         self.apply_document(area, path, updated)
     }
 
@@ -441,7 +441,7 @@ fn patch_jsonc_remove(source: &str, key: &str) -> Result<String, String> {
                 removals.push((comma.start, comma.end));
             }
             let mut out = source.to_string();
-            removals.sort_unstable_by(|left, right| right.0.cmp(&left.0));
+            removals.sort_unstable_by_key(|removal| std::cmp::Reverse(removal.0));
             for (start, end) in removals {
                 out.replace_range(start..end, "");
             }
@@ -520,10 +520,10 @@ fn value_end(t: &[Token], at: usize, end: usize) -> Option<usize> {
     }
     let close = if kind == 1 { 2 } else { 4 };
     let mut depth = 0;
-    for i in at..end {
-        if t[i].kind == kind {
+    for (i, token) in t.iter().enumerate().take(end).skip(at) {
+        if token.kind == kind {
             depth += 1;
-        } else if t[i].kind == close {
+        } else if token.kind == close {
             depth -= 1;
             if depth == 0 {
                 return Some(i);
