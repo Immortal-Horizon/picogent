@@ -51,17 +51,21 @@ fn screen_of(buffer: &ratatui::buffer::Buffer) -> String {
         .join("\n")
 }
 
-/// The foreground colours of one row of the buffer.
+/// The foreground colours of the matched text, excluding other panels on the
+/// same terminal row.
 fn row_colours(
     buffer: &ratatui::buffer::Buffer,
     needle: &str,
 ) -> Vec<Option<ratatui::style::Color>> {
     let screen = screen_of(buffer);
-    let y = screen
+    let (y, line) = screen
         .lines()
-        .position(|line| line.contains(needle))
-        .unwrap_or_else(|| panic!("{needle:?} is not on screen:\n{screen}")) as u16;
-    (0..buffer.area().width).map(|x| buffer.get(x, y).style().fg).collect()
+        .enumerate()
+        .find(|(_, line)| line.contains(needle))
+        .unwrap_or_else(|| panic!("{needle:?} is not on screen:\n{screen}"));
+    let start = line.find(needle).expect("matched line contains the needle");
+    let x = line[..start].chars().count() as u16;
+    (x..x + needle.chars().count() as u16).map(|x| buffer.get(x, y as u16).style().fg).collect()
 }
 
 /// Every distinct foreground colour on the screen.
