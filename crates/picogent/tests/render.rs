@@ -134,11 +134,7 @@ fn every_row_type_renders() {
     app.rows = vec![
         Row::User { id: "msg_u1".into(), text: "a question".into() },
         Row::Assistant { id: "msg_a1".into(), text: "an answer".into() },
-        Row::Reasoning {
-            id: "msg_reasoning".into(),
-            text: "thinking".into(),
-            expanded: false,
-        },
+        Row::Reasoning { id: "msg_reasoning".into(), text: "thinking".into(), expanded: false },
         Row::Tool {
             id: "call_1".into(),
             name: "read".into(),
@@ -418,6 +414,8 @@ fn column_of(line: &str, word: &str) -> usize {
 fn a_notice_containing_newlines_becomes_several_rows() {
     let harness = support::harness();
     let mut app = harness.app();
+    app.session_id = Some("ses_test".to_string());
+    app.inspector_open = false;
     app.rows.push(Row::Notice {
         text: "last 30 days | 1200 in | 300 out | $0.0042\n  anthropic/claude | $0.0031\n  openai/gpt | $0.0011"
             .into(),
@@ -451,11 +449,19 @@ fn a_notice_containing_newlines_becomes_several_rows() {
 fn a_notices_continuation_lines_read_as_part_of_the_first() {
     let harness = support::harness();
     let mut app = harness.app();
+    app.session_id = Some("ses_test".to_string());
+    app.inspector_open = false;
     app.rows.push(Row::Notice { text: "first line\nsecond line".into() });
 
     let screen = render(&mut app, 60, 24);
-    let first = screen.iter().find(|line| line.contains("first line")).expect("missing");
-    let second = screen.iter().find(|line| line.contains("second line")).expect("missing");
+    let first = screen
+        .iter()
+        .find(|line| line.contains("first line"))
+        .unwrap_or_else(|| panic!("first notice line missing:\n{}", screen.join("\n")));
+    let second = screen
+        .iter()
+        .find(|line| line.contains("second line"))
+        .unwrap_or_else(|| panic!("second notice line missing:\n{}", screen.join("\n")));
 
     assert!(first.contains('\u{b7}'), "the first line should carry the notice marker: {first:?}");
     assert!(
@@ -474,10 +480,15 @@ fn a_notices_continuation_lines_read_as_part_of_the_first() {
 fn a_one_line_notice_is_still_one_row() {
     let harness = support::harness();
     let mut app = harness.app();
+    app.session_id = Some("ses_test".to_string());
+    app.inspector_open = false;
     app.rows.push(Row::Notice { text: "just this".into() });
 
     let screen = render(&mut app, 60, 24);
-    let row = screen.iter().position(|line| line.contains("just this")).expect("missing");
+    let row = screen
+        .iter()
+        .position(|line| line.contains("just this"))
+        .unwrap_or_else(|| panic!("notice missing:\n{}", screen.join("\n")));
     assert!(screen[row].contains('\u{b7}'));
     assert!(!screen[row + 1].contains("just this"), "one notice is spilling onto a second row");
 }

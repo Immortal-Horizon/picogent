@@ -643,6 +643,9 @@ fn draw_transcript(frame: &mut Frame, area: Rect, app: &mut App, palette: &Palet
                     Style::default().fg(palette.muted).add_modifier(Modifier::ITALIC),
                 ));
             }
+            if Some(index) == app.pick_at() {
+                lines = picked_lines(lines, true, palette).0;
+            }
         }
         lines = split_embedded_newlines(lines);
         let arrived = app
@@ -1093,7 +1096,9 @@ fn render_row_lines(
                     // The marker goes on the first line only, so a continuation
                     // reads as belonging to the notice above it rather than as a
                     // notice of its own.
-                    let prefix = if index == 0 { "· " } else { "  " };
+                    // Non-breaking spaces preserve the continuation indent
+                    // through Paragraph's `Wrap { trim: true }` processing.
+                    let prefix = if index == 0 { "· " } else { "\u{00a0}\u{00a0}" };
                     Line::from(Span::styled(format!("{prefix}{line}"), style))
                 })
                 .collect();

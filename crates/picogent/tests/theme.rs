@@ -328,7 +328,8 @@ fn a_panel_has_one_title() {
         assert!(
             screen
                 .iter()
-                .any(|line| line.contains("transcript") && line.contains("pick a message"))
+                .any(|line| line.contains("transcript")
+                    && line.contains("expand thinking or choose"))
                 == picking,
             "the picking hint {} in the title while picking={picking}",
             if picking { "is missing" } else { "should not be there" }

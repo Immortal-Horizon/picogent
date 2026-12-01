@@ -79,17 +79,16 @@ impl Palette {
             Theme::Dark => Self {
                 bg: indexed(235),
                 popup: indexed(236),
-                text: indexed(252),
-                muted: indexed(246),
+                text: indexed(255),
+                muted: indexed(250),
                 accent: indexed(44),
                 ok: indexed(114),
-                danger: indexed(203),
+                danger: indexed(209),
                 warn: indexed(179),
                 picked: indexed(238),
-                border: indexed(243),
-                // Brighter than `text` (252) without reaching `accent`, so a
-                // freshly-arrived row reads as "notice this" and settles to
-                // ordinary body text rather than to a brand colour.
+                border: indexed(245),
+                // Separates a freshly arrived row from muted chrome, then lets
+                // it settle to ordinary body text rather than the brand accent.
                 arriving: indexed(159),
             },
             Theme::Light => Self {
@@ -101,9 +100,9 @@ impl Palette {
                 text: indexed(235),
                 muted: indexed(240),
                 accent: indexed(24),
-                ok: indexed(28),
+                ok: indexed(22),
                 danger: indexed(124),
-                warn: indexed(130),
+                warn: indexed(94),
                 picked: indexed(254),
                 border: indexed(244),
                 arriving: indexed(25),
