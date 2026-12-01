@@ -70,7 +70,9 @@ fn event_loop(
     // appear anyway; what needs this call is the reopening, and the reason text.
     recover(tokio, &mut app, runtime);
     let mut events = runtime.bus.subscribe();
-    let mut last_redraw = Instant::now();
+    // Draw once before accepting input so transcript-dependent keys have a
+    // measured viewport and wrapped content height from the start.
+    let mut last_redraw = Instant::now() - TICK;
     let mut last_poll = Instant::now();
     let mut dirty = true;
 
