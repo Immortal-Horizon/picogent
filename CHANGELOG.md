@@ -12,9 +12,19 @@ with one departure, stated below.
 
 Nothing yet.
 
-## 1.2.0 — 2026-12-01
+## 1.2.1 — 2026-12-02
 
-Current version is `1.2.0`.
+Current version is `1.2.1`.
+
+### Fixed
+
+Transcript scrolling now measures the rendered viewport before processing the
+first key, so Down and PageDown work immediately after startup.
+
+Reasoning text now appears in the transcript even when the engine does not
+provide a step identifier.
+
+## 1.2.0 — 2026-12-01
 
 ### Fixed
 
