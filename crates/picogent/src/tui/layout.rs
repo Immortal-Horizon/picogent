@@ -169,6 +169,10 @@ pub fn popup(area: Rect, width: Option<u16>, height: Option<u16>) -> Rect {
 #[must_use]
 pub fn sized_popup(area: Rect, total_rows: u16, margin: u16, min_width: u16) -> Rect {
     let preferred = area.width.saturating_sub(margin);
+    // Keep the requested minimum compatible with `popup`'s maximum. A caller
+    // may prefer a wider dialog than the global cap, but that must not make
+    // `clamp` panic before `popup` has a chance to fit it to the area.
+    let min_width = min_width.min(MAX_POPUP_WIDTH);
     popup(area, Some(preferred.clamp(min_width, MAX_POPUP_WIDTH)), Some(total_rows))
 }
 

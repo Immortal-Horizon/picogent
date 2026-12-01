@@ -16,6 +16,7 @@ pub mod layout;
 pub mod loop_;
 pub mod motion;
 pub mod palette;
+pub mod providers;
 pub mod state;
 pub mod ui;
 

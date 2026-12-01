@@ -32,7 +32,9 @@ pub enum Row {
         text: String,
     },
     Reasoning {
+        id: String,
         text: String,
+        expanded: bool,
     },
     Tool {
         id: String,
@@ -189,6 +191,8 @@ pub enum Mode {
     Palette,
     /// Interactive configuration editor.
     Settings,
+    /// Configure a built-in or OpenAI/Anthropic-compatible provider.
+    ProviderSetup,
     /// A selected config source vanished after startup; ask before restoring it.
     ConfigRecovery,
     /// Fork or revert, over a picked message.
@@ -245,6 +249,7 @@ impl Mode {
             Mode::Diff(_) => ModeKind::Diff,
             Mode::Palette => ModeKind::Palette,
             Mode::Settings => ModeKind::Settings,
+            Mode::ProviderSetup => ModeKind::ProviderSetup,
             Mode::ConfigRecovery => ModeKind::ConfigRecovery,
             Mode::Menu(_) => ModeKind::Menu,
             Mode::Confirm(_) => ModeKind::Confirm,
@@ -274,6 +279,7 @@ pub enum ModeKind {
     Diff,
     Palette,
     Settings,
+    ProviderSetup,
     ConfigRecovery,
     Menu,
     Confirm,
@@ -284,7 +290,7 @@ impl ModeKind {
     /// [`Mode::kind`], because `kind()` is a hand-written mirror of the enum and
     /// a variant added to one and forgotten in the other would become a mode
     /// that cannot be recognised — and so can never be closed.
-    pub const ALL: [ModeKind; 15] = [
+    pub const ALL: [ModeKind; 16] = [
         ModeKind::Transcript,
         ModeKind::Picking,
         ModeKind::Sessions,
@@ -297,6 +303,7 @@ impl ModeKind {
         ModeKind::Diff,
         ModeKind::Palette,
         ModeKind::Settings,
+        ModeKind::ProviderSetup,
         ModeKind::ConfigRecovery,
         ModeKind::Menu,
         ModeKind::Confirm,
@@ -317,6 +324,7 @@ impl ModeKind {
             ModeKind::Diff => "diff",
             ModeKind::Palette => "palette",
             ModeKind::Settings => "settings",
+            ModeKind::ProviderSetup => "provider-setup",
             ModeKind::ConfigRecovery => "config-recovery",
             ModeKind::Menu => "menu",
             ModeKind::Confirm => "confirm",
@@ -351,8 +359,8 @@ pub struct App {
     pub theme: Theme,
     /// Interface preferences, resolved from config at startup.
     ///
-    /// Held on the app rather than re-read from config per frame, so
-    /// `showThinking` is a field the render path can consult.
+    /// Held on the app rather than re-read from config per frame, so transcript
+    /// visibility and the default reasoning expansion state stay consistent.
     pub settings: crate::settings::Settings,
     /// Sessions available for switching, newest first.
     pub sessions: Vec<neurust_store::Session>,
@@ -437,6 +445,7 @@ pub struct App {
     pub settings_notice: String,
     pub settings_input: Option<String>,
     pub settings_path_scroll: usize,
+    pub provider_setup: crate::tui::providers::SetupState,
     pub pending_config_edit: Option<crate::config_model::PendingConfigEdit>,
     /// Where the jobs list's selection is.
     pub jobs_index: usize,
@@ -464,8 +473,13 @@ pub struct App {
     /// diff.
     pub diff_scroll: usize,
     pub scroll: usize,
-    /// Rows that fit on screen; the renderer keeps this current.
+    /// Wrapped transcript lines that fit on screen; the renderer keeps this current.
     pub viewport: usize,
+    /// Total wrapped transcript height and each row's line range, from last render.
+    pub transcript_height: usize,
+    pub transcript_row_offsets: Vec<(usize, usize)>,
+    /// Whether new output should keep the view pinned to the newest line.
+    pub follow_bottom: bool,
     /// Text received for the in-flight assistant message.
     streaming: String,
     /// The assistant message currently being streamed into.
@@ -671,6 +685,8 @@ pub enum ConfirmKind {
     /// saying "this session" — `/delete` on a session called `fix the parser`
     /// should ask about the parser, not about an id.
     DeleteSession { session: String, title: String },
+    /// Remove a user-configured provider entry from one config scope.
+    DeleteProviderProfile { id: String, name: String, area: crate::config_model::ConfigArea },
     /// Reapply a saved workspace checkpoint.
     ApplyCheckpoint { checkpoint: crate::tui::checkpoints::Checkpoint },
 }
@@ -714,6 +730,9 @@ impl Confirm {
                 format!("Revert {} of this conversation?", plural(self.removed_messages, "message"))
             }
             ConfirmKind::DeleteSession { title, .. } => format!("Delete `{title}`?"),
+            ConfirmKind::DeleteProviderProfile { name, .. } => {
+                format!("Delete provider profile `{name}`?")
+            }
             ConfirmKind::ApplyCheckpoint { checkpoint } => {
                 format!("Apply checkpoint `{}`?", checkpoint.name)
             }
@@ -733,6 +752,13 @@ impl Confirm {
             ConfirmKind::DeleteSession { .. } => {
                 "The whole conversation goes, with no way to get it back.".to_string()
             }
+            ConfirmKind::DeleteProviderProfile { id, area, .. } => format!(
+                "Removes `provider.{id}` from the {} config. Built-in provider templates stay available.",
+                match area {
+                    crate::config_model::ConfigArea::Global => "global",
+                    crate::config_model::ConfigArea::Project => "project",
+                }
+            ),
             ConfirmKind::ApplyCheckpoint { .. } => {
                 "Changes will be merged into the worktree. Existing saved files may be overwritten; Git may report conflicts. The checkpoint stays saved.".to_string()
             }
@@ -750,6 +776,9 @@ impl Confirm {
         match &self.kind {
             ConfirmKind::RevertFrom { .. } => "You can still /undo this right now.".to_string(),
             ConfirmKind::DeleteSession { .. } => "There is no way to undo this.".to_string(),
+            ConfirmKind::DeleteProviderProfile { .. } => {
+                "The provider entry can be added again in Provider setup.".to_string()
+            }
             ConfirmKind::ApplyCheckpoint { .. } => {
                 "Use /checkpoints to apply it again.".to_string()
             }
@@ -836,6 +865,7 @@ impl App {
             settings_notice: String::new(),
             settings_input: None,
             settings_path_scroll: 0,
+            provider_setup: crate::tui::providers::SetupState::default(),
             pending_config_edit: None,
             should_quit: false,
             jobs: Vec::new(),
@@ -843,6 +873,9 @@ impl App {
             diff_scroll: 0,
             scroll: 0,
             viewport: 20,
+            transcript_height: 0,
+            transcript_row_offsets: Vec::new(),
+            follow_bottom: true,
             streaming: String::new(),
             streaming_id: None,
             spent: Spent::default(),
@@ -853,7 +886,7 @@ impl App {
 
     /// Whether the open session has a turn in flight.
     ///
-    /// What most of the chrome wants: the composer is disabled, `Esc` interrupts.
+    /// What most of the chrome wants: the composer is disabled, `Esc` and `Ctrl+X` interrupt.
     /// Scoped to the open session on purpose — another session working is not a
     /// reason to lock up the one you are typing into.
     #[must_use]
@@ -1075,7 +1108,11 @@ impl App {
                         // never exists to be drawn. `tui.showThinking` was
                         // parsed and ignored for the life of the field.
                         if self.settings.show_thinking && !text.trim().is_empty() {
-                            self.push_row(Row::Reasoning { text });
+                            self.push_row(Row::Reasoning {
+                                id: entry.message.id.clone(),
+                                text,
+                                expanded: self.settings.thinking_expanded,
+                            });
                         }
                     }
                     PartKind::Tool => {
@@ -1184,12 +1221,32 @@ impl App {
             }
             kind::STEP_ENDED => self.end_step(&event.data),
             kind::TEXT_DELTA => {
-                if let Some(delta) = event.data.get("delta").and_then(|value| value.as_str()) {
+                if let Some(text) = event.data.get("text").and_then(|value| value.as_str()) {
+                    let id = event
+                        .data
+                        .get("messageID")
+                        .and_then(|value| value.as_str())
+                        .map(str::to_string)
+                        .or_else(|| self.streaming_id.clone())
+                        .unwrap_or_default();
+                    self.replace_text(&id, text);
+                } else if let Some(delta) = event.data.get("delta").and_then(|value| value.as_str())
+                {
                     self.push_text(delta);
                 }
             }
             kind::REASONING_DELTA => {
-                if let Some(delta) = event.data.get("delta").and_then(|value| value.as_str()) {
+                if let Some(text) = event.data.get("text").and_then(|value| value.as_str()) {
+                    let id = event
+                        .data
+                        .get("messageID")
+                        .and_then(|value| value.as_str())
+                        .map(str::to_string)
+                        .or_else(|| self.streaming_id.clone())
+                        .unwrap_or_default();
+                    self.replace_reasoning(&id, text);
+                } else if let Some(delta) = event.data.get("delta").and_then(|value| value.as_str())
+                {
                     self.push_reasoning(delta);
                 }
             }
@@ -1294,20 +1351,58 @@ impl App {
             write!(text, " · ${cost:.4}").ok();
         }
         self.push_row(Row::Step { text, tokens: total, cost, duration_ms });
-        self.scroll_to_end();
+        self.keep_at_bottom();
+    }
+
+    fn replace_text(&mut self, id: &str, full_text: &str) {
+        if self.streaming_id.as_deref() == Some(id) {
+            self.streaming.clear();
+            self.streaming.push_str(full_text);
+        }
+
+        if let Some(Row::Assistant { text, .. }) = self
+            .rows
+            .iter_mut()
+            .find(|row| matches!(row, Row::Assistant { id: row_id, .. } if row_id == id))
+        {
+            text.clear();
+            text.push_str(full_text);
+        } else {
+            self.push_row(Row::Assistant { id: id.to_string(), text: full_text.to_string() });
+        }
+        self.keep_at_bottom();
     }
 
     fn push_text(&mut self, delta: &str) {
         self.streaming.push_str(delta);
-        if let Some(Row::Assistant { text, .. }) = self.rows.last_mut() {
+        if let Some(id) = self.streaming_id.clone() {
+            self.replace_text(&id, &self.streaming.clone());
+        } else if let Some(Row::Assistant { text, .. }) = self.rows.last_mut() {
             text.push_str(delta);
-            self.scroll_to_end();
+            self.keep_at_bottom();
+        }
+    }
+
+    fn replace_reasoning(&mut self, id: &str, full_text: &str) {
+        if !self.settings.show_thinking {
             return;
         }
-        if let Some(id) = self.streaming_id.clone() {
-            self.push_row(Row::Assistant { id, text: self.streaming.clone() });
-            self.scroll_to_end();
+
+        if let Some(Row::Reasoning { text, .. }) = self
+            .rows
+            .iter_mut()
+            .find(|row| matches!(row, Row::Reasoning { id: row_id, .. } if row_id == id))
+        {
+            text.clear();
+            text.push_str(full_text);
+        } else {
+            self.push_row(Row::Reasoning {
+                id: id.to_string(),
+                text: full_text.to_string(),
+                expanded: self.settings.thinking_expanded,
+            });
         }
+        self.keep_at_bottom();
     }
 
     fn push_reasoning(&mut self, delta: &str) {
@@ -1316,11 +1411,21 @@ impl App {
         if !self.settings.show_thinking {
             return;
         }
-        match self.rows.last_mut() {
-            Some(Row::Reasoning { text }) => text.push_str(delta),
-            _ => self.push_row(Row::Reasoning { text: delta.to_string() }),
+        let id = self.streaming_id.clone().unwrap_or_default();
+        let current = self.rows.iter_mut().find_map(|row| match row {
+            Row::Reasoning { id: row_id, text, .. } if row_id == &id => Some(text),
+            _ => None,
+        });
+        if let Some(text) = current {
+            text.push_str(delta);
+        } else {
+            self.push_row(Row::Reasoning {
+                id,
+                text: delta.to_string(),
+                expanded: self.settings.thinking_expanded,
+            });
         }
-        self.scroll_to_end();
+        self.keep_at_bottom();
     }
 
     /// Opens the session panel, unless `tui.sidebar` removed it.
@@ -1363,6 +1468,20 @@ impl App {
     }
 
     fn on_part(&mut self, data: &serde_json::Value) {
+        let kind = data.get("kind").and_then(serde_json::Value::as_str);
+        let message_id =
+            data.get("message_id").and_then(serde_json::Value::as_str).unwrap_or_default();
+        if matches!(kind, Some("text" | "reasoning")) {
+            let text = data.get("text").and_then(serde_json::Value::as_str).unwrap_or_default();
+            match kind {
+                Some("text") => self.replace_text(message_id, text),
+                Some("reasoning") if self.settings.show_thinking => {
+                    self.replace_reasoning(message_id, text)
+                }
+                _ => {}
+            }
+            return;
+        }
         // Tool parts carry `tool_name`; text parts do not.
         let Some(name) = data.get("tool_name").and_then(|value| value.as_str()) else {
             return;
@@ -1776,8 +1895,9 @@ impl App {
 
     pub fn interrupt(&mut self, runtime: &Runtime, tokio: &tokio::runtime::Handle) {
         let Some(session_id) = self.session_id.clone() else { return };
-        if tokio.block_on(runtime.manager.interrupt(&session_id)).is_err() {
-            self.set_status("could not interrupt".to_string());
+        match tokio.block_on(runtime.manager.interrupt(&session_id)) {
+            Ok(()) => self.set_status("interrupt requested · stopping turn…"),
+            Err(err) => self.set_status(format!("could not interrupt: {err}")),
         }
     }
 
@@ -1828,7 +1948,7 @@ impl App {
     /// the viewport is part of it and why this is not `rows.len() - 1`.
     #[must_use]
     pub fn scroll_max(&self) -> usize {
-        self.rows.len().saturating_sub(self.viewport.max(1))
+        self.transcript_height.saturating_sub(self.viewport.max(1))
     }
 
     /// Scrolls by `delta`, clamped to the transcript.
@@ -1838,6 +1958,7 @@ impl App {
     pub fn scroll_by(&mut self, delta: isize) {
         let max = self.scroll_max() as isize;
         self.scroll = (self.scroll as isize + delta).clamp(0, max) as usize;
+        self.follow_bottom = self.scroll == self.scroll_max();
     }
 
     /// Scrolls so the newest row is the last one visible.
@@ -1846,6 +1967,14 @@ impl App {
     /// because the two disagreeing is exactly what the old code did.
     pub fn scroll_to_end(&mut self) {
         self.scroll = self.scroll_max();
+        self.follow_bottom = true;
+    }
+
+    /// Keeps streaming output in view only while the reader is already following it.
+    pub fn keep_at_bottom(&mut self) {
+        if self.follow_bottom {
+            self.scroll = self.scroll_max();
+        }
     }
 
     /// Runs one palette command.
@@ -1918,17 +2047,13 @@ impl App {
 
     // Picking a message out of the transcript
 
-    /// Row indices a pick can land on.
-    ///
-    /// Only user and assistant rows. A tool row or a cost line has no message to
-    /// revert to, and letting the cursor stop there would mean aiming at
-    /// something and having nothing happen.
-    fn message_rows(&self) -> Vec<usize> {
+    fn pickable_rows(&self) -> Vec<usize> {
         self.rows
             .iter()
             .enumerate()
             .filter_map(|(index, row)| match row {
                 Row::User { id, .. } | Row::Assistant { id, .. } if !id.is_empty() => Some(index),
+                Row::Reasoning { .. } => Some(index),
                 _ => None,
             })
             .collect()
@@ -1939,7 +2064,7 @@ impl App {
     /// Returns false with a reason when there is nothing to pick, because
     /// entering a mode where `↑`/`↓` do nothing is worse than saying so.
     pub fn begin_pick(&mut self) -> Result<(), String> {
-        let rows = self.message_rows();
+        let rows = self.pickable_rows();
         let Some(&last) = rows.last() else {
             return Err("this session has no messages yet".to_string());
         };
@@ -1962,7 +2087,7 @@ impl App {
     /// would be one more place to get wrong.
     pub fn move_pick(&mut self, delta: isize) {
         let Mode::Picking { at } = self.mode else { return };
-        let messages = self.message_rows();
+        let messages = self.pickable_rows();
         if messages.is_empty() {
             return;
         }
@@ -1971,6 +2096,25 @@ impl App {
         if let Mode::Picking { at } = &mut self.mode {
             *at = messages[next];
         }
+        self.reveal_row(messages[next]);
+    }
+
+    pub fn toggle_picked_reasoning(&mut self) -> bool {
+        let Some(index) = self.pick_at() else { return false };
+        let Some(Row::Reasoning { expanded, .. }) = self.rows.get_mut(index) else { return false };
+        *expanded = !*expanded;
+        self.keep_at_bottom();
+        true
+    }
+
+    pub fn reveal_row(&mut self, index: usize) {
+        let Some(&(start, end)) = self.transcript_row_offsets.get(index) else { return };
+        if start < self.scroll {
+            self.scroll = start;
+        } else if end > self.scroll.saturating_add(self.viewport) {
+            self.scroll = end.saturating_sub(self.viewport);
+        }
+        self.follow_bottom = self.scroll == self.scroll_max();
     }
 
     // Background commands
@@ -2609,9 +2753,16 @@ impl App {
             return;
         };
         if !confirmed {
+            if matches!(&confirm.kind, ConfirmKind::DeleteProviderProfile { .. }) {
+                self.settings_notice = "Provider deletion cancelled".into();
+                self.provider_setup.notice = self.settings_notice.clone();
+                self.enter(Mode::ProviderSetup);
+                return;
+            }
             self.set_status(match &confirm.kind {
                 ConfirmKind::RevertFrom { .. } => "revert cancelled".to_string(),
                 ConfirmKind::DeleteSession { .. } => "delete cancelled".to_string(),
+                ConfirmKind::DeleteProviderProfile { .. } => unreachable!(),
                 ConfirmKind::ApplyCheckpoint { .. } => "checkpoint apply cancelled".to_string(),
             });
             return;
@@ -2637,6 +2788,48 @@ impl App {
                     self.clear_rows();
                 }
                 self.push_row(Row::Notice { text: format!("deleted `{title}`") });
+            }
+            ConfirmKind::DeleteProviderProfile { id, name, area } => {
+                let key = format!("provider.{id}");
+                let result = runtime
+                    .config_walk
+                    .lock()
+                    .map_err(|_| {
+                        crate::config_model::ConfigEditError::Other(
+                            "config lock is unavailable".into(),
+                        )
+                    })
+                    .and_then(|mut walk| walk.remove(*area, &key));
+                match result {
+                    Ok(()) => {
+                        if let Ok(walk) = runtime.config_walk.lock() {
+                            self.settings =
+                                crate::settings::Settings::from_config(&walk.structured).0;
+                            self.theme = self.settings.theme;
+                        }
+                        self.settings_notice = format!(
+                            "Deleted configured provider `{name}` from {} config",
+                            match area {
+                                crate::config_model::ConfigArea::Global => "global",
+                                crate::config_model::ConfigArea::Project => "project",
+                            }
+                        );
+                        self.provider_setup.notice = self.settings_notice.clone();
+                        self.enter(Mode::ProviderSetup);
+                    }
+                    Err(crate::config_model::ConfigEditError::MissingFile(edit)) => {
+                        self.settings_notice = format!(
+                            "The selected config disappeared · restore it to delete `{name}`"
+                        );
+                        self.pending_config_edit = Some(edit);
+                        self.enter(Mode::ConfigRecovery);
+                    }
+                    Err(error) => {
+                        self.settings_notice = format!("Provider deletion failed: {error}");
+                        self.provider_setup.notice = self.settings_notice.clone();
+                        self.enter(Mode::ProviderSetup);
+                    }
+                }
             }
             ConfirmKind::ApplyCheckpoint { checkpoint } => {
                 match crate::tui::checkpoints::apply(&runtime.cwd, checkpoint) {
@@ -3366,11 +3559,15 @@ mod mode_tests {
             Mode::Picking { at: 0 },
             Mode::Sessions,
             Mode::Skills,
+            Mode::Files,
+            Mode::Plan,
+            Mode::Checkpoints,
             Mode::Jobs,
             Mode::Output(Box::new(output_view())),
             Mode::Diff(Box::new(DiffOverlay { path: String::new(), body: String::new() })),
             Mode::Palette,
             Mode::Settings,
+            Mode::ProviderSetup,
             Mode::ConfigRecovery,
             Mode::Menu(Box::new(MessageMenu {
                 message: String::new(),

@@ -29,7 +29,8 @@ pub struct PendingConfigEdit {
     pub area: ConfigArea,
     pub path: PathBuf,
     pub key: String,
-    pub value: Value,
+    /// `Some` sets a value; `None` removes the key.
+    pub value: Option<Value>,
 }
 
 #[derive(Debug)]
@@ -140,7 +141,7 @@ impl ConfigWalk {
                     area,
                     path,
                     key: key.into(),
-                    value,
+                    value: Some(value),
                 }));
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => "{}\n".to_string(),
@@ -152,6 +153,38 @@ impl ConfigWalk {
             }
         };
         self.apply_edit(area, &path, key, value, &original).map_err(ConfigEditError::Other)
+    }
+
+    /// Remove one key from the selected JSONC layer without serializing the
+    /// rest of the document.
+    pub fn remove(&mut self, area: ConfigArea, key: &str) -> Result<(), ConfigEditError> {
+        let path = self.target_for(area);
+        let cached = self.layers.iter().find(|layer| layer.path == path);
+        let original = match fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound && cached.is_some() => {
+                return Err(ConfigEditError::MissingFile(PendingConfigEdit {
+                    area,
+                    path,
+                    key: key.into(),
+                    value: None,
+                }));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Err(ConfigEditError::Other(format!(
+                    "{key} is not configured in {}",
+                    path.display()
+                )));
+            }
+            Err(error) => {
+                return Err(ConfigEditError::Other(format!(
+                    "cannot read {}: {error}",
+                    path.display()
+                )));
+            }
+        };
+        let updated = patch_jsonc_remove(&original, key).map_err(ConfigEditError::Other)?;
+        self.apply_document(area, &path, updated).map_err(ConfigEditError::Other)
     }
 
     /// Reapplies an edit after the user approves restoring a vanished layer.
@@ -170,7 +203,15 @@ impl ConfigWalk {
                 })?,
             Err(error) => return Err(format!("cannot read {}: {error}", edit.path.display())),
         };
-        self.apply_edit(edit.area, &edit.path, &edit.key, edit.value.clone(), &original)
+        match &edit.value {
+            Some(value) => {
+                self.apply_edit(edit.area, &edit.path, &edit.key, value.clone(), &original)
+            }
+            None => {
+                let updated = patch_jsonc_remove(&original, &edit.key)?;
+                self.apply_document(edit.area, &edit.path, updated)
+            }
+        }
     }
 
     fn apply_edit(
@@ -182,6 +223,15 @@ impl ConfigWalk {
         original: &str,
     ) -> Result<(), String> {
         let updated = patch_jsonc(&original, key, &value)?;
+        self.apply_document(area, path, updated)
+    }
+
+    fn apply_document(
+        &mut self,
+        area: ConfigArea,
+        path: &Path,
+        updated: String,
+    ) -> Result<(), String> {
         let layer_values: Value = neurust::jsonc::from_str(&updated)
             .map_err(|e| format!("config patch is invalid: {e}"))?;
         let mut layers = self.layers.clone();
@@ -360,6 +410,48 @@ fn patch_jsonc(source: &str, key: &str, value: &Value) -> Result<String, String>
     out.insert_str(insertion, &entry);
     Ok(out)
 }
+
+fn patch_jsonc_remove(source: &str, key: &str) -> Result<String, String> {
+    let toks = tokens(source)?;
+    let path: Vec<&str> = key.split('.').collect();
+    let Some((open, close)) =
+        find_object(&toks, 0, toks.len(), &path[..path.len().saturating_sub(1)])
+    else {
+        return Err(format!("{key} is not configured"));
+    };
+    let Some(name) = path.last() else { return Err("config key is empty".into()) };
+    let mut index = open + 1;
+    while index < close {
+        if toks[index].kind != b's' || toks.get(index + 1).is_none_or(|token| token.kind != 5) {
+            index += 1;
+            continue;
+        }
+        let value_start = index + 2;
+        let value_end_index = value_end(&toks, value_start, close)
+            .ok_or_else(|| format!("cannot locate value for {key}"))?;
+        if toks[index].text == *name {
+            let key_start = toks[index].start;
+            let value_end = toks[value_end_index].end;
+            let mut removals = vec![(key_start, value_end)];
+            if toks.get(value_end_index + 1).is_some_and(|token| token.kind == 6) {
+                let comma = &toks[value_end_index + 1];
+                removals.push((comma.start, comma.end));
+            } else if index > open + 1 && toks[index - 1].kind == 6 {
+                let comma = &toks[index - 1];
+                removals.push((comma.start, comma.end));
+            }
+            let mut out = source.to_string();
+            removals.sort_unstable_by(|left, right| right.0.cmp(&left.0));
+            for (start, end) in removals {
+                out.replace_range(start..end, "");
+            }
+            return Ok(out);
+        }
+        index = value_end_index + 1;
+    }
+    Err(format!("{key} is not configured"))
+}
+
 fn find_object(t: &[Token], start: usize, end: usize, path: &[&str]) -> Option<(usize, usize)> {
     if path.is_empty() {
         return Some((start, value_end(t, start, end)?));

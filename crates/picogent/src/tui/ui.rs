@@ -8,7 +8,9 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap};
+use ratatui::widgets::{
+    Block, Borders, Clear, List, ListItem, ListState, Padding, Paragraph, Wrap,
+};
 use std::fmt::Write;
 
 pub fn draw(frame: &mut Frame, app: &mut App) {
@@ -87,6 +89,7 @@ pub fn draw_with(frame: &mut Frame, app: &mut App, runtime: Option<&crate::runti
         ModeKind::Diff => draw_diff(frame, whole, app, &palette),
         ModeKind::Palette => draw_command_palette(frame, whole, app, &palette),
         ModeKind::Settings => draw_settings(frame, whole, app, runtime, &palette),
+        ModeKind::ProviderSetup => draw_provider_setup(frame, whole, app, runtime, &palette),
         ModeKind::ConfigRecovery => draw_config_recovery(frame, whole, app, &palette),
         ModeKind::Menu => {
             if let Some(menu) = app.menu() {
@@ -602,62 +605,212 @@ fn truncate(text: &str, limit: usize) -> String {
 }
 
 fn draw_transcript(frame: &mut Frame, area: Rect, app: &mut App, palette: &Palette) {
-    let height = area.height.saturating_sub(2) as usize;
-    // Keep the scroll anchor honest if the window changed size. This is the
-    // third place that used to answer "where is the bottom" on its own; it now
-    // asks `App::scroll_max`, which is where `scroll_by` and `scroll_to_end`
-    // also ask.
-    app.viewport = height.max(1);
-    app.scroll = app.scroll.min(app.scroll_max());
-    let end = (app.scroll + height).min(app.rows.len());
-    let start = app.scroll.min(end);
-
-    let picking = app.pick_at();
-    let now = std::time::Instant::now();
-    let animated = app.animations();
-    let items: Vec<ListItem> = app.rows[start..end]
-        .iter()
-        .enumerate()
-        .map(|(offset, row)| {
-            let index = start + offset;
-            let arrived =
-                app.row_age(index, now).and_then(|age| motion::arrival_step(age, animated));
-            render_row(row, palette, Some(index) == picking, arrived)
-        })
-        .collect();
-
-    // The title is decided before the Block is built, not patched onto it
-    // afterwards. `Block::title` appends to a list rather than replacing, so
-    // setting it twice renders both, and the panel said "transcript ─ transcript
-    // · ↑↓ pick a message" for as long as picking was on.
-    //
-    // While picking, say so in the transcript's own title bar rather than only in
-    // the status line — it is the panel the user's eyes are on.
-    let title = if picking.is_some() {
-        format!("{} · ↑↓ pick a message · Enter to choose · Esc to cancel", title_for(app))
-    } else {
-        title_for(app)
-    };
-    let block = Block::default()
+    let outer = Block::default()
         .borders(Borders::ALL)
-        .border_style(Style::default().fg(if picking.is_some() {
+        .border_style(Style::default().fg(if app.pick_at().is_some() {
             palette.accent
         } else {
             palette.border
         }))
         .title_style(Style::default().fg(palette.muted))
-        .title(title);
+        .title(if app.pick_at().is_some() {
+            format!("{} · ↑↓ select · Enter expand thinking or choose · Esc back", title_for(app))
+        } else {
+            title_for(app)
+        });
+    let inner = outer.inner(area);
+    frame.render_widget(outer, area);
 
-    if items.is_empty() {
+    app.viewport = inner.height.max(1) as usize;
+    let mut prepared = Vec::with_capacity(app.rows.len());
+    let mut offsets = Vec::with_capacity(app.rows.len());
+    let mut total = 0usize;
+    for (index, row) in app.rows.iter().enumerate() {
+        let (mut lines, _) = render_row_lines(row, palette, false);
+        if let Row::Reasoning { text, expanded, .. } = row {
+            let count = text.lines().count().max(1);
+            lines = vec![Line::from(Span::styled(
+                if *expanded {
+                    format!("thinking · {count} lines · Enter to collapse")
+                } else {
+                    format!("thinking · {count} lines · Enter to expand")
+                },
+                Style::default().fg(palette.muted).add_modifier(Modifier::ITALIC),
+            ))];
+            if *expanded {
+                lines.extend(split_styled_text(
+                    text,
+                    Style::default().fg(palette.muted).add_modifier(Modifier::ITALIC),
+                ));
+            }
+        }
+        lines = split_embedded_newlines(lines);
+        let arrived = app
+            .row_age(index, std::time::Instant::now())
+            .and_then(|age| motion::arrival_step(age, app.animations()));
+        lines = mark_arrival(lines, arrived, palette);
+        let content_width = inner.width.saturating_sub(4).max(1);
+        let height = wrapped_height(&lines, content_width as usize);
+        let start = total;
+        total = total.saturating_add(height);
+        offsets.push((start, total));
+        total = total.saturating_add(1);
+        prepared.push((lines, height));
+    }
+    app.transcript_height = total.saturating_sub(usize::from(!app.rows.is_empty()));
+    app.transcript_row_offsets = offsets;
+    if app.follow_bottom {
+        app.scroll = app.scroll_max();
+    } else {
+        app.scroll = app.scroll.min(app.scroll_max());
+    }
+    let view_start = app.scroll;
+    let view_end = view_start.saturating_add(inner.height as usize);
+    let picking = app.pick_at();
+    let mut y = 0usize;
+    for (index, (lines, height)) in prepared.into_iter().enumerate() {
+        let row_start = y;
+        let row_end = row_start.saturating_add(height);
+        y = row_end.saturating_add(1);
+        if row_end <= view_start || row_start >= view_end {
+            continue;
+        }
+        let visible_start = row_start.max(view_start);
+        let visible_end = row_end.min(view_end);
+        let rect = Rect {
+            x: inner.x,
+            y: inner.y.saturating_add((visible_start - view_start) as u16),
+            width: inner.width,
+            height: (visible_end - visible_start) as u16,
+        };
+        let selected = Some(index) == picking;
+        let block = Block::default()
+            .borders(Borders::LEFT | Borders::RIGHT)
+            .border_style(Style::default().fg(if selected {
+                palette.accent
+            } else {
+                palette.border
+            }))
+            .padding(Padding::horizontal(1))
+            .style(Style::default().bg(palette.popup).fg(palette.text));
+        let skip = (visible_start - row_start) as u16;
+        frame.render_widget(
+            Paragraph::new(lines)
+                .wrap(Wrap { trim: true })
+                .scroll((skip, 0))
+                .style(
+                    Style::default()
+                        .bg(if selected { palette.picked } else { palette.popup })
+                        .fg(palette.text),
+                )
+                .block(block),
+            rect,
+        );
+    }
+
+    if app.rows.is_empty() {
         frame.render_widget(
             Paragraph::new("No messages yet. Type a request and press Enter.")
-                .style(palette.base())
-                .block(block),
-            area,
+                .style(palette.base()),
+            inner,
         );
-        return;
     }
-    frame.render_widget(List::new(items).block(block), area);
+}
+
+fn split_styled_text(text: &str, style: Style) -> Vec<Line<'static>> {
+    text.split('\n').map(|line| Line::from(Span::styled(line.to_owned(), style))).collect()
+}
+
+fn wrapped_height(lines: &[Line<'static>], width: usize) -> usize {
+    use unicode_segmentation::UnicodeSegmentation;
+    use unicode_width::UnicodeWidthStr;
+    let width = width.max(1);
+    lines
+        .iter()
+        .map(|line| {
+            let text = line.spans.iter().map(|span| span.content.as_ref()).collect::<String>();
+            let graphemes: Vec<&str> = text.graphemes(true).collect();
+            let mut wrapped = 0usize;
+            let mut current = 0usize;
+            let mut index = 0usize;
+            while index < graphemes.len() {
+                let mut whitespace = 0usize;
+                while index < graphemes.len() && wrap_whitespace(graphemes[index]) {
+                    let glyph_width = UnicodeWidthStr::width(graphemes[index]);
+                    if glyph_width <= width {
+                        whitespace += glyph_width;
+                    }
+                    index += 1;
+                }
+                let start = index;
+                let mut word_width = 0usize;
+                while index < graphemes.len() && !wrap_whitespace(graphemes[index]) {
+                    let glyph_width = UnicodeWidthStr::width(graphemes[index]);
+                    if glyph_width <= width {
+                        word_width += glyph_width;
+                    }
+                    index += 1;
+                }
+                if start == index {
+                    break;
+                }
+
+                if word_width <= width && current > 0 && current + whitespace + word_width <= width
+                {
+                    current += whitespace + word_width;
+                    continue;
+                }
+                if current > 0 {
+                    wrapped += 1;
+                    current = 0;
+                }
+                for grapheme in &graphemes[start..index] {
+                    let glyph_width = UnicodeWidthStr::width(*grapheme);
+                    if glyph_width == 0 || glyph_width > width {
+                        continue;
+                    }
+                    if current > 0 && current + glyph_width > width {
+                        wrapped += 1;
+                        current = 0;
+                    }
+                    current += glyph_width;
+                }
+            }
+            (wrapped
+                + usize::from(
+                    current > 0
+                        || graphemes.is_empty()
+                        || graphemes.iter().all(|g| wrap_whitespace(g)),
+                ))
+            .max(1)
+        })
+        .sum::<usize>()
+        .max(1)
+}
+
+fn wrap_whitespace(grapheme: &str) -> bool {
+    grapheme == "\u{200b}" || (grapheme != "\u{00a0}" && grapheme.chars().all(char::is_whitespace))
+}
+
+fn split_embedded_newlines(lines: Vec<Line<'static>>) -> Vec<Line<'static>> {
+    let mut result = Vec::new();
+    for line in lines {
+        let mut parts: Vec<Vec<Span<'static>>> = vec![Vec::new()];
+        for span in line.spans {
+            let pieces: Vec<&str> = span.content.split('\n').collect();
+            for (index, piece) in pieces.iter().enumerate() {
+                if index > 0 {
+                    parts.push(Vec::new());
+                }
+                parts
+                    .last_mut()
+                    .expect("line exists")
+                    .push(Span::styled((*piece).to_owned(), span.style));
+            }
+        }
+        result.extend(parts.into_iter().map(Line::from));
+    }
+    result
 }
 
 /// The fork/revert menu, anchored on the transcript.
@@ -831,16 +984,6 @@ pub fn preview(text: &str) -> String {
     format!("{cut}…")
 }
 
-fn render_row(
-    row: &Row,
-    palette: &Palette,
-    picked: bool,
-    arrived: Option<u8>,
-) -> ListItem<'static> {
-    let (lines, item_style) = render_row_lines(row, palette, picked);
-    ListItem::new(mark_arrival(lines, arrived, palette)).style(item_style.unwrap_or_default())
-}
-
 /// The lines of one row, and the item-level style it needs.
 fn render_row_lines(
     row: &Row,
@@ -874,7 +1017,7 @@ fn render_row_lines(
             picked,
             palette,
         ),
-        Row::Reasoning { text } => (
+        Row::Reasoning { text, .. } => (
             vec![
                 Line::from(Span::styled("think", Style::default().fg(palette.muted))),
                 Line::from(Span::styled(
@@ -1269,9 +1412,9 @@ fn draw_composer(
     palette: &Palette,
 ) {
     let hint = if app.running() {
-        "working · Enter queue · Shift+Enter newline · @ files · Ctrl+V image · Alt+Backspace remove"
+        "working · Ctrl+X stop · Enter queue · Shift+Enter newline · @ files · Ctrl+V image · Alt+Backspace remove"
     } else {
-        "Enter send · Shift+Enter newline · @ files · Ctrl+V image · Alt+Backspace remove · ↑ history"
+        "Enter send · Esc history · Shift+Enter newline · @ files · Ctrl+V image · Alt+Backspace remove · ↑ history"
     };
     let context = app.context_hint().map(|hint| format!(" · {hint}")).unwrap_or_default();
     let vision = runtime
@@ -1586,7 +1729,11 @@ fn draw_status(
     } else {
         format!("{working}{}", app.status)
     };
-    let right = "Tab sessions · Ctrl+N new · Ctrl+C quit";
+    let right = if app.running() {
+        "Ctrl+X stop · Tab sessions · Ctrl+C quit"
+    } else {
+        "Tab sessions · Ctrl+N new · Ctrl+C quit"
+    };
     let width = area.width as usize;
     let right_len = right.chars().count();
 
@@ -1866,8 +2013,10 @@ fn draw_settings(
         "Session sidebar",
         "Diff view",
         "Show reasoning",
+        "Thinking expanded",
         "Animations",
         "Recent sessions",
+        "Provider setup",
     ];
     let values = [
         model,
@@ -1887,8 +2036,21 @@ fn draw_settings(
             }
         ),
         format!("{}", on_off(app.settings.show_thinking)),
+        if app.settings.thinking_expanded { "expanded".into() } else { "collapsed".into() },
         format!("{}", on_off(app.settings.animations)),
         app.settings.sessions.to_string(),
+        runtime
+            .and_then(|runtime| {
+                runtime.config_walk.lock().ok().map(|walk| {
+                    walk.tree
+                        .get("provider")
+                        .and_then(serde_json::Value::as_object)
+                        .map_or(0, serde_json::Map::len)
+                        .to_string()
+                        + " configured"
+                })
+            })
+            .unwrap_or_else(|| "manage keys and endpoints".into()),
     ];
     let keys = [
         "model",
@@ -1898,8 +2060,10 @@ fn draw_settings(
         "tui.sidebar",
         "tui.diffView",
         "tui.showThinking",
+        "tui.thinkingExpanded",
         "tui.animations",
         "tui.sessions",
+        "provider",
     ];
     let items: Vec<ListItem> = labels
         .iter()
@@ -1937,7 +2101,7 @@ fn draw_settings(
         .constraints([
             Constraint::Length(1),
             Constraint::Length(1),
-            Constraint::Length(11),
+            Constraint::Length(12),
             Constraint::Min(2),
         ])
         .split(inner);
@@ -1977,6 +2141,152 @@ fn draw_settings(
     );
 }
 
+fn draw_provider_setup(
+    frame: &mut Frame,
+    area: Rect,
+    app: &App,
+    runtime: Option<&crate::runtime::Runtime>,
+    palette: &Palette,
+) {
+    use crate::tui::providers::FIELDS;
+
+    let setup = &app.provider_setup;
+    let scope = match app.settings_area {
+        crate::config_model::ConfigArea::Global => "Global config",
+        crate::config_model::ConfigArea::Project => "Project config",
+    };
+    let popup = sized_popup(area, 28, 14, 92);
+    frame.render_widget(Clear, popup);
+    let title = if setup.form {
+        format!(" Provider setup · {scope} ")
+    } else {
+        format!(" Add or edit a provider · {scope} ")
+    };
+    let block = Block::default()
+        .title(title)
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(palette.accent))
+        .style(Style::default().bg(palette.popup).fg(palette.text));
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(1), Constraint::Min(8), Constraint::Length(3)])
+        .split(inner);
+    let path = runtime
+        .and_then(|runtime| {
+            runtime
+                .config_walk
+                .lock()
+                .ok()
+                .map(|walk| walk.target_for(app.settings_area).display().to_string())
+        })
+        .unwrap_or_else(|| "config path unavailable".into());
+    frame.render_widget(
+        Paragraph::new(format!("{scope} · {path}")).style(Style::default().fg(palette.muted)),
+        chunks[0],
+    );
+
+    if setup.form {
+        let items = FIELDS
+            .iter()
+            .enumerate()
+            .map(|(index, label)| {
+                let selected = index == setup.field;
+                let value = if index == FIELDS.len() - 1 {
+                    "write provider to config".to_string()
+                } else if matches!(index, 4 | 5) {
+                    let count = if selected && setup.input.is_some() {
+                        setup.input.as_ref().map_or(0, |input| input.chars().count())
+                    } else {
+                        setup.draft.field(index).chars().count()
+                    };
+                    if count == 0 { "(none)".into() } else { "•".repeat(count) }
+                } else if selected && setup.input.is_some() {
+                    setup.input.clone().unwrap_or_default()
+                } else {
+                    setup.draft.field(index).to_string()
+                };
+                ListItem::new(Line::from(vec![
+                    Span::styled(
+                        format!("{} {:<22}", if selected { "›" } else { " " }, label),
+                        Style::default()
+                            .fg(if selected { palette.accent } else { palette.text })
+                            .add_modifier(if selected {
+                                Modifier::BOLD
+                            } else {
+                                Modifier::empty()
+                            }),
+                    ),
+                    Span::styled(value, Style::default().fg(palette.ok)),
+                ]))
+            })
+            .collect::<Vec<_>>();
+        let mut state = ListState::default();
+        state.select(Some(setup.field.min(items.len().saturating_sub(1))));
+        frame.render_stateful_widget(
+            List::new(items).style(Style::default().bg(palette.popup).fg(palette.text)),
+            chunks[1],
+            &mut state,
+        );
+        frame.render_widget(
+            Paragraph::new(setup.notice.clone())
+                .style(Style::default().fg(palette.muted))
+                .wrap(Wrap { trim: true }),
+            chunks[2],
+        );
+    } else {
+        let (config, scoped_config) = runtime
+            .and_then(|runtime| {
+                runtime.config_walk.lock().ok().map(|walk| {
+                    let target = walk.target_for(app.settings_area);
+                    let scoped = walk
+                        .layers
+                        .iter()
+                        .find(|layer| layer.path == target)
+                        .map(|layer| layer.values.clone())
+                        .unwrap_or(serde_json::Value::Null);
+                    (walk.tree.clone(), scoped)
+                })
+            })
+            .unwrap_or((serde_json::Value::Null, serde_json::Value::Null));
+        let choices = crate::tui::providers::choices(&config, &scoped_config);
+        let items = choices
+            .iter()
+            .enumerate()
+            .map(|(index, (_, label))| {
+                let selected = index == setup.index;
+                ListItem::new(Line::from(vec![
+                    Span::styled(
+                        if selected { "› " } else { "  " },
+                        Style::default().fg(palette.accent),
+                    ),
+                    Span::styled(
+                        label.clone(),
+                        Style::default().fg(if selected { palette.text } else { palette.muted }),
+                    ),
+                ]))
+            })
+            .collect::<Vec<_>>();
+        let mut state = ListState::default();
+        state.select(Some(setup.index.min(items.len().saturating_sub(1))));
+        frame.render_stateful_widget(
+            List::new(items).style(Style::default().bg(palette.popup).fg(palette.text)),
+            chunks[1],
+            &mut state,
+        );
+        frame.render_widget(
+            Paragraph::new(if setup.notice.is_empty() {
+                "↑/↓ choose · Enter configure · Esc return to settings"
+            } else {
+                setup.notice.as_str()
+            })
+            .style(Style::default().fg(palette.muted)),
+            chunks[2],
+        );
+    }
+}
+
 fn on_off(value: bool) -> &'static str {
     if value { "on" } else { "off" }
 }
@@ -1996,7 +2306,9 @@ fn draw_config_recovery(frame: &mut Frame, area: Rect, app: &App, palette: &Pale
         )),
         Line::from(Span::raw("")),
         Line::from(format!("{}", path)),
-        Line::from(format!("The startup copy is available. Restore it and apply `{key}`?")),
+        Line::from(format!(
+            "The startup copy is available. Restore it and apply the requested change to `{key}`?"
+        )),
         Line::from(Span::raw("")),
         Line::from(vec![
             Span::styled(" y ", Style::default().fg(palette.accent).add_modifier(Modifier::BOLD)),

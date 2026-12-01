@@ -1,0 +1,369 @@
+//! Provider setup presets and the editable provider draft.
+
+use serde_json::{Map, Value};
+
+#[derive(Clone, Copy, Debug)]
+pub struct Template {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub api: &'static str,
+    pub base_url: &'static str,
+    pub needs_key: bool,
+}
+
+pub const TEMPLATES: &[Template] = &[
+    Template {
+        id: "anthropic",
+        name: "Anthropic",
+        api: "anthropic",
+        base_url: "https://api.anthropic.com/v1",
+        needs_key: true,
+    },
+    Template {
+        id: "openai",
+        name: "OpenAI",
+        api: "openai",
+        base_url: "https://api.openai.com/v1",
+        needs_key: true,
+    },
+    Template {
+        id: "google",
+        name: "Google Gemini",
+        api: "google",
+        base_url: "https://generativelanguage.googleapis.com/v1beta",
+        needs_key: true,
+    },
+    Template {
+        id: "openrouter",
+        name: "OpenRouter",
+        api: "openai-compatible",
+        base_url: "https://openrouter.ai/api/v1",
+        needs_key: true,
+    },
+    Template {
+        id: "groq",
+        name: "Groq",
+        api: "openai-compatible",
+        base_url: "https://api.groq.com/openai/v1",
+        needs_key: true,
+    },
+    Template {
+        id: "deepseek",
+        name: "DeepSeek",
+        api: "openai-compatible",
+        base_url: "https://api.deepseek.com/v1",
+        needs_key: true,
+    },
+    Template {
+        id: "mistral",
+        name: "Mistral",
+        api: "openai-compatible",
+        base_url: "https://api.mistral.ai/v1",
+        needs_key: true,
+    },
+    Template {
+        id: "togetherai",
+        name: "Together AI",
+        api: "openai-compatible",
+        base_url: "https://api.together.xyz/v1",
+        needs_key: true,
+    },
+    Template {
+        id: "ollama",
+        name: "Ollama (local)",
+        api: "openai-compatible",
+        base_url: "http://localhost:11434/v1",
+        needs_key: false,
+    },
+    Template {
+        id: "lmstudio",
+        name: "LM Studio (local)",
+        api: "openai-compatible",
+        base_url: "http://localhost:1234/v1",
+        needs_key: false,
+    },
+];
+
+#[derive(Clone, Debug)]
+pub enum Choice {
+    Template(usize),
+    Custom(&'static str),
+    Existing(String),
+    Delete(String),
+}
+
+pub fn choices(config: &Value, scoped_config: &Value) -> Vec<(Choice, String)> {
+    let mut choices = TEMPLATES
+        .iter()
+        .enumerate()
+        .map(|(index, template)| {
+            let credential = if template.needs_key { "API key" } else { "no key needed" };
+            (
+                Choice::Template(index),
+                format!("{}  ·  {}  ·  {credential}", template.name, template.base_url),
+            )
+        })
+        .collect::<Vec<_>>();
+    choices.push((Choice::Custom("openai-compatible"), "Custom OpenAI-compatible API…".into()));
+    choices.push((Choice::Custom("anthropic"), "Custom Anthropic-compatible API…".into()));
+    if let Some(providers) = config.get("provider").and_then(Value::as_object) {
+        choices.extend(providers.keys().map(|id| {
+            let name = providers
+                .get(id)
+                .and_then(|value| value.get("name"))
+                .and_then(Value::as_str)
+                .unwrap_or(id);
+            (Choice::Existing(id.clone()), format!("Edit {name} ({id})"))
+        }));
+    }
+    if let Some(providers) = scoped_config.get("provider").and_then(Value::as_object) {
+        choices.extend(providers.iter().map(|(id, provider)| {
+            let name = provider.get("name").and_then(Value::as_str).unwrap_or(id);
+            (Choice::Delete(id.clone()), format!("Delete configured profile {name} ({id})"))
+        }));
+    }
+    choices
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ProviderDraft {
+    pub id: String,
+    pub name: String,
+    pub api: String,
+    pub base_url: String,
+    pub api_key: String,
+    pub authorization: String,
+    pub timeout_ms: String,
+    pub headers: String,
+    pub enabled: bool,
+    pub default_model: String,
+}
+
+impl ProviderDraft {
+    pub fn from_template(template: Template) -> Self {
+        Self {
+            id: template.id.into(),
+            name: template.name.into(),
+            api: template.api.into(),
+            base_url: template.base_url.into(),
+            headers: "{}".into(),
+            enabled: true,
+            default_model: String::new(),
+            ..Self::default()
+        }
+    }
+
+    pub fn custom(api: &'static str) -> Self {
+        Self { api: api.into(), headers: "{}".into(), enabled: true, ..Self::default() }
+    }
+
+    pub fn from_config(id: &str, config: &Value) -> Self {
+        let entry = config.get("provider").and_then(|value| value.get(id));
+        let template = TEMPLATES.iter().find(|template| template.id == id).copied();
+        let string = |key: &str| {
+            entry
+                .and_then(|value| value.get(key))
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string()
+        };
+        let mut headers = entry
+            .and_then(|value| value.get("headers"))
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        if let Some(options_headers) = entry
+            .and_then(|value| value.get("options"))
+            .and_then(|value| value.get("headers"))
+            .and_then(Value::as_object)
+        {
+            headers.extend(options_headers.clone());
+        }
+        let authorization = headers
+            .keys()
+            .find(|key| key.eq_ignore_ascii_case("authorization"))
+            .cloned()
+            .and_then(|key| headers.remove(&key))
+            .and_then(|value| value.as_str().map(str::to_owned))
+            .unwrap_or_default();
+        Self {
+            id: id.into(),
+            name: string("name"),
+            api: {
+                let configured = string("api");
+                if configured.is_empty() {
+                    template.map_or(configured, |template| template.api.into())
+                } else {
+                    configured
+                }
+            },
+            base_url: entry
+                .and_then(|value| value.get("baseURL").or_else(|| value.get("baseUrl")))
+                .or_else(|| entry.and_then(|value| value.get("base_url")))
+                .and_then(Value::as_str)
+                .or_else(|| {
+                    entry.and_then(|value| {
+                        ["baseURL", "base_url", "endpoint", "baseUrl"]
+                            .iter()
+                            .find_map(|key| value.get("options")?.get(*key)?.as_str())
+                    })
+                })
+                .or_else(|| template.map(|template| template.base_url))
+                .unwrap_or_default()
+                .to_string(),
+            api_key: entry
+                .and_then(|value| value.get("apiKey").or_else(|| value.get("api_key")))
+                .or_else(|| {
+                    entry.and_then(|value| {
+                        ["apiKey", "api_key", "key", "token"]
+                            .iter()
+                            .find_map(|key| value.get("options")?.get(*key))
+                    })
+                })
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+            authorization,
+            timeout_ms: entry
+                .and_then(|value| value.get("timeoutMs"))
+                .and_then(Value::as_u64)
+                .map(|value| value.to_string())
+                .unwrap_or_default(),
+            headers: serde_json::to_string(&Value::Object(headers)).unwrap_or_else(|_| "{}".into()),
+            enabled: !entry
+                .and_then(|value| value.get("disabled"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            default_model: config
+                .get("model")
+                .and_then(Value::as_str)
+                .and_then(|model| model.strip_prefix(&format!("{id}/")))
+                .unwrap_or_default()
+                .to_string(),
+        }
+    }
+
+    pub fn field(&self, index: usize) -> &str {
+        match index {
+            0 => &self.id,
+            1 => &self.name,
+            2 => &self.api,
+            3 => &self.base_url,
+            4 => &self.api_key,
+            5 => &self.authorization,
+            6 => &self.timeout_ms,
+            7 => &self.headers,
+            8 => {
+                if self.enabled {
+                    "on"
+                } else {
+                    "off"
+                }
+            }
+            _ => &self.default_model,
+        }
+    }
+
+    pub fn field_mut(&mut self, index: usize) -> &mut String {
+        match index {
+            0 => &mut self.id,
+            1 => &mut self.name,
+            2 => &mut self.api,
+            3 => &mut self.base_url,
+            4 => &mut self.api_key,
+            5 => &mut self.authorization,
+            6 => &mut self.timeout_ms,
+            7 => &mut self.headers,
+            8 => &mut self.headers,
+            _ => &mut self.default_model,
+        }
+    }
+
+    pub fn to_value(&self) -> Result<Value, String> {
+        let id = self.id.trim();
+        if id.is_empty()
+            || !id.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+        {
+            return Err("provider id must use only letters, numbers, `-`, or `_`".into());
+        }
+        if self.base_url.trim().is_empty()
+            || !(self.base_url.starts_with("http://") || self.base_url.starts_with("https://"))
+        {
+            return Err("enter a base URL beginning with http:// or https://".into());
+        }
+        let api = self.api.trim();
+        if !["openai", "openai-compatible", "anthropic", "google", "responses"].contains(&api) {
+            return Err(
+                "API must be openai, openai-compatible, anthropic, google, or responses".into()
+            );
+        }
+        let mut provider = Map::new();
+        provider.insert("api".into(), Value::String(api.into()));
+        provider.insert("baseURL".into(), Value::String(self.base_url.trim().into()));
+        provider.insert(
+            "name".into(),
+            if self.name.trim().is_empty() {
+                Value::Null
+            } else {
+                Value::String(self.name.trim().into())
+            },
+        );
+        provider.insert(
+            "apiKey".into(),
+            if self.api_key.is_empty() || !self.authorization.trim().is_empty() {
+                Value::Null
+            } else {
+                Value::String(self.api_key.clone())
+            },
+        );
+        let timeout = if !self.timeout_ms.trim().is_empty() {
+            let timeout = self
+                .timeout_ms
+                .trim()
+                .parse::<u64>()
+                .map_err(|_| "timeout must be a number of milliseconds".to_string())?;
+            Value::Number(timeout.into())
+        } else {
+            Value::Null
+        };
+        provider.insert("timeoutMs".into(), timeout);
+        provider.insert("disabled".into(), Value::Bool(!self.enabled));
+        let headers: Value = serde_json::from_str(&self.headers)
+            .map_err(|error| format!("headers must be valid JSON: {error}"))?;
+        let Value::Object(mut headers) = headers else {
+            return Err("headers must be a JSON object".into());
+        };
+        headers.retain(|key, _| !key.eq_ignore_ascii_case("authorization"));
+        if !self.authorization.trim().is_empty() {
+            headers.insert("Authorization".into(), Value::String(self.authorization.trim().into()));
+        }
+        provider.insert("headers".into(), Value::Object(headers));
+        Ok(Value::Object(provider))
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct SetupState {
+    pub index: usize,
+    pub form: bool,
+    pub field: usize,
+    pub input: Option<String>,
+    pub draft: ProviderDraft,
+    pub notice: String,
+}
+
+pub const FIELDS: &[&str] = &[
+    "Provider id",
+    "Display name",
+    "API dialect",
+    "Base URL",
+    "API key",
+    "Authorization header",
+    "Timeout (ms)",
+    "Headers (JSON)",
+    "Enabled",
+    "Default model id (optional)",
+    "Save provider",
+];
+
+pub const DIALECTS: &[&str] = &["openai-compatible", "openai", "anthropic", "google", "responses"];

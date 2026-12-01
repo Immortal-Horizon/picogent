@@ -141,6 +141,8 @@ pub struct Settings {
     pub sidebar: Sidebar,
     pub diff_view: DiffView,
     pub show_thinking: bool,
+    /// Whether reasoning blocks begin expanded in the transcript.
+    pub thinking_expanded: bool,
     /// Whether the interface marks state changes with motion.
     ///
     /// Was parsed and never read, under a comment saying so. It now gates
@@ -161,6 +163,7 @@ impl Default for Settings {
             sidebar: Sidebar::Auto,
             diff_view: DiffView::Auto,
             show_thinking: true,
+            thinking_expanded: false,
             animations: true,
             sessions: 20,
         }
@@ -175,7 +178,14 @@ impl Settings {
     /// compatibility with the existing settings editor.
     #[must_use]
     pub fn from_config(config: &Config) -> (Settings, Vec<String>) {
-        Self::resolve(&config.tui, config.theme.as_deref())
+        let (mut settings, problems) = Self::resolve(&config.tui, config.theme.as_deref());
+        settings.thinking_expanded = config
+            .document
+            .get("tui")
+            .and_then(|value| value.get("thinkingExpanded"))
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        (settings, problems)
     }
 
     fn resolve(tui: &TuiConfig, top_level_theme: Option<&str>) -> (Settings, Vec<String>) {

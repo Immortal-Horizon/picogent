@@ -216,6 +216,14 @@ pub fn handle_event(
             app.file_index = 0;
             true
         }
+        Event::Paste(text) if app.mode() == ModeKind::ProviderSetup => {
+            if let Some(input) = &mut app.provider_setup.input {
+                input.push_str(&text);
+                true
+            } else {
+                false
+            }
+        }
         Event::Resize(width, _) => {
             app.rerender_diff(width);
             true
@@ -249,6 +257,17 @@ pub fn handle_key(app: &mut App, runtime: &Runtime, tokio: &tokio::runtime::Hand
 
     if ctrl && matches!(key.code, KeyCode::Char('c')) {
         app.should_quit = true;
+        return;
+    }
+
+    // Ctrl+X is available from every overlay, including permission and question
+    // prompts; Esc retains each mode's normal cancel/reject behavior.
+    if ctrl && matches!(key.code, KeyCode::Char('x')) {
+        if app.running() {
+            app.interrupt(runtime, tokio);
+        } else {
+            app.set_status("nothing is running");
+        }
         return;
     }
 
@@ -292,6 +311,7 @@ pub fn handle_key(app: &mut App, runtime: &Runtime, tokio: &tokio::runtime::Hand
         ModeKind::Confirm => handle_confirm_key(app, runtime, tokio, key),
         ModeKind::Palette => handle_palette_key(app, runtime, tokio, key),
         ModeKind::Settings => handle_settings_key(app, runtime, key),
+        ModeKind::ProviderSetup => handle_provider_setup_key(app, runtime, key),
         ModeKind::ConfigRecovery => handle_config_recovery_key(app, runtime, key),
         ModeKind::Menu => handle_menu_key(app, runtime, tokio, key),
         ModeKind::Picking => handle_pick_key(app, key),
@@ -322,6 +342,9 @@ fn handle_pick_key(app: &mut App, key: KeyEvent) {
         KeyCode::Up | KeyCode::Char('k') => app.move_pick(-1),
         KeyCode::Down | KeyCode::Char('j') => app.move_pick(1),
         KeyCode::Enter => {
+            if app.toggle_picked_reasoning() {
+                return;
+            }
             if let Err(err) = app.open_menu() {
                 app.cancel_pick();
                 app.rows.push(Row::Notice { text: err });
@@ -604,7 +627,7 @@ fn handle_settings_key(app: &mut App, runtime: &Runtime, key: KeyEvent) {
         KeyCode::Up | KeyCode::Char('k') => {
             app.settings_index = app.settings_index.saturating_sub(1)
         }
-        KeyCode::Down | KeyCode::Char('j') => app.settings_index = (app.settings_index + 1).min(8),
+        KeyCode::Down | KeyCode::Char('j') => app.settings_index = (app.settings_index + 1).min(10),
         KeyCode::Enter | KeyCode::Char(' ') => {
             use crate::config_model::ConfigArea;
             use serde_json::json;
@@ -624,6 +647,11 @@ fn handle_settings_key(app: &mut App, runtime: &Runtime, key: KeyEvent) {
                         .unwrap_or_default(),
                 );
                 app.settings_notice = "Type a value · Enter save · Esc cancel".into();
+                return;
+            }
+            if app.settings_index == 10 {
+                app.provider_setup = crate::tui::providers::SetupState::default();
+                app.enter(crate::tui::state::Mode::ProviderSetup);
                 return;
             }
             let previous_settings = app.settings.clone();
@@ -674,6 +702,10 @@ fn handle_settings_key(app: &mut App, runtime: &Runtime, key: KeyEvent) {
                     ("tui.showThinking", json!(app.settings.show_thinking))
                 }
                 7 => {
+                    app.settings.thinking_expanded = !app.settings.thinking_expanded;
+                    ("tui.thinkingExpanded", json!(app.settings.thinking_expanded))
+                }
+                8 => {
                     app.settings.animations = !app.settings.animations;
                     ("tui.animations", json!(app.settings.animations))
                 }
@@ -686,6 +718,13 @@ fn handle_settings_key(app: &mut App, runtime: &Runtime, key: KeyEvent) {
             let result = persist_config_setting(app, runtime, key, value);
             match result {
                 Ok(()) => {
+                    if key == "tui.thinkingExpanded" {
+                        for row in &mut app.rows {
+                            if let Row::Reasoning { expanded, .. } = row {
+                                *expanded = app.settings.thinking_expanded;
+                            }
+                        }
+                    }
                     app.settings_notice = format!(
                         "Saved to {} · theme and view preferences apply now; restart for mouse capture and session limit",
                         if app.settings_area == ConfigArea::Global {
@@ -711,6 +750,219 @@ fn handle_settings_key(app: &mut App, runtime: &Runtime, key: KeyEvent) {
     }
 }
 
+fn handle_provider_setup_key(app: &mut App, runtime: &Runtime, key: KeyEvent) {
+    use crate::tui::providers::{Choice, DIALECTS, SetupState, TEMPLATES};
+    use crate::tui::state::Mode;
+
+    if app.provider_setup.form {
+        if let Some(input) = &mut app.provider_setup.input {
+            match key.code {
+                KeyCode::Esc => app.provider_setup.input = None,
+                KeyCode::Backspace => {
+                    input.pop();
+                }
+                KeyCode::Char('u') if ctrl(key) => input.clear(),
+                KeyCode::Char(c) if !ctrl(key) => input.push(c),
+                KeyCode::Enter => {
+                    let field = app.provider_setup.field;
+                    let value = app.provider_setup.input.take().unwrap_or_default();
+                    *app.provider_setup.draft.field_mut(field) = value;
+                    app.provider_setup.notice = "Updated locally · save to write the config".into();
+                }
+                _ => {}
+            }
+            return;
+        }
+
+        match key.code {
+            KeyCode::Esc => {
+                app.provider_setup.form = false;
+                app.provider_setup.notice.clear();
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                app.provider_setup.field = app.provider_setup.field.saturating_sub(1);
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                app.provider_setup.field =
+                    (app.provider_setup.field + 1).min(crate::tui::providers::FIELDS.len() - 1);
+            }
+            KeyCode::Left | KeyCode::Right if matches!(app.provider_setup.field, 2 | 8) => {
+                if app.provider_setup.field == 2 {
+                    let current = DIALECTS
+                        .iter()
+                        .position(|dialect| *dialect == app.provider_setup.draft.api)
+                        .unwrap_or(0);
+                    let next = if matches!(key.code, KeyCode::Left) {
+                        current.saturating_sub(1)
+                    } else {
+                        (current + 1).min(DIALECTS.len() - 1)
+                    };
+                    app.provider_setup.draft.api = DIALECTS[next].into();
+                } else {
+                    app.provider_setup.draft.enabled = !app.provider_setup.draft.enabled;
+                }
+            }
+            KeyCode::Enter | KeyCode::Char(' ') => {
+                let field = app.provider_setup.field;
+                if field == crate::tui::providers::FIELDS.len() - 1 {
+                    let draft = app.provider_setup.draft.clone();
+                    let value = match draft.to_value() {
+                        Ok(value) => value,
+                        Err(error) => {
+                            app.provider_setup.notice = error;
+                            return;
+                        }
+                    };
+                    let key = format!("provider.{}", draft.id.trim());
+                    match persist_provider_setting(app, runtime, &key, value) {
+                        Ok(()) => {
+                            if !draft.default_model.trim().is_empty() {
+                                let prefix = format!("{}/", draft.id.trim());
+                                let model = draft.default_model.trim();
+                                let model = if model.starts_with(&prefix) {
+                                    model.to_string()
+                                } else {
+                                    format!("{prefix}{model}")
+                                };
+                                match persist_config_setting(
+                                    app,
+                                    runtime,
+                                    "model",
+                                    serde_json::Value::String(model),
+                                ) {
+                                    Ok(()) => {}
+                                    Err(crate::config_model::ConfigEditError::MissingFile(
+                                        edit,
+                                    )) => {
+                                        request_config_recovery(app, edit);
+                                        return;
+                                    }
+                                    Err(error) => {
+                                        app.provider_setup.notice = format!(
+                                            "Provider saved, but default model failed: {error}"
+                                        );
+                                        return;
+                                    }
+                                }
+                            }
+                            app.provider_setup.form = false;
+                            app.provider_setup.notice.clear();
+                            app.settings_notice = format!(
+                                "Provider `{}`{} saved to {} · restart Picogent to use it",
+                                draft.id.trim(),
+                                if draft.default_model.trim().is_empty() {
+                                    ""
+                                } else {
+                                    " and set as default"
+                                },
+                                if app.settings_area == crate::config_model::ConfigArea::Global {
+                                    "global config"
+                                } else {
+                                    "project config"
+                                },
+                            );
+                            app.enter(Mode::Settings);
+                        }
+                        Err(crate::config_model::ConfigEditError::MissingFile(edit)) => {
+                            request_config_recovery(app, edit);
+                        }
+                        Err(error) => app.provider_setup.notice = format!("Save failed: {error}"),
+                    }
+                } else if field == 2 {
+                    app.provider_setup.notice = "Use ←/→ to choose the API dialect".into();
+                } else if field == 8 {
+                    app.provider_setup.draft.enabled = !app.provider_setup.draft.enabled;
+                } else {
+                    app.provider_setup.input =
+                        Some(app.provider_setup.draft.field(field).to_string());
+                    app.provider_setup.notice = match field {
+                        4 => "API key is hidden · Ctrl+U clears it · Enter accepts · Esc cancels".into(),
+                        5 => "Full Authorization value, e.g. Bearer <key> · stored as a secret header".into(),
+                        7 => "Enter a JSON object of additional request headers · Enter accepts · Esc cancels".into(),
+                        9 => "Model id only, without the provider prefix · blank leaves the current default".into(),
+                        _ => "Type value · Ctrl+U clears · Enter accepts · Esc cancels".into(),
+                    };
+                }
+            }
+            _ => {}
+        }
+        return;
+    }
+
+    if matches!(key.code, KeyCode::Esc | KeyCode::Tab) {
+        app.enter(Mode::Settings);
+        return;
+    }
+    let (config, scoped_config) = runtime
+        .config_walk
+        .lock()
+        .ok()
+        .map(|walk| {
+            let target = walk.target_for(app.settings_area);
+            let scoped = walk
+                .layers
+                .iter()
+                .find(|layer| layer.path == target)
+                .map(|layer| layer.values.clone())
+                .unwrap_or(serde_json::Value::Null);
+            (walk.tree.clone(), scoped)
+        })
+        .unwrap_or((serde_json::Value::Null, serde_json::Value::Null));
+    let choices = crate::tui::providers::choices(&config, &scoped_config);
+    match key.code {
+        KeyCode::Up | KeyCode::Char('k') => {
+            app.provider_setup.index = app.provider_setup.index.saturating_sub(1)
+        }
+        KeyCode::Down | KeyCode::Char('j') => {
+            app.provider_setup.index =
+                (app.provider_setup.index + 1).min(choices.len().saturating_sub(1));
+        }
+        KeyCode::Enter => {
+            let Some((choice, _)) = choices.get(app.provider_setup.index) else { return };
+            if let crate::tui::providers::Choice::Delete(id) = choice {
+                let profile_name = scoped_config
+                    .get("provider")
+                    .and_then(|providers| providers.get(id))
+                    .and_then(|provider| provider.get("name"))
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or(id);
+                app.enter(Mode::Confirm(Box::new(crate::tui::state::Confirm {
+                    kind: crate::tui::state::ConfirmKind::DeleteProviderProfile {
+                        id: id.clone(),
+                        name: profile_name.to_string(),
+                        area: app.settings_area,
+                    },
+                    preview: "Only the configured entry in this file will be removed; provider templates are untouched.".into(),
+                    removed_messages: 0,
+                    removed_parts: 0,
+                    choice: 0,
+                })));
+                return;
+            }
+            let draft = match choice {
+                Choice::Template(index) => TEMPLATES
+                    .get(*index)
+                    .copied()
+                    .map(crate::tui::providers::ProviderDraft::from_template),
+                Choice::Custom(api) => Some(crate::tui::providers::ProviderDraft::custom(api)),
+                Choice::Existing(id) => {
+                    Some(crate::tui::providers::ProviderDraft::from_config(id, &config))
+                }
+                Choice::Delete(_) => None,
+            };
+            let Some(draft) = draft else { return };
+            app.provider_setup = SetupState {
+                form: true,
+                draft,
+                notice: "Enter edits · ↑/↓ fields · ←/→ dialect and enabled · save at bottom"
+                    .into(),
+                ..SetupState::default()
+            };
+        }
+        _ => {}
+    }
+}
+
 fn persist_config_setting(
     app: &mut App,
     runtime: &Runtime,
@@ -721,6 +973,57 @@ fn persist_config_setting(
         crate::config_model::ConfigEditError::Other("config lock is unavailable".to_string())
     })?;
     walk.set(app.settings_area, key, value)?;
+    app.settings = crate::settings::Settings::from_config(&walk.structured).0;
+    app.theme = app.settings.theme;
+    Ok(())
+}
+
+fn persist_provider_setting(
+    app: &mut App,
+    runtime: &Runtime,
+    key: &str,
+    value: serde_json::Value,
+) -> Result<(), crate::config_model::ConfigEditError> {
+    let mut walk = runtime.config_walk.lock().map_err(|_| {
+        crate::config_model::ConfigEditError::Other("config lock is unavailable".to_string())
+    })?;
+    let target = walk.target_for(app.settings_area);
+    let provider_id = key.strip_prefix("provider.").unwrap_or_default();
+    let existing = walk
+        .layers
+        .iter()
+        .find(|layer| layer.path == target)
+        .and_then(|layer| layer.values.get("provider"))
+        .and_then(|providers| providers.get(provider_id))
+        .and_then(serde_json::Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    let mut merged = existing;
+    if let Some(fields) = value.as_object() {
+        for (name, value) in fields {
+            merged.insert(name.clone(), value.clone());
+        }
+    }
+    // Promote the supported connection fields to their canonical locations.
+    // Retain any other options already present in the config, such as model
+    // overrides, while preventing old OpenCode aliases from shadowing edits.
+    let remove_options = if let Some(options) =
+        merged.get_mut("options").and_then(serde_json::Value::as_object_mut)
+    {
+        for name in [
+            "apiKey", "api_key", "key", "token", "baseURL", "base_url", "baseUrl", "endpoint",
+            "headers",
+        ] {
+            options.remove(name);
+        }
+        options.is_empty()
+    } else {
+        false
+    };
+    if remove_options {
+        merged.remove("options");
+    }
+    walk.set(app.settings_area, key, serde_json::Value::Object(merged))?;
     app.settings = crate::settings::Settings::from_config(&walk.structured).0;
     app.theme = app.settings.theme;
     Ok(())
@@ -755,7 +1058,7 @@ fn handle_config_recovery_key(app: &mut App, runtime: &Runtime, key: KeyEvent) {
                     }
                     app.pending_config_edit = None;
                     app.settings_notice =
-                        "Restored the startup copy and saved the requested key".into();
+                        "Restored the startup copy and applied the requested config change".into();
                     app.enter(crate::tui::state::Mode::Settings);
                 }
                 Err(error) => {
