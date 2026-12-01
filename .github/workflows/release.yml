@@ -176,17 +176,22 @@ jobs:
             exit 1
           fi
 
-      - name: Archive
+      - name: Stage release files
         shell: bash
         run: |
           mkdir -p staging
           cp "target/${{ matrix.target }}/release/${{ matrix.binary }}" staging/
           cp README.md LICENSE staging/
-          case "${{ matrix.archive }}" in
-            *.zip)      (cd staging && zip -r "../${{ matrix.archive }}" .) ;;
-            *.tar.gz)   tar -czf "${{ matrix.archive }}" -C staging . ;;
-          esac
-          rm -rf staging
+
+      - name: Archive ZIP
+        if: endsWith(matrix.archive, '.zip')
+        shell: pwsh
+        run: Compress-Archive -Path staging/* -DestinationPath "${{ matrix.archive }}" -CompressionLevel Optimal -Force
+
+      - name: Archive tarball
+        if: endsWith(matrix.archive, '.tar.gz')
+        shell: bash
+        run: tar -czf "${{ matrix.archive }}" -C staging .
 
       - uses: actions/upload-artifact@v4
         with:
