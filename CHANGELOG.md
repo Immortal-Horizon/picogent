@@ -12,6 +12,14 @@ with one departure, stated below.
 
 Nothing yet.
 
+## 1.2.0 — 2026-12-01
+
+### Fixed
+
+The live transcript now preserves complete streamed assistant and reasoning
+text when throttled updates contain cumulative snapshots, so words are no longer
+lost between published events.
+
 ## 1.1.0 — 2026-11-30
 
 ### Fixed
@@ -325,6 +333,7 @@ that promise for three surfaces, and backs two of them with tests:
 
 ---
 
-[Unreleased]: https://github.com/SurenaSKQ/picogent/compare/v1.1.0...HEAD
+[Unreleased]: https://github.com/SurenaSKQ/picogent/compare/v1.2.0...HEAD
+[1.2.0]: https://github.com/SurenaSKQ/picogent/releases/tag/v1.2.0
 [1.1.0]: https://github.com/SurenaSKQ/picogent/releases/tag/v1.1.0
 [1.0.0]: https://github.com/SurenaSKQ/picogent/releases/tag/v1.0.0
