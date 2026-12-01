@@ -15,6 +15,8 @@
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyEventState, KeyModifiers};
 use picogent::tui::state::{App, DiffOverlay, Mode, ModeKind, Row};
+use ratatui::Terminal;
+use ratatui::backend::TestBackend;
 use serde_json::json;
 
 mod support {
@@ -63,6 +65,15 @@ fn with_transcript(harness: &support::Harness) -> App {
         app.rows.push(Row::User { id: format!("msg_{index}"), text: format!("message {index}") });
     }
     app
+}
+
+/// The renderer measures wrapped content and the actual terminal viewport.
+/// Scroll-key tests need the same layout pass the event loop performs before
+/// it accepts the first key.
+fn layout_transcript(app: &mut App) {
+    let height = app.viewport.saturating_add(8).min(u16::MAX as usize) as u16;
+    let mut terminal = Terminal::new(TestBackend::new(100, height)).expect("terminal");
+    terminal.draw(|frame| picogent::tui::ui::draw(frame, app)).expect("draw");
 }
 
 // The base mode: typing
@@ -152,6 +163,8 @@ fn ctrl_n_still_reaches_its_binding() {
 fn arrows_scroll_the_transcript() {
     let harness = harness();
     let mut app = with_transcript(&harness);
+    app.composer = "draft".into();
+    layout_transcript(&mut app);
     app.scroll = 0;
     press(&harness, &mut app, KeyCode::Down);
     assert_eq!(app.scroll, 1, "Down scrolls forward");
@@ -174,19 +187,22 @@ fn scrolling_down_by_hand_reaches_the_same_bottom_as_jumping_there() {
     let harness = harness();
     let mut by_hand = with_transcript(&harness);
     by_hand.viewport = 20;
+    layout_transcript(&mut by_hand);
     for _ in 0..200 {
         press(&harness, &mut by_hand, KeyCode::Down);
     }
 
     let mut jumped = with_transcript(&harness);
     jumped.viewport = 20;
+    layout_transcript(&mut jumped);
     jumped.scroll_to_end();
 
     assert_eq!(
         by_hand.scroll, jumped.scroll,
         "the newest row must be the last one visible either way"
     );
-    assert_eq!(by_hand.scroll, 10, "30 rows with a 20-row viewport");
+    assert_eq!(by_hand.scroll, by_hand.scroll_max());
+    assert!(by_hand.scroll > 0, "the rendered transcript must exceed its viewport");
 }
 
 /// A transcript shorter than the viewport scrolls to the top, not past it.
@@ -202,6 +218,7 @@ fn a_transcript_shorter_than_the_screen_scrolls_to_zero() {
     for index in 0..3 {
         app.rows.push(Row::User { id: format!("m{index}"), text: "hi".into() });
     }
+    layout_transcript(&mut app);
     for _ in 0..50 {
         press(&harness, &mut app, KeyCode::Down);
     }
@@ -483,6 +500,7 @@ fn page_keys_move_by_ten() {
     for _ in 0..30 {
         app.rows.push(Row::Notice { text: "a line".into() });
     }
+    layout_transcript(&mut app);
     app.scroll = 0;
     press(&harness, &mut app, KeyCode::PageDown);
     assert_eq!(app.scroll, 10, "PageDown moves by ten");
