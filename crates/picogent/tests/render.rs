@@ -134,7 +134,11 @@ fn every_row_type_renders() {
     app.rows = vec![
         Row::User { id: "msg_u1".into(), text: "a question".into() },
         Row::Assistant { id: "msg_a1".into(), text: "an answer".into() },
-        Row::Reasoning { text: "thinking".into() },
+        Row::Reasoning {
+            id: "msg_reasoning".into(),
+            text: "thinking".into(),
+            expanded: false,
+        },
         Row::Tool {
             id: "call_1".into(),
             name: "read".into(),

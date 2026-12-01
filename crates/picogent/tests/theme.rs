@@ -50,7 +50,11 @@ fn busy(theme: Theme) -> App {
             id: "m2".into(),
             text: "it asks before a revert that cannot be taken back".into(),
         },
-        Row::Reasoning { text: "the user picked an old message".into() },
+        Row::Reasoning {
+            id: "m_reasoning".into(),
+            text: "the user picked an old message".into(),
+            expanded: false,
+        },
         Row::Tool {
             id: "t1".into(),
             name: "read".into(),
