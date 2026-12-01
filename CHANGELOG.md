@@ -14,6 +14,8 @@ Nothing yet.
 
 ## 1.2.0 — 2026-12-01
 
+Current version is `1.2.0`.
+
 ### Fixed
 
 The live transcript now preserves complete streamed assistant and reasoning
