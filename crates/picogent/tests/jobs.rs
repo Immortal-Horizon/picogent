@@ -110,9 +110,8 @@ fn every_running_command_is_counted() {
     assert!(render(&mut app, 100, 24).join("\n").contains("3 running"));
 }
 
-/// A finished command needs no status line. It is in the transcript as its
-/// completion notice, and a status bar that keeps counting finished builds is
-/// one more number to track.
+/// A finished command stays available in the job history but is no longer
+/// counted as running in either the status hint or the activity panel.
 #[test]
 fn a_finished_command_stops_being_advertised() {
     let harness = support::harness();
@@ -128,10 +127,8 @@ fn a_finished_command_stops_being_advertised() {
     );
 
     let screen = render(&mut app, 100, 24).join("\n");
-    assert!(
-        !screen.contains("running"),
-        "a finished build is still advertised as running:\n{screen}"
-    );
+    assert_eq!(app.jobs_hint().as_deref(), Some("/jobs"));
+    assert!(screen.contains("0 running · 1 total"), "the history count is wrong:\n{screen}");
 }
 
 /// Another session's build is not this screen's business. Listing it would invite
