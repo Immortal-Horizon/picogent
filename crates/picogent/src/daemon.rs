@@ -257,7 +257,7 @@ fn socket_path() -> PathBuf {
 
 #[cfg(unix)]
 pub async fn serve() -> Result<(), String> {
-    use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+    use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
     use tokio::net::UnixListener;
 
     let path = socket_path();
@@ -299,6 +299,9 @@ pub async fn serve() -> Result<(), String> {
         .map_err(|err| format!("cannot bind daemon socket {}: {err}", path.display()))?;
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
         .map_err(|err| format!("cannot protect daemon socket {}: {err}", path.display()))?;
+    let socket_owner = std::fs::symlink_metadata(&path)
+        .map_err(|err| format!("cannot inspect daemon socket owner: {err}"))?
+        .uid();
     tracing::info!(socket = %path.display(), "daemon listening");
 
     let (shutdown, mut stopped) = tokio::sync::watch::channel(false);
@@ -314,7 +317,7 @@ pub async fn serve() -> Result<(), String> {
                 let shutdown = shutdown.clone();
                 let state = Arc::clone(&state);
                 tokio::spawn(async move {
-                    if let Err(err) = handle_unix_connection(stream, shutdown, state).await {
+                    if let Err(err) = handle_unix_connection(stream, socket_owner, shutdown, state).await {
                         tracing::debug!(error = %err, "daemon client disconnected with an error");
                     }
                 });
@@ -330,10 +333,24 @@ pub async fn serve() -> Result<(), String> {
 #[cfg(unix)]
 async fn handle_unix_connection(
     stream: tokio::net::UnixStream,
+    socket_owner: u32,
     shutdown: tokio::sync::watch::Sender<bool>,
     state: Arc<DaemonState>,
 ) -> Result<(), String> {
+    let peer = stream
+        .peer_cred()
+        .map_err(|err| format!("cannot verify daemon peer credentials: {err}"))?;
+    verify_unix_peer_uid(peer.uid(), socket_owner)?;
     handle_connection(stream, shutdown, state).await
+}
+
+#[cfg(unix)]
+fn verify_unix_peer_uid(peer_uid: u32, socket_owner: u32) -> Result<(), String> {
+    if peer_uid == socket_owner {
+        Ok(())
+    } else {
+        Err(format!("daemon peer uid {peer_uid} does not match socket owner uid {socket_owner}"))
+    }
 }
 
 async fn handle_connection<S>(
@@ -1243,6 +1260,35 @@ where
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unix_peer_uid_must_match_the_socket_owner() {
+        let (server, client) = tokio::net::UnixStream::pair().expect("socket pair");
+        let server_peer = server.peer_cred().expect("server peer credentials");
+        let client_peer = client.peer_cred().expect("client peer credentials");
+
+        assert_eq!(server_peer.uid(), client_peer.uid());
+        verify_unix_peer_uid(server_peer.uid(), client_peer.uid()).expect("matching uid accepted");
+        assert!(
+            verify_unix_peer_uid(server_peer.uid(), client_peer.uid().wrapping_add(1)).is_err()
+        );
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn user_restricted_pipe_accepts_the_current_user() {
+        use tokio::net::windows::named_pipe::ClientOptions;
+
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system clock")
+            .as_nanos();
+        let name = format!(r"\\.\pipe\picogent-test-{}-{nonce}", std::process::id());
+        let server = create_user_pipe(&name, true).expect("restricted pipe");
+        let _client = ClientOptions::new().open(&name).expect("same-user pipe client");
+        server.connect().await.expect("client connects");
+    }
+
     #[tokio::test]
     async fn follower_replays_and_returns_the_last_durable_cursor() {
         use tokio::io::AsyncReadExt;
@@ -1509,14 +1555,9 @@ fn pipe_name() -> String {
 
 #[cfg(windows)]
 pub async fn serve() -> Result<(), String> {
-    use tokio::net::windows::named_pipe::ServerOptions;
-
     let name = pipe_name();
     let state = Arc::new(DaemonState::new()?);
-    let mut server = ServerOptions::new()
-        .first_pipe_instance(true)
-        .create(&name)
-        .map_err(|err| format!("cannot create daemon pipe: {err}"))?;
+    let mut server = create_user_pipe(&name, true)?;
     tracing::info!(pipe = %name, "daemon listening");
     let (shutdown, mut stopped) = tokio::sync::watch::channel(false);
     loop {
@@ -1536,13 +1577,79 @@ pub async fn serve() -> Result<(), String> {
                         tracing::debug!(error = %err, "daemon client disconnected with an error");
                     }
                 });
-                server = ServerOptions::new()
-                    .create(&name)
-                    .map_err(|err| format!("cannot create daemon pipe instance: {err}"))?;
+                server = create_user_pipe(&name, false)?;
             }
         }
     }
     Ok(())
+}
+
+#[cfg(windows)]
+fn create_user_pipe(
+    name: &str,
+    first_instance: bool,
+) -> Result<tokio::net::windows::named_pipe::NamedPipeServer, String> {
+    use std::ffi::c_void;
+    use std::mem::size_of;
+    use std::ptr::{self, NonNull};
+    use tokio::net::windows::named_pipe::ServerOptions;
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+    };
+    use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
+
+    struct SecurityDescriptor(NonNull<c_void>);
+
+    impl Drop for SecurityDescriptor {
+        fn drop(&mut self) {
+            // SAFETY: ConvertStringSecurityDescriptorToSecurityDescriptorW allocated this
+            // descriptor with LocalAlloc, and this owner frees it exactly once after pipe
+            // creation has synchronously consumed the SECURITY_ATTRIBUTES pointer.
+            unsafe { LocalFree(self.0.as_ptr()) };
+        }
+    }
+
+    // A protected DACL granting generic access only to the pipe object's owner.
+    // The pipe owner is the daemon's token owner, so other OS users have no ACE.
+    let sddl: Vec<u16> = "D:P(A;;GA;;;OW)\0".encode_utf16().collect();
+    let mut descriptor_ptr = ptr::null_mut();
+    // SAFETY: `sddl` is NUL-terminated and remains alive for the call; the API
+    // writes an allocated security descriptor pointer to `descriptor_ptr`.
+    let converted = unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl.as_ptr(),
+            SDDL_REVISION_1,
+            &mut descriptor_ptr,
+            ptr::null_mut(),
+        )
+    };
+    if converted == 0 {
+        return Err(format!(
+            "cannot build daemon pipe security descriptor: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    let descriptor = NonNull::new(descriptor_ptr)
+        .map(SecurityDescriptor)
+        .ok_or_else(|| "Windows returned an empty daemon pipe security descriptor".to_string())?;
+    let mut attributes = SECURITY_ATTRIBUTES {
+        nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: descriptor.0.as_ptr(),
+        bInheritHandle: 0,
+    };
+    let mut options = ServerOptions::new();
+    options.first_pipe_instance(first_instance).reject_remote_clients(true);
+    // SAFETY: `attributes` and its descriptor remain valid through the synchronous
+    // CreateNamedPipe call made by Tokio; neither pointer escapes this function.
+    unsafe {
+        options
+            .create_with_security_attributes_raw(
+                name,
+                (&mut attributes as *mut SECURITY_ATTRIBUTES).cast(),
+            )
+            .map_err(|err| format!("cannot create user-restricted daemon pipe: {err}"))
+    }
 }
 
 #[cfg(windows)]
