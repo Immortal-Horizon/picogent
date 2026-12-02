@@ -137,8 +137,15 @@ pub enum Commands {
     Tui {},
     /// Run the per-user daemon in the foreground
     Serve {},
+    /// Start the per-user daemon in the background if it is not running
+    DaemonStart {},
+    /// Stop the per-user daemon
+    DaemonStop {},
     /// Show whether the per-user daemon is reachable
     DaemonStatus {},
+    /// Internal daemon process entry point
+    #[command(name = "__daemon", hide = true)]
+    InternalDaemon {},
     /// Show version
     Version {},
 }

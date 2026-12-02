@@ -60,9 +60,14 @@ pub fn dispatch(args: Cli) -> Result<(), String> {
 
     match &args.command {
         Some(cli::Commands::Serve {}) => return tokio.block_on(daemon::serve()),
+        Some(cli::Commands::DaemonStart {}) => return tokio.block_on(daemon::start()),
+        Some(cli::Commands::DaemonStop {}) => return tokio.block_on(daemon::stop()),
         Some(cli::Commands::DaemonStatus {}) => return tokio.block_on(daemon::status()),
+        Some(cli::Commands::InternalDaemon {}) => return tokio.block_on(daemon::serve()),
         _ => {}
     }
+
+    tokio.block_on(daemon::ensure_running())?;
 
     let front_end = args.front_end();
     let cwd = args.cwd()?;
