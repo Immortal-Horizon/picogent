@@ -342,7 +342,7 @@ impl Runtime {
     ///
     /// Returns a message naming the problem if the store could not be read.
     pub async fn recover(&self) -> Result<Vec<Recovery>, String> {
-        self.manager.recover().await.map_err(|err| err.to_string())
+        self.manager.recover_project(&self.project).await.map_err(|err| err.to_string())
     }
 
     /// Re-reads config and reconnects MCP servers, applying the result as

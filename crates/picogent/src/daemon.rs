@@ -214,14 +214,23 @@ impl DaemonState {
         };
         let runtime = cell
             .get_or_try_init(|| async move {
-                crate::runtime::Runtime::with_shared_store_and_bus(
+                let runtime = crate::runtime::Runtime::with_shared_store_and_bus(
                     workspace,
                     store,
                     bus,
                     crate::runtime::FrontEnd::Terminal,
                 )
-                .await
-                .map(Arc::new)
+                .await?;
+                let recoveries = runtime.recover().await?;
+                for recovery in recoveries {
+                    tracing::info!(
+                        target: "picogent::daemon",
+                        session = %recovery.session,
+                        resumed = recovery.resumed,
+                        "recovered interrupted workspace session"
+                    );
+                }
+                Ok::<Arc<crate::runtime::Runtime>, String>(Arc::new(runtime))
             })
             .await?;
         Ok(Arc::clone(runtime))
