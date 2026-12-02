@@ -3464,23 +3464,44 @@ impl App {
     }
 
     fn reload(&mut self, runtime: &Runtime, tokio: &tokio::runtime::Handle) {
-        // Re-reads config and reconnects MCP servers. Without this a server that
-        // failed to start stays broken for the whole process, and editing config
-        // means restarting.
-        match tokio.block_on(runtime.reload()) {
+        // Workspace settings belong to the daemon runtime shared by every UI.
+        match tokio.block_on(crate::daemon::workspace_reload(&runtime.cwd)) {
             Ok(report) => {
                 let mut lines = Vec::new();
-                if !report.reconnected.is_empty() {
-                    lines.push(format!("reconnected {}", report.reconnected.join(", ")));
+                let reconnected = report["reconnected"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(serde_json::Value::as_str)
+                    .collect::<Vec<_>>();
+                if !reconnected.is_empty() {
+                    lines.push(format!("reconnected {}", reconnected.join(", ")));
                 }
-                if !report.removed.is_empty() {
-                    lines.push(format!("removed {}", report.removed.join(", ")));
+                let removed = report["removed"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(serde_json::Value::as_str)
+                    .collect::<Vec<_>>();
+                if !removed.is_empty() {
+                    lines.push(format!("removed {}", removed.join(", ")));
                 }
-                for (server, reason) in &report.failed {
-                    lines.push(format!("{server}: {reason}"));
+                if let Some(failed) = report["failed"].as_array() {
+                    for entry in failed {
+                        let server = entry
+                            .get(0)
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or("MCP server");
+                        let reason =
+                            entry.get(1).and_then(serde_json::Value::as_str).unwrap_or("failed");
+                        lines.push(format!("{server}: {reason}"));
+                    }
                 }
                 if lines.is_empty() {
-                    lines.push(format!("{} tools, unchanged", report.tools.len()));
+                    lines.push(format!(
+                        "{} tools, unchanged",
+                        report["tools"].as_array().map_or(0, Vec::len)
+                    ));
                 }
                 for line in lines {
                     self.push_row(Row::Notice { text: line });

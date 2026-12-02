@@ -382,6 +382,27 @@ where
                     Err(error) => ("error", serde_json::json!({"error": error})),
                 }
             }
+            "workspace.reload" => {
+                let result = match (request.workspace.as_deref(), request.mode.as_deref()) {
+                    (Some(workspace), Some(mode)) => state.runtime(workspace, mode).await,
+                    _ => Err("workspace.reload requires workspace and mode".to_string()),
+                };
+                match result {
+                    Ok(runtime) => match runtime.reload().await {
+                        Ok(report) => (
+                            "ok",
+                            serde_json::json!({
+                                "reconnected": report.reconnected,
+                                "removed": report.removed,
+                                "failed": report.failed,
+                                "tools": report.tools,
+                            }),
+                        ),
+                        Err(error) => ("error", serde_json::json!({"error": error})),
+                    },
+                    Err(error) => ("error", serde_json::json!({"error": error})),
+                }
+            }
             "sessions.list" => {
                 let result = match (request.workspace.as_deref(), request.mode.as_deref()) {
                     (Some(workspace), Some(mode)) => {
@@ -1398,6 +1419,29 @@ async fn request(
 
 fn print_status(response: Response) {
     println!("picogent daemon {} is running (pid {})", response.version, response.pid);
+}
+
+#[cfg(any(unix, windows))]
+pub async fn workspace_reload(workspace: &std::path::Path) -> Result<serde_json::Value, String> {
+    let response = request(
+        "workspace.reload",
+        Some(&workspace.to_string_lossy()),
+        Some("terminal"),
+        None,
+        None,
+        None,
+        serde_json::Value::Null,
+    )
+    .await?;
+    if response.status != "ok" {
+        return Err(response
+            .data
+            .get("error")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("daemon rejected workspace.reload: {}", response.status)));
+    }
+    Ok(response.data)
 }
 
 #[cfg(any(unix, windows))]
