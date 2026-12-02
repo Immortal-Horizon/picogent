@@ -178,6 +178,8 @@ fn with_sessions(app: &mut App, titles: &[String], open: usize) {
             title: Some(title.clone()),
             agent_id: None,
             model_ref: None,
+            permission_mode: neurust::permission::Mode::Prompt,
+            policy_generation: 0,
             created_at: index as i64,
             updated_at: index as i64,
             archived_at: None,

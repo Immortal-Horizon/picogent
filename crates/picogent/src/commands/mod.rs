@@ -37,6 +37,7 @@ pub async fn run(runtime: &Runtime, args: Cli) -> Result<(), String> {
                     model,
                     agent,
                     format,
+                    permission_mode: runtime.permissions.mode(),
                 },
             )
             .await

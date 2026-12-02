@@ -44,7 +44,7 @@ struct DaemonState {
     buses: tokio::sync::Mutex<std::collections::HashMap<PathBuf, neurust::bus::Bus>>,
     runtimes: tokio::sync::Mutex<
         std::collections::HashMap<
-            (PathBuf, String),
+            PathBuf,
             Arc<tokio::sync::OnceCell<Arc<crate::runtime::Runtime>>>,
         >,
     >,
@@ -121,13 +121,7 @@ impl DaemonState {
         if !workspace.is_dir() {
             return Err(format!("{} is not a directory", workspace.display()));
         }
-        let front_end = match mode {
-            "terminal" => crate::runtime::FrontEnd::Terminal,
-            "deny" => crate::runtime::FrontEnd::Headless(neurust::permission::Mode::DenyAll),
-            "auto" => crate::runtime::FrontEnd::Headless(neurust::permission::Mode::AutoAccept),
-            "bypass" => crate::runtime::FrontEnd::Headless(neurust::permission::Mode::Bypass),
-            other => return Err(format!("unknown daemon client mode `{other}`")),
-        };
+        let _ = permission_mode(mode)?;
         let store = Arc::clone(&self.store);
         let bus = {
             let mut buses = self.buses.lock().await;
@@ -139,7 +133,7 @@ impl DaemonState {
                 })
                 .clone()
         };
-        let key = (workspace.clone(), mode.to_string());
+        let key = workspace.clone();
         let cell = {
             let mut runtimes = self.runtimes.lock().await;
             Arc::clone(
@@ -148,12 +142,27 @@ impl DaemonState {
         };
         let runtime = cell
             .get_or_try_init(|| async move {
-                crate::runtime::Runtime::with_shared_store_and_bus(workspace, store, bus, front_end)
-                    .await
-                    .map(Arc::new)
+                crate::runtime::Runtime::with_shared_store_and_bus(
+                    workspace,
+                    store,
+                    bus,
+                    crate::runtime::FrontEnd::Terminal,
+                )
+                .await
+                .map(Arc::new)
             })
             .await?;
         Ok(Arc::clone(runtime))
+    }
+}
+
+fn permission_mode(mode: &str) -> Result<neurust::permission::Mode, String> {
+    match mode {
+        "terminal" => Ok(neurust::permission::Mode::Prompt),
+        "deny" => Ok(neurust::permission::Mode::DenyAll),
+        "auto" => Ok(neurust::permission::Mode::AutoAccept),
+        "bypass" => Ok(neurust::permission::Mode::Bypass),
+        other => Err(format!("unknown daemon client mode `{other}`")),
     }
 }
 
@@ -536,6 +545,8 @@ pub struct CreateSessionRequest {
     pub parent_id: Option<String>,
     #[serde(default)]
     pub forked_from: Option<String>,
+    #[serde(default)]
+    pub permission_mode: Option<neurust::permission::Mode>,
 }
 
 impl From<CreateSessionRequest> for neurust::session::CreateOptions {
@@ -546,6 +557,7 @@ impl From<CreateSessionRequest> for neurust::session::CreateOptions {
             model: request.model,
             parent_id: request.parent_id,
             forked_from: request.forked_from,
+            permission_mode: request.permission_mode,
         }
     }
 }
@@ -585,8 +597,9 @@ async fn create_session_in_daemon(
     mode: &str,
     data: serde_json::Value,
 ) -> Result<serde_json::Value, String> {
-    let request: CreateSessionRequest = serde_json::from_value(data)
+    let mut request: CreateSessionRequest = serde_json::from_value(data)
         .map_err(|err| format!("invalid session.create data: {err}"))?;
+    request.permission_mode.get_or_insert(permission_mode(mode)?);
     let runtime = state.runtime(workspace, mode).await?;
     for related_session in
         [request.parent_id.as_deref(), request.forked_from.as_deref()].into_iter().flatten()
@@ -608,6 +621,11 @@ async fn prompt_session_in_daemon(
         .map_err(|err| format!("invalid session.prompt data: {err}"))?;
     let runtime = state.runtime(workspace, mode).await?;
     let session = session_in_workspace(&runtime, session_id)?;
+    runtime
+        .manager
+        .set_mode(&session.id, permission_mode(mode)?)
+        .await
+        .map_err(|err| err.to_string())?;
     if request.queue {
         runtime.manager.queue(&session.id, request.input).await
     } else {
@@ -695,6 +713,7 @@ where
                 model: input.model,
                 agent: input.agent,
                 format: crate::cli::Format::Silent,
+                permission_mode: permission_mode(mode)?,
             },
         )
         .await?;
@@ -1077,6 +1096,8 @@ mod tests {
             title: None,
             agent_id: None,
             model_ref: None,
+            permission_mode: neurust::permission::Mode::DenyAll,
+            policy_generation: 0,
             created_at: 0,
             updated_at: 0,
             archived_at: None,
@@ -1097,12 +1118,14 @@ mod tests {
             model: Some("provider/model".to_string()),
             parent_id: None,
             forked_from: None,
+            permission_mode: Some(neurust::permission::Mode::Prompt),
         };
         let create =
             serde_json::from_value::<CreateSessionRequest>(serde_json::to_value(create).unwrap())
                 .unwrap();
         assert_eq!(create.title.as_deref(), Some("Review"));
         assert_eq!(create.agent.as_deref(), Some("build"));
+        assert_eq!(create.permission_mode, Some(neurust::permission::Mode::Prompt));
 
         let prompt = SessionPromptRequest {
             input: neurust::session::PromptInput::new("inspect the changes"),

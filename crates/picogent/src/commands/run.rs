@@ -51,12 +51,19 @@ pub async fn start(runtime: &Runtime, options: RunOptions) -> Result<StartedRun,
 
     let events = runtime.bus.subscribe();
     let session = match resolve_session(manager, &options).await? {
-        Some(session) => session,
+        Some(session) => {
+            manager
+                .set_mode(&session.id, options.permission_mode)
+                .await
+                .map_err(|err| err.to_string())?;
+            manager.get(&session.id).await.map_err(|err| err.to_string())?
+        }
         None => manager
             .create(CreateOptions {
                 title: None,
                 agent: options.agent.clone(),
                 model: options.model.clone(),
+                permission_mode: Some(options.permission_mode),
                 ..Default::default()
             })
             .await
@@ -64,7 +71,7 @@ pub async fn start(runtime: &Runtime, options: RunOptions) -> Result<StartedRun,
     };
     let model = runtime.describe_model(options.model.as_deref());
     let agent = options.agent.clone().unwrap_or_else(|| "build".to_string());
-    let deny_note = runtime.permissions.mode() == neurust::permission::Mode::DenyAll;
+    let deny_note = session.permission_mode == neurust::permission::Mode::DenyAll;
     if options.text.trim().is_empty() {
         return Ok(StartedRun {
             session,
@@ -133,6 +140,7 @@ pub struct RunOptions {
     pub model: Option<String>,
     pub agent: Option<String>,
     pub format: Format,
+    pub permission_mode: neurust::permission::Mode,
 }
 
 /// Resolves an explicit `--session` or the most recent session for `--continue`.
