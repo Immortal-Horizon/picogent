@@ -733,6 +733,7 @@ pub struct CreateSessionRequest {
 impl From<CreateSessionRequest> for neurust::session::CreateOptions {
     fn from(request: CreateSessionRequest) -> Self {
         Self {
+            id: None,
             title: request.title,
             agent: request.agent,
             model: request.model,
