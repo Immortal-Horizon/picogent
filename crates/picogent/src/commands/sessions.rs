@@ -45,30 +45,46 @@ pub fn list_rows(sessions: &[neurust_store::Session], format: Format) -> Result<
 pub fn replay(runtime: &Runtime, id: &str, after: i64, format: Format) -> Result<(), String> {
     let manager = &runtime.manager;
     let page = manager.replay(id, after).map_err(|err| err.to_string())?;
+    replay_data(id, after, &serde_json::to_value(page).map_err(|err| err.to_string())?, format)
+}
 
+pub fn replay_data(
+    id: &str,
+    after: i64,
+    page: &serde_json::Value,
+    format: Format,
+) -> Result<(), String> {
+    let cursor = page.get("cursor").and_then(serde_json::Value::as_i64).unwrap_or_default();
+    let events = page
+        .get("events")
+        .and_then(serde_json::Value::as_array)
+        .ok_or("daemon replay response has no events")?;
     if format == Format::Json {
         println!(
             "{}",
             serde_json::to_string_pretty(&json!({
                 "session": id,
                 "after": after,
-                "cursor": page.cursor,
-                "events": page.events,
+                "cursor": cursor,
+                "events": events,
             }))
             .map_err(|err| err.to_string())?
         );
         return Ok(());
     }
 
-    if page.events.is_empty() {
-        println!("no events after seq {after} (cursor {})", page.cursor);
+    if events.is_empty() {
+        println!("no events after seq {after} (cursor {cursor})");
         return Ok(());
     }
     println!("{:<5} {:<34} PAYLOAD", "SEQ", "EVENT");
-    for event in &page.events {
-        println!("{:<5} {:<34} {}", event.seq, event.kind, summarise(&event.payload));
+    for event in events {
+        let seq = event.get("seq").and_then(serde_json::Value::as_i64).unwrap_or_default();
+        let kind = event.get("type").and_then(serde_json::Value::as_str).unwrap_or("unknown");
+        let payload = event.get("payload").and_then(serde_json::Value::as_str).unwrap_or("");
+        println!("{seq:<5} {kind:<34} {}", summarise(payload));
     }
-    println!("\ncursor {}", page.cursor);
+    println!("\ncursor {cursor}");
     Ok(())
 }
 

@@ -23,6 +23,8 @@ struct Request {
     limit: Option<usize>,
     #[serde(default)]
     session: Option<String>,
+    #[serde(default)]
+    after: Option<i64>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -288,6 +290,34 @@ where
                     Err(error) => ("error", serde_json::json!({"error": error})),
                 }
             }
+            "session.replay" => {
+                let result = match (
+                    request.workspace.as_deref(),
+                    request.mode.as_deref(),
+                    request.session.as_deref(),
+                ) {
+                    (Some(workspace), Some(mode), Some(id)) => {
+                        state.runtime(workspace, mode).await.and_then(|runtime| {
+                            let session = runtime
+                                .store
+                                .session(id)
+                                .map_err(|err| err.to_string())?
+                                .filter(|session| session.project_id == runtime.project)
+                                .ok_or_else(|| format!("session `{id}` not found"))?;
+                            let page = runtime
+                                .manager
+                                .replay(&session.id, request.after.unwrap_or_default())
+                                .map_err(|err| err.to_string())?;
+                            serde_json::to_value(page).map_err(|err| err.to_string())
+                        })
+                    }
+                    _ => Err("session.replay requires workspace, mode, and session".to_string()),
+                };
+                match result {
+                    Ok(data) => ("ok", data),
+                    Err(error) => ("error", serde_json::json!({"error": error})),
+                }
+            }
             _ => ("unknown_operation", serde_json::Value::Null),
         }
     };
@@ -327,7 +357,7 @@ pub async fn status() -> Result<(), String> {
 
 #[cfg(unix)]
 pub async fn stop() -> Result<(), String> {
-    let response = request("shutdown", None, None, None, None).await?;
+    let response = request("shutdown", None, None, None, None, None).await?;
     if response.protocol != PROTOCOL_VERSION || response.status != "stopping" {
         return Err(format!("daemon refused shutdown (status {})", response.status));
     }
@@ -337,7 +367,7 @@ pub async fn stop() -> Result<(), String> {
 
 #[cfg(unix)]
 async fn probe() -> Result<Response, String> {
-    request("health", None, None, None, None).await
+    request("health", None, None, None, None, None).await
 }
 
 #[cfg(unix)]
@@ -347,6 +377,7 @@ async fn request(
     mode: Option<&str>,
     limit: Option<usize>,
     session: Option<&str>,
+    after: Option<i64>,
 ) -> Result<Response, String> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::UnixStream;
@@ -355,7 +386,7 @@ async fn request(
     let mut stream = UnixStream::connect(&path)
         .await
         .map_err(|err| format!("picogent daemon is not available at {}: {err}", path.display()))?;
-    let bytes = encode_request(operation, workspace, mode, limit, session)?;
+    let bytes = encode_request(operation, workspace, mode, limit, session, after)?;
     stream.write_all(&(bytes.len() as u32).to_be_bytes()).await.map_err(|err| err.to_string())?;
     stream.write_all(&bytes).await.map_err(|err| err.to_string())?;
     let mut length = [0_u8; 4];
@@ -379,6 +410,7 @@ fn encode_request(
     mode: Option<&str>,
     limit: Option<usize>,
     session: Option<&str>,
+    after: Option<i64>,
 ) -> Result<Vec<u8>, String> {
     serde_json::to_vec(&Request {
         protocol: PROTOCOL_VERSION,
@@ -387,6 +419,7 @@ fn encode_request(
         mode: mode.map(str::to_string),
         limit,
         session: session.map(str::to_string),
+        after,
     })
     .map_err(|err| err.to_string())
 }
@@ -447,7 +480,7 @@ pub async fn status() -> Result<(), String> {
 
 #[cfg(windows)]
 pub async fn stop() -> Result<(), String> {
-    let response = request("shutdown", None, None, None, None).await?;
+    let response = request("shutdown", None, None, None, None, None).await?;
     if response.protocol != PROTOCOL_VERSION || response.status != "stopping" {
         return Err(format!("daemon refused shutdown (status {})", response.status));
     }
@@ -457,7 +490,7 @@ pub async fn stop() -> Result<(), String> {
 
 #[cfg(windows)]
 async fn probe() -> Result<Response, String> {
-    request("health", None, None, None, None).await
+    request("health", None, None, None, None, None).await
 }
 
 #[cfg(windows)]
@@ -467,6 +500,7 @@ async fn request(
     mode: Option<&str>,
     limit: Option<usize>,
     session: Option<&str>,
+    after: Option<i64>,
 ) -> Result<Response, String> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::windows::named_pipe::ClientOptions;
@@ -475,7 +509,7 @@ async fn request(
     let mut stream = ClientOptions::new()
         .open(&name)
         .map_err(|err| format!("picogent daemon is not available at {name}: {err}"))?;
-    let bytes = encode_request(operation, workspace, mode, limit, session)?;
+    let bytes = encode_request(operation, workspace, mode, limit, session, after)?;
     stream.write_all(&(bytes.len() as u32).to_be_bytes()).await.map_err(|err| err.to_string())?;
     stream.write_all(&bytes).await.map_err(|err| err.to_string())?;
     let mut length = [0_u8; 4];
@@ -559,6 +593,7 @@ pub async fn sessions(
         Some("terminal"),
         Some(limit),
         None,
+        None,
     )
     .await?;
     if response.protocol != PROTOCOL_VERSION || response.status != "ok" {
@@ -579,6 +614,7 @@ pub async fn session(workspace: &std::path::Path, id: &str) -> Result<serde_json
         Some("terminal"),
         None,
         Some(id),
+        None,
     )
     .await?;
     if response.protocol != PROTOCOL_VERSION || response.status != "ok" {
@@ -588,6 +624,31 @@ pub async fn session(workspace: &std::path::Path, id: &str) -> Result<serde_json
             .and_then(serde_json::Value::as_str)
             .map(str::to_string)
             .unwrap_or_else(|| format!("daemon rejected session.read: {}", response.status)));
+    }
+    Ok(response.data)
+}
+
+pub async fn replay(
+    workspace: &std::path::Path,
+    id: &str,
+    after: i64,
+) -> Result<serde_json::Value, String> {
+    let response = request(
+        "session.replay",
+        Some(&workspace.to_string_lossy()),
+        Some("terminal"),
+        None,
+        Some(id),
+        Some(after),
+    )
+    .await?;
+    if response.protocol != PROTOCOL_VERSION || response.status != "ok" {
+        return Err(response
+            .data
+            .get("error")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("daemon rejected session.replay: {}", response.status)));
     }
     Ok(response.data)
 }

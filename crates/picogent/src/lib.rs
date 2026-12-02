@@ -79,6 +79,10 @@ pub fn dispatch(args: Cli) -> Result<(), String> {
         let session = tokio.block_on(daemon::session(&cwd, id))?;
         return commands::sessions::show_data(&session, *format);
     }
+    if let Some(cli::Commands::Replay { id, after, format }) = &args.command {
+        let page = tokio.block_on(daemon::replay(&cwd, id, *after))?;
+        return commands::sessions::replay_data(id, *after, &page, *format);
+    }
     let runtime = tokio.block_on(Runtime::new(cwd, front_end)).map_err(|err| err.to_string())?;
 
     match front_end {
