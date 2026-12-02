@@ -1,6 +1,8 @@
 //! Strict parsing for the per-user scheduled task configuration.
 
 use serde::Deserialize;
+use std::collections::HashSet;
+use std::path::Path;
 
 /// A complete candidate configuration loaded from `tasks.toml`.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
@@ -106,6 +108,47 @@ pub fn parse(source: &str) -> Result<TaskFile, toml::de::Error> {
     toml::from_str(source)
 }
 
+/// Validate the complete candidate before the daemon activates any of it.
+pub fn validate(file: &TaskFile) -> Result<(), String> {
+    let mut ids = HashSet::with_capacity(file.tasks.len());
+    for task in &file.tasks {
+        if task.id.trim().is_empty() {
+            return Err("task id cannot be empty".to_owned());
+        }
+        if !ids.insert(task.id.as_str()) {
+            return Err(format!("duplicate task id {:?}", task.id));
+        }
+        if task.prompt.trim().is_empty() {
+            return Err(format!("task {:?} has an empty prompt", task.id));
+        }
+        let fields = task.schedule.cron.split_whitespace().count();
+        if fields != 5 {
+            return Err(format!(
+                "task {:?} cron must have five fields (minute hour day-of-month month day-of-week)",
+                task.id
+            ));
+        }
+        tpt_cron_parse::CronExpr::parse(&task.schedule.cron)
+            .map_err(|error| format!("task {:?} has invalid cron: {error}", task.id))?;
+        task.schedule
+            .timezone
+            .parse::<chrono_tz::Tz>()
+            .map_err(|_| format!("task {:?} has invalid IANA timezone", task.id))?;
+
+        let workspace = Path::new(&task.workspace);
+        if !workspace.is_absolute() {
+            return Err(format!("task {:?} workspace must be an absolute path", task.id));
+        }
+        let canonical = workspace
+            .canonicalize()
+            .map_err(|error| format!("task {:?} workspace is inaccessible: {error}", task.id))?;
+        if !canonical.is_dir() {
+            return Err(format!("task {:?} workspace is not a directory", task.id));
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -142,6 +185,10 @@ policy = "run_once"
 grace_seconds = 3600
 "#;
 
+    fn valid_in_workspace(path: &Path) -> String {
+        VALID.replace("/home/alex/project", &path.to_string_lossy().replace('\\', "/"))
+    }
+
     #[test]
     fn parses_design_example() {
         let parsed = parse(VALID).expect("design example parses");
@@ -164,5 +211,31 @@ grace_seconds = 3600
         );
         let error = parse(&source).expect_err("misspelled policy rejected");
         assert!(error.to_string().contains("unknown field"));
+    }
+
+    #[test]
+    fn validates_cron_timezone_and_workspace() {
+        let directory = tempfile::tempdir().expect("temporary workspace");
+        let source = valid_in_workspace(directory.path());
+        let file = parse(&source).expect("design example parses");
+        validate(&file).expect("candidate is valid");
+    }
+
+    #[test]
+    fn rejects_six_field_cron() {
+        let directory = tempfile::tempdir().expect("temporary workspace");
+        let source = valid_in_workspace(directory.path()).replace("0 9 * * 1-5", "0 0 9 * * 1-5");
+        let file = parse(&source).expect("design example parses");
+        let error = validate(&file).expect_err("six-field cron rejected");
+        assert!(error.contains("five fields"));
+    }
+
+    #[test]
+    fn rejects_duplicate_ids_in_the_candidate() {
+        let directory = tempfile::tempdir().expect("temporary workspace");
+        let source = valid_in_workspace(directory.path()) + &valid_in_workspace(directory.path());
+        let file = parse(&source).expect("two task definitions parse");
+        let error = validate(&file).expect_err("duplicate IDs rejected");
+        assert!(error.contains("duplicate task id"));
     }
 }
