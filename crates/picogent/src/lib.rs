@@ -16,6 +16,7 @@
 pub mod cli;
 pub mod commands;
 pub mod config_model;
+pub mod daemon;
 pub mod identity;
 pub mod paths;
 pub mod runtime;
@@ -49,9 +50,6 @@ use runtime::{FrontEnd, Runtime};
 /// # }
 /// ```
 pub fn dispatch(args: Cli) -> Result<(), String> {
-    let front_end = args.front_end();
-    let cwd = args.cwd()?;
-
     // One async runtime and one product runtime for the whole process. The
     // terminal interface used to build its own and the headless commands built
     // another, which is how the two ended up disagreeing about the tool set.
@@ -59,6 +57,15 @@ pub fn dispatch(args: Cli) -> Result<(), String> {
         .enable_all()
         .build()
         .map_err(|err| format!("cannot start the async runtime: {err}"))?;
+
+    match &args.command {
+        Some(cli::Commands::Serve {}) => return tokio.block_on(daemon::serve()),
+        Some(cli::Commands::DaemonStatus {}) => return tokio.block_on(daemon::status()),
+        _ => {}
+    }
+
+    let front_end = args.front_end();
+    let cwd = args.cwd()?;
     let runtime = tokio.block_on(Runtime::new(cwd, front_end)).map_err(|err| err.to_string())?;
 
     match front_end {

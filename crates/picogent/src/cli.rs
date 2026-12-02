@@ -135,6 +135,10 @@ pub enum Commands {
     },
     /// Open the terminal interface
     Tui {},
+    /// Run the per-user daemon in the foreground
+    Serve {},
+    /// Show whether the per-user daemon is reachable
+    DaemonStatus {},
     /// Show version
     Version {},
 }

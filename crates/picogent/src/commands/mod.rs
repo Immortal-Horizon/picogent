@@ -55,6 +55,9 @@ pub async fn run(runtime: &Runtime, args: Cli) -> Result<(), String> {
         Commands::Tui {} => {
             Err("the terminal interface is the default: run `picogent`".to_string())
         }
+        Commands::Serve {} | Commands::DaemonStatus {} => {
+            Err("daemon commands must run before the workspace runtime is created".to_string())
+        }
         Commands::Version {} => {
             println!("picogent {} (rust, edition 2024)", env!("CARGO_PKG_VERSION"));
             Ok(())
