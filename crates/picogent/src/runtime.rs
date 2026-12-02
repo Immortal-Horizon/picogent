@@ -158,7 +158,8 @@ impl Runtime {
     pub async fn new(cwd: PathBuf, front_end: FrontEnd) -> Result<Self, String> {
         let identity = Arc::new(crate::identity::identity());
         let config = Config::load(&identity, &cwd)?;
-        let store = Store::open(&identity.paths().database).map_err(|err| err.to_string())?;
+        let store =
+            Arc::new(Store::open(&identity.paths().database).map_err(|err| err.to_string())?);
         Self::with_config(cwd, config, store, front_end, identity).await
     }
 
@@ -175,6 +176,26 @@ impl Runtime {
     ) -> Result<Self, String> {
         let identity = Arc::new(crate::identity::identity());
         let config = Config::load(&identity, &cwd)?;
+        Self::with_config(cwd, config, Arc::new(store), front_end, identity).await
+    }
+
+    /// Builds a workspace runtime over the daemon's shared per-user store.
+    ///
+    /// A daemon uses one store actor for every opened workspace. Each runtime
+    /// still owns its workspace configuration and event bus, while the
+    /// database connection and durable event log have one process-wide owner.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message naming the problem if the configuration cannot be read
+    /// or the workspace cannot be resolved to a project.
+    pub async fn with_shared_store(
+        cwd: PathBuf,
+        store: Arc<Store>,
+        front_end: FrontEnd,
+    ) -> Result<Self, String> {
+        let identity = Arc::new(crate::identity::identity());
+        let config = Config::load(&identity, &cwd)?;
         Self::with_config(cwd, config, store, front_end, identity).await
     }
 
@@ -182,7 +203,7 @@ impl Runtime {
     async fn with_config(
         cwd: PathBuf,
         config: Config,
-        store: Store,
+        store: Arc<Store>,
         front_end: FrontEnd,
         identity: Arc<neurust::Identity>,
     ) -> Result<Self, String> {
@@ -192,7 +213,6 @@ impl Runtime {
             tracing::warn!(target: "picogent::settings", "{problem}");
         }
 
-        let store = Arc::new(store);
         // The engine's handle over the store: four ports, one database.
         let storage = neurust_store::ports::storage(&store);
         // One log behind the bus, so a durable fact is recorded before it is
