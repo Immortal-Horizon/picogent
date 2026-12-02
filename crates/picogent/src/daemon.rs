@@ -341,6 +341,30 @@ where
                     Err(error) => ("error", serde_json::json!({"error": error})),
                 }
             }
+            "permission.reply" => {
+                let result = match request.workspace.as_deref() {
+                    Some(workspace) => permission_reply(&state, workspace, request.data).await,
+                    None => Err("permission.reply requires a workspace".to_string()),
+                };
+                match result {
+                    Ok(data) => ("ok", data),
+                    Err(error) if error == "permission request not found" => {
+                        ("stale", serde_json::json!({"error": error}))
+                    }
+                    Err(error) => ("error", serde_json::json!({"error": error})),
+                }
+            }
+            "interaction.answer" => {
+                let result = match request.workspace.as_deref() {
+                    Some(workspace) => interaction_answer(&state, workspace, request.data).await,
+                    None => Err("interaction.answer requires a workspace".to_string()),
+                };
+                match result {
+                    Ok(true) => ("ok", serde_json::json!({"accepted": true})),
+                    Ok(false) => ("stale", serde_json::json!({"accepted": false})),
+                    Err(error) => ("error", serde_json::json!({"error": error})),
+                }
+            }
             _ => ("unknown_operation", serde_json::Value::Null),
         }
     };
@@ -369,6 +393,62 @@ where
         let _ = shutdown.send(true);
     }
     Ok(())
+}
+
+async fn permission_reply(
+    state: &DaemonState,
+    workspace: &str,
+    data: serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    let id = data
+        .get("id")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| "permission.reply requires an id".to_string())?;
+    let reply = data
+        .get("reply")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| "permission.reply requires a reply".to_string())?;
+    if !matches!(
+        reply,
+        neurust::permission::REPLY_ONCE
+            | neurust::permission::REPLY_ALWAYS
+            | neurust::permission::REPLY_REJECT
+    ) {
+        return Err("permission reply must be once, always, or reject".to_string());
+    }
+    let runtime = state.runtime(workspace, "terminal").await?;
+    runtime.permissions.reply(id, reply.to_string()).await.map_err(|err| err.to_string())?;
+    Ok(serde_json::json!({"accepted": true}))
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum InteractionAnswer {
+    Answered { answers: Vec<String> },
+    Cancelled,
+}
+
+async fn interaction_answer(
+    state: &DaemonState,
+    workspace: &str,
+    data: serde_json::Value,
+) -> Result<bool, String> {
+    let id = data
+        .get("id")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| "interaction.answer requires an id".to_string())?;
+    let answer: InteractionAnswer = serde_json::from_value(
+        data.get("outcome")
+            .cloned()
+            .ok_or_else(|| "interaction.answer requires an outcome".to_string())?,
+    )
+    .map_err(|err| format!("invalid question outcome: {err}"))?;
+    let outcome = match answer {
+        InteractionAnswer::Answered { answers } => neurust::interaction::Outcome::Answered(answers),
+        InteractionAnswer::Cancelled => neurust::interaction::Outcome::Cancelled,
+    };
+    let runtime = state.runtime(workspace, "terminal").await?;
+    Ok(runtime.manager.interaction.answer(id, outcome).await)
 }
 
 #[derive(Serialize, Deserialize)]
@@ -745,6 +825,39 @@ mod tests {
         assert_eq!(seen[1].1["seq"], 7);
         assert_eq!(seen[2].1["seq"], 8);
     }
+
+    #[test]
+    fn request_frames_preserve_interaction_payloads() {
+        let payload = serde_json::json!({
+            "id": "question-1",
+            "outcome": InteractionAnswer::Answered { answers: vec!["yes".to_string()] },
+        });
+        let bytes = encode_request(
+            "interaction.answer",
+            Some("/workspace"),
+            None,
+            None,
+            None,
+            None,
+            payload.clone(),
+        )
+        .unwrap();
+        let request: Request = serde_json::from_slice(&bytes).unwrap();
+
+        assert_eq!(request.operation, "interaction.answer");
+        assert_eq!(request.workspace.as_deref(), Some("/workspace"));
+        assert_eq!(request.data, payload);
+    }
+
+    #[test]
+    fn interaction_answers_reject_unrecognized_outcomes() {
+        let result = serde_json::from_value::<InteractionAnswer>(serde_json::json!({
+            "kind": "unanswered",
+            "reason": "no UI attached",
+        }));
+
+        assert!(result.is_err());
+    }
 }
 
 #[cfg(unix)]
@@ -756,7 +869,8 @@ pub async fn status() -> Result<(), String> {
 
 #[cfg(unix)]
 pub async fn stop() -> Result<(), String> {
-    let response = request("shutdown", None, None, None, None, None).await?;
+    let response =
+        request("shutdown", None, None, None, None, None, serde_json::Value::Null).await?;
     if response.protocol != PROTOCOL_VERSION || response.status != "stopping" {
         return Err(format!("daemon refused shutdown (status {})", response.status));
     }
@@ -766,7 +880,7 @@ pub async fn stop() -> Result<(), String> {
 
 #[cfg(unix)]
 async fn probe() -> Result<Response, String> {
-    request("health", None, None, None, None, None).await
+    request("health", None, None, None, None, None, serde_json::Value::Null).await
 }
 
 #[cfg(unix)]
@@ -777,6 +891,7 @@ async fn request(
     limit: Option<usize>,
     session: Option<&str>,
     after: Option<i64>,
+    data: serde_json::Value,
 ) -> Result<Response, String> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::UnixStream;
@@ -785,7 +900,7 @@ async fn request(
     let mut stream = UnixStream::connect(&path)
         .await
         .map_err(|err| format!("picogent daemon is not available at {}: {err}", path.display()))?;
-    let bytes = encode_request(operation, workspace, mode, limit, session, after)?;
+    let bytes = encode_request(operation, workspace, mode, limit, session, after, data)?;
     stream.write_all(&(bytes.len() as u32).to_be_bytes()).await.map_err(|err| err.to_string())?;
     stream.write_all(&bytes).await.map_err(|err| err.to_string())?;
     let mut length = [0_u8; 4];
@@ -810,6 +925,7 @@ fn encode_request(
     limit: Option<usize>,
     session: Option<&str>,
     after: Option<i64>,
+    data: serde_json::Value,
 ) -> Result<Vec<u8>, String> {
     serde_json::to_vec(&Request {
         protocol: PROTOCOL_VERSION,
@@ -819,7 +935,7 @@ fn encode_request(
         limit,
         session: session.map(str::to_string),
         after,
-        data: serde_json::Value::Null,
+        data,
     })
     .map_err(|err| err.to_string())
 }
@@ -880,7 +996,8 @@ pub async fn status() -> Result<(), String> {
 
 #[cfg(windows)]
 pub async fn stop() -> Result<(), String> {
-    let response = request("shutdown", None, None, None, None, None).await?;
+    let response =
+        request("shutdown", None, None, None, None, None, serde_json::Value::Null).await?;
     if response.protocol != PROTOCOL_VERSION || response.status != "stopping" {
         return Err(format!("daemon refused shutdown (status {})", response.status));
     }
@@ -890,7 +1007,7 @@ pub async fn stop() -> Result<(), String> {
 
 #[cfg(windows)]
 async fn probe() -> Result<Response, String> {
-    request("health", None, None, None, None, None).await
+    request("health", None, None, None, None, None, serde_json::Value::Null).await
 }
 
 #[cfg(windows)]
@@ -901,6 +1018,7 @@ async fn request(
     limit: Option<usize>,
     session: Option<&str>,
     after: Option<i64>,
+    data: serde_json::Value,
 ) -> Result<Response, String> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::windows::named_pipe::ClientOptions;
@@ -909,7 +1027,7 @@ async fn request(
     let mut stream = ClientOptions::new()
         .open(&name)
         .map_err(|err| format!("picogent daemon is not available at {name}: {err}"))?;
-    let bytes = encode_request(operation, workspace, mode, limit, session, after)?;
+    let bytes = encode_request(operation, workspace, mode, limit, session, after, data)?;
     stream.write_all(&(bytes.len() as u32).to_be_bytes()).await.map_err(|err| err.to_string())?;
     stream.write_all(&bytes).await.map_err(|err| err.to_string())?;
     let mut length = [0_u8; 4];
@@ -994,6 +1112,7 @@ pub async fn sessions(
         Some(limit),
         None,
         None,
+        serde_json::Value::Null,
     )
     .await?;
     if response.protocol != PROTOCOL_VERSION || response.status != "ok" {
@@ -1015,6 +1134,7 @@ pub async fn session(workspace: &std::path::Path, id: &str) -> Result<serde_json
         None,
         Some(id),
         None,
+        serde_json::Value::Null,
     )
     .await?;
     if response.protocol != PROTOCOL_VERSION || response.status != "ok" {
@@ -1040,6 +1160,7 @@ pub async fn replay(
         None,
         Some(id),
         Some(after),
+        serde_json::Value::Null,
     )
     .await?;
     if response.protocol != PROTOCOL_VERSION || response.status != "ok" {
@@ -1051,6 +1172,66 @@ pub async fn replay(
             .unwrap_or_else(|| format!("daemon rejected session.replay: {}", response.status)));
     }
     Ok(response.data)
+}
+
+/// Submit a pending permission decision through the daemon.
+///
+/// `Ok(false)` means another attached UI already answered this request.
+pub async fn reply_permission(
+    workspace: &std::path::Path,
+    request_id: &str,
+    reply: &str,
+) -> Result<bool, String> {
+    let response = request(
+        "permission.reply",
+        Some(&workspace.to_string_lossy()),
+        None,
+        None,
+        None,
+        None,
+        serde_json::json!({"id": request_id, "reply": reply}),
+    )
+    .await?;
+    match response.status.as_str() {
+        "ok" => Ok(true),
+        "stale" => Ok(false),
+        status => Err(response
+            .data
+            .get("error")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("daemon rejected permission.reply: {status}"))),
+    }
+}
+
+/// Answer or cancel a pending question through the daemon.
+///
+/// `Ok(false)` means another attached UI already answered this question.
+pub async fn answer_interaction(
+    workspace: &std::path::Path,
+    request_id: &str,
+    answer: InteractionAnswer,
+) -> Result<bool, String> {
+    let response = request(
+        "interaction.answer",
+        Some(&workspace.to_string_lossy()),
+        None,
+        None,
+        None,
+        None,
+        serde_json::json!({"id": request_id, "outcome": answer}),
+    )
+    .await?;
+    match response.status.as_str() {
+        "ok" => Ok(true),
+        "stale" => Ok(false),
+        status => Err(response
+            .data
+            .get("error")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("daemon rejected interaction.answer: {status}"))),
+    }
 }
 
 #[cfg(unix)]
