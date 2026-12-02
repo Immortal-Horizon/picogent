@@ -548,6 +548,31 @@ where
                     Err(error) => ("error", serde_json::json!({"error": error})),
                 }
             }
+            "session.transcript" => {
+                let result = match (
+                    request.workspace.as_deref(),
+                    request.mode.as_deref(),
+                    request.session.as_deref(),
+                ) {
+                    (Some(workspace), Some(mode), Some(id)) => {
+                        session_transcript_in_daemon(
+                            &state,
+                            workspace,
+                            mode,
+                            id,
+                            request.limit.unwrap_or(500).min(1000),
+                        )
+                        .await
+                    }
+                    _ => {
+                        Err("session.transcript requires workspace, mode, and session".to_string())
+                    }
+                };
+                match result {
+                    Ok(data) => ("ok", data),
+                    Err(error) => ("error", serde_json::json!({"error": error})),
+                }
+            }
             "session.replay" => {
                 let result = match (
                     request.workspace.as_deref(),
@@ -732,6 +757,31 @@ async fn create_session_in_daemon(
     }
     let session = runtime.manager.create(request.into()).await.map_err(|err| err.to_string())?;
     serde_json::to_value(session).map_err(|err| err.to_string())
+}
+
+async fn session_transcript_in_daemon(
+    state: &DaemonState,
+    workspace: &str,
+    mode: &str,
+    session_id: &str,
+    limit: usize,
+) -> Result<serde_json::Value, String> {
+    let runtime = state.runtime(workspace, mode).await?;
+    let session = session_in_workspace(&runtime, session_id)?;
+    let history =
+        runtime.store.messages_with_parts(session_id, limit).map_err(|err| err.to_string())?;
+    let (message_count, part_count) =
+        runtime.store.transcript_counts(session_id).map_err(|err| err.to_string())?;
+    let messages: Vec<_> = history
+        .into_iter()
+        .map(|entry| serde_json::json!({"message": entry.message, "parts": entry.parts}))
+        .collect();
+    Ok(serde_json::json!({
+        "session": crate::commands::session_json(&session),
+        "messages": messages,
+        "message_count": message_count,
+        "part_count": part_count,
+    }))
 }
 
 async fn prompt_session_in_daemon(
@@ -1713,6 +1763,35 @@ pub async fn session(workspace: &std::path::Path, id: &str) -> Result<serde_json
             .and_then(serde_json::Value::as_str)
             .map(str::to_string)
             .unwrap_or_else(|| format!("daemon rejected session.read: {}", response.status)));
+    }
+    Ok(response.data)
+}
+
+/// Reads a bounded session transcript and its total counts through the daemon.
+pub async fn session_transcript(
+    workspace: &std::path::Path,
+    id: &str,
+    limit: usize,
+) -> Result<serde_json::Value, String> {
+    let response = request(
+        "session.transcript",
+        Some(&workspace.to_string_lossy()),
+        Some("terminal"),
+        Some(limit),
+        Some(id),
+        None,
+        serde_json::Value::Null,
+    )
+    .await?;
+    if response.protocol != PROTOCOL_VERSION || response.status != "ok" {
+        return Err(response
+            .data
+            .get("error")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                format!("daemon rejected session.transcript: {}", response.status)
+            }));
     }
     Ok(response.data)
 }

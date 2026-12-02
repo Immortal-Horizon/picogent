@@ -62,7 +62,7 @@ fn event_loop(
     runtime: &Runtime,
     tokio: &tokio::runtime::Handle,
 ) -> std::io::Result<()> {
-    let mut app = App::new(runtime);
+    let mut app = App::new(runtime, tokio.clone());
     let mut events = runtime.bus.subscribe();
     let (follow_tx, mut follow_rx) = tokio::sync::mpsc::unbounded_channel();
     let mut followed_session: Option<String> = None;

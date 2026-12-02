@@ -8,6 +8,12 @@ use neurust_store::{PartKind, Role};
 use std::collections::HashSet;
 use std::fmt::Write;
 
+#[derive(serde::Deserialize)]
+struct TranscriptEntry {
+    message: neurust::model::Message,
+    parts: Vec<neurust::model::Part>,
+}
+
 /// Messages loaded into the transcript when a session is opened.
 ///
 /// A window, not the whole history. When it truncates, `load_current` says so on
@@ -356,6 +362,7 @@ impl ModeKind {
 }
 
 pub struct App {
+    tokio: tokio::runtime::Handle,
     pub theme: Theme,
     /// Interface preferences, resolved from config at startup.
     ///
@@ -817,12 +824,17 @@ fn floor_char_boundary(text: &str, mut index: usize) -> usize {
 
 impl App {
     #[must_use]
-    pub fn new(runtime: &Runtime) -> Self {
+    pub fn new(runtime: &Runtime, tokio: tokio::runtime::Handle) -> Self {
         let settings = runtime.settings.clone();
-        let sessions = runtime.sessions(settings.sessions);
+        let (sessions, session_error) =
+            match tokio.block_on(crate::daemon::sessions(&runtime.cwd, settings.sessions)) {
+                Ok(sessions) => (sessions, None),
+                Err(error) => (Vec::new(), Some(format!("could not load sessions: {error}"))),
+            };
         let session_id = sessions.first().map(|session| session.id.clone());
         let inspector_open = crossterm::terminal::size().is_ok_and(|(width, _)| width >= 90);
         let mut app = App {
+            tokio,
             theme: settings.theme,
             settings,
             sessions,
@@ -852,9 +864,9 @@ impl App {
             inspector_open,
             running: HashSet::new(),
             running_since: None,
-            status: String::new(),
+            status: session_error.clone().unwrap_or_default(),
 
-            status_is_notice: false,
+            status_is_notice: session_error.is_some(),
             ask: None,
             question: None,
             mode: Mode::Transcript,
@@ -899,6 +911,15 @@ impl App {
             self.running.insert(session_id.to_string());
         } else {
             self.running.remove(session_id);
+        }
+    }
+
+    fn load_sessions(&mut self, runtime: &Runtime, limit: usize) {
+        match self.tokio.block_on(crate::daemon::sessions(&runtime.cwd, limit)) {
+            Ok(sessions) => self.sessions = sessions,
+            Err(error) => {
+                self.set_status(format!("could not load sessions from the daemon: {error}"))
+            }
         }
     }
 
@@ -1056,10 +1077,23 @@ impl App {
             self.set_status("no session".to_string());
             return;
         };
-        let Ok(history) = runtime.store.messages_with_parts(&session_id, TRANSCRIPT_LIMIT) else {
-            self.set_status("could not read the transcript".to_string());
+        let transcript = self.tokio.block_on(crate::daemon::session_transcript(
+            &runtime.cwd,
+            &session_id,
+            TRANSCRIPT_LIMIT,
+        ));
+        let Ok(transcript) = transcript else {
+            self.set_status("could not read the transcript from the daemon".to_string());
             return;
         };
+        let history: Vec<TranscriptEntry> =
+            match serde_json::from_value(transcript.get("messages").cloned().unwrap_or_default()) {
+                Ok(history) => history,
+                Err(_) => {
+                    self.set_status("daemon returned an invalid transcript".to_string());
+                    return;
+                }
+            };
         // Fold the totals from the rows actually on screen: this is the *view's*
         // figure, not the session's, since earlier messages are not loaded and
         // the lifetime total would attribute spend the user cannot see. `Tab`
@@ -1078,12 +1112,12 @@ impl App {
         // A truncated transcript was silent: the view showed fewer steps, tokens
         // and cost than the session list, with nothing on screen to say it was
         // showing a window. Both totals were correct; the view did not say so.
-        let omitted = runtime
-            .store
-            .transcript_counts(&session_id)
-            .ok()
-            .map(|(messages, _)| messages.saturating_sub(history.len()))
-            .unwrap_or_default();
+        let total_messages = transcript
+            .get("message_count")
+            .and_then(serde_json::Value::as_u64)
+            .and_then(|count| usize::try_from(count).ok())
+            .unwrap_or(history.len());
+        let omitted = total_messages.saturating_sub(history.len());
         if omitted > 0 {
             self.push_row(Row::Notice {
                 text: format!(
@@ -1290,7 +1324,7 @@ impl App {
         }
         // Refresh the session list so titles and costs stay current.
         if event.kind.starts_with("session.") {
-            self.sessions = runtime.sessions(20);
+            self.load_sessions(runtime, 20);
         }
     }
 
@@ -1812,7 +1846,7 @@ impl App {
             )) {
                 Ok(session) => {
                     self.session_id = Some(session.id.clone());
-                    self.sessions = runtime.sessions(20);
+                    self.load_sessions(runtime, 20);
                 }
                 Err(err) => {
                     self.set_status(format!("could not create a session: {err}"));
@@ -1976,7 +2010,7 @@ impl App {
                 self.clear_rows();
                 self.composer.clear();
                 self.set_status("new session".to_string());
-                self.sessions = runtime.sessions(20);
+                self.load_sessions(runtime, 20);
             }
             Err(err) => self.set_status(format!("could not create a session: {err}")),
         }
@@ -2842,7 +2876,7 @@ impl App {
                 // The sessions list is the only place the deleted one lived, so it
                 // is refreshed rather than patched -- and the open session is moved
                 // off the one that no longer exists rather than left pointing at it.
-                self.sessions = runtime.sessions(self.settings.sessions);
+                self.load_sessions(runtime, self.settings.sessions);
                 if self.session_id.as_deref() == Some(session.as_str()) {
                     self.session_id = self.sessions.first().map(|open| open.id.clone());
                     self.session_index = 0;
@@ -2949,7 +2983,7 @@ impl App {
         self.close_mode();
         self.clear_rows();
         self.load_current(runtime);
-        self.sessions = runtime.sessions(20);
+        self.load_sessions(runtime, 20);
         self.session_index = self.sessions.iter().position(|s| s.id == fork.id).unwrap_or(0);
         self.set_status(format!("forked into {}", fork.id));
         Ok(())
@@ -3069,7 +3103,7 @@ impl App {
             }) {
             Ok(renamed) => {
                 self.set_status(format!("renamed to {}", renamed.title.as_deref().unwrap_or("")));
-                self.sessions = runtime.sessions(20);
+                self.load_sessions(runtime, 20);
             }
             Err(err) => self.push_row(Row::Notice { text: format!("rename failed: {err}") }),
         }
@@ -3104,7 +3138,7 @@ impl App {
                 self.clear_rows();
                 self.scroll = 0;
                 self.load_current(runtime);
-                self.sessions = runtime.sessions(20);
+                self.load_sessions(runtime, 20);
                 self.session_index =
                     self.sessions.iter().position(|s| s.id == fork.id).unwrap_or(0);
                 self.set_status(format!("forked into {}", fork.id));
