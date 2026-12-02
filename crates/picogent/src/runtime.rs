@@ -160,7 +160,7 @@ impl Runtime {
         let config = Config::load(&identity, &cwd)?;
         let store =
             Arc::new(Store::open(&identity.paths().database).map_err(|err| err.to_string())?);
-        Self::with_config(cwd, config, store, front_end, identity, None).await
+        Self::with_config(cwd, config, store, front_end, identity, None, None).await
     }
 
     /// Builds a runtime over an existing store, so tests can inject one.
@@ -176,7 +176,7 @@ impl Runtime {
     ) -> Result<Self, String> {
         let identity = Arc::new(crate::identity::identity());
         let config = Config::load(&identity, &cwd)?;
-        Self::with_config(cwd, config, Arc::new(store), front_end, identity, None).await
+        Self::with_config(cwd, config, Arc::new(store), front_end, identity, None, None).await
     }
 
     /// Builds a workspace runtime over the daemon's shared per-user store.
@@ -197,7 +197,7 @@ impl Runtime {
     ) -> Result<Self, String> {
         let identity = Arc::new(crate::identity::identity());
         let config = Config::load(&identity, &cwd)?;
-        Self::with_config(cwd, config, store, front_end, identity, None).await
+        Self::with_config(cwd, config, store, front_end, identity, None, None).await
     }
 
     /// Builds a daemon workspace runtime using the daemon's workspace event bus.
@@ -211,9 +211,20 @@ impl Runtime {
         bus: Bus,
         front_end: FrontEnd,
     ) -> Result<Self, String> {
+        Self::with_shared_store_and_bus_with_tool_access(cwd, store, bus, front_end, None).await
+    }
+
+    /// Builds a workspace runtime with a tool/resource allowlist for unattended work.
+    pub async fn with_shared_store_and_bus_with_tool_access(
+        cwd: PathBuf,
+        store: Arc<Store>,
+        bus: Bus,
+        front_end: FrontEnd,
+        tool_access: Option<neurust::permission::ToolAccessPolicy>,
+    ) -> Result<Self, String> {
         let identity = Arc::new(crate::identity::identity());
         let config = Config::load(&identity, &cwd)?;
-        Self::with_config(cwd, config, store, front_end, identity, Some(bus)).await
+        Self::with_config(cwd, config, store, front_end, identity, Some(bus), tool_access).await
     }
 
     /// The wiring, given everything it needs.
@@ -224,6 +235,7 @@ impl Runtime {
         front_end: FrontEnd,
         identity: Arc<neurust::Identity>,
         bus: Option<Bus>,
+        tool_access: Option<neurust::permission::ToolAccessPolicy>,
     ) -> Result<Self, String> {
         let (settings, settings_problems) = Settings::from_config(&config);
         let config_walk = ConfigWalk::from_config(&config, &identity, &cwd)?;
@@ -258,13 +270,14 @@ impl Runtime {
             register_mcp_tools(&tools, &registry, &skills);
         }
 
-        let permissions = Arc::new(Permissions::new(
+        let permissions = Arc::new(Permissions::new_with_tool_access(
             &config,
             &project,
             &cwd.to_string_lossy(),
             front_end.mode(),
             bus.clone(),
             storage.state().clone(),
+            tool_access,
         ));
 
         let manager = SessionManager::new(
