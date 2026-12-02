@@ -74,6 +74,10 @@ pub struct Schedule {
 pub struct TaskPolicy {
     pub default: DefaultPolicy,
     pub network_default: DefaultPolicy,
+    /// Allow this unattended task to write through workspace hard links.
+    /// This weakens the workspace-only damage boundary and is off by default.
+    #[serde(default)]
+    pub allow_hardlink_writes: bool,
     #[serde(default)]
     pub tools: Vec<ToolGrant>,
 }
@@ -341,6 +345,17 @@ grace_seconds = 3600
         assert_eq!(parsed.tasks.len(), 1);
         assert_eq!(parsed.tasks[0].id, "review-project");
         assert_eq!(parsed.tasks[0].policy.tools[0].resources, ["src/**"]);
+        assert!(!parsed.tasks[0].policy.allow_hardlink_writes);
+    }
+
+    #[test]
+    fn parses_explicit_hardlink_write_override() {
+        let source = VALID.replace(
+            "network_default = \"deny\"",
+            "network_default = \"deny\"\nallow_hardlink_writes = true",
+        );
+        let parsed = parse(&source).expect("explicit hard-link opt-in parses");
+        assert!(parsed.tasks[0].policy.allow_hardlink_writes);
     }
 
     #[test]

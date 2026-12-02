@@ -151,7 +151,7 @@ impl DaemonState {
         })
     }
 
-    async fn reload_tasks(&self) -> Result<(u64, usize), String> {
+    async fn reload_tasks(&self) -> Result<(u64, usize, Vec<String>), String> {
         let path = crate::paths::config_dir().join("tasks.toml");
         let candidate = match crate::scheduled_tasks::load(path) {
             Ok(candidate) => candidate,
@@ -170,11 +170,18 @@ impl DaemonState {
             .activate_task_generation(generation, definitions, neurust_store::store::now_ms())
             .map_err(|err| err.to_string())?;
         let enabled = candidate.config.tasks.iter().filter(|task| task.enabled).count();
+        let hardlink_override_tasks = candidate
+            .config
+            .tasks
+            .iter()
+            .filter(|task| task.enabled && task.policy.allow_hardlink_writes)
+            .map(|task| task.id.clone())
+            .collect();
         let mut active = self.tasks.write().await;
         active.generation = generation;
         active.config = candidate.config;
         active.last_error = None;
-        Ok((generation, enabled))
+        Ok((generation, enabled, hardlink_override_tasks))
     }
 
     async fn task_status(&self) -> serde_json::Value {
@@ -182,6 +189,10 @@ impl DaemonState {
         serde_json::json!({
             "generation": active.generation,
             "enabled_tasks": active.config.tasks.iter().filter(|task| task.enabled).count(),
+            "hardlink_override_tasks": active.config.tasks.iter()
+                .filter(|task| task.enabled && task.policy.allow_hardlink_writes)
+                .map(|task| task.id.clone())
+                .collect::<Vec<_>>(),
             "last_error": active.last_error,
         })
     }
@@ -387,9 +398,13 @@ where
             "health" => ("ok", serde_json::Value::Null),
             "schedule.status" => ("ok", state.task_status().await),
             "schedule.reload" => match state.reload_tasks().await {
-                Ok((generation, enabled)) => (
+                Ok((generation, enabled, hardlink_override_tasks)) => (
                     "ok",
-                    serde_json::json!({ "generation": generation, "enabled_tasks": enabled }),
+                    serde_json::json!({
+                        "generation": generation,
+                        "enabled_tasks": enabled,
+                        "hardlink_override_tasks": hardlink_override_tasks,
+                    }),
                 ),
                 Err(error) => ("error", serde_json::json!({ "error": error })),
             },
@@ -1260,6 +1275,19 @@ where
 mod tests {
     use super::*;
 
+    #[test]
+    fn hardlink_override_warning_names_enabled_tasks() {
+        let warning = hardlink_override_warning(&serde_json::json!(["nightly-review"]));
+
+        assert_eq!(
+            warning.as_deref(),
+            Some(
+                "warning: tasks [\"nightly-review\"] allow writes through workspace hard links; they may modify data reachable outside their workspace"
+            )
+        );
+        assert!(hardlink_override_warning(&serde_json::json!([])).is_none());
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn unix_peer_uid_must_match_the_socket_owner() {
@@ -1754,6 +1782,7 @@ pub async fn schedule_reload() -> Result<(), String> {
         response.data["generation"].as_u64().unwrap_or_default(),
         response.data["enabled_tasks"].as_u64().unwrap_or_default()
     );
+    print_hardlink_override_warning(&response.data["hardlink_override_tasks"]);
     Ok(())
 }
 
@@ -1769,10 +1798,31 @@ pub async fn schedule_status() -> Result<(), String> {
         response.data["generation"].as_u64().unwrap_or_default(),
         response.data["enabled_tasks"].as_u64().unwrap_or_default()
     );
+    print_hardlink_override_warning(&response.data["hardlink_override_tasks"]);
     if let Some(error) = response.data["last_error"].as_str() {
         return Err(format!("task configuration error: {error}"));
     }
     Ok(())
+}
+
+fn hardlink_override_warning(task_ids: &serde_json::Value) -> Option<String> {
+    let Some(task_ids) = task_ids.as_array().filter(|ids| !ids.is_empty()) else {
+        return None;
+    };
+    let task_ids = task_ids.iter().filter_map(serde_json::Value::as_str).collect::<Vec<_>>();
+    if !task_ids.is_empty() {
+        Some(format!(
+            "warning: tasks {task_ids:?} allow writes through workspace hard links; they may modify data reachable outside their workspace"
+        ))
+    } else {
+        None
+    }
+}
+
+fn print_hardlink_override_warning(task_ids: &serde_json::Value) {
+    if let Some(warning) = hardlink_override_warning(task_ids) {
+        eprintln!("{warning}");
+    }
 }
 
 /// Starts a detached daemon and waits for its protocol handshake.
