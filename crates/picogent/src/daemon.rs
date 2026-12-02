@@ -41,6 +41,7 @@ struct Response {
 
 struct DaemonState {
     store: Arc<neurust_store::Store>,
+    buses: tokio::sync::Mutex<std::collections::HashMap<PathBuf, neurust::bus::Bus>>,
     runtimes: tokio::sync::Mutex<
         std::collections::HashMap<
             (PathBuf, String),
@@ -54,7 +55,11 @@ impl DaemonState {
         let identity = crate::identity::identity();
         let store = neurust_store::Store::open(&identity.paths().database)
             .map_err(|err| err.to_string())?;
-        Ok(Self { store: Arc::new(store), runtimes: tokio::sync::Mutex::default() })
+        Ok(Self {
+            store: Arc::new(store),
+            buses: tokio::sync::Mutex::default(),
+            runtimes: tokio::sync::Mutex::default(),
+        })
     }
 
     async fn runtime(
@@ -74,6 +79,17 @@ impl DaemonState {
             "bypass" => crate::runtime::FrontEnd::Headless(neurust::permission::Mode::Bypass),
             other => return Err(format!("unknown daemon client mode `{other}`")),
         };
+        let store = Arc::clone(&self.store);
+        let bus = {
+            let mut buses = self.buses.lock().await;
+            buses
+                .entry(workspace.clone())
+                .or_insert_with(|| {
+                    let storage = neurust_store::ports::storage(&store);
+                    neurust::bus::Bus::with_log(4096, storage.log().clone())
+                })
+                .clone()
+        };
         let key = (workspace.clone(), mode.to_string());
         let cell = {
             let mut runtimes = self.runtimes.lock().await;
@@ -81,10 +97,9 @@ impl DaemonState {
                 runtimes.entry(key).or_insert_with(|| Arc::new(tokio::sync::OnceCell::new())),
             )
         };
-        let store = Arc::clone(&self.store);
         let runtime = cell
             .get_or_try_init(|| async move {
-                crate::runtime::Runtime::with_shared_store(workspace, store, front_end)
+                crate::runtime::Runtime::with_shared_store_and_bus(workspace, store, bus, front_end)
                     .await
                     .map(Arc::new)
             })
@@ -201,6 +216,9 @@ where
     let compatible = request.protocol == PROTOCOL_VERSION;
     if compatible && request.operation == "session.run" {
         return handle_run_connection(stream, request, state).await;
+    }
+    if compatible && request.operation == "session.follow" {
+        return handle_follow_connection(stream, request, state).await;
     }
     let stopping = compatible && request.operation == "shutdown";
     let (status, data) = if !compatible {
@@ -520,6 +538,215 @@ where
     Ok(())
 }
 
+async fn handle_follow_connection<S>(
+    mut stream: S,
+    request: Request,
+    state: Arc<DaemonState>,
+) -> Result<(), String>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let result = async {
+        let workspace = request.workspace.as_deref().ok_or("session.follow requires workspace")?;
+        let mode = request.mode.as_deref().ok_or("session.follow requires mode")?;
+        let session_id = request.session.as_deref().ok_or("session.follow requires session")?;
+        let runtime = state.runtime(workspace, mode).await?;
+        let session = runtime
+            .store
+            .session(session_id)
+            .map_err(|err| err.to_string())?
+            .filter(|session| session.project_id == runtime.project)
+            .ok_or_else(|| format!("session `{session_id}` not found"))?;
+        let events = runtime.bus.subscribe();
+        let cursor = runtime.manager.replay_cursor(session_id).map_err(|err| err.to_string())?;
+        let after = request.after.unwrap_or_default();
+        if after < 0 || after > cursor {
+            return Err(format!("session replay cursor {after} is outside 0..={cursor}"));
+        }
+        let permissions = runtime.permissions.requests(session_id).await;
+        let mut questions = runtime.manager.interaction.list().await;
+        questions.retain(|question| question.session_id == session_id);
+        Ok::<_, String>((runtime, session, events, cursor, after, permissions, questions))
+    }
+    .await;
+
+    let (_runtime, session, mut events, cursor, after, permissions, questions) = match result {
+        Ok(attached) => attached,
+        Err(error) => {
+            return write_frame(
+                &mut stream,
+                &Response {
+                    protocol: PROTOCOL_VERSION,
+                    status: "error".to_string(),
+                    version: env!("CARGO_PKG_VERSION").to_string(),
+                    pid: std::process::id(),
+                    data: serde_json::json!({"error": error}),
+                },
+            )
+            .await;
+        }
+    };
+    let session_id = session.id.clone();
+    write_frame(
+        &mut stream,
+        &Response {
+            protocol: PROTOCOL_VERSION,
+            status: "attached".to_string(),
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            pid: std::process::id(),
+            data: serde_json::json!({
+                "session": crate::commands::session_json(&session),
+                "cursor": after,
+                "latest_cursor": cursor,
+                "permissions": permissions,
+                "questions": questions,
+            }),
+        },
+    )
+    .await?;
+
+    let mut replay_cursor = after;
+    loop {
+        let page = match _runtime.manager.replay(&session_id, replay_cursor) {
+            Ok(page) => page,
+            Err(error) => {
+                let _ = write_frame(
+                    &mut stream,
+                    &Response {
+                        protocol: PROTOCOL_VERSION,
+                        status: "error".to_string(),
+                        version: env!("CARGO_PKG_VERSION").to_string(),
+                        pid: std::process::id(),
+                        data: serde_json::json!({"error": error.to_string()}),
+                    },
+                )
+                .await;
+                return Ok(());
+            }
+        };
+        let exhausted_page = page.events.len() < 1000;
+        for event in page.events {
+            replay_cursor = replay_cursor.max(event.seq);
+            write_frame(
+                &mut stream,
+                &Response {
+                    protocol: PROTOCOL_VERSION,
+                    status: "replay_event".to_string(),
+                    version: env!("CARGO_PKG_VERSION").to_string(),
+                    pid: std::process::id(),
+                    data: serde_json::to_value(event).map_err(|err| err.to_string())?,
+                },
+            )
+            .await?;
+        }
+        if exhausted_page {
+            break;
+        }
+    }
+
+    loop {
+        match events.recv().await {
+            Ok(event) if event.session_id.as_deref() == Some(&session_id) => {
+                if let Some(seq) = event.seq {
+                    if seq <= replay_cursor {
+                        continue;
+                    }
+                    replay_cursor = seq;
+                }
+                write_frame(
+                    &mut stream,
+                    &Response {
+                        protocol: PROTOCOL_VERSION,
+                        status: "live_event".to_string(),
+                        version: env!("CARGO_PKG_VERSION").to_string(),
+                        pid: std::process::id(),
+                        data: serde_json::to_value(event).map_err(|err| err.to_string())?,
+                    },
+                )
+                .await?;
+            }
+            Ok(_) => {}
+            Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                let _ = write_frame(
+                    &mut stream,
+                    &Response {
+                        protocol: PROTOCOL_VERSION,
+                        status: "gap".to_string(),
+                        version: env!("CARGO_PKG_VERSION").to_string(),
+                        pid: std::process::id(),
+                        data: serde_json::json!({"cursor": replay_cursor, "skipped": skipped}),
+                    },
+                )
+                .await;
+                return Ok(());
+            }
+            Err(tokio::sync::broadcast::error::RecvError::Closed) => return Ok(()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn follower_replays_and_returns_the_last_durable_cursor() {
+        use tokio::io::AsyncReadExt;
+
+        let (client, mut server) = tokio::io::duplex(16 * 1024);
+        let server_task = tokio::spawn(async move {
+            let mut length = [0_u8; 4];
+            server.read_exact(&mut length).await.unwrap();
+            let length = u32::from_be_bytes(length) as usize;
+            let mut request = vec![0; length];
+            server.read_exact(&mut request).await.unwrap();
+            let request: Request = serde_json::from_slice(&request).unwrap();
+            assert_eq!(request.operation, "session.follow");
+            assert_eq!(request.after, Some(5));
+
+            for (status, data) in [
+                ("attached", serde_json::json!({"cursor": 5})),
+                ("replay_event", serde_json::json!({"seq": 7, "type": "first"})),
+                ("live_event", serde_json::json!({"seq": 8, "type": "second"})),
+            ] {
+                write_frame(
+                    &mut server,
+                    &Response {
+                        protocol: PROTOCOL_VERSION,
+                        status: status.to_string(),
+                        version: "test".to_string(),
+                        pid: 1,
+                        data,
+                    },
+                )
+                .await
+                .unwrap();
+            }
+        });
+
+        let mut seen = Vec::new();
+        let cursor = follow_on_stream(
+            client,
+            std::path::Path::new("."),
+            "terminal",
+            "ses_test",
+            5,
+            |status, data| {
+                seen.push((status.to_string(), data.clone()));
+                status != "live_event"
+            },
+        )
+        .await
+        .unwrap();
+        server_task.await.unwrap();
+
+        assert_eq!(cursor, 8);
+        assert_eq!(seen.len(), 3);
+        assert_eq!(seen[1].1["seq"], 7);
+        assert_eq!(seen[2].1["seq"], 8);
+    }
+}
+
 #[cfg(unix)]
 pub async fn status() -> Result<(), String> {
     let response = probe().await?;
@@ -824,6 +1051,134 @@ pub async fn replay(
             .unwrap_or_else(|| format!("daemon rejected session.replay: {}", response.status)));
     }
     Ok(response.data)
+}
+
+#[cfg(unix)]
+pub async fn follow<F>(
+    workspace: &std::path::Path,
+    mode: &str,
+    session: &str,
+    after: i64,
+    on_update: F,
+) -> Result<i64, String>
+where
+    F: FnMut(&str, &serde_json::Value) -> bool,
+{
+    use tokio::net::UnixStream;
+    let path = socket_path();
+    let stream = UnixStream::connect(&path)
+        .await
+        .map_err(|err| format!("picogent daemon is not available at {}: {err}", path.display()))?;
+    follow_on_stream(stream, workspace, mode, session, after, on_update).await
+}
+
+#[cfg(windows)]
+pub async fn follow<F>(
+    workspace: &std::path::Path,
+    mode: &str,
+    session: &str,
+    after: i64,
+    on_update: F,
+) -> Result<i64, String>
+where
+    F: FnMut(&str, &serde_json::Value) -> bool,
+{
+    use tokio::net::windows::named_pipe::ClientOptions;
+    let name = pipe_name();
+    let stream = ClientOptions::new()
+        .open(&name)
+        .map_err(|err| format!("picogent daemon is not available at {name}: {err}"))?;
+    follow_on_stream(stream, workspace, mode, session, after, on_update).await
+}
+
+#[cfg(not(any(unix, windows)))]
+pub async fn follow<F>(
+    _workspace: &std::path::Path,
+    _mode: &str,
+    _session: &str,
+    _after: i64,
+    _on_update: F,
+) -> Result<i64, String>
+where
+    F: FnMut(&str, &serde_json::Value) -> bool,
+{
+    Err("daemon client is not implemented for this platform yet".to_string())
+}
+
+pub async fn follow_on_stream<S, F>(
+    mut stream: S,
+    workspace: &std::path::Path,
+    mode: &str,
+    session: &str,
+    after: i64,
+    mut on_update: F,
+) -> Result<i64, String>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    F: FnMut(&str, &serde_json::Value) -> bool,
+{
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let bytes = serde_json::to_vec(&Request {
+        protocol: PROTOCOL_VERSION,
+        operation: "session.follow".to_string(),
+        workspace: Some(workspace.to_string_lossy().into_owned()),
+        mode: Some(mode.to_string()),
+        limit: None,
+        session: Some(session.to_string()),
+        after: Some(after),
+        data: serde_json::Value::Null,
+    })
+    .map_err(|err| err.to_string())?;
+    stream.write_all(&(bytes.len() as u32).to_be_bytes()).await.map_err(|err| err.to_string())?;
+    stream.write_all(&bytes).await.map_err(|err| err.to_string())?;
+
+    let mut cursor = after;
+    loop {
+        let mut length = [0_u8; 4];
+        stream.read_exact(&mut length).await.map_err(|err| err.to_string())?;
+        let length = u32::from_be_bytes(length) as usize;
+        if length == 0 || length > MAX_RESPONSE_BYTES {
+            return Err(format!("invalid daemon response frame size {length}"));
+        }
+        let mut bytes = vec![0; length];
+        stream.read_exact(&mut bytes).await.map_err(|err| err.to_string())?;
+        let response: Response = serde_json::from_slice(&bytes).map_err(|err| err.to_string())?;
+        if response.protocol != PROTOCOL_VERSION {
+            return Err(format!(
+                "daemon protocol mismatch (server protocol {})",
+                response.protocol
+            ));
+        }
+        match response.status.as_str() {
+            "error" => {
+                return Err(response
+                    .data
+                    .get("error")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("daemon rejected session.follow")
+                    .to_string());
+            }
+            "attached" => {
+                if !on_update(&response.status, &response.data) {
+                    return Ok(cursor);
+                }
+            }
+            "replay_event" | "live_event" => {
+                if let Some(seq) = response.data.get("seq").and_then(serde_json::Value::as_i64) {
+                    cursor = cursor.max(seq);
+                }
+                if !on_update(&response.status, &response.data) {
+                    return Ok(cursor);
+                }
+            }
+            "gap" => {
+                let _ = on_update(&response.status, &response.data);
+                return Err(format!("session event stream has a gap after sequence {cursor}"));
+            }
+            status => return Err(format!("unexpected daemon follow status `{status}`")),
+        }
+    }
 }
 
 #[cfg(unix)]

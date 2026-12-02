@@ -160,7 +160,7 @@ impl Runtime {
         let config = Config::load(&identity, &cwd)?;
         let store =
             Arc::new(Store::open(&identity.paths().database).map_err(|err| err.to_string())?);
-        Self::with_config(cwd, config, store, front_end, identity).await
+        Self::with_config(cwd, config, store, front_end, identity, None).await
     }
 
     /// Builds a runtime over an existing store, so tests can inject one.
@@ -176,14 +176,15 @@ impl Runtime {
     ) -> Result<Self, String> {
         let identity = Arc::new(crate::identity::identity());
         let config = Config::load(&identity, &cwd)?;
-        Self::with_config(cwd, config, Arc::new(store), front_end, identity).await
+        Self::with_config(cwd, config, Arc::new(store), front_end, identity, None).await
     }
 
     /// Builds a workspace runtime over the daemon's shared per-user store.
     ///
-    /// A daemon uses one store actor for every opened workspace. Each runtime
-    /// still owns its workspace configuration and event bus, while the
-    /// database connection and durable event log have one process-wide owner.
+    /// A daemon uses one store actor for every opened workspace, while each
+    /// runtime gets its own event bus unless the daemon supplies a shared one.
+    /// The shared-bus constructor should be used when several policies can run
+    /// sessions in one workspace.
     ///
     /// # Errors
     ///
@@ -196,7 +197,23 @@ impl Runtime {
     ) -> Result<Self, String> {
         let identity = Arc::new(crate::identity::identity());
         let config = Config::load(&identity, &cwd)?;
-        Self::with_config(cwd, config, store, front_end, identity).await
+        Self::with_config(cwd, config, store, front_end, identity, None).await
+    }
+
+    /// Builds a daemon workspace runtime using the daemon's workspace event bus.
+    ///
+    /// Runtimes may have different front-end policies, but events for a
+    /// workspace must share one live bus so an attached client can observe a
+    /// turn regardless of the policy runtime that started it.
+    pub async fn with_shared_store_and_bus(
+        cwd: PathBuf,
+        store: Arc<Store>,
+        bus: Bus,
+        front_end: FrontEnd,
+    ) -> Result<Self, String> {
+        let identity = Arc::new(crate::identity::identity());
+        let config = Config::load(&identity, &cwd)?;
+        Self::with_config(cwd, config, store, front_end, identity, Some(bus)).await
     }
 
     /// The wiring, given everything it needs.
@@ -206,6 +223,7 @@ impl Runtime {
         store: Arc<Store>,
         front_end: FrontEnd,
         identity: Arc<neurust::Identity>,
+        bus: Option<Bus>,
     ) -> Result<Self, String> {
         let (settings, settings_problems) = Settings::from_config(&config);
         let config_walk = ConfigWalk::from_config(&config, &identity, &cwd)?;
@@ -217,7 +235,7 @@ impl Runtime {
         let storage = neurust_store::ports::storage(&store);
         // One log behind the bus, so a durable fact is recorded before it is
         // broadcast.
-        let bus = Bus::with_log(4096, storage.log().clone());
+        let bus = bus.unwrap_or_else(|| Bus::with_log(4096, storage.log().clone()));
         let project =
             store.ensure_project(&cwd.to_string_lossy()).map_err(|err| err.to_string())?;
 
