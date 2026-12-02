@@ -361,13 +361,13 @@ async fn request(
     let mut length = [0_u8; 4];
     stream.read_exact(&mut length).await.map_err(|err| err.to_string())?;
     let length = u32::from_be_bytes(length) as usize;
-    if length == 0 || length > MAX_FRAME_BYTES {
+    if length == 0 || length > MAX_RESPONSE_BYTES {
         return Err(format!("invalid daemon response frame size {length}"));
     }
     let mut bytes = vec![0; length];
     stream.read_exact(&mut bytes).await.map_err(|err| err.to_string())?;
     let response: Response = serde_json::from_slice(&bytes).map_err(|err| err.to_string())?;
-    if response.protocol != PROTOCOL_VERSION || response.status != "ok" {
+    if response.protocol != PROTOCOL_VERSION {
         return Err(format!("daemon protocol mismatch (server protocol {})", response.protocol));
     }
     Ok(response)
@@ -481,13 +481,13 @@ async fn request(
     let mut length = [0_u8; 4];
     stream.read_exact(&mut length).await.map_err(|err| err.to_string())?;
     let length = u32::from_be_bytes(length) as usize;
-    if length == 0 || length > MAX_FRAME_BYTES {
+    if length == 0 || length > MAX_RESPONSE_BYTES {
         return Err(format!("invalid daemon response frame size {length}"));
     }
     let mut bytes = vec![0; length];
     stream.read_exact(&mut bytes).await.map_err(|err| err.to_string())?;
     let response: Response = serde_json::from_slice(&bytes).map_err(|err| err.to_string())?;
-    if response.protocol != PROTOCOL_VERSION || response.status != "ok" {
+    if response.protocol != PROTOCOL_VERSION {
         return Err(format!("daemon protocol mismatch (server protocol {})", response.protocol));
     }
     Ok(response)
@@ -556,7 +556,7 @@ pub async fn sessions(
     let response = request(
         "sessions.list",
         Some(&workspace.to_string_lossy()),
-        Some("deny"),
+        Some("terminal"),
         Some(limit),
         None,
     )
@@ -573,9 +573,14 @@ pub async fn sessions(
 }
 
 pub async fn session(workspace: &std::path::Path, id: &str) -> Result<serde_json::Value, String> {
-    let response =
-        request("session.read", Some(&workspace.to_string_lossy()), Some("deny"), None, Some(id))
-            .await?;
+    let response = request(
+        "session.read",
+        Some(&workspace.to_string_lossy()),
+        Some("terminal"),
+        None,
+        Some(id),
+    )
+    .await?;
     if response.protocol != PROTOCOL_VERSION || response.status != "ok" {
         return Err(response
             .data
