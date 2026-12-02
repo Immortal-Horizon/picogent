@@ -20,7 +20,7 @@ pub struct Harness {
 impl Harness {
     /// A fresh view over this harness's store and bus.
     pub fn app(&self) -> App {
-        App::new(&self.runtime)
+        App::new(&self.runtime, self.tokio.handle().clone())
     }
 }
 
