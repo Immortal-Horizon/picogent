@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 const PROTOCOL_VERSION: u16 = 1;
-const MAX_FRAME_BYTES: usize = 4096;
+const MAX_REQUEST_BYTES: usize = 1024 * 1024;
 const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Serialize, Deserialize)]
@@ -25,6 +25,8 @@ struct Request {
     session: Option<String>,
     #[serde(default)]
     after: Option<i64>,
+    #[serde(default)]
+    data: serde_json::Value,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -190,13 +192,16 @@ where
     let mut length = [0_u8; 4];
     stream.read_exact(&mut length).await.map_err(|err| err.to_string())?;
     let length = u32::from_be_bytes(length) as usize;
-    if length == 0 || length > MAX_FRAME_BYTES {
+    if length == 0 || length > MAX_REQUEST_BYTES {
         return Err(format!("invalid request frame size {length}"));
     }
     let mut bytes = vec![0; length];
     stream.read_exact(&mut bytes).await.map_err(|err| err.to_string())?;
     let request: Request = serde_json::from_slice(&bytes).map_err(|err| err.to_string())?;
     let compatible = request.protocol == PROTOCOL_VERSION;
+    if compatible && request.operation == "session.run" {
+        return handle_run_connection(stream, request, state).await;
+    }
     let stopping = compatible && request.operation == "shutdown";
     let (status, data) = if !compatible {
         ("incompatible", serde_json::Value::Null)
@@ -348,6 +353,173 @@ where
     Ok(())
 }
 
+#[derive(Serialize, Deserialize)]
+pub struct RunRequest {
+    pub text: String,
+    #[serde(default)]
+    pub session: Option<String>,
+    #[serde(default)]
+    pub continue_last: bool,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub agent: Option<String>,
+}
+
+async fn handle_run_connection<S>(
+    mut stream: S,
+    request: Request,
+    state: Arc<DaemonState>,
+) -> Result<(), String>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let result = async {
+        let workspace = request.workspace.as_deref().ok_or("session.run requires workspace")?;
+        let mode = request.mode.as_deref().ok_or("session.run requires mode")?;
+        let input: RunRequest =
+            serde_json::from_value(request.data).map_err(|err| err.to_string())?;
+        let runtime = state.runtime(workspace, mode).await?;
+        let started = crate::commands::run::start(
+            &runtime,
+            crate::commands::run::RunOptions {
+                text: input.text,
+                session: input.session,
+                continue_last: input.continue_last,
+                model: input.model,
+                agent: input.agent,
+                format: crate::cli::Format::Silent,
+            },
+        )
+        .await?;
+        Ok::<_, String>((runtime, started))
+    }
+    .await;
+
+    let (_runtime, mut started) = match result {
+        Ok(started) => started,
+        Err(error) => {
+            let response = Response {
+                protocol: PROTOCOL_VERSION,
+                status: "error".to_string(),
+                version: env!("CARGO_PKG_VERSION").to_string(),
+                pid: std::process::id(),
+                data: serde_json::json!({"error": error}),
+            };
+            return write_frame(&mut stream, &response).await;
+        }
+    };
+
+    let session_id = started.session.id.clone();
+    let metadata = serde_json::json!({
+        "session_id": session_id,
+        "model": started.model,
+        "agent": started.agent,
+        "has_turn": started.has_turn,
+        "deny_note": started.deny_note,
+    });
+    let mut client_connected = write_frame(
+        &mut stream,
+        &Response {
+            protocol: PROTOCOL_VERSION,
+            status: if started.has_turn { "started" } else { "finished" }.to_string(),
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            pid: std::process::id(),
+            data: metadata,
+        },
+    )
+    .await
+    .is_ok();
+    if !started.has_turn {
+        return Ok(());
+    }
+
+    loop {
+        match started.events.recv().await {
+            Ok(event) if event.session_id.as_deref() == Some(&session_id) => {
+                let terminal = matches!(
+                    event.kind.as_str(),
+                    neurust::bus::kind::SESSION_EXECUTION_SUCCEEDED
+                        | neurust::bus::kind::SESSION_EXECUTION_FAILED
+                        | neurust::bus::kind::SESSION_EXECUTION_INTERRUPTED
+                );
+                let failed = event.kind == neurust::bus::kind::SESSION_EXECUTION_FAILED;
+                let reason = event.data.get("error").cloned().unwrap_or(serde_json::Value::Null);
+                let data = serde_json::to_value(event).map_err(|err| err.to_string())?;
+                if client_connected
+                    && write_frame(
+                        &mut stream,
+                        &Response {
+                            protocol: PROTOCOL_VERSION,
+                            status: "event".to_string(),
+                            version: env!("CARGO_PKG_VERSION").to_string(),
+                            pid: std::process::id(),
+                            data,
+                        },
+                    )
+                    .await
+                    .is_err()
+                {
+                    client_connected = false;
+                }
+                if terminal {
+                    if client_connected {
+                        let _ = write_frame(
+                            &mut stream,
+                            &Response {
+                                protocol: PROTOCOL_VERSION,
+                                status: if failed { "error" } else { "finished" }.to_string(),
+                                version: env!("CARGO_PKG_VERSION").to_string(),
+                                pid: std::process::id(),
+                                data: serde_json::json!({"session_id": session_id, "error": reason}),
+                            },
+                        )
+                        .await;
+                    }
+                    return Ok(());
+                }
+            }
+            Ok(_) => {}
+            Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                if client_connected
+                    && write_frame(
+                        &mut stream,
+                        &Response {
+                            protocol: PROTOCOL_VERSION,
+                            status: "event".to_string(),
+                            version: env!("CARGO_PKG_VERSION").to_string(),
+                            pid: std::process::id(),
+                            data: serde_json::json!({"kind": "stream_gap", "skipped": skipped}),
+                        },
+                    )
+                    .await
+                    .is_err()
+                {
+                    client_connected = false;
+                }
+            }
+            Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                return Err("event stream closed before the turn finished".to_string());
+            }
+        }
+    }
+}
+
+async fn write_frame<S>(stream: &mut S, response: &Response) -> Result<(), String>
+where
+    S: tokio::io::AsyncWrite + Unpin,
+{
+    use tokio::io::AsyncWriteExt;
+
+    let bytes = serde_json::to_vec(response).map_err(|err| err.to_string())?;
+    if bytes.len() > MAX_RESPONSE_BYTES {
+        return Err("daemon stream frame exceeds maximum response size".to_string());
+    }
+    stream.write_all(&(bytes.len() as u32).to_be_bytes()).await.map_err(|err| err.to_string())?;
+    stream.write_all(&bytes).await.map_err(|err| err.to_string())?;
+    Ok(())
+}
+
 #[cfg(unix)]
 pub async fn status() -> Result<(), String> {
     let response = probe().await?;
@@ -420,6 +592,7 @@ fn encode_request(
         limit,
         session: session.map(str::to_string),
         after,
+        data: serde_json::Value::Null,
     })
     .map_err(|err| err.to_string())
 }
@@ -651,6 +824,205 @@ pub async fn replay(
             .unwrap_or_else(|| format!("daemon rejected session.replay: {}", response.status)));
     }
     Ok(response.data)
+}
+
+#[cfg(unix)]
+pub async fn run(
+    workspace: &std::path::Path,
+    mode: &str,
+    input: RunRequest,
+    format: crate::cli::Format,
+) -> Result<(), String> {
+    use tokio::net::UnixStream;
+    let path = socket_path();
+    let stream = UnixStream::connect(&path)
+        .await
+        .map_err(|err| format!("picogent daemon is not available at {}: {err}", path.display()))?;
+    run_on_stream(stream, workspace, mode, input, format).await
+}
+
+#[cfg(windows)]
+pub async fn run(
+    workspace: &std::path::Path,
+    mode: &str,
+    input: RunRequest,
+    format: crate::cli::Format,
+) -> Result<(), String> {
+    use tokio::net::windows::named_pipe::ClientOptions;
+    let name = pipe_name();
+    let stream = ClientOptions::new()
+        .open(&name)
+        .map_err(|err| format!("picogent daemon is not available at {name}: {err}"))?;
+    run_on_stream(stream, workspace, mode, input, format).await
+}
+
+#[cfg(not(any(unix, windows)))]
+pub async fn run(
+    _workspace: &std::path::Path,
+    _mode: &str,
+    _input: RunRequest,
+    _format: crate::cli::Format,
+) -> Result<(), String> {
+    Err("daemon client is not implemented for this platform yet".to_string())
+}
+
+pub async fn run_on_stream<S>(
+    mut stream: S,
+    workspace: &std::path::Path,
+    mode: &str,
+    input: RunRequest,
+    format: crate::cli::Format,
+) -> Result<(), String>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let request = Request {
+        protocol: PROTOCOL_VERSION,
+        operation: "session.run".to_string(),
+        workspace: Some(workspace.to_string_lossy().into_owned()),
+        mode: Some(mode.to_string()),
+        limit: None,
+        session: None,
+        after: None,
+        data: serde_json::to_value(input).map_err(|err| err.to_string())?,
+    };
+    let bytes = serde_json::to_vec(&request).map_err(|err| err.to_string())?;
+    if bytes.is_empty() || bytes.len() > MAX_REQUEST_BYTES {
+        return Err(format!("run request exceeds maximum size of {MAX_REQUEST_BYTES} bytes"));
+    }
+    stream.write_all(&(bytes.len() as u32).to_be_bytes()).await.map_err(|err| err.to_string())?;
+    stream.write_all(&bytes).await.map_err(|err| err.to_string())?;
+
+    let mut session_id = None;
+    let mut turn_error = None;
+    loop {
+        let mut length = [0_u8; 4];
+        stream.read_exact(&mut length).await.map_err(|err| err.to_string())?;
+        let length = u32::from_be_bytes(length) as usize;
+        if length == 0 || length > MAX_RESPONSE_BYTES {
+            return Err(format!("invalid daemon response frame size {length}"));
+        }
+        let mut bytes = vec![0; length];
+        stream.read_exact(&mut bytes).await.map_err(|err| err.to_string())?;
+        let response: Response = serde_json::from_slice(&bytes).map_err(|err| err.to_string())?;
+        if response.protocol != PROTOCOL_VERSION {
+            return Err(format!(
+                "daemon protocol mismatch (server protocol {})",
+                response.protocol
+            ));
+        }
+        match response.status.as_str() {
+            "started" => {
+                session_id =
+                    response.data.get("session_id").and_then(|v| v.as_str()).map(str::to_string);
+                if format == crate::cli::Format::Default {
+                    eprintln!("session {}", session_id.as_deref().unwrap_or("?"));
+                    if let Some(model) = response.data.get("model").and_then(|v| v.as_str()) {
+                        eprintln!("model   {model}");
+                    }
+                    if let Some(agent) = response.data.get("agent").and_then(|v| v.as_str()) {
+                        eprintln!("agent   {agent}");
+                    }
+                    if response.data.get("deny_note").and_then(|v| v.as_bool()) == Some(true) {
+                        eprintln!(
+                            "note    tool permissions default to deny in headless mode; pass --auto or --yolo to allow them"
+                        );
+                    }
+                    eprintln!();
+                }
+            }
+            "event" => {
+                render_remote_event(&response.data, format);
+            }
+            "finished" => {
+                if session_id.is_none() {
+                    session_id = response
+                        .data
+                        .get("session_id")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string);
+                }
+                break;
+            }
+            "error" => {
+                turn_error = response
+                    .data
+                    .get("error")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_string);
+                if session_id.is_none() {
+                    return Err(
+                        turn_error.unwrap_or_else(|| "daemon could not start the run".to_string())
+                    );
+                }
+                break;
+            }
+            status => return Err(format!("unexpected daemon run status `{status}`")),
+        }
+    }
+
+    if let Some(id) = session_id {
+        let transcript = session(workspace, &id).await?;
+        render_remote_transcript(&transcript, format)?;
+    }
+    if let Some(error) = turn_error {
+        return Err(error);
+    }
+    Ok(())
+}
+
+fn render_remote_event(event: &serde_json::Value, format: crate::cli::Format) {
+    match format {
+        crate::cli::Format::Silent => {}
+        crate::cli::Format::Json => println!("{}", event),
+        crate::cli::Format::Default => crate::commands::run::render_serialized_event(event),
+        _ => {}
+    }
+}
+
+fn render_remote_transcript(
+    data: &serde_json::Value,
+    format: crate::cli::Format,
+) -> Result<(), String> {
+    let session = &data["session"];
+    let messages = data["messages"].as_array().cloned().unwrap_or_default();
+    match format {
+        crate::cli::Format::Json => {
+            let messages: Vec<_> = messages
+                .into_iter()
+                .map(|message| {
+                    serde_json::json!({
+                        "sessionID": message["id"],
+                        "role": message["role"],
+                        "created": message["created"],
+                        "parts": message["parts"],
+                    })
+                })
+                .collect();
+            println!(
+                "{}",
+                serde_json::to_string_pretty(
+                    &serde_json::json!({"session": session, "messages": messages})
+                )
+                .map_err(|err| err.to_string())?
+            );
+        }
+        crate::cli::Format::Default => {
+            if !session.is_null() {
+                eprintln!(
+                    "\nsession {} · {} in · {} out · ${:.4}",
+                    session["id"].as_str().unwrap_or("?"),
+                    session["tokens"]["input"].as_u64().unwrap_or(0),
+                    session["tokens"]["output"].as_u64().unwrap_or(0),
+                    session["cost"].as_f64().unwrap_or(0.0)
+                );
+            }
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 #[cfg(not(any(unix, windows)))]

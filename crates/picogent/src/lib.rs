@@ -83,6 +83,29 @@ pub fn dispatch(args: Cli) -> Result<(), String> {
         let page = tokio.block_on(daemon::replay(&cwd, id, *after))?;
         return commands::sessions::replay_data(id, *after, &page, *format);
     }
+    if let Some(cli::Commands::Run { message, session, r#continue, model, agent, format, .. }) =
+        &args.command
+    {
+        let mode = match front_end {
+            FrontEnd::Headless(neurust::permission::Mode::DenyAll) => "deny",
+            FrontEnd::Headless(neurust::permission::Mode::AutoAccept) => "auto",
+            FrontEnd::Headless(neurust::permission::Mode::Bypass) => "bypass",
+            FrontEnd::Headless(_) => unreachable!("run selects a known headless permission mode"),
+            FrontEnd::Terminal => unreachable!("run always selects a headless front end"),
+        };
+        return tokio.block_on(daemon::run(
+            &cwd,
+            mode,
+            daemon::RunRequest {
+                text: message.join(" "),
+                session: session.clone(),
+                continue_last: *r#continue,
+                model: model.clone(),
+                agent: agent.clone(),
+            },
+            *format,
+        ));
+    }
     let runtime = tokio.block_on(Runtime::new(cwd, front_end)).map_err(|err| err.to_string())?;
 
     match front_end {
