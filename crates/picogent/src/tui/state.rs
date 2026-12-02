@@ -1826,7 +1826,12 @@ impl App {
         // agent-then-model so the model's resolution sees the agent it belongs to.
         if let Some(expansion) = &expansion {
             if let Some(agent) = &expansion.agent {
-                if let Err(err) = tokio.block_on(runtime.manager.switch_agent(&session_id, agent)) {
+                if let Err(err) = tokio.block_on(crate::daemon::mutate_session(
+                    &runtime.cwd,
+                    &session_id,
+                    "switch_agent",
+                    serde_json::json!({"agent": agent}),
+                )) {
                     self.push_row(Row::Notice {
                         text: format!(
                             "command `{name}` wants agent `{agent}`: {err}",
@@ -1838,7 +1843,12 @@ impl App {
                 self.set_status(format!("agent: {agent}"));
             }
             if let Some(model) = &expansion.model {
-                if let Err(err) = tokio.block_on(runtime.manager.switch_model(&session_id, model)) {
+                if let Err(err) = tokio.block_on(crate::daemon::mutate_session(
+                    &runtime.cwd,
+                    &session_id,
+                    "switch_model",
+                    serde_json::json!({"model": model}),
+                )) {
                     self.push_row(Row::Notice {
                         text: format!(
                             "command `{name}` wants model `{model}`: {err}",
@@ -2820,7 +2830,12 @@ impl App {
                 }
             }
             ConfirmKind::DeleteSession { session, title } => {
-                if let Err(err) = runtime.store.delete_session(session) {
+                if let Err(err) = tokio.block_on(crate::daemon::mutate_session(
+                    &runtime.cwd,
+                    session,
+                    "delete",
+                    serde_json::Value::Null,
+                )) {
                     self.push_row(Row::Notice { text: format!("delete failed: {err}") });
                     return;
                 }
@@ -2921,8 +2936,14 @@ impl App {
         if self.is_running(&session) {
             return Err("interrupt the turn before forking".to_string());
         }
-        let fork = tokio
-            .block_on(runtime.manager.fork(&session, Some(message)))
+        let fork: neurust_store::Session = tokio
+            .block_on(crate::daemon::mutate_session(
+                &runtime.cwd,
+                &session,
+                "fork",
+                serde_json::json!({"at": message}),
+            ))
+            .and_then(|value| serde_json::from_value(value).map_err(|err| err.to_string()))
             .map_err(|err| format!("fork failed: {err}"))?;
         self.session_id = Some(fork.id.clone());
         self.close_mode();
@@ -2944,8 +2965,14 @@ impl App {
         if self.is_running(session) {
             return Err("interrupt the turn before reverting".to_string());
         }
-        let report = tokio
-            .block_on(runtime.manager.revert(session, Some(message)))
+        let report: neurust::session::RevertReport = tokio
+            .block_on(crate::daemon::mutate_session(
+                &runtime.cwd,
+                session,
+                "revert",
+                serde_json::json!({"from": message}),
+            ))
+            .and_then(|value| serde_json::from_value(value).map_err(|err| err.to_string()))
             .map_err(|err| format!("revert failed: {err}"))?;
         self.clear_rows();
         self.load_current(runtime);
@@ -2986,7 +3013,17 @@ impl App {
             self.push_row(Row::Notice { text: "interrupt the turn before undoing".into() });
             return;
         }
-        match tokio.block_on(runtime.manager.undo_revert(&session)) {
+        match tokio
+            .block_on(crate::daemon::mutate_session(
+                &runtime.cwd,
+                &session,
+                "undo_revert",
+                serde_json::Value::Null,
+            ))
+            .and_then(|value| {
+                serde_json::from_value::<neurust::session::UndoReport>(value)
+                    .map_err(|err| err.to_string())
+            }) {
             Ok(report) => {
                 self.clear_rows();
                 self.load_current(runtime);
@@ -3019,7 +3056,17 @@ impl App {
                 return;
             }
         };
-        match tokio.block_on(runtime.manager.rename(&session, title)) {
+        match tokio
+            .block_on(crate::daemon::mutate_session(
+                &runtime.cwd,
+                &session,
+                "rename",
+                serde_json::json!({"title": title}),
+            ))
+            .and_then(|value| {
+                serde_json::from_value::<neurust_store::Session>(value)
+                    .map_err(|err| err.to_string())
+            }) {
             Ok(renamed) => {
                 self.set_status(format!("renamed to {}", renamed.title.as_deref().unwrap_or("")));
                 self.sessions = runtime.sessions(20);
@@ -3041,7 +3088,17 @@ impl App {
                 return;
             }
         };
-        match tokio.block_on(runtime.manager.fork(&session, None)) {
+        match tokio
+            .block_on(crate::daemon::mutate_session(
+                &runtime.cwd,
+                &session,
+                "fork",
+                serde_json::Value::Null,
+            ))
+            .and_then(|value| {
+                serde_json::from_value::<neurust_store::Session>(value)
+                    .map_err(|err| err.to_string())
+            }) {
             Ok(fork) => {
                 self.session_id = Some(fork.id.clone());
                 self.clear_rows();
@@ -3076,7 +3133,17 @@ impl App {
             self.push_row(Row::Notice { text: "interrupt the turn before reverting".into() });
             return;
         }
-        match tokio.block_on(runtime.manager.revert(&session, None)) {
+        match tokio
+            .block_on(crate::daemon::mutate_session(
+                &runtime.cwd,
+                &session,
+                "revert",
+                serde_json::Value::Null,
+            ))
+            .and_then(|value| {
+                serde_json::from_value::<neurust::session::RevertReport>(value)
+                    .map_err(|err| err.to_string())
+            }) {
             Ok(report) => {
                 self.clear_rows();
                 self.load_current(runtime);
@@ -3330,7 +3397,14 @@ impl App {
         agent: &str,
     ) -> Result<(), String> {
         let session = self.current()?;
-        tokio.block_on(runtime.manager.switch_agent(&session, agent)).map_err(|err| err.to_string())
+        tokio
+            .block_on(crate::daemon::mutate_session(
+                &runtime.cwd,
+                &session,
+                "switch_agent",
+                serde_json::json!({"agent": agent}),
+            ))
+            .map(|_| ())
     }
 
     fn switch_model(
@@ -3340,7 +3414,14 @@ impl App {
         model: &str,
     ) -> Result<(), String> {
         let session = self.current()?;
-        tokio.block_on(runtime.manager.switch_model(&session, model)).map_err(|err| err.to_string())
+        tokio
+            .block_on(crate::daemon::mutate_session(
+                &runtime.cwd,
+                &session,
+                "switch_model",
+                serde_json::json!({"model": model}),
+            ))
+            .map(|_| ())
     }
 
     /// `/compact` — summarises the transcript now.
@@ -3359,8 +3440,13 @@ impl App {
             self.push_row(Row::Notice { text: "interrupt the turn before compacting".into() });
             return;
         }
-        match tokio.block_on(runtime.manager.compact(&session)) {
-            Ok(()) => self.push_row(Row::Notice { text: "compacted".into() }),
+        match tokio.block_on(crate::daemon::mutate_session(
+            &runtime.cwd,
+            &session,
+            "compact",
+            serde_json::Value::Null,
+        )) {
+            Ok(_) => self.push_row(Row::Notice { text: "compacted".into() }),
             Err(err) => self.push_row(Row::Notice { text: format!("compact failed: {err}") }),
         }
     }

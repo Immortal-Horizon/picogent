@@ -482,6 +482,25 @@ where
                     Err(error) => ("error", serde_json::json!({"error": error})),
                 }
             }
+            "session.mutate" => {
+                let result = match (request.workspace.as_deref(), request.mode.as_deref()) {
+                    (Some(workspace), Some(mode)) => {
+                        mutate_session_in_daemon(
+                            &state,
+                            workspace,
+                            mode,
+                            request.session.as_deref().unwrap_or_default(),
+                            request.data,
+                        )
+                        .await
+                    }
+                    _ => Err("session.mutate requires workspace and mode".to_string()),
+                };
+                match result {
+                    Ok(data) => ("ok", data),
+                    Err(error) => ("error", serde_json::json!({"error": error})),
+                }
+            }
             "session.read" => {
                 let result = match (request.workspace.as_deref(), request.mode.as_deref()) {
                     (Some(workspace), Some(mode)) => {
@@ -747,6 +766,78 @@ async fn interrupt_session_in_daemon(
     let session = session_in_workspace(&runtime, session_id)?;
     runtime.manager.interrupt(&session.id).await.map_err(|err| err.to_string())?;
     Ok(serde_json::json!({"accepted": true}))
+}
+
+async fn mutate_session_in_daemon(
+    state: &DaemonState,
+    workspace: &str,
+    mode: &str,
+    session_id: &str,
+    data: serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    let action = data
+        .get("action")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| "session.mutate requires an action".to_string())?;
+    let runtime = state.runtime(workspace, mode).await?;
+    let _session = session_in_workspace(&runtime, session_id)?;
+    let input = data.get("value").cloned().unwrap_or(serde_json::Value::Null);
+    let requires_idle = matches!(action, "fork" | "revert" | "undo_revert" | "delete" | "compact");
+    if requires_idle && runtime.manager.is_running(session_id) {
+        return Err(format!("cannot {action} while session `{session_id}` is running"));
+    }
+    match action {
+        "fork" => {
+            let at = input.get("at").and_then(serde_json::Value::as_str);
+            let fork = runtime.manager.fork(session_id, at).await.map_err(|err| err.to_string())?;
+            serde_json::to_value(fork).map_err(|err| err.to_string())
+        }
+        "revert" => {
+            let from = input.get("from").and_then(serde_json::Value::as_str);
+            let report =
+                runtime.manager.revert(session_id, from).await.map_err(|err| err.to_string())?;
+            serde_json::to_value(report).map_err(|err| err.to_string())
+        }
+        "undo_revert" => {
+            let report =
+                runtime.manager.undo_revert(session_id).await.map_err(|err| err.to_string())?;
+            serde_json::to_value(report).map_err(|err| err.to_string())
+        }
+        "rename" => {
+            let title = input
+                .get("title")
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(|| "session.mutate rename requires a title".to_string())?;
+            let renamed =
+                runtime.manager.rename(session_id, title).await.map_err(|err| err.to_string())?;
+            serde_json::to_value(renamed).map_err(|err| err.to_string())
+        }
+        "switch_agent" => {
+            let agent = input
+                .get("agent")
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(|| "session.mutate switch_agent requires an agent".to_string())?;
+            runtime.manager.switch_agent(session_id, agent).await.map_err(|err| err.to_string())?;
+            Ok(serde_json::json!({"changed": true}))
+        }
+        "switch_model" => {
+            let model = input
+                .get("model")
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(|| "session.mutate switch_model requires a model".to_string())?;
+            runtime.manager.switch_model(session_id, model).await.map_err(|err| err.to_string())?;
+            Ok(serde_json::json!({"changed": true}))
+        }
+        "compact" => {
+            runtime.manager.compact(session_id).await.map_err(|err| err.to_string())?;
+            Ok(serde_json::json!({"compacted": true}))
+        }
+        "delete" => {
+            runtime.store.delete_session(session_id).map_err(|err| err.to_string())?;
+            Ok(serde_json::json!({"deleted": true}))
+        }
+        _ => Err(format!("unknown session mutation `{action}`")),
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -1239,6 +1330,22 @@ mod tests {
                 .unwrap();
         assert_eq!(prompt.input.text, "inspect the changes");
         assert!(prompt.queue);
+
+        let bytes = encode_request(
+            "session.mutate",
+            Some("/workspace"),
+            Some("terminal"),
+            None,
+            Some("ses_1"),
+            None,
+            serde_json::json!({"action": "rename", "value": {"title": "Review"}}),
+        )
+        .unwrap();
+        let request: Request = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(request.operation, "session.mutate");
+        assert_eq!(request.session.as_deref(), Some("ses_1"));
+        assert_eq!(request.data["action"], "rename");
+        assert_eq!(request.data["value"]["title"], "Review");
     }
 }
 
@@ -1678,6 +1785,26 @@ pub async fn interrupt_session(
     )
     .await?;
     successful_data(response, "session.interrupt").map(|_| ())
+}
+
+/// Runs a workspace-scoped session mutation in the daemon.
+pub async fn mutate_session(
+    workspace: &std::path::Path,
+    session_id: &str,
+    action: &str,
+    value: serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    let response = request(
+        "session.mutate",
+        Some(&workspace.to_string_lossy()),
+        Some("terminal"),
+        None,
+        Some(session_id),
+        None,
+        serde_json::json!({"action": action, "value": value}),
+    )
+    .await?;
+    successful_data(response, "session.mutate")
 }
 
 fn successful_data(response: Response, operation: &str) -> Result<serde_json::Value, String> {
