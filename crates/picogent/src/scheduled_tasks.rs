@@ -152,6 +152,37 @@ pub fn validate(file: &TaskFile) -> Result<(), String> {
         if task.prompt.trim().is_empty() {
             return Err(format!("task {:?} has an empty prompt", task.id));
         }
+        let mut tool_names = HashSet::with_capacity(task.policy.tools.len());
+        for grant in &task.policy.tools {
+            if grant.name.trim().is_empty() {
+                return Err(format!("task {:?} has an empty tool grant name", task.id));
+            }
+            if !tool_names.insert(grant.name.as_str()) {
+                return Err(format!(
+                    "task {:?} has duplicate tool grant {:?}",
+                    task.id, grant.name
+                ));
+            }
+            if grant.resources.is_empty()
+                || grant.resources.iter().any(|resource| resource.trim().is_empty())
+            {
+                return Err(format!(
+                    "task {:?} tool grant {:?} must name resource patterns",
+                    task.id, grant.name
+                ));
+            }
+        }
+        for grant in &task.policy.egress {
+            if grant.host.trim().is_empty() || grant.ports.is_empty() || grant.ports.contains(&0) {
+                return Err(format!("task {:?} has an incomplete egress grant", task.id));
+            }
+            if !valid_egress_host(&grant.host) {
+                return Err(format!(
+                    "task {:?} has an invalid egress host {:?}",
+                    task.id, grant.host
+                ));
+            }
+        }
         let fields = task.schedule.cron.split_whitespace().count();
         if fields != 5 {
             return Err(format!(
@@ -178,6 +209,36 @@ pub fn validate(file: &TaskFile) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+fn valid_egress_host(host: &str) -> bool {
+    if host.parse::<std::net::IpAddr>().is_ok() {
+        return true;
+    }
+    host.len() <= 253
+        && host.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && label.as_bytes()[0].is_ascii_alphanumeric()
+                && label.as_bytes()[label.len() - 1].is_ascii_alphanumeric()
+                && label.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+        })
+}
+
+/// Converts a validated task's exact tool/resource grants to Neurust policy.
+#[must_use]
+pub fn tool_access_policy(task: &TaskDefinition) -> neurust::permission::ToolAccessPolicy {
+    neurust::permission::ToolAccessPolicy {
+        tools: task
+            .policy
+            .tools
+            .iter()
+            .map(|grant| neurust::permission::ToolResourceGrant {
+                name: grant.name.clone(),
+                resources: grant.resources.clone(),
+            })
+            .collect(),
+    }
 }
 
 /// Returns the next UTC minute for an enabled task after `after_utc_ms`.
@@ -300,6 +361,39 @@ grace_seconds = 3600
         let file = parse(&source).expect("two task definitions parse");
         let error = validate(&file).expect_err("duplicate IDs rejected");
         assert!(error.contains("duplicate task id"));
+    }
+
+    #[test]
+    fn rejects_ambiguous_or_empty_task_policy_grants() {
+        let directory = tempfile::tempdir().expect("temporary workspace");
+        let source = valid_in_workspace(directory.path())
+            + "\n[[tasks.policy.tools]]\nname = \"read\"\nresources = [\"**\"]\n";
+        let file = parse(&source).expect("duplicate grants parse");
+        let error = validate(&file).expect_err("duplicate tool grants are ambiguous");
+        assert!(error.contains("duplicate tool grant"));
+
+        let source = valid_in_workspace(directory.path())
+            .replace("resources = [\"src/**\"]", "resources = []");
+        let file = parse(&source).expect("empty grant parses");
+        let error = validate(&file).expect_err("a grant needs a resource scope");
+        assert!(error.contains("must name resource patterns"));
+
+        let source = valid_in_workspace(directory.path())
+            .replace("host = \"docs.example.com\"", "host = \"https://docs.example.com\"");
+        let file = parse(&source).expect("invalid host parses");
+        let error = validate(&file).expect_err("egress host is not a URL");
+        assert!(error.contains("invalid egress host"));
+    }
+
+    #[test]
+    fn task_tool_grants_convert_to_exact_neurust_policy() {
+        let task = parse(VALID).expect("task parses").tasks.remove(0);
+
+        let access = tool_access_policy(&task);
+
+        assert_eq!(access.tools.len(), 1);
+        assert_eq!(access.tools[0].name, "read");
+        assert_eq!(access.tools[0].resources, ["src/**"]);
     }
 
     #[test]
