@@ -1,20 +1,26 @@
 //! The per-user local daemon endpoint.
 //!
-//! The first protocol revision provides a bounded health handshake. Session
-//! operations will move behind the same authenticated local connection in
-//! later revisions.
+//! The per-user local RPC endpoint. Requests and responses use length-prefixed
+//! JSON frames so later operations can share the same transport.
 
 use serde::{Deserialize, Serialize};
-#[cfg(unix)]
 use std::path::PathBuf;
+use std::sync::Arc;
 
 const PROTOCOL_VERSION: u16 = 1;
 const MAX_FRAME_BYTES: usize = 4096;
+const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Serialize, Deserialize)]
 struct Request {
     protocol: u16,
     operation: String,
+    #[serde(default)]
+    workspace: Option<String>,
+    #[serde(default)]
+    mode: Option<String>,
+    #[serde(default)]
+    limit: Option<usize>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -23,6 +29,62 @@ struct Response {
     status: String,
     version: String,
     pid: u32,
+    #[serde(default)]
+    data: serde_json::Value,
+}
+
+struct DaemonState {
+    store: Arc<neurust_store::Store>,
+    runtimes: tokio::sync::Mutex<
+        std::collections::HashMap<
+            (PathBuf, String),
+            Arc<tokio::sync::OnceCell<Arc<crate::runtime::Runtime>>>,
+        >,
+    >,
+}
+
+impl DaemonState {
+    fn new() -> Result<Self, String> {
+        let identity = crate::identity::identity();
+        let store = neurust_store::Store::open(&identity.paths().database)
+            .map_err(|err| err.to_string())?;
+        Ok(Self { store: Arc::new(store), runtimes: tokio::sync::Mutex::default() })
+    }
+
+    async fn runtime(
+        &self,
+        workspace: &str,
+        mode: &str,
+    ) -> Result<Arc<crate::runtime::Runtime>, String> {
+        let workspace = std::fs::canonicalize(workspace)
+            .map_err(|err| format!("cannot resolve workspace `{workspace}`: {err}"))?;
+        if !workspace.is_dir() {
+            return Err(format!("{} is not a directory", workspace.display()));
+        }
+        let front_end = match mode {
+            "terminal" => crate::runtime::FrontEnd::Terminal,
+            "deny" => crate::runtime::FrontEnd::Headless(neurust::permission::Mode::DenyAll),
+            "auto" => crate::runtime::FrontEnd::Headless(neurust::permission::Mode::AutoAccept),
+            "bypass" => crate::runtime::FrontEnd::Headless(neurust::permission::Mode::Bypass),
+            other => return Err(format!("unknown daemon client mode `{other}`")),
+        };
+        let key = (workspace.clone(), mode.to_string());
+        let cell = {
+            let mut runtimes = self.runtimes.lock().await;
+            Arc::clone(
+                runtimes.entry(key).or_insert_with(|| Arc::new(tokio::sync::OnceCell::new())),
+            )
+        };
+        let store = Arc::clone(&self.store);
+        let runtime = cell
+            .get_or_try_init(|| async move {
+                crate::runtime::Runtime::with_shared_store(workspace, store, front_end)
+                    .await
+                    .map(Arc::new)
+            })
+            .await?;
+        Ok(Arc::clone(runtime))
+    }
 }
 
 #[cfg(unix)]
@@ -36,6 +98,7 @@ pub async fn serve() -> Result<(), String> {
     use tokio::net::UnixListener;
 
     let path = socket_path();
+    let state = Arc::new(DaemonState::new()?);
     let parent =
         path.parent().ok_or_else(|| "daemon socket has no parent directory".to_string())?;
     std::fs::create_dir_all(parent)
@@ -86,8 +149,9 @@ pub async fn serve() -> Result<(), String> {
             accepted = listener.accept() => {
                 let (stream, _) = accepted.map_err(|err| format!("daemon accept failed: {err}"))?;
                 let shutdown = shutdown.clone();
+                let state = Arc::clone(&state);
                 tokio::spawn(async move {
-                    if let Err(err) = handle_unix_connection(stream, shutdown).await {
+                    if let Err(err) = handle_unix_connection(stream, shutdown, state).await {
                         tracing::debug!(error = %err, "daemon client disconnected with an error");
                     }
                 });
@@ -104,13 +168,15 @@ pub async fn serve() -> Result<(), String> {
 async fn handle_unix_connection(
     stream: tokio::net::UnixStream,
     shutdown: tokio::sync::watch::Sender<bool>,
+    state: Arc<DaemonState>,
 ) -> Result<(), String> {
-    handle_connection(stream, shutdown).await
+    handle_connection(stream, shutdown, state).await
 }
 
 async fn handle_connection<S>(
     mut stream: S,
     shutdown: tokio::sync::watch::Sender<bool>,
+    state: Arc<DaemonState>,
 ) -> Result<(), String>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
@@ -126,22 +192,77 @@ where
     let mut bytes = vec![0; length];
     stream.read_exact(&mut bytes).await.map_err(|err| err.to_string())?;
     let request: Request = serde_json::from_slice(&bytes).map_err(|err| err.to_string())?;
-    let stopping = request.protocol == PROTOCOL_VERSION && request.operation == "shutdown";
+    let compatible = request.protocol == PROTOCOL_VERSION;
+    let stopping = compatible && request.operation == "shutdown";
+    let (status, data) = if !compatible {
+        ("incompatible", serde_json::Value::Null)
+    } else {
+        match request.operation.as_str() {
+            "health" => ("ok", serde_json::Value::Null),
+            "shutdown" => ("stopping", serde_json::Value::Null),
+            "workspace.open" => {
+                let result = match (request.workspace.as_deref(), request.mode.as_deref()) {
+                    (Some(workspace), Some(mode)) => {
+                        state.runtime(workspace, mode).await.map(|runtime| {
+                            serde_json::json!({
+                                "workspace": runtime.cwd.to_string_lossy(),
+                                "project": runtime.project,
+                            })
+                        })
+                    }
+                    _ => Err("workspace.open requires workspace and mode".to_string()),
+                };
+                match result {
+                    Ok(data) => ("ok", data),
+                    Err(error) => ("error", serde_json::json!({"error": error})),
+                }
+            }
+            "sessions.list" => {
+                let result = match (request.workspace.as_deref(), request.mode.as_deref()) {
+                    (Some(workspace), Some(mode)) => {
+                        let limit = request.limit.unwrap_or(10).min(1000);
+                        state
+                            .runtime(workspace, mode)
+                            .await
+                            .and_then(|runtime| {
+                                runtime
+                                    .store
+                                    .sessions(&runtime.project, limit)
+                                    .map_err(|err| err.to_string())
+                            })
+                            .and_then(|sessions| {
+                                serde_json::to_value(sessions).map_err(|err| err.to_string())
+                            })
+                    }
+                    _ => Err("sessions.list requires workspace and mode".to_string()),
+                };
+                match result {
+                    Ok(data) if !data.is_null() => ("ok", data),
+                    Ok(_) => ("error", serde_json::json!({"error": "could not encode sessions"})),
+                    Err(error) => ("error", serde_json::json!({"error": error})),
+                }
+            }
+            _ => ("unknown_operation", serde_json::Value::Null),
+        }
+    };
     let response = Response {
         protocol: PROTOCOL_VERSION,
-        status: if request.protocol != PROTOCOL_VERSION {
-            "incompatible".to_string()
-        } else if request.operation == "health" {
-            "ok".to_string()
-        } else if stopping {
-            "stopping".to_string()
-        } else {
-            "unknown_operation".to_string()
-        },
+        status: status.to_string(),
         version: env!("CARGO_PKG_VERSION").to_string(),
         pid: std::process::id(),
+        data,
     };
-    let bytes = serde_json::to_vec(&response).map_err(|err| err.to_string())?;
+    let mut bytes = serde_json::to_vec(&response).map_err(|err| err.to_string())?;
+    if bytes.len() > MAX_RESPONSE_BYTES {
+        let response = Response {
+            protocol: PROTOCOL_VERSION,
+            status: "error".to_string(),
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            pid: std::process::id(),
+            data: serde_json::json!({"error": "daemon response exceeds maximum frame size"}),
+        };
+        bytes = serde_json::to_vec(&response).map_err(|err| err.to_string())?;
+    }
     stream.write_all(&(bytes.len() as u32).to_be_bytes()).await.map_err(|err| err.to_string())?;
     stream.write_all(&bytes).await.map_err(|err| err.to_string())?;
     stream.shutdown().await.map_err(|err| err.to_string())?;
@@ -160,7 +281,7 @@ pub async fn status() -> Result<(), String> {
 
 #[cfg(unix)]
 pub async fn stop() -> Result<(), String> {
-    let response = request("shutdown").await?;
+    let response = request("shutdown", None, None, None).await?;
     if response.protocol != PROTOCOL_VERSION || response.status != "stopping" {
         return Err(format!("daemon refused shutdown (status {})", response.status));
     }
@@ -170,11 +291,16 @@ pub async fn stop() -> Result<(), String> {
 
 #[cfg(unix)]
 async fn probe() -> Result<Response, String> {
-    request("health").await
+    request("health", None, None, None).await
 }
 
 #[cfg(unix)]
-async fn request(operation: &str) -> Result<Response, String> {
+async fn request(
+    operation: &str,
+    workspace: Option<&str>,
+    mode: Option<&str>,
+    limit: Option<usize>,
+) -> Result<Response, String> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::UnixStream;
 
@@ -182,7 +308,7 @@ async fn request(operation: &str) -> Result<Response, String> {
     let mut stream = UnixStream::connect(&path)
         .await
         .map_err(|err| format!("picogent daemon is not available at {}: {err}", path.display()))?;
-    let bytes = encode_request(operation)?;
+    let bytes = encode_request(operation, workspace, mode, limit)?;
     stream.write_all(&(bytes.len() as u32).to_be_bytes()).await.map_err(|err| err.to_string())?;
     stream.write_all(&bytes).await.map_err(|err| err.to_string())?;
     let mut length = [0_u8; 4];
@@ -200,9 +326,20 @@ async fn request(operation: &str) -> Result<Response, String> {
     Ok(response)
 }
 
-fn encode_request(operation: &str) -> Result<Vec<u8>, String> {
-    serde_json::to_vec(&Request { protocol: PROTOCOL_VERSION, operation: operation.to_string() })
-        .map_err(|err| err.to_string())
+fn encode_request(
+    operation: &str,
+    workspace: Option<&str>,
+    mode: Option<&str>,
+    limit: Option<usize>,
+) -> Result<Vec<u8>, String> {
+    serde_json::to_vec(&Request {
+        protocol: PROTOCOL_VERSION,
+        operation: operation.to_string(),
+        workspace: workspace.map(str::to_string),
+        mode: mode.map(str::to_string),
+        limit,
+    })
+    .map_err(|err| err.to_string())
 }
 
 #[cfg(windows)]
@@ -219,6 +356,7 @@ pub async fn serve() -> Result<(), String> {
     use tokio::net::windows::named_pipe::ServerOptions;
 
     let name = pipe_name();
+    let state = Arc::new(DaemonState::new()?);
     let mut server = ServerOptions::new()
         .first_pipe_instance(true)
         .create(&name)
@@ -235,9 +373,10 @@ pub async fn serve() -> Result<(), String> {
             connected = server.connect() => {
                 connected.map_err(|err| format!("daemon pipe accept failed: {err}"))?;
                 let shutdown = shutdown.clone();
+                let state = Arc::clone(&state);
                 let connected = server;
                 tokio::spawn(async move {
-                    if let Err(err) = handle_connection(connected, shutdown).await {
+                    if let Err(err) = handle_connection(connected, shutdown, state).await {
                         tracing::debug!(error = %err, "daemon client disconnected with an error");
                     }
                 });
@@ -259,7 +398,7 @@ pub async fn status() -> Result<(), String> {
 
 #[cfg(windows)]
 pub async fn stop() -> Result<(), String> {
-    let response = request("shutdown").await?;
+    let response = request("shutdown", None, None, None).await?;
     if response.protocol != PROTOCOL_VERSION || response.status != "stopping" {
         return Err(format!("daemon refused shutdown (status {})", response.status));
     }
@@ -269,11 +408,16 @@ pub async fn stop() -> Result<(), String> {
 
 #[cfg(windows)]
 async fn probe() -> Result<Response, String> {
-    request("health").await
+    request("health", None, None, None).await
 }
 
 #[cfg(windows)]
-async fn request(operation: &str) -> Result<Response, String> {
+async fn request(
+    operation: &str,
+    workspace: Option<&str>,
+    mode: Option<&str>,
+    limit: Option<usize>,
+) -> Result<Response, String> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::windows::named_pipe::ClientOptions;
 
@@ -281,7 +425,7 @@ async fn request(operation: &str) -> Result<Response, String> {
     let mut stream = ClientOptions::new()
         .open(&name)
         .map_err(|err| format!("picogent daemon is not available at {name}: {err}"))?;
-    let bytes = encode_request(operation)?;
+    let bytes = encode_request(operation, workspace, mode, limit)?;
     stream.write_all(&(bytes.len() as u32).to_be_bytes()).await.map_err(|err| err.to_string())?;
     stream.write_all(&bytes).await.map_err(|err| err.to_string())?;
     let mut length = [0_u8; 4];
@@ -352,6 +496,25 @@ pub async fn ensure_running() -> Result<(), String> {
             Err(_) => tokio::time::sleep(std::time::Duration::from_millis(50)).await,
         }
     }
+}
+
+/// Reads the sessions for one workspace through the daemon's shared store.
+pub async fn sessions(
+    workspace: &std::path::Path,
+    limit: usize,
+) -> Result<Vec<neurust_store::Session>, String> {
+    let response =
+        request("sessions.list", Some(&workspace.to_string_lossy()), Some("deny"), Some(limit))
+            .await?;
+    if response.protocol != PROTOCOL_VERSION || response.status != "ok" {
+        return Err(response
+            .data
+            .get("error")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("daemon rejected sessions.list: {}", response.status)));
+    }
+    serde_json::from_value(response.data).map_err(|err| format!("invalid sessions response: {err}"))
 }
 
 #[cfg(not(any(unix, windows)))]

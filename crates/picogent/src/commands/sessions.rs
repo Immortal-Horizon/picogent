@@ -8,7 +8,10 @@ use serde_json::json;
 pub fn list(runtime: &Runtime, limit: usize, format: Format) -> Result<(), String> {
     let project = runtime.project_id()?;
     let sessions = runtime.store.sessions(&project, limit).map_err(|err| err.to_string())?;
+    list_rows(&sessions, format)
+}
 
+pub fn list_rows(sessions: &[neurust_store::Session], format: Format) -> Result<(), String> {
     if format == Format::Json {
         let rows: Vec<_> = sessions.iter().map(session_json).collect();
         println!("{}", serde_json::to_string_pretty(&rows).map_err(|err| err.to_string())?);
@@ -21,7 +24,7 @@ pub fn list(runtime: &Runtime, limit: usize, format: Format) -> Result<(), Strin
     }
 
     println!("{:<28} {:<10} {:>7} {:>7} {:>9}  TITLE", "ID", "AGENT", "IN", "OUT", "COST");
-    for session in &sessions {
+    for session in sessions {
         println!(
             "{:<28} {:<10} {:>7} {:>7} {:>9.4}  {}",
             session.id,

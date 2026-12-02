@@ -71,6 +71,10 @@ pub fn dispatch(args: Cli) -> Result<(), String> {
 
     let front_end = args.front_end();
     let cwd = args.cwd()?;
+    if let Some(cli::Commands::Sessions { limit, format }) = &args.command {
+        let sessions = tokio.block_on(daemon::sessions(&cwd, *limit))?;
+        return commands::sessions::list_rows(&sessions, *format);
+    }
     let runtime = tokio.block_on(Runtime::new(cwd, front_end)).map_err(|err| err.to_string())?;
 
     match front_end {
