@@ -269,6 +269,51 @@ where
                     Err(error) => ("error", serde_json::json!({"error": error})),
                 }
             }
+            "session.create" => {
+                let result = match (request.workspace.as_deref(), request.mode.as_deref()) {
+                    (Some(workspace), Some(mode)) => {
+                        create_session_in_daemon(&state, workspace, mode, request.data).await
+                    }
+                    _ => Err("session.create requires workspace and mode".to_string()),
+                };
+                match result {
+                    Ok(data) => ("ok", data),
+                    Err(error) => ("error", serde_json::json!({"error": error})),
+                }
+            }
+            "session.prompt" => {
+                let result = match (
+                    request.workspace.as_deref(),
+                    request.mode.as_deref(),
+                    request.session.as_deref(),
+                ) {
+                    (Some(workspace), Some(mode), Some(session_id)) => {
+                        prompt_session_in_daemon(&state, workspace, mode, session_id, request.data)
+                            .await
+                    }
+                    _ => Err("session.prompt requires workspace, mode, and session".to_string()),
+                };
+                match result {
+                    Ok(data) => ("ok", data),
+                    Err(error) => ("error", serde_json::json!({"error": error})),
+                }
+            }
+            "session.interrupt" => {
+                let result = match (
+                    request.workspace.as_deref(),
+                    request.mode.as_deref(),
+                    request.session.as_deref(),
+                ) {
+                    (Some(workspace), Some(mode), Some(session_id)) => {
+                        interrupt_session_in_daemon(&state, workspace, mode, session_id).await
+                    }
+                    _ => Err("session.interrupt requires workspace, mode, and session".to_string()),
+                };
+                match result {
+                    Ok(data) => ("ok", data),
+                    Err(error) => ("error", serde_json::json!({"error": error})),
+                }
+            }
             "session.read" => {
                 let result = match (request.workspace.as_deref(), request.mode.as_deref()) {
                     (Some(workspace), Some(mode)) => {
@@ -418,6 +463,112 @@ async fn permission_reply(
     }
     let runtime = state.runtime(workspace, "terminal").await?;
     runtime.permissions.reply(id, reply.to_string()).await.map_err(|err| err.to_string())?;
+    Ok(serde_json::json!({"accepted": true}))
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreateSessionRequest {
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub agent: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub parent_id: Option<String>,
+    #[serde(default)]
+    pub forked_from: Option<String>,
+}
+
+impl From<CreateSessionRequest> for neurust::session::CreateOptions {
+    fn from(request: CreateSessionRequest) -> Self {
+        Self {
+            title: request.title,
+            agent: request.agent,
+            model: request.model,
+            parent_id: request.parent_id,
+            forked_from: request.forked_from,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionPromptRequest {
+    pub input: neurust::session::PromptInput,
+    #[serde(default)]
+    pub queue: bool,
+}
+
+fn session_in_workspace(
+    runtime: &crate::runtime::Runtime,
+    session_id: &str,
+) -> Result<neurust_store::Session, String> {
+    project_session(
+        runtime.store.session(session_id).map_err(|err| err.to_string())?,
+        &runtime.project,
+        session_id,
+    )
+}
+
+fn project_session(
+    session: Option<neurust_store::Session>,
+    project_id: &str,
+    session_id: &str,
+) -> Result<neurust_store::Session, String> {
+    session
+        .filter(|session| session.project_id == project_id)
+        .ok_or_else(|| format!("session `{session_id}` not found in this workspace"))
+}
+
+async fn create_session_in_daemon(
+    state: &DaemonState,
+    workspace: &str,
+    mode: &str,
+    data: serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    let request: CreateSessionRequest = serde_json::from_value(data)
+        .map_err(|err| format!("invalid session.create data: {err}"))?;
+    let runtime = state.runtime(workspace, mode).await?;
+    for related_session in
+        [request.parent_id.as_deref(), request.forked_from.as_deref()].into_iter().flatten()
+    {
+        session_in_workspace(&runtime, related_session)?;
+    }
+    let session = runtime.manager.create(request.into()).await.map_err(|err| err.to_string())?;
+    serde_json::to_value(session).map_err(|err| err.to_string())
+}
+
+async fn prompt_session_in_daemon(
+    state: &DaemonState,
+    workspace: &str,
+    mode: &str,
+    session_id: &str,
+    data: serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    let request: SessionPromptRequest = serde_json::from_value(data)
+        .map_err(|err| format!("invalid session.prompt data: {err}"))?;
+    let runtime = state.runtime(workspace, mode).await?;
+    let session = session_in_workspace(&runtime, session_id)?;
+    if request.queue {
+        runtime.manager.queue(&session.id, request.input).await
+    } else {
+        runtime.manager.prompt(&session.id, request.input).await
+    }
+    .map_err(|err| err.to_string())?;
+    Ok(serde_json::json!({"accepted": true}))
+}
+
+async fn interrupt_session_in_daemon(
+    state: &DaemonState,
+    workspace: &str,
+    mode: &str,
+    session_id: &str,
+) -> Result<serde_json::Value, String> {
+    let runtime = state.runtime(workspace, mode).await?;
+    let session = session_in_workspace(&runtime, session_id)?;
+    runtime.manager.interrupt(&session.id).await.map_err(|err| err.to_string())?;
     Ok(serde_json::json!({"accepted": true}))
 }
 
@@ -858,6 +1009,54 @@ mod tests {
 
         assert!(result.is_err());
     }
+
+    #[test]
+    fn session_mutations_reject_ids_from_another_workspace() {
+        let session = neurust_store::Session {
+            id: "ses_other".to_string(),
+            parent_id: None,
+            forked_from: None,
+            project_id: "project_other".to_string(),
+            title: None,
+            agent_id: None,
+            model_ref: None,
+            created_at: 0,
+            updated_at: 0,
+            archived_at: None,
+            tokens: neurust_store::TokenUsage::default(),
+            cost: 0.0,
+        };
+
+        let result = project_session(Some(session), "project_current", "ses_other");
+
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn session_mutation_inputs_round_trip_over_the_wire() {
+        let create = CreateSessionRequest {
+            title: Some("Review".to_string()),
+            agent: Some("build".to_string()),
+            model: Some("provider/model".to_string()),
+            parent_id: None,
+            forked_from: None,
+        };
+        let create =
+            serde_json::from_value::<CreateSessionRequest>(serde_json::to_value(create).unwrap())
+                .unwrap();
+        assert_eq!(create.title.as_deref(), Some("Review"));
+        assert_eq!(create.agent.as_deref(), Some("build"));
+
+        let prompt = SessionPromptRequest {
+            input: neurust::session::PromptInput::new("inspect the changes"),
+            queue: true,
+        };
+        let prompt =
+            serde_json::from_value::<SessionPromptRequest>(serde_json::to_value(prompt).unwrap())
+                .unwrap();
+        assert_eq!(prompt.input.text, "inspect the changes");
+        assert!(prompt.queue);
+    }
 }
 
 #[cfg(unix)]
@@ -1172,6 +1371,81 @@ pub async fn replay(
             .unwrap_or_else(|| format!("daemon rejected session.replay: {}", response.status)));
     }
     Ok(response.data)
+}
+
+/// Create a workspace-scoped session in the daemon.
+pub async fn create_session(
+    workspace: &std::path::Path,
+    mode: &str,
+    options: CreateSessionRequest,
+) -> Result<neurust_store::Session, String> {
+    let data = serde_json::to_value(options).map_err(|err| err.to_string())?;
+    let response = request(
+        "session.create",
+        Some(&workspace.to_string_lossy()),
+        Some(mode),
+        None,
+        None,
+        None,
+        data,
+    )
+    .await?;
+    let data = successful_data(response, "session.create")?;
+    serde_json::from_value(data).map_err(|err| format!("invalid session.create response: {err}"))
+}
+
+/// Submit a prompt to a daemon-owned workspace session.
+pub async fn prompt_session(
+    workspace: &std::path::Path,
+    mode: &str,
+    session_id: &str,
+    input: neurust::session::PromptInput,
+    queue: bool,
+) -> Result<(), String> {
+    let data = serde_json::to_value(SessionPromptRequest { input, queue })
+        .map_err(|err| err.to_string())?;
+    let response = request(
+        "session.prompt",
+        Some(&workspace.to_string_lossy()),
+        Some(mode),
+        None,
+        Some(session_id),
+        None,
+        data,
+    )
+    .await?;
+    successful_data(response, "session.prompt").map(|_| ())
+}
+
+/// Interrupt a daemon-owned workspace session.
+pub async fn interrupt_session(
+    workspace: &std::path::Path,
+    mode: &str,
+    session_id: &str,
+) -> Result<(), String> {
+    let response = request(
+        "session.interrupt",
+        Some(&workspace.to_string_lossy()),
+        Some(mode),
+        None,
+        Some(session_id),
+        None,
+        serde_json::Value::Null,
+    )
+    .await?;
+    successful_data(response, "session.interrupt").map(|_| ())
+}
+
+fn successful_data(response: Response, operation: &str) -> Result<serde_json::Value, String> {
+    if response.protocol == PROTOCOL_VERSION && response.status == "ok" {
+        return Ok(response.data);
+    }
+    Err(response
+        .data
+        .get("error")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("daemon rejected {operation}: {}", response.status)))
 }
 
 /// Submit a pending permission decision through the daemon.
