@@ -76,8 +76,6 @@ pub struct TaskPolicy {
     pub network_default: DefaultPolicy,
     #[serde(default)]
     pub tools: Vec<ToolGrant>,
-    #[serde(default)]
-    pub egress: Vec<EgressGrant>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -85,6 +83,8 @@ pub struct TaskPolicy {
 pub struct ToolGrant {
     pub name: String,
     pub resources: Vec<String>,
+    #[serde(default)]
+    pub egress: Vec<EgressGrant>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -171,16 +171,22 @@ pub fn validate(file: &TaskFile) -> Result<(), String> {
                     task.id, grant.name
                 ));
             }
-        }
-        for grant in &task.policy.egress {
-            if grant.host.trim().is_empty() || grant.ports.is_empty() || grant.ports.contains(&0) {
-                return Err(format!("task {:?} has an incomplete egress grant", task.id));
-            }
-            if !valid_egress_host(&grant.host) {
-                return Err(format!(
-                    "task {:?} has an invalid egress host {:?}",
-                    task.id, grant.host
-                ));
+            for egress in &grant.egress {
+                if egress.host.trim().is_empty()
+                    || egress.ports.is_empty()
+                    || egress.ports.contains(&0)
+                {
+                    return Err(format!(
+                        "task {:?} tool {:?} has an incomplete egress grant",
+                        task.id, grant.name
+                    ));
+                }
+                if !valid_egress_host(&egress.host) {
+                    return Err(format!(
+                        "task {:?} tool {:?} has an invalid egress host {:?}",
+                        task.id, grant.name, egress.host
+                    ));
+                }
             }
         }
         let fields = task.schedule.cron.split_whitespace().count();
@@ -236,6 +242,18 @@ pub fn tool_access_policy(task: &TaskDefinition) -> neurust::permission::ToolAcc
             .map(|grant| neurust::permission::ToolResourceGrant {
                 name: grant.name.clone(),
                 resources: grant.resources.clone(),
+            })
+            .collect(),
+        egress: task
+            .policy
+            .tools
+            .iter()
+            .flat_map(|grant| {
+                grant.egress.iter().map(|egress| neurust::permission::EgressGrant {
+                    tool: grant.name.clone(),
+                    host: egress.host.clone(),
+                    ports: egress.ports.clone(),
+                })
             })
             .collect(),
     }
@@ -300,7 +318,11 @@ network_default = "deny"
 name = "read"
 resources = ["src/**"]
 
-[[tasks.policy.egress]]
+[[tasks.policy.tools]]
+name = "webfetch"
+resources = ["https://docs.example.com/**"]
+
+[[tasks.policy.tools.egress]]
 host = "docs.example.com"
 ports = [443]
 
@@ -319,6 +341,20 @@ grace_seconds = 3600
         assert_eq!(parsed.tasks.len(), 1);
         assert_eq!(parsed.tasks[0].id, "review-project");
         assert_eq!(parsed.tasks[0].policy.tools[0].resources, ["src/**"]);
+    }
+
+    #[test]
+    fn converts_task_policy_including_egress_to_neurust() {
+        let parsed = parse(VALID).expect("design example parses");
+        let policy = tool_access_policy(&parsed.tasks[0]);
+
+        assert_eq!(policy.tools.len(), 2);
+        assert_eq!(policy.tools[1].name, "webfetch");
+        assert_eq!(policy.tools[1].resources, ["https://docs.example.com/**"]);
+        assert_eq!(policy.egress.len(), 1);
+        assert_eq!(policy.egress[0].tool, "webfetch");
+        assert_eq!(policy.egress[0].host, "docs.example.com");
+        assert_eq!(policy.egress[0].ports, [443]);
     }
 
     #[test]
@@ -391,9 +427,11 @@ grace_seconds = 3600
 
         let access = tool_access_policy(&task);
 
-        assert_eq!(access.tools.len(), 1);
+        assert_eq!(access.tools.len(), 2);
         assert_eq!(access.tools[0].name, "read");
         assert_eq!(access.tools[0].resources, ["src/**"]);
+        assert_eq!(access.tools[1].name, "webfetch");
+        assert_eq!(access.tools[1].resources, ["https://docs.example.com/**"]);
     }
 
     #[test]
