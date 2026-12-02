@@ -59,6 +59,7 @@ struct TaskSnapshot {
 
 fn task_definitions(
     config: &crate::scheduled_tasks::TaskFile,
+    after_utc_ms: i64,
 ) -> Result<Vec<neurust_store::scheduled_tasks::Definition>, String> {
     config
         .tasks
@@ -68,7 +69,7 @@ fn task_definitions(
                 id: task.id.clone(),
                 enabled: task.enabled,
                 config_json: serde_json::to_string(task).map_err(|err| err.to_string())?,
-                next_fire_utc: None,
+                next_fire_utc: crate::scheduled_tasks::next_fire_utc(task, after_utc_ms)?,
             })
         })
         .collect()
@@ -97,6 +98,7 @@ fn same_task_generation(
                 active.id == candidate.id
                     && active.enabled == candidate.enabled
                     && active.config_json == candidate.config_json
+                    && !(candidate.enabled && active.next_fire_utc.is_none())
             })
         })
 }
@@ -111,7 +113,8 @@ impl DaemonState {
         let task_path = crate::paths::config_dir().join("tasks.toml");
         let tasks = match crate::scheduled_tasks::load(task_path) {
             Ok(candidate) => {
-                let definitions = task_definitions(&candidate.config)?;
+                let definitions =
+                    task_definitions(&candidate.config, neurust_store::store::now_ms())?;
                 let generation = if same_task_generation(&stored_definitions, &definitions) {
                     stored_generation
                 } else {
@@ -162,7 +165,7 @@ impl DaemonState {
         let generation = active_generation
             .checked_add(1)
             .ok_or_else(|| "task configuration generation exhausted".to_string())?;
-        let definitions = task_definitions(&candidate.config)?;
+        let definitions = task_definitions(&candidate.config, neurust_store::store::now_ms())?;
         self.store
             .activate_task_generation(generation, definitions, neurust_store::store::now_ms())
             .map_err(|err| err.to_string())?;
@@ -1302,6 +1305,22 @@ mod tests {
         let result = project_session(Some(session), "project_current", "ses_other");
 
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn enabled_tasks_with_an_uninitialized_cursor_are_reactivated() {
+        let active = neurust_store::scheduled_tasks::Definition {
+            id: "daily".to_string(),
+            enabled: true,
+            config_json: "{}".to_string(),
+            next_fire_utc: None,
+        };
+        let candidate = neurust_store::scheduled_tasks::Definition {
+            next_fire_utc: Some(10),
+            ..active.clone()
+        };
+
+        assert!(!same_task_generation(&[active], &[candidate]));
     }
 
     #[test]

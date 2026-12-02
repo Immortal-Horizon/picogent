@@ -22,12 +22,13 @@ neurust-tools = "1.0.0"
 
 anyhow = "1"
 clap = { version = "4", features = ["derive", "wrap_help"] }
+chrono = "0.4"
 chrono-tz = "0.10"
 futures-util = "0.3"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 toml = "0.9"
-tpt-cron-parse = "0.3"
+tpt-cron-parse = { version = "0.3", features = ["chrono"] }
 tokio = { version = "1", features = ["full"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }

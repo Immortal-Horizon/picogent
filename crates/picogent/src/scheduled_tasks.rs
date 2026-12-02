@@ -180,6 +180,38 @@ pub fn validate(file: &TaskFile) -> Result<(), String> {
     Ok(())
 }
 
+/// Returns the next UTC minute for an enabled task after `after_utc_ms`.
+///
+/// Cron fields are interpreted in the task timezone. Repeated wall times resolve
+/// to the earlier instant; a nonexistent wall time is skipped by advancing the
+/// UTC cursor until the timezone has crossed the gap.
+pub fn next_fire_utc(task: &TaskDefinition, after_utc_ms: i64) -> Result<Option<i64>, String> {
+    if !task.enabled {
+        return Ok(None);
+    }
+    let expression = tpt_cron_parse::CronExpr::parse(&task.schedule.cron)
+        .map_err(|error| format!("task {:?} has invalid cron: {error}", task.id))?;
+    let timezone = task
+        .schedule
+        .timezone
+        .parse::<chrono_tz::Tz>()
+        .map_err(|_| format!("task {:?} has invalid IANA timezone", task.id))?;
+    let mut cursor = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(after_utc_ms)
+        .ok_or_else(|| "scheduler timestamp is outside the supported range".to_string())?
+        .with_timezone(&timezone);
+
+    // A DST jump can make the next matching local time nonexistent. Moving the
+    // absolute cursor forward crosses that gap; repeated local times are
+    // resolved to their earlier instant by CronExpr::next_after_tz.
+    for _ in 0..(48 * 60) {
+        if let Some(next) = expression.next_after_tz(cursor) {
+            return Ok(Some(next.timestamp_millis()));
+        }
+        cursor += chrono::Duration::minutes(1);
+    }
+    Ok(None)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -285,5 +317,40 @@ grace_seconds = 3600
             .expect("write oversized config");
         let error = load(path).expect_err("oversized config rejected");
         assert!(error.contains("1 MiB limit"));
+    }
+
+    #[test]
+    fn skips_a_nonexistent_wall_time_during_spring_forward() {
+        use chrono::TimeZone;
+
+        let mut task = parse(VALID).expect("task parses").tasks.remove(0);
+        task.schedule.cron = "30 2 * * *".to_string();
+        task.schedule.timezone = "Europe/Berlin".to_string();
+        let after = chrono::Utc.with_ymd_and_hms(2024, 3, 31, 0, 0, 0).unwrap().timestamp_millis();
+
+        let next = next_fire_utc(&task, after).expect("cron and timezone are valid").unwrap();
+
+        assert_eq!(
+            next,
+            chrono::Utc.with_ymd_and_hms(2024, 4, 1, 0, 30, 0).unwrap().timestamp_millis()
+        );
+    }
+
+    #[test]
+    fn chooses_the_earlier_instant_for_a_repeated_wall_time() {
+        use chrono::TimeZone;
+
+        let mut task = parse(VALID).expect("task parses").tasks.remove(0);
+        task.schedule.cron = "30 2 * * *".to_string();
+        task.schedule.timezone = "Europe/Berlin".to_string();
+        let after =
+            chrono::Utc.with_ymd_and_hms(2024, 10, 26, 23, 0, 0).unwrap().timestamp_millis();
+
+        let next = next_fire_utc(&task, after).expect("cron and timezone are valid").unwrap();
+
+        assert_eq!(
+            next,
+            chrono::Utc.with_ymd_and_hms(2024, 10, 27, 0, 30, 0).unwrap().timestamp_millis()
+        );
     }
 }
