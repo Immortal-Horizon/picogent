@@ -57,21 +57,88 @@ struct TaskSnapshot {
     last_error: Option<String>,
 }
 
+fn task_definitions(
+    config: &crate::scheduled_tasks::TaskFile,
+) -> Result<Vec<neurust_store::scheduled_tasks::Definition>, String> {
+    config
+        .tasks
+        .iter()
+        .map(|task| {
+            Ok(neurust_store::scheduled_tasks::Definition {
+                id: task.id.clone(),
+                enabled: task.enabled,
+                config_json: serde_json::to_string(task).map_err(|err| err.to_string())?,
+                next_fire_utc: None,
+            })
+        })
+        .collect()
+}
+
+fn task_config_from_definitions(
+    definitions: Vec<neurust_store::scheduled_tasks::Definition>,
+) -> Result<crate::scheduled_tasks::TaskFile, String> {
+    let tasks = definitions
+        .into_iter()
+        .map(|definition| {
+            serde_json::from_str(&definition.config_json)
+                .map_err(|err| format!("stored task {:?} is invalid: {err}", definition.id))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(crate::scheduled_tasks::TaskFile { tasks })
+}
+
+fn same_task_generation(
+    active: &[neurust_store::scheduled_tasks::Definition],
+    candidate: &[neurust_store::scheduled_tasks::Definition],
+) -> bool {
+    active.len() == candidate.len()
+        && active.iter().all(|active| {
+            candidate.iter().any(|candidate| {
+                active.id == candidate.id
+                    && active.enabled == candidate.enabled
+                    && active.config_json == candidate.config_json
+            })
+        })
+}
+
 impl DaemonState {
     fn new() -> Result<Self, String> {
         let identity = crate::identity::identity();
         let store = neurust_store::Store::open(&identity.paths().database)
             .map_err(|err| err.to_string())?;
+        let (stored_generation, stored_definitions) =
+            store.active_task_generation().map_err(|err| err.to_string())?;
         let task_path = crate::paths::config_dir().join("tasks.toml");
         let tasks = match crate::scheduled_tasks::load(task_path) {
             Ok(candidate) => {
-                TaskSnapshot { generation: 1, config: candidate.config, last_error: None }
+                let definitions = task_definitions(&candidate.config)?;
+                let generation = if same_task_generation(&stored_definitions, &definitions) {
+                    stored_generation
+                } else {
+                    let generation = stored_generation
+                        .checked_add(1)
+                        .ok_or_else(|| "task configuration generation exhausted".to_string())?;
+                    store
+                        .activate_task_generation(
+                            generation,
+                            definitions,
+                            neurust_store::store::now_ms(),
+                        )
+                        .map_err(|err| err.to_string())?;
+                    generation
+                };
+                TaskSnapshot { generation, config: candidate.config, last_error: None }
             }
-            Err(error) => TaskSnapshot {
-                generation: 0,
-                config: crate::scheduled_tasks::TaskFile::default(),
-                last_error: Some(error),
-            },
+            Err(error) => {
+                let (config, last_error) = match task_config_from_definitions(stored_definitions) {
+                    Ok(config) => (config, Some(error)),
+                    Err(stored_error) => (
+                        crate::scheduled_tasks::TaskFile::default(),
+                        Some(format!("{error}; {stored_error}")),
+                    ),
+                };
+                TaskSnapshot { generation: stored_generation, config, last_error }
+            }
         };
         Ok(Self {
             store: Arc::new(store),
@@ -90,12 +157,17 @@ impl DaemonState {
                 return Err(error);
             }
         };
-        let mut active = self.tasks.write().await;
-        let generation = active
-            .generation
+        let (active_generation, _) =
+            self.store.active_task_generation().map_err(|err| err.to_string())?;
+        let generation = active_generation
             .checked_add(1)
             .ok_or_else(|| "task configuration generation exhausted".to_string())?;
+        let definitions = task_definitions(&candidate.config)?;
+        self.store
+            .activate_task_generation(generation, definitions, neurust_store::store::now_ms())
+            .map_err(|err| err.to_string())?;
         let enabled = candidate.config.tasks.iter().filter(|task| task.enabled).count();
+        let mut active = self.tasks.write().await;
         active.generation = generation;
         active.config = candidate.config;
         active.last_error = None;
