@@ -63,13 +63,11 @@ fn event_loop(
     tokio: &tokio::runtime::Handle,
 ) -> std::io::Result<()> {
     let mut app = App::new(runtime);
-    // Reopen anything a previous process left mid-turn, and say what happened.
-    //
-    // `Runtime::recover` was never called, so a session interrupted by a crash
-    // was never reopened. Its events reach the subscription below, so the rows
-    // appear anyway; what needs this call is the reopening, and the reason text.
-    recover(tokio, &mut app, runtime);
     let mut events = runtime.bus.subscribe();
+    let (follow_tx, mut follow_rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut followed_session: Option<String> = None;
+    let mut follow_task: Option<tokio::task::JoinHandle<()>> = None;
+    let mut follow_retry_at: Option<Instant> = None;
     // Draw once before accepting input so transcript-dependent keys have a
     // measured viewport and wrapped content height from the start.
     let mut last_redraw = Instant::now() - TICK;
@@ -77,6 +75,43 @@ fn event_loop(
     let mut dirty = true;
 
     while !app.should_quit {
+        let session_changed = app.session_id != followed_session;
+        let retry_due = follow_task.as_ref().is_some_and(tokio::task::JoinHandle::is_finished)
+            && follow_retry_at.is_some_and(|at| Instant::now() >= at);
+        if session_changed || retry_due {
+            if let Some(task) = follow_task.take() {
+                task.abort();
+            }
+            followed_session = app.session_id.clone();
+            follow_retry_at = Some(Instant::now() + Duration::from_secs(1));
+            if let Some(session_id) = followed_session.clone() {
+                let workspace = runtime.cwd.clone();
+                let sender = follow_tx.clone();
+                let after = runtime.manager.replay_cursor(&session_id).unwrap_or_default();
+                follow_task = Some(tokio.spawn(async move {
+                    let sender_on_end = sender.clone();
+                    let result = crate::daemon::follow(
+                        &workspace,
+                        "terminal",
+                        &session_id,
+                        after,
+                        move |status, data| sender.send((status.to_string(), data.clone())).is_ok(),
+                    )
+                    .await;
+                    let message =
+                        result.err().unwrap_or_else(|| "session.follow ended".to_string());
+                    let _ = sender_on_end
+                        .send(("follow_ended".to_string(), serde_json::json!({"error": message})));
+                }));
+            } else {
+                follow_retry_at = None;
+            }
+        }
+        if follow_task.as_ref().is_some_and(tokio::task::JoinHandle::is_finished)
+            && follow_retry_at.is_none()
+        {
+            follow_retry_at = Some(Instant::now() + Duration::from_secs(1));
+        }
         if should_draw(&app, dirty, last_redraw.elapsed()) {
             terminal.draw(|frame| ui::draw_with(frame, &mut app, Some(runtime)))?;
             last_redraw = Instant::now();
@@ -112,6 +147,58 @@ fn event_loop(
             app.reload_transcript(runtime);
             changed = true;
         }
+        loop {
+            match follow_rx.try_recv() {
+                Ok((status, data)) => match status.as_str() {
+                    "replay_event" | "live_event" => {
+                        if let Some(event) = followed_event(&data) {
+                            app.on_event(runtime, &event);
+                            changed = true;
+                        }
+                    }
+                    "attached" => {
+                        let session_id = app.session_id.clone();
+                        if let Some(session_id) = session_id.as_deref() {
+                            app.set_session_running(
+                                session_id,
+                                data["running"].as_bool().unwrap_or(false),
+                            );
+                        }
+                        for permission in data["permissions"].as_array().into_iter().flatten() {
+                            let event = followed_prompt_event(
+                                permission,
+                                neurust::bus::kind::PERMISSION_ASKED,
+                                session_id.as_deref(),
+                            );
+                            app.on_event(runtime, &event);
+                        }
+                        for question in data["questions"].as_array().into_iter().flatten() {
+                            let event = followed_prompt_event(
+                                question,
+                                neurust::bus::kind::QUESTION_ASKED,
+                                session_id.as_deref(),
+                            );
+                            app.on_event(runtime, &event);
+                        }
+                        changed = true;
+                    }
+                    "gap" => {
+                        app.reload_transcript(runtime);
+                        changed = true;
+                    }
+                    "follow_ended" => {
+                        app.set_status(format!(
+                            "daemon event stream disconnected: {}",
+                            data["error"].as_str().unwrap_or("connection closed")
+                        ));
+                        changed = true;
+                    }
+                    _ => {}
+                },
+                Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+                | Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => break,
+            }
+        }
         if changed {
             dirty = true;
         }
@@ -127,9 +214,41 @@ fn event_loop(
         }
     }
 
+    if let Some(task) = follow_task {
+        task.abort();
+    }
+
     // Restore the cursor before the alternate screen is torn down.
     terminal.draw(|frame| ui::draw_with(frame, &mut app, Some(runtime)))?;
     Ok(())
+}
+
+fn followed_event(value: &serde_json::Value) -> Option<neurust::bus::Event> {
+    Some(neurust::bus::Event {
+        id: value.get("id")?.as_str()?.to_string(),
+        created: value.get("created")?.as_u64()?,
+        kind: value.get("type")?.as_str()?.to_string(),
+        session_id: value.get("session_id").and_then(serde_json::Value::as_str).map(str::to_string),
+        data: value.get("data")?.clone(),
+        seq: value.get("seq").and_then(serde_json::Value::as_i64),
+        durable: value.get("durable").and_then(serde_json::Value::as_bool).unwrap_or(false),
+    })
+}
+
+fn followed_prompt_event(
+    value: &serde_json::Value,
+    kind: &str,
+    session_id: Option<&str>,
+) -> neurust::bus::Event {
+    neurust::bus::Event {
+        id: value.get("id").and_then(serde_json::Value::as_str).unwrap_or_default().to_string(),
+        created: 0,
+        kind: kind.to_string(),
+        session_id: session_id.map(str::to_string),
+        data: value.clone(),
+        seq: None,
+        durable: false,
+    }
 }
 
 /// Whether this frame should be drawn.
@@ -1269,6 +1388,34 @@ fn handle_palette_key(
             app.palette_index = 0;
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod daemon_event_tests {
+    use super::*;
+
+    #[test]
+    fn followed_event_preserves_durable_cursor_and_payload() {
+        let value = serde_json::json!({
+            "id": "evt_1",
+            "created": 42,
+            "type": "session.text.delta",
+            "session_id": "ses_1",
+            "data": {"text": "hello"},
+            "seq": 9,
+            "durable": true
+        });
+        let event = followed_event(&value).expect("valid event frame");
+        assert_eq!(event.kind, "session.text.delta");
+        assert_eq!(event.session_id.as_deref(), Some("ses_1"));
+        assert_eq!(event.seq, Some(9));
+        assert_eq!(event.data["text"], "hello");
+    }
+
+    #[test]
+    fn malformed_followed_events_are_ignored() {
+        assert!(followed_event(&serde_json::json!({"type": "session.text.delta"})).is_none());
     }
 }
 

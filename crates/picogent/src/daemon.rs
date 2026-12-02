@@ -998,6 +998,7 @@ where
                 "session": crate::commands::session_json(&session),
                 "cursor": after,
                 "latest_cursor": cursor,
+                "running": _runtime.manager.is_running(&session_id),
                 "permissions": permissions,
                 "questions": questions,
             }),

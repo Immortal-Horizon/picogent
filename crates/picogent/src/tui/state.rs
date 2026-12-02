@@ -3,7 +3,7 @@
 
 use crate::runtime::Runtime;
 use neurust::bus::{Event, kind};
-use neurust::session::{Attachment, AttachmentKind, CreateOptions, PromptInput};
+use neurust::session::{Attachment, AttachmentKind, PromptInput};
 use neurust_store::{PartKind, Role};
 use std::collections::HashSet;
 use std::fmt::Write;
@@ -894,6 +894,14 @@ impl App {
         self.session_id.as_deref().is_some_and(|id| self.running.contains(id))
     }
 
+    pub fn set_session_running(&mut self, session_id: &str, running: bool) {
+        if running {
+            self.running.insert(session_id.to_string());
+        } else {
+            self.running.remove(session_id);
+        }
+    }
+
     /// Composer height, including its border, clamped to leave room for chat.
     #[must_use]
     pub fn composer_height(&self, width: u16) -> u16 {
@@ -1658,9 +1666,12 @@ impl App {
         let id = form.id.clone();
         if is_last {
             self.question = None;
-            let outcome = neurust::interaction::Outcome::Answered(answers);
-            tokio.block_on(async move { runtime.manager.interaction.answer(&id, outcome).await });
-            self.set_status("answered".to_string());
+            let answer = crate::daemon::InteractionAnswer::Answered { answers };
+            match tokio.block_on(crate::daemon::answer_interaction(&runtime.cwd, &id, answer)) {
+                Ok(true) => self.set_status("answered".to_string()),
+                Ok(false) => self.set_status("another attached UI already answered".to_string()),
+                Err(error) => self.set_status(format!("could not send answer: {error}")),
+            }
         } else {
             let next = form.current + 1;
             let total = form.questions.len();
@@ -1708,9 +1719,17 @@ impl App {
     pub fn cancel_question(&mut self, runtime: &Runtime, tokio: &tokio::runtime::Handle) {
         let Some(form) = self.question.take() else { return };
         let id = form.id.clone();
-        let outcome = neurust::interaction::Outcome::Cancelled;
-        tokio.block_on(async move { runtime.manager.interaction.answer(&id, outcome).await });
-        self.set_status("question dismissed — the model was told you did not answer".to_string());
+        match tokio.block_on(crate::daemon::answer_interaction(
+            &runtime.cwd,
+            &id,
+            crate::daemon::InteractionAnswer::Cancelled,
+        )) {
+            Ok(true) => self.set_status(
+                "question dismissed — the model was told you did not answer".to_string(),
+            ),
+            Ok(false) => self.set_status("another attached UI already answered".to_string()),
+            Err(error) => self.set_status(format!("could not dismiss question: {error}")),
+        }
     }
 
     fn on_permission_ask(&mut self, data: &serde_json::Value) {
@@ -1786,7 +1805,11 @@ impl App {
             }
         };
         if self.session_id.is_none() {
-            match tokio.block_on(runtime.manager.create(CreateOptions::default())) {
+            match tokio.block_on(crate::daemon::create_session(
+                &runtime.cwd,
+                "terminal",
+                crate::daemon::CreateSessionRequest::default(),
+            )) {
                 Ok(session) => {
                     self.session_id = Some(session.id.clone());
                     self.sessions = runtime.sessions(20);
@@ -1871,11 +1894,20 @@ impl App {
         let mut input = PromptInput::new(text);
         input.attachments = attachments;
         let queued = self.running();
-        let result = if queued {
-            tokio.block_on(runtime.manager.queue(&session_id, input))
-        } else {
-            tokio.block_on(runtime.manager.prompt(&session_id, input))
-        };
+        let mode =
+            self.open_session().map_or("terminal", |session| match session.permission_mode {
+                neurust::permission::Mode::Prompt => "terminal",
+                neurust::permission::Mode::AutoAccept => "auto",
+                neurust::permission::Mode::DenyAll => "deny",
+                neurust::permission::Mode::Bypass => "bypass",
+            });
+        let result = tokio.block_on(crate::daemon::prompt_session(
+            &runtime.cwd,
+            mode,
+            &session_id,
+            input,
+            queued,
+        ));
         if let Err(err) = result {
             self.set_status(format!("could not send the prompt: {err}"));
             return;
@@ -1899,7 +1931,11 @@ impl App {
 
     pub fn interrupt(&mut self, runtime: &Runtime, tokio: &tokio::runtime::Handle) {
         let Some(session_id) = self.session_id.clone() else { return };
-        match tokio.block_on(runtime.manager.interrupt(&session_id)) {
+        match tokio.block_on(crate::daemon::interrupt_session(
+            &runtime.cwd,
+            "terminal",
+            &session_id,
+        )) {
             Ok(()) => self.set_status("interrupt requested · stopping turn…"),
             Err(err) => self.set_status(format!("could not interrupt: {err}")),
         }
@@ -1912,13 +1948,19 @@ impl App {
         reply: &str,
     ) {
         let Some(ask) = self.ask.take() else { return };
-        if let Err(err) = tokio.block_on(runtime.permissions.reply(&ask.id, reply.to_string())) {
-            self.set_status(format!("could not reply: {err}"));
+        match tokio.block_on(crate::daemon::reply_permission(&runtime.cwd, &ask.id, reply)) {
+            Ok(true) => {}
+            Ok(false) => self.set_status("another attached UI already answered".to_string()),
+            Err(err) => self.set_status(format!("could not reply: {err}")),
         }
     }
 
     pub fn new_session(&mut self, runtime: &Runtime, tokio: &tokio::runtime::Handle) {
-        match tokio.block_on(runtime.manager.create(CreateOptions::default())) {
+        match tokio.block_on(crate::daemon::create_session(
+            &runtime.cwd,
+            "terminal",
+            crate::daemon::CreateSessionRequest::default(),
+        )) {
             Ok(session) => {
                 self.session_id = Some(session.id.clone());
                 self.clear_rows();
