@@ -64,6 +64,12 @@ pub fn dispatch(args: Cli) -> Result<(), String> {
         Some(cli::Commands::DaemonStart {}) => return tokio.block_on(daemon::start()),
         Some(cli::Commands::DaemonStop {}) => return tokio.block_on(daemon::stop()),
         Some(cli::Commands::DaemonStatus {}) => return tokio.block_on(daemon::status()),
+        Some(cli::Commands::Schedule { command: cli::ScheduleCommands::Reload {} }) => {
+            return tokio.block_on(daemon::schedule_reload());
+        }
+        Some(cli::Commands::Schedule { command: cli::ScheduleCommands::Status {} }) => {
+            return tokio.block_on(daemon::schedule_status());
+        }
         Some(cli::Commands::InternalDaemon {}) => return tokio.block_on(daemon::serve()),
         _ => {}
     }

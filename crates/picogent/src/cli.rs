@@ -141,6 +141,11 @@ pub enum Commands {
     DaemonStart {},
     /// Stop the per-user daemon
     DaemonStop {},
+    /// Manage per-user scheduled tasks
+    Schedule {
+        #[command(subcommand)]
+        command: ScheduleCommands,
+    },
     /// Show whether the per-user daemon is reachable
     DaemonStatus {},
     /// Internal daemon process entry point
@@ -148,6 +153,14 @@ pub enum Commands {
     InternalDaemon {},
     /// Show version
     Version {},
+}
+
+#[derive(Subcommand, Debug, Clone)]
+pub enum ScheduleCommands {
+    /// Validate and activate the current tasks.toml configuration
+    Reload {},
+    /// Show the active task configuration generation
+    Status {},
 }
 
 impl Cli {

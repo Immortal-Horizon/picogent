@@ -2,7 +2,38 @@
 
 use serde::Deserialize;
 use std::collections::HashSet;
-use std::path::Path;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+
+const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
+
+#[derive(Clone, Debug)]
+pub struct Candidate {
+    pub path: PathBuf,
+    pub config: TaskFile,
+}
+
+/// Read and validate one complete user-owned configuration candidate.
+pub fn load(path: PathBuf) -> Result<Candidate, String> {
+    let mut file = match std::fs::File::open(&path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(Candidate { path, config: TaskFile::default() });
+        }
+        Err(error) => return Err(format!("cannot open {}: {error}", path.display())),
+    };
+    let mut source = String::new();
+    file.by_ref()
+        .take(MAX_CONFIG_BYTES + 1)
+        .read_to_string(&mut source)
+        .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
+    if source.len() as u64 > MAX_CONFIG_BYTES {
+        return Err(format!("{} exceeds the 1 MiB limit", path.display()));
+    }
+    let config = parse(&source).map_err(|error| format!("invalid {}: {error}", path.display()))?;
+    validate(&config)?;
+    Ok(Candidate { path, config })
+}
 
 /// A complete candidate configuration loaded from `tasks.toml`.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
@@ -237,5 +268,22 @@ grace_seconds = 3600
         let file = parse(&source).expect("two task definitions parse");
         let error = validate(&file).expect_err("duplicate IDs rejected");
         assert!(error.contains("duplicate task id"));
+    }
+
+    #[test]
+    fn missing_config_is_an_empty_candidate() {
+        let directory = tempfile::tempdir().expect("temporary config root");
+        let candidate = load(directory.path().join("tasks.toml")).expect("missing file is empty");
+        assert!(candidate.config.tasks.is_empty());
+    }
+
+    #[test]
+    fn rejects_oversized_config_before_parsing() {
+        let directory = tempfile::tempdir().expect("temporary config root");
+        let path = directory.path().join("tasks.toml");
+        std::fs::write(&path, vec![b' '; MAX_CONFIG_BYTES as usize + 1])
+            .expect("write oversized config");
+        let error = load(path).expect_err("oversized config rejected");
+        assert!(error.contains("1 MiB limit"));
     }
 }

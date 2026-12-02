@@ -48,6 +48,13 @@ struct DaemonState {
             Arc<tokio::sync::OnceCell<Arc<crate::runtime::Runtime>>>,
         >,
     >,
+    tasks: tokio::sync::RwLock<TaskSnapshot>,
+}
+
+struct TaskSnapshot {
+    generation: u64,
+    config: crate::scheduled_tasks::TaskFile,
+    last_error: Option<String>,
 }
 
 impl DaemonState {
@@ -55,10 +62,52 @@ impl DaemonState {
         let identity = crate::identity::identity();
         let store = neurust_store::Store::open(&identity.paths().database)
             .map_err(|err| err.to_string())?;
+        let task_path = crate::paths::config_dir().join("tasks.toml");
+        let tasks = match crate::scheduled_tasks::load(task_path) {
+            Ok(candidate) => {
+                TaskSnapshot { generation: 1, config: candidate.config, last_error: None }
+            }
+            Err(error) => TaskSnapshot {
+                generation: 0,
+                config: crate::scheduled_tasks::TaskFile::default(),
+                last_error: Some(error),
+            },
+        };
         Ok(Self {
             store: Arc::new(store),
             buses: tokio::sync::Mutex::default(),
             runtimes: tokio::sync::Mutex::default(),
+            tasks: tokio::sync::RwLock::new(tasks),
+        })
+    }
+
+    async fn reload_tasks(&self) -> Result<(u64, usize), String> {
+        let path = crate::paths::config_dir().join("tasks.toml");
+        let candidate = match crate::scheduled_tasks::load(path) {
+            Ok(candidate) => candidate,
+            Err(error) => {
+                self.tasks.write().await.last_error = Some(error.clone());
+                return Err(error);
+            }
+        };
+        let mut active = self.tasks.write().await;
+        let generation = active
+            .generation
+            .checked_add(1)
+            .ok_or_else(|| "task configuration generation exhausted".to_string())?;
+        let enabled = candidate.config.tasks.iter().filter(|task| task.enabled).count();
+        active.generation = generation;
+        active.config = candidate.config;
+        active.last_error = None;
+        Ok((generation, enabled))
+    }
+
+    async fn task_status(&self) -> serde_json::Value {
+        let active = self.tasks.read().await;
+        serde_json::json!({
+            "generation": active.generation,
+            "enabled_tasks": active.config.tasks.iter().filter(|task| task.enabled).count(),
+            "last_error": active.last_error,
         })
     }
 
@@ -226,6 +275,14 @@ where
     } else {
         match request.operation.as_str() {
             "health" => ("ok", serde_json::Value::Null),
+            "schedule.status" => ("ok", state.task_status().await),
+            "schedule.reload" => match state.reload_tasks().await {
+                Ok((generation, enabled)) => (
+                    "ok",
+                    serde_json::json!({ "generation": generation, "enabled_tasks": enabled }),
+                ),
+                Err(error) => ("error", serde_json::json!({ "error": error })),
+            },
             "shutdown" => ("stopping", serde_json::Value::Null),
             "workspace.open" => {
                 let result = match (request.workspace.as_deref(), request.mode.as_deref()) {
@@ -1246,6 +1303,44 @@ async fn request(
 
 fn print_status(response: Response) {
     println!("picogent daemon {} is running (pid {})", response.version, response.pid);
+}
+
+#[cfg(any(unix, windows))]
+pub async fn schedule_reload() -> Result<(), String> {
+    let response =
+        request("schedule.reload", None, None, None, None, None, serde_json::Value::Null).await?;
+    if response.status != "ok" {
+        return Err(response
+            .data
+            .get("error")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("daemon rejected schedule reload: {}", response.status)));
+    }
+    println!(
+        "activated task configuration generation {} ({} enabled tasks)",
+        response.data["generation"].as_u64().unwrap_or_default(),
+        response.data["enabled_tasks"].as_u64().unwrap_or_default()
+    );
+    Ok(())
+}
+
+#[cfg(any(unix, windows))]
+pub async fn schedule_status() -> Result<(), String> {
+    let response =
+        request("schedule.status", None, None, None, None, None, serde_json::Value::Null).await?;
+    if response.status != "ok" {
+        return Err(format!("daemon rejected schedule status: {}", response.status));
+    }
+    println!(
+        "task configuration generation {} ({} enabled tasks)",
+        response.data["generation"].as_u64().unwrap_or_default(),
+        response.data["enabled_tasks"].as_u64().unwrap_or_default()
+    );
+    if let Some(error) = response.data["last_error"].as_str() {
+        return Err(format!("task configuration error: {error}"));
+    }
+    Ok(())
 }
 
 /// Starts a detached daemon and waits for its protocol handshake.
