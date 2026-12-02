@@ -93,71 +93,91 @@ pub fn show(runtime: &Runtime, id: &str, format: Format) -> Result<(), String> {
         .ok_or_else(|| format!("session `{id}` not found"))?;
     let history = runtime.store.messages_with_parts(id, 10_000).map_err(|err| err.to_string())?;
 
-    if format == Format::Json {
-        let messages: Vec<_> = history
-            .iter()
-            .map(|entry| {
-                json!({
-                    "id": entry.message.id,
-                    "role": entry.message.role,
-                    "created": entry.message.created_at,
-                    "finish": entry.message.finish,
-                    "error": entry.message.error,
-                    "tokens": entry.message.tokens,
-                    "cost": entry.message.cost,
-                    "parts": entry.parts,
-                })
+    let messages: Vec<_> = history
+        .iter()
+        .map(|entry| {
+            json!({
+                "id": entry.message.id,
+                "role": entry.message.role,
+                "created": entry.message.created_at,
+                "finish": entry.message.finish,
+                "error": entry.message.error,
+                "tokens": entry.message.tokens,
+                "cost": entry.message.cost,
+                "parts": entry.parts,
             })
-            .collect();
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&json!({
-                "session": session_json(&session),
-                "duration": age(session.created_at, session.updated_at),
-                "messages": messages,
-            }))
-            .map_err(|err| err.to_string())?
-        );
+        })
+        .collect();
+    let data = json!({
+        "session": session_json(&session),
+        "duration": age(session.created_at, session.updated_at),
+        "messages": messages,
+    });
+    show_data(&data, format)
+}
+
+pub fn show_data(data: &serde_json::Value, format: Format) -> Result<(), String> {
+    if format == Format::Json {
+        println!("{}", serde_json::to_string_pretty(data).map_err(|err| err.to_string())?);
         return Ok(());
     }
 
+    let session = data.get("session").ok_or("daemon session response has no session")?;
+    let messages = data
+        .get("messages")
+        .and_then(serde_json::Value::as_array)
+        .ok_or("daemon session response has no messages")?;
     println!(
         "session {} · agent {} · model {} · {} · ${:.4}",
-        session.id,
-        session.agent_id.as_deref().unwrap_or("-"),
-        session.model_ref.as_deref().unwrap_or("-"),
-        age(session.created_at, session.updated_at),
-        session.cost
+        session.get("id").and_then(serde_json::Value::as_str).unwrap_or("-"),
+        session.get("agent").and_then(serde_json::Value::as_str).unwrap_or("-"),
+        session.get("model").and_then(serde_json::Value::as_str).unwrap_or("-"),
+        data.get("duration").and_then(serde_json::Value::as_str).unwrap_or("-"),
+        session.get("cost").and_then(serde_json::Value::as_f64).unwrap_or_default()
     );
     println!();
 
-    for entry in &history {
-        for part in &entry.parts {
-            match part.kind {
-                neurust_store::PartKind::Text => {
-                    if let Some(text) = part.text.as_deref().filter(|t| !t.trim().is_empty()) {
-                        let role = match entry.message.role {
-                            neurust_store::Role::User => "user",
-                            neurust_store::Role::Assistant => "assistant",
-                            neurust_store::Role::System => "system",
-                        };
-                        println!("{role}: {}", text.trim());
+    for entry in messages {
+        let role = entry.get("role").and_then(serde_json::Value::as_str).unwrap_or("assistant");
+        let parts = entry
+            .get("parts")
+            .and_then(serde_json::Value::as_array)
+            .ok_or("daemon session message has no parts")?;
+        for part in parts {
+            match part.get("kind").and_then(serde_json::Value::as_str).unwrap_or("") {
+                "text" => {
+                    if let Some(text) = part.get("text").and_then(serde_json::Value::as_str) {
+                        if !text.trim().is_empty() {
+                            println!("{role}: {}", text.trim());
+                        }
                     }
                 }
-                neurust_store::PartKind::Reasoning => {}
-                neurust_store::PartKind::Tool => {
-                    let name = part.tool_name.as_deref().unwrap_or("tool");
-                    let status = format!(
-                        "{:?}",
-                        part.tool_status.as_ref().unwrap_or(&neurust_store::ToolStatus::Pending)
-                    );
-                    if let Some(error) = part.tool_error.as_deref() {
+                "reasoning" => {}
+                "tool" => {
+                    let name =
+                        part.get("tool_name").and_then(serde_json::Value::as_str).unwrap_or("tool");
+                    let status = part
+                        .get("tool_status")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("pending");
+                    let status = match status {
+                        "pending" => "Pending",
+                        "running" => "Running",
+                        "completed" => "Completed",
+                        "error" => "Error",
+                        _ => "Pending",
+                    };
+                    if let Some(error) = part.get("tool_error").and_then(serde_json::Value::as_str)
+                    {
                         println!("  [{name}] {status}: {}", error.trim());
-                    } else if let Some(output) = part.tool_output.as_deref() {
+                    } else if let Some(output) =
+                        part.get("tool_output").and_then(serde_json::Value::as_str)
+                    {
                         let first = output.lines().next().unwrap_or("").trim();
                         println!("  [{name}] {status}: {first}");
                     }
                 }
+                _ => {}
             }
         }
     }
