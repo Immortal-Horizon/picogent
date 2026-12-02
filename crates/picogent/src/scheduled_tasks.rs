@@ -1,0 +1,168 @@
+//! Strict parsing for the per-user scheduled task configuration.
+
+use serde::Deserialize;
+
+/// A complete candidate configuration loaded from `tasks.toml`.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct TaskFile {
+    #[serde(default)]
+    pub tasks: Vec<TaskDefinition>,
+}
+
+/// A task definition and the policy it will use when run unattended.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct TaskDefinition {
+    pub id: String,
+    pub enabled: bool,
+    pub workspace: String,
+    pub prompt: String,
+    pub agent: Option<String>,
+    pub model: Option<String>,
+    pub session: SessionMode,
+    pub overlap: OverlapPolicy,
+    pub timeout_seconds: u64,
+    pub sandbox: SandboxProfile,
+    pub schedule: Schedule,
+    pub policy: TaskPolicy,
+    pub misfire: MisfirePolicy,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Schedule {
+    pub cron: String,
+    pub timezone: String,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct TaskPolicy {
+    pub default: DefaultPolicy,
+    pub network_default: DefaultPolicy,
+    #[serde(default)]
+    pub tools: Vec<ToolGrant>,
+    #[serde(default)]
+    pub egress: Vec<EgressGrant>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ToolGrant {
+    pub name: String,
+    pub resources: Vec<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct EgressGrant {
+    pub host: String,
+    pub ports: Vec<u16>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionMode {
+    NewPerRun,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum OverlapPolicy {
+    Skip,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SandboxProfile {
+    Strong,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum DefaultPolicy {
+    Deny,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct MisfirePolicy {
+    pub policy: MisfireMode,
+    pub grace_seconds: u64,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum MisfireMode {
+    Skip,
+    RunOnce,
+}
+
+/// Parse an entire TOML candidate. Struct-level unknown-key rejection prevents
+/// misspelled policy fields from silently taking effect with weaker defaults.
+/// Semantic validation (cron, timezone, paths, grants) follows separately.
+pub fn parse(source: &str) -> Result<TaskFile, toml::de::Error> {
+    toml::from_str(source)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const VALID: &str = r#"
+[[tasks]]
+id = "review-project"
+enabled = true
+workspace = "/home/alex/project"
+prompt = "Review recent changes and summarize findings."
+session = "new_per_run"
+overlap = "skip"
+timeout_seconds = 1800
+sandbox = "strong"
+
+[tasks.schedule]
+cron = "0 9 * * 1-5"
+timezone = "Europe/Berlin"
+
+[tasks.policy]
+default = "deny"
+network_default = "deny"
+
+[[tasks.policy.tools]]
+name = "read"
+resources = ["src/**"]
+
+[[tasks.policy.egress]]
+host = "docs.example.com"
+ports = [443]
+
+[tasks.misfire]
+policy = "run_once"
+grace_seconds = 3600
+"#;
+
+    #[test]
+    fn parses_design_example() {
+        let parsed = parse(VALID).expect("design example parses");
+        assert_eq!(parsed.tasks.len(), 1);
+        assert_eq!(parsed.tasks[0].id, "review-project");
+        assert_eq!(parsed.tasks[0].policy.tools[0].resources, ["src/**"]);
+    }
+
+    #[test]
+    fn rejects_unknown_top_level_fields() {
+        let error = parse("unexpected = true\n").expect_err("unknown key rejected");
+        assert!(error.to_string().contains("unknown field"));
+    }
+
+    #[test]
+    fn rejects_unknown_policy_fields() {
+        let source = VALID.replace(
+            "network_default = \"deny\"",
+            "network_default = \"deny\"\nnetwrok = \"allow\"",
+        );
+        let error = parse(&source).expect_err("misspelled policy rejected");
+        assert!(error.to_string().contains("unknown field"));
+    }
+}
