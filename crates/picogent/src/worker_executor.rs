@@ -91,6 +91,7 @@ impl LinuxSandboxExecutor {
             &context.workspace_root,
             request.capabilities.workspace,
             &capabilities.approved_external_paths,
+            &request.capabilities.sensitive_read_paths,
         )?;
         let worker = VerifiedWorker::current_executable()?;
         let bwrap = tokio::time::timeout_at(deadline, self.bubblewrap())
@@ -229,6 +230,7 @@ impl LinuxSandboxExecutor {
         let workspace = WorkspaceGrant::from_admitted_path(
             &context.workspace_root,
             request.capabilities.workspace,
+            &[],
             &[],
         )?;
         let worker = VerifiedWorker::current_executable()?;
