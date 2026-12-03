@@ -26,12 +26,14 @@ fn run(args: &[&str]) -> Output {
 fn invoke(dir: &tempfile::TempDir, args: &[&str]) -> Output {
     let data = dir.path().join("data");
     let config = dir.path().join("config");
+    let state = dir.path().join("state");
     std::fs::create_dir_all(&data).unwrap();
     std::fs::create_dir_all(&config).unwrap();
-    Command::new(binary())
+    let output = Command::new(binary())
         .args(args)
         .env("PICOGENT_DATA", &data)
         .env("PICOGENT_CONFIG", &config)
+        .env("PICOGENT_STATE", &state)
         .env("PICOGENT_DB", dir.path().join("picogent.db"))
         .env("PICOGENT_LOG", "")
         // Never inherit a real provider key: these tests must not call a model.
@@ -40,7 +42,21 @@ fn invoke(dir: &tempfile::TempDir, args: &[&str]) -> Output {
         .env_remove("GEMINI_API_KEY")
         .current_dir(dir.path())
         .output()
-        .expect("failed to run picogent")
+        .expect("failed to run picogent");
+
+    // Auto-started daemons are intentionally persistent in production. Stop
+    // this test's isolated daemon before its temporary state directory drops.
+    let _ = Command::new(binary())
+        .args(["daemon", "stop"])
+        .env("PICOGENT_DATA", &data)
+        .env("PICOGENT_CONFIG", &config)
+        .env("PICOGENT_STATE", &state)
+        .env("PICOGENT_DB", dir.path().join("picogent.db"))
+        .env("PICOGENT_LOG", "")
+        .current_dir(dir.path())
+        .output();
+
+    output
 }
 
 fn stdout(output: &Output) -> String {
