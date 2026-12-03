@@ -99,6 +99,45 @@ impl BrokerSocket {
     }
 }
 
+/// The running Picogent binary, canonicalized and checked before it is made
+/// executable inside a worker namespace.
+pub(crate) struct VerifiedWorker(PathBuf);
+
+impl VerifiedWorker {
+    pub(crate) fn current_executable() -> Result<Self, String> {
+        let executable = std::env::current_exe()
+            .map_err(|error| format!("cannot resolve Picogent executable: {error}"))?
+            .canonicalize()
+            .map_err(|error| format!("cannot canonicalize Picogent executable: {error}"))?;
+        let metadata = std::fs::metadata(&executable)
+            .map_err(|error| format!("cannot inspect Picogent executable: {error}"))?;
+        if !metadata.is_file() {
+            return Err("Picogent worker executable is not a regular file".to_owned());
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if metadata.permissions().mode() & 0o022 != 0 {
+                return Err("Picogent worker executable is writable by group or other".to_owned());
+            }
+        }
+        Ok(Self(executable))
+    }
+
+    #[cfg(test)]
+    fn for_test(path: &Path) -> Result<Self, String> {
+        let path = path
+            .canonicalize()
+            .map_err(|error| format!("cannot resolve worker executable: {error}"))?;
+        let metadata = std::fs::metadata(&path)
+            .map_err(|error| format!("cannot inspect worker executable: {error}"))?;
+        if !metadata.is_file() {
+            return Err("worker executable is not a regular file".to_owned());
+        }
+        Ok(Self(path))
+    }
+}
+
 /// The executable passed verification and can establish the required
 /// namespaces and mount controls on this host.
 pub(crate) struct VerifiedBubblewrap(PathBuf);
@@ -383,19 +422,11 @@ impl VerifiedBubblewrap {
 /// this module; tool input travels over stdin and never becomes an argument.
 pub(crate) fn bubblewrap_arguments(
     bwrap: &VerifiedBubblewrap,
-    worker: &Path,
+    worker: &VerifiedWorker,
     workspace: &WorkspaceGrant,
     broker: &BrokerSocket,
 ) -> Result<(PathBuf, Vec<std::ffi::OsString>), String> {
     let broker = BrokerSocket::verify(&broker.0)?;
-    let worker = worker
-        .canonicalize()
-        .map_err(|error| format!("cannot resolve worker executable: {error}"))?;
-    let worker_metadata = std::fs::metadata(&worker)
-        .map_err(|error| format!("cannot inspect worker executable: {error}"))?;
-    if !worker_metadata.is_file() {
-        return Err("worker executable is not a regular file".to_owned());
-    }
 
     let mut args: Vec<std::ffi::OsString> = [
         "--die-with-parent",
@@ -425,7 +456,7 @@ pub(crate) fn bubblewrap_arguments(
             args.extend(["--ro-bind".into(), certs.into(), certs.into()]);
         }
     }
-    args.extend(["--ro-bind".into(), worker.into_os_string(), "/run/picogent/worker".into()]);
+    args.extend(["--ro-bind".into(), worker.0.as_os_str().into(), "/run/picogent/worker".into()]);
     match workspace.access {
         WorkspaceAccess::ReadOnly => args.extend([
             "--ro-bind".into(),
@@ -515,8 +546,9 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
 
         let directory = tempfile::tempdir().expect("temporary root");
-        let worker = directory.path().join("picogent-worker");
-        std::fs::write(&worker, b"worker").expect("worker file");
+        let worker_path = directory.path().join("picogent-worker");
+        std::fs::write(&worker_path, b"worker").expect("worker file");
+        let worker = VerifiedWorker::for_test(&worker_path).expect("verified worker");
         let workspace = directory.path().join("workspace");
         std::fs::create_dir(&workspace).expect("workspace directory");
         let socket = directory.path().join("broker.sock");
