@@ -1,0 +1,533 @@
+//! Verified Linux worker sandbox primitives.
+//!
+//! The executor may use this module only after Bubblewrap and cgroup v2
+//! controls have been verified. A Bubblewrap command plan on its own is not a
+//! sandbox; the cgroup lease must contain the gated launcher before it runs.
+
+use neurust::tool::worker::WorkspaceAccess;
+use std::path::{Path, PathBuf};
+#[cfg(target_os = "linux")]
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+const MIN_MEMORY_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_MEMORY_BYTES: u64 = 16 * 1024 * 1024 * 1024;
+const MAX_PROCESS_COUNT: u32 = 256;
+#[cfg(target_os = "linux")]
+static NEXT_CGROUP: AtomicU64 = AtomicU64::new(1);
+
+/// Host-installed limits for one call, already selected from the session or
+/// scheduled-task policy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct WorkerLimits {
+    pub memory_bytes: u64,
+    pub process_count: u32,
+    pub timeout: Duration,
+    pub output_bytes: usize,
+}
+
+impl WorkerLimits {
+    pub(crate) fn validate(self) -> Result<Self, String> {
+        if !(MIN_MEMORY_BYTES..=MAX_MEMORY_BYTES).contains(&self.memory_bytes) {
+            return Err("worker memory limit is outside 16 MiB to 16 GiB".to_owned());
+        }
+        if !(1..=MAX_PROCESS_COUNT).contains(&self.process_count) {
+            return Err("worker process limit is outside 1 to 256".to_owned());
+        }
+        if self.timeout < Duration::from_secs(1) || self.timeout > Duration::from_secs(86_400) {
+            return Err("worker timeout is outside 1 second to 24 hours".to_owned());
+        }
+        if self.output_bytes == 0 || self.output_bytes > 16 * 1024 * 1024 {
+            return Err("worker output limit is outside 1 byte to 16 MiB".to_owned());
+        }
+        Ok(self)
+    }
+}
+
+/// A daemon-verified workspace grant. Fields remain private so callers cannot
+/// substitute an arbitrary mount root after permission admission.
+pub(crate) struct WorkspaceGrant {
+    root: PathBuf,
+    access: WorkspaceAccess,
+}
+
+impl WorkspaceGrant {
+    pub(crate) fn from_admitted_path(path: &Path, access: WorkspaceAccess) -> Result<Self, String> {
+        if access == WorkspaceAccess::None {
+            return Err("worker has no workspace grant".to_owned());
+        }
+        let root = path
+            .canonicalize()
+            .map_err(|error| format!("cannot resolve admitted workspace: {error}"))?;
+        if !root.is_dir() {
+            return Err("admitted workspace is not a directory".to_owned());
+        }
+        Ok(Self { root, access })
+    }
+}
+
+/// A verified daemon-created private Unix socket path for one execution.
+pub(crate) struct BrokerSocket(PathBuf);
+
+impl BrokerSocket {
+    #[cfg(unix)]
+    pub(crate) fn verify(path: &Path) -> Result<Self, String> {
+        use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+
+        let metadata = std::fs::symlink_metadata(path)
+            .map_err(|error| format!("cannot inspect worker broker socket: {error}"))?;
+        if !metadata.file_type().is_socket() {
+            return Err("worker broker endpoint is not a Unix socket".to_owned());
+        }
+        if metadata.permissions().mode() & 0o077 != 0 {
+            return Err("worker broker socket permissions must exclude group and other".to_owned());
+        }
+        let parent = path
+            .parent()
+            .ok_or_else(|| "worker broker socket has no parent directory".to_owned())?;
+        let parent_metadata = std::fs::symlink_metadata(parent)
+            .map_err(|error| format!("cannot inspect worker broker directory: {error}"))?;
+        if !parent_metadata.is_dir() || parent_metadata.permissions().mode() & 0o077 != 0 {
+            return Err("worker broker directory must be private".to_owned());
+        }
+        Ok(Self(path.to_path_buf()))
+    }
+
+    #[cfg(not(unix))]
+    pub(crate) fn verify(_path: &Path) -> Result<Self, String> {
+        Err("this worker broker transport is not available on this platform".to_owned())
+    }
+}
+
+/// The executable passed verification and can establish the required
+/// namespaces and mount controls on this host.
+pub(crate) struct VerifiedBubblewrap(PathBuf);
+
+#[cfg(target_os = "linux")]
+impl VerifiedBubblewrap {
+    pub(crate) async fn discover_and_verify() -> Result<Self, String> {
+        use std::os::unix::fs::PermissionsExt;
+        use tokio::process::Command;
+
+        let executable = find_executable("bwrap")?;
+        let executable = executable
+            .canonicalize()
+            .map_err(|error| format!("cannot resolve Bubblewrap executable: {error}"))?;
+        let metadata = std::fs::metadata(&executable)
+            .map_err(|error| format!("cannot inspect Bubblewrap executable: {error}"))?;
+        if !metadata.is_file() || metadata.permissions().mode() & 0o022 != 0 {
+            return Err("Bubblewrap must be a regular file not writable by group or other".into());
+        }
+
+        let version = tokio::time::timeout(
+            Duration::from_secs(5),
+            Command::new(&executable).env_clear().arg("--version").output(),
+        )
+        .await
+        .map_err(|_| "Bubblewrap version check timed out".to_owned())?
+        .map_err(|error| format!("cannot run Bubblewrap: {error}"))?;
+        if !version.status.success()
+            || !String::from_utf8_lossy(&version.stdout).contains("bubblewrap")
+        {
+            return Err("Bubblewrap version check failed".to_owned());
+        }
+
+        let probe = tokio::time::timeout(
+            Duration::from_secs(5),
+            Command::new(&executable)
+                .env_clear()
+                .args([
+                    "--die-with-parent",
+                    "--new-session",
+                    "--unshare-all",
+                    "--clearenv",
+                    "--proc",
+                    "/proc",
+                    "--dev",
+                    "/dev",
+                    "--tmpfs",
+                    "/tmp",
+                    "--ro-bind",
+                    "/usr",
+                    "/usr",
+                    "--",
+                    "/usr/bin/true",
+                ])
+                .output(),
+        )
+        .await
+        .map_err(|_| "Bubblewrap namespace probe timed out".to_owned())?
+        .map_err(|error| format!("cannot run Bubblewrap namespace probe: {error}"))?;
+        if !probe.status.success() {
+            return Err("Bubblewrap cannot establish the required Linux sandbox controls".into());
+        }
+        Ok(Self(executable))
+    }
+}
+
+/// One delegated cgroup v2 child containing a gated worker launcher.
+///
+/// The parent must attach the blocked launcher with [`Self::attach_gated_pid`]
+/// before releasing its start gate. That ordering prevents any worker code
+/// from running outside the configured memory and process ceilings.
+#[cfg(target_os = "linux")]
+pub(crate) struct CgroupLease {
+    path: PathBuf,
+}
+
+#[cfg(target_os = "linux")]
+impl CgroupLease {
+    pub(crate) fn create(limits: WorkerLimits) -> Result<Self, String> {
+        let limits = limits.validate()?;
+        let parent = delegated_cgroup()?;
+        enable_required_controllers(&parent)?;
+        let suffix = NEXT_CGROUP.fetch_add(1, Ordering::Relaxed);
+        let path = parent.join(format!("picogent-worker-{}-{suffix}", std::process::id()));
+        std::fs::create_dir(&path).map_err(|error| {
+            format!("cannot create delegated worker cgroup {}: {error}", path.display())
+        })?;
+
+        let configured = (|| {
+            require_cgroup_file(&path, "memory.max")?;
+            require_cgroup_file(&path, "pids.max")?;
+            require_cgroup_file(&path, "cgroup.kill")?;
+            write_cgroup_value(&path.join("memory.max"), &limits.memory_bytes.to_string())?;
+            write_cgroup_value(&path.join("pids.max"), &limits.process_count.to_string())?;
+            write_cgroup_value(&path.join("memory.oom.group"), "1")?;
+            Ok::<(), String>(())
+        })();
+        if let Err(error) = configured {
+            let _ = std::fs::remove_dir(&path);
+            return Err(error);
+        }
+        Ok(Self { path })
+    }
+
+    /// Move a launcher that is blocked on its start gate into this cgroup.
+    pub(crate) fn attach_gated_pid(&self, pid: u32) -> Result<(), String> {
+        if pid == 0 {
+            return Err("worker launcher PID must be nonzero".to_owned());
+        }
+        write_cgroup_value(&self.path.join("cgroup.procs"), &pid.to_string())
+    }
+
+    /// Kill every descendant and remove the cgroup after the kernel reports it
+    /// empty. A caller must treat timeout as a failed cleanup and keep the
+    /// execution fenced.
+    pub(crate) async fn kill_and_remove(self) -> Result<(), String> {
+        write_cgroup_value(&self.path.join("cgroup.kill"), "1")?;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let events = std::fs::read_to_string(self.path.join("cgroup.events"))
+                .map_err(|error| format!("cannot read worker cgroup events: {error}"))?;
+            if events.lines().any(|line| line == "populated 0") {
+                std::fs::remove_dir(&self.path)
+                    .map_err(|error| format!("cannot remove worker cgroup: {error}"))?;
+                return Ok(());
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err("worker cgroup remained populated after kill".to_owned());
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for CgroupLease {
+    fn drop(&mut self) {
+        let _ = write_cgroup_value(&self.path.join("cgroup.kill"), "1");
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn delegated_cgroup() -> Result<PathBuf, String> {
+    let membership = std::fs::read_to_string("/proc/self/cgroup")
+        .map_err(|error| format!("cannot read daemon cgroup membership: {error}"))?
+        .lines()
+        .find_map(|line| line.strip_prefix("0::"))
+        .ok_or_else(|| "daemon is not running in a unified cgroup v2 hierarchy".to_owned())?;
+    let membership = Path::new(membership);
+    if membership.components().any(|part| {
+        !matches!(part, std::path::Component::RootDir | std::path::Component::Normal(_))
+    }) {
+        return Err("daemon cgroup membership path is invalid".to_owned());
+    }
+    let mountinfo = std::fs::read_to_string("/proc/self/mountinfo")
+        .map_err(|error| format!("cannot read cgroup mount information: {error}"))?;
+    let (mount_root, mount_point) = find_cgroup2_mount(&mountinfo)?;
+    let relative = membership.strip_prefix(&mount_root).map_err(|_| {
+        "daemon cgroup membership is outside the visible cgroup v2 mount".to_owned()
+    })?;
+    let mount = mount_point
+        .canonicalize()
+        .map_err(|error| format!("cannot resolve the cgroup v2 mount point: {error}"))?;
+    let parent = mount
+        .join(relative)
+        .canonicalize()
+        .map_err(|error| format!("cannot resolve delegated cgroup subtree: {error}"))?;
+    if !parent.starts_with(&mount) || !parent.is_dir() {
+        return Err("daemon cgroup is outside the cgroup v2 mount".to_owned());
+    }
+    Ok(parent)
+}
+
+fn find_cgroup2_mount(mountinfo: &str) -> Result<(PathBuf, PathBuf), String> {
+    for line in mountinfo.lines() {
+        let Some((left, right)) = line.split_once(" - ") else { continue };
+        let left = left.split_whitespace().collect::<Vec<_>>();
+        let right = right.split_whitespace().collect::<Vec<_>>();
+        if right.first() != Some(&"cgroup2") || left.len() < 5 {
+            continue;
+        }
+        let root = decode_mountinfo_path(left[3])?;
+        let mount_point = decode_mountinfo_path(left[4])?;
+        return Ok((PathBuf::from(root), PathBuf::from(mount_point)));
+    }
+    Err("no cgroup v2 mount is visible to the daemon".to_owned())
+}
+
+fn decode_mountinfo_path(value: &str) -> Result<String, String> {
+    let bytes = value.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'\\' {
+            if index + 3 >= bytes.len() {
+                return Err("cgroup mount path has an incomplete escape".to_owned());
+            }
+            let digits = std::str::from_utf8(&bytes[index + 1..index + 4])
+                .map_err(|_| "cgroup mount path has an invalid escape".to_owned())?;
+            let byte = u8::from_str_radix(digits, 8)
+                .map_err(|_| "cgroup mount path has an invalid escape".to_owned())?;
+            if !matches!(byte, b' ' | b'\t' | b'\n' | b'\\') {
+                return Err("cgroup mount path contains an unsupported escape".to_owned());
+            }
+            decoded.push(byte);
+            index += 4;
+        } else {
+            decoded.push(bytes[index]);
+            index += 1;
+        }
+    }
+    String::from_utf8(decoded).map_err(|_| "cgroup mount path is not valid UTF-8".to_owned())
+}
+
+#[cfg(target_os = "linux")]
+fn enable_required_controllers(parent: &Path) -> Result<(), String> {
+    let available = std::fs::read_to_string(parent.join("cgroup.controllers"))
+        .map_err(|error| format!("cannot read delegated cgroup controllers: {error}"))?;
+    for controller in ["memory", "pids"] {
+        if !available.split_whitespace().any(|name| name == controller) {
+            return Err(format!("delegated cgroup lacks the {controller} controller"));
+        }
+    }
+    let active = std::fs::read_to_string(parent.join("cgroup.subtree_control"))
+        .map_err(|error| format!("cannot read cgroup subtree controls: {error}"))?;
+    let missing = ["memory", "pids"]
+        .into_iter()
+        .filter(|controller| !active.split_whitespace().any(|name| name == controller))
+        .map(|controller| format!("+{controller}"))
+        .collect::<Vec<_>>();
+    if !missing.is_empty() {
+        write_cgroup_value(&parent.join("cgroup.subtree_control"), &missing.join(" "))?;
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn require_cgroup_file(directory: &Path, name: &str) -> Result<(), String> {
+    if directory.join(name).exists() {
+        Ok(())
+    } else {
+        Err(format!("delegated worker cgroup does not expose {name}"))
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn write_cgroup_value(path: &Path, value: &str) -> Result<(), String> {
+    use std::io::Write;
+
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .map_err(|error| format!("cannot open cgroup control {}: {error}", path.display()))?;
+    file.write_all(value.as_bytes())
+        .map_err(|error| format!("cannot set cgroup control {}: {error}", path.display()))
+}
+
+#[cfg(not(target_os = "linux"))]
+impl VerifiedBubblewrap {
+    pub(crate) async fn discover_and_verify() -> Result<Self, String> {
+        Err("Bubblewrap worker sandbox is available only on Linux".to_owned())
+    }
+}
+
+/// Build only the fixed Picogent worker command. Runtime mounts are owned by
+/// this module; tool input travels over stdin and never becomes an argument.
+pub(crate) fn bubblewrap_arguments(
+    bwrap: &VerifiedBubblewrap,
+    worker: &Path,
+    workspace: &WorkspaceGrant,
+    broker: &BrokerSocket,
+) -> Result<(PathBuf, Vec<std::ffi::OsString>), String> {
+    let broker = BrokerSocket::verify(&broker.0)?;
+    let worker = worker
+        .canonicalize()
+        .map_err(|error| format!("cannot resolve worker executable: {error}"))?;
+    let worker_metadata = std::fs::metadata(&worker)
+        .map_err(|error| format!("cannot inspect worker executable: {error}"))?;
+    if !worker_metadata.is_file() {
+        return Err("worker executable is not a regular file".to_owned());
+    }
+
+    let mut args: Vec<std::ffi::OsString> = [
+        "--die-with-parent",
+        "--new-session",
+        "--unshare-all",
+        "--clearenv",
+        "--proc",
+        "/proc",
+        "--dev",
+        "/dev",
+        "--tmpfs",
+        "/tmp",
+        "--dir",
+        "/run",
+        "--dir",
+        "/run/picogent",
+        "--ro-bind",
+        "/usr",
+        "/usr",
+    ]
+    .into_iter()
+    .map(Into::into)
+    .collect();
+
+    for certs in ["/etc/ssl/certs", "/etc/ca-certificates"] {
+        if Path::new(certs).is_dir() {
+            args.extend(["--ro-bind".into(), certs.into(), certs.into()]);
+        }
+    }
+    args.extend(["--ro-bind".into(), worker.into_os_string(), "/run/picogent/worker".into()]);
+    match workspace.access {
+        WorkspaceAccess::ReadOnly => args.extend([
+            "--ro-bind".into(),
+            workspace.root.as_os_str().into(),
+            "/workspace".into(),
+        ]),
+        WorkspaceAccess::ReadWrite => {
+            args.extend(["--bind".into(), workspace.root.as_os_str().into(), "/workspace".into()])
+        }
+        WorkspaceAccess::None => return Err("worker has no workspace grant".to_owned()),
+    }
+    args.extend([
+        "--bind".into(),
+        broker.0.as_os_str().into(),
+        "/run/picogent/broker.sock".into(),
+        "--setenv".into(),
+        "HOME".into(),
+        "/tmp".into(),
+        "--setenv".into(),
+        "TMPDIR".into(),
+        "/tmp".into(),
+        "--setenv".into(),
+        "PATH".into(),
+        "/usr/bin".into(),
+        "--chdir".into(),
+        "/workspace".into(),
+        "--".into(),
+        "/run/picogent/worker".into(),
+        "__worker".into(),
+    ]);
+    Ok((bwrap.0.clone(), args))
+}
+
+#[cfg(target_os = "linux")]
+fn find_executable(name: &str) -> Result<PathBuf, String> {
+    let path = std::env::var_os("PATH").ok_or_else(|| "PATH is not set".to_owned())?;
+    std::env::split_paths(&path)
+        .map(|dir| dir.join(name))
+        .find(|candidate| candidate.is_file())
+        .ok_or_else(|| "Bubblewrap executable `bwrap` was not found on PATH".to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn worker_limits_reject_unbounded_or_zero_values() {
+        let valid = WorkerLimits {
+            memory_bytes: 256 * 1024 * 1024,
+            process_count: 1,
+            timeout: Duration::from_secs(30),
+            output_bytes: 256 * 1024,
+        };
+        assert!(valid.validate().is_ok());
+        assert!(WorkerLimits { process_count: 0, ..valid }.validate().is_err());
+        assert!(WorkerLimits { memory_bytes: 1, ..valid }.validate().is_err());
+        assert!(WorkerLimits { output_bytes: 17 * 1024 * 1024, ..valid }.validate().is_err());
+    }
+
+    #[test]
+    fn cgroup_mount_parser_supports_delegated_mount_roots_and_escaped_paths() {
+        let mountinfo = "29 23 0:26 /user.slice/user-1000.slice /sys/fs/cgroup/user.slice/user-1000.slice rw,nosuid,nodev - cgroup2 cgroup rw";
+        let (root, mount) = find_cgroup2_mount(mountinfo).expect("cgroup2 mount");
+        assert_eq!(root, PathBuf::from("/user.slice/user-1000.slice"));
+        assert_eq!(mount, PathBuf::from("/sys/fs/cgroup/user.slice/user-1000.slice"));
+
+        let escaped = "29 23 0:26 / /sys/fs/cgroup/user\\040slice rw - cgroup2 cgroup rw";
+        let (_, mount) = find_cgroup2_mount(escaped).expect("escaped mount path");
+        assert_eq!(mount, PathBuf::from("/sys/fs/cgroup/user slice"));
+    }
+
+    #[test]
+    fn workspace_grant_resolves_a_real_directory_and_rejects_none() {
+        let directory = tempfile::tempdir().expect("temporary workspace");
+        assert!(
+            WorkspaceGrant::from_admitted_path(directory.path(), WorkspaceAccess::ReadOnly).is_ok()
+        );
+        assert!(
+            WorkspaceGrant::from_admitted_path(directory.path(), WorkspaceAccess::None).is_err()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn command_plan_has_fixed_runtime_and_no_ambient_network_or_environment() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = tempfile::tempdir().expect("temporary root");
+        let worker = directory.path().join("picogent-worker");
+        std::fs::write(&worker, b"worker").expect("worker file");
+        let workspace = directory.path().join("workspace");
+        std::fs::create_dir(&workspace).expect("workspace directory");
+        let socket = directory.path().join("broker.sock");
+        let _listener = std::os::unix::net::UnixListener::bind(&socket).expect("broker socket");
+        std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600))
+            .expect("private socket mode");
+        std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700))
+            .expect("private socket directory");
+        let grant = WorkspaceGrant::from_admitted_path(&workspace, WorkspaceAccess::ReadOnly)
+            .expect("workspace grant");
+
+        let (_program, args) = bubblewrap_arguments(
+            &VerifiedBubblewrap(directory.path().join("bwrap")),
+            &worker,
+            &grant,
+            &BrokerSocket(socket),
+        )
+        .expect("fixed command plan");
+        let args = args.iter().map(|arg| arg.to_string_lossy().into_owned()).collect::<Vec<_>>();
+
+        assert!(args.iter().any(|arg| arg == "--unshare-all"));
+        assert!(args.iter().any(|arg| arg == "--clearenv"));
+        assert!(!args.iter().any(|arg| arg == "--share-net"));
+        assert!(args.windows(3).any(|triple| triple == ["--ro-bind", "/usr", "/usr"]));
+        assert!(
+            args.windows(3).any(|triple| triple[0] == "--ro-bind" && triple[2] == "/workspace")
+        );
+        assert!(args.ends_with(&["/run/picogent/worker".to_owned(), "__worker".to_owned()]));
+    }
+}

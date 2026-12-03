@@ -25,6 +25,7 @@ pub mod scheduled_tasks;
 pub mod settings;
 pub mod theme;
 pub mod tui;
+mod worker_sandbox;
 
 use cli::Cli;
 use runtime::{FrontEnd, Runtime};
