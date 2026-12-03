@@ -95,6 +95,9 @@ pub struct TaskPolicy {
 pub struct ToolGrant {
     pub name: String,
     pub resources: Vec<String>,
+    /// Executable and exact-length argv patterns for structured command tools.
+    #[serde(default)]
+    pub commands: Vec<CommandGrant>,
     pub memory_bytes: u64,
     pub process_count: u32,
     /// Explicitly permit this tool to read common secret files in the workspace.
@@ -102,6 +105,15 @@ pub struct ToolGrant {
     pub allow_sensitive_reads: bool,
     #[serde(default)]
     pub egress: Vec<EgressGrant>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct CommandGrant {
+    /// Canonical absolute host path; the sandbox launcher must pin this file.
+    pub executable: String,
+    /// Each pattern matches exactly one argv element.
+    pub args: Vec<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -218,6 +230,21 @@ pub fn validate(file: &TaskFile) -> Result<(), String> {
         }
         let mut tool_names = HashSet::with_capacity(task.policy.tools.len());
         for grant in &task.policy.tools {
+            if !grant.commands.is_empty() && grant.name != "shell" {
+                return Err(format!(
+                    "task {:?} can set commands only on the shell tool grant",
+                    task.id
+                ));
+            }
+            if grant.commands.len() > 128 {
+                return Err(format!(
+                    "task {:?} tool {:?} cannot have more than 128 command grants",
+                    task.id, grant.name
+                ));
+            }
+            for command in &grant.commands {
+                validate_command_grant(&task.id, &grant.name, command)?;
+            }
             if grant.allow_sensitive_reads && grant.name != "read" {
                 return Err(format!(
                     "task {:?} can set allow_sensitive_reads only on the read tool grant",
@@ -319,6 +346,41 @@ fn valid_egress_host(host: &str) -> bool {
         })
 }
 
+fn validate_command_grant(task_id: &str, tool: &str, command: &CommandGrant) -> Result<(), String> {
+    let executable = Path::new(&command.executable);
+    if command.executable.len() > 4096
+        || !executable.is_absolute()
+        || command.executable.chars().any(char::is_control)
+    {
+        return Err(format!(
+            "task {task_id:?} tool {tool:?} command executable must be a canonical absolute file path"
+        ));
+    }
+    let canonical = executable.canonicalize().map_err(|error| {
+        format!(
+            "task {task_id:?} tool {tool:?} command executable {:?} cannot be resolved: {error}",
+            command.executable
+        )
+    })?;
+    if !canonical.is_file() || canonical.to_string_lossy() != command.executable {
+        return Err(format!(
+            "task {task_id:?} tool {tool:?} command executable {:?} must be a canonical absolute file path",
+            command.executable
+        ));
+    }
+    if command.args.len() > 128 {
+        return Err(format!(
+            "task {task_id:?} tool {tool:?} command cannot have more than 128 argument patterns"
+        ));
+    }
+    if command.args.iter().any(|arg| arg.len() > 4096 || arg.chars().any(char::is_control)) {
+        return Err(format!(
+            "task {task_id:?} tool {tool:?} command argument patterns must be at most 4096 bytes and contain no control characters"
+        ));
+    }
+    Ok(())
+}
+
 /// Converts a validated task's exact tool/resource grants to Neurust policy.
 #[must_use]
 pub fn tool_access_policy(task: &TaskDefinition) -> neurust::permission::ToolAccessPolicy {
@@ -330,6 +392,14 @@ pub fn tool_access_policy(task: &TaskDefinition) -> neurust::permission::ToolAcc
             .map(|grant| neurust::permission::ToolResourceGrant {
                 name: grant.name.clone(),
                 resources: grant.resources.clone(),
+                commands: grant
+                    .commands
+                    .iter()
+                    .map(|command| neurust::permission::CommandGrant {
+                        executable: command.executable.clone(),
+                        args: command.args.clone(),
+                    })
+                    .collect(),
                 memory_bytes: grant.memory_bytes,
                 process_count: grant.process_count,
                 allow_sensitive_reads: grant.allow_sensitive_reads,
@@ -542,6 +612,59 @@ overdue = "within_grace"
         assert_eq!(policy.egress[0].tool, "webfetch");
         assert_eq!(policy.egress[0].host, "docs.example.com");
         assert_eq!(policy.egress[0].ports, [443]);
+    }
+
+    #[test]
+    fn validates_canonical_structured_command_grants() {
+        let executable = std::env::current_exe()
+            .expect("test executable exists")
+            .canonicalize()
+            .expect("test executable is canonical")
+            .to_string_lossy()
+            .into_owned();
+        let grant = CommandGrant { executable: executable.clone(), args: vec!["--version".into()] };
+        validate_command_grant("task", "shell", &grant).expect("canonical argv grant is valid");
+
+        let error = validate_command_grant(
+            "task",
+            "shell",
+            &CommandGrant { executable: "git".into(), args: Vec::new() },
+        )
+        .expect_err("PATH lookup is not a pinned executable");
+        assert!(error.contains("canonical absolute file path"));
+
+        let error = validate_command_grant(
+            "task",
+            "shell",
+            &CommandGrant { executable, args: vec!["--version\n; rm -rf *".into()] },
+        )
+        .expect_err("control characters cannot be granted in argv patterns");
+        assert!(error.contains("control characters"));
+    }
+
+    #[test]
+    fn converts_structured_command_grants_to_neurust() {
+        let mut task = parse(VALID).expect("task parses").tasks.remove(0);
+        task.policy.tools.push(ToolGrant {
+            name: "shell".into(),
+            resources: vec!["workspace/**".into()],
+            commands: vec![CommandGrant {
+                executable: "/usr/bin/git".into(),
+                args: vec!["status".into(), "--short".into()],
+            }],
+            memory_bytes: 256 * 1024 * 1024,
+            process_count: 8,
+            allow_sensitive_reads: false,
+            egress: Vec::new(),
+        });
+
+        let policy = tool_access_policy(&task);
+        let shell = policy.tools.last().expect("shell grant was converted");
+
+        assert_eq!(shell.name, "shell");
+        assert_eq!(shell.commands.len(), 1);
+        assert_eq!(shell.commands[0].executable, "/usr/bin/git");
+        assert_eq!(shell.commands[0].args, ["status", "--short"]);
     }
 
     #[test]
