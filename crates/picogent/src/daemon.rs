@@ -1742,12 +1742,16 @@ fn runtime_config_snapshot(
                     .and_then(|providers| providers.get_mut(provider_id))
                     .and_then(serde_json::Value::as_object_mut)
                 {
+                    let previous = entry
+                        .get("_picogentSecretPresence")
+                        .cloned()
+                        .unwrap_or(serde_json::Value::Null);
                     entry.insert(
                         "_picogentSecretPresence".into(),
                         serde_json::json!({
-                            "apiKey": api_key,
-                            "authorization": authorization,
-                            "otherHeaders": other_headers,
+                            "apiKey": api_key || previous["apiKey"].as_bool().unwrap_or(false),
+                            "authorization": authorization || previous["authorization"].as_bool().unwrap_or(false),
+                            "otherHeaders": other_headers || previous["otherHeaders"].as_bool().unwrap_or(false),
                         }),
                     );
                 }

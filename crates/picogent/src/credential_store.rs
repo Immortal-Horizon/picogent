@@ -82,8 +82,9 @@ pub enum SecretField {
 }
 
 /// Resolves provider secrets according to the selected backend. In keyring
-/// mode file-backed API keys and secret headers are explicitly ignored; a
-/// missing entry stays missing and an unavailable keyring is an error.
+/// mode migrated entries win and remaining config secrets keep working while
+/// the keyring is healthy. An unavailable keyring is an error, never a reason
+/// to fall back to config.
 pub fn resolve_provider_secrets(
     mut config: neurust::config::Config,
     backend: Backend,
@@ -99,7 +100,15 @@ pub fn resolve_provider_secrets(
             .provider_secret_source(provider_id, "api_key")
             .or_else(|| config_walk.source_for(&format!("provider.{provider_id}")))
             .unwrap_or(workspace);
-        provider.api_key = Keyring::get(provider_id, api_scope, &SecretField::ApiKey)?;
+        let configured_api_key = provider.api_key.clone().or_else(|| {
+            ["apiKey", "api_key", "key", "token"].iter().find_map(|name| {
+                provider.options.get(*name).and_then(serde_json::Value::as_str).map(str::to_owned)
+            })
+        });
+        provider.api_key = choose_keyring_secret(
+            configured_api_key,
+            Keyring::get(provider_id, api_scope, &SecretField::ApiKey)?,
+        );
         for name in ["apiKey", "api_key", "key", "token"] {
             provider.options.remove(name);
         }
@@ -114,15 +123,20 @@ pub fn resolve_provider_secrets(
             let scope = config_walk
                 .provider_secret_source(provider_id, &format!("header:{name}"))
                 .unwrap_or(api_scope);
-            provider.headers.remove(&name);
-            if let Some(value) =
-                Keyring::get(provider_id, scope, &SecretField::Header(name.clone()))?
-            {
+            let configured = provider.headers.get(&name).cloned();
+            if let Some(value) = choose_keyring_secret(
+                configured,
+                Keyring::get(provider_id, scope, &SecretField::Header(name.clone()))?,
+            ) {
                 provider.headers.insert(name, value);
             }
         }
     }
     Ok(config)
+}
+
+fn choose_keyring_secret(configured: Option<String>, keyring: Option<String>) -> Option<String> {
+    keyring.or(configured)
 }
 
 fn is_secret_header(name: &str) -> bool {
@@ -255,6 +269,18 @@ mod tests {
         assert_eq!(
             account("provider-a", &scope, &SecretField::Header("X-Api-Key".into())),
             account("provider-a", &scope, &SecretField::Header("x-api-key".into())),
+        );
+    }
+
+    #[test]
+    fn migrated_secret_wins_and_unmigrated_secret_remains_available() {
+        assert_eq!(
+            choose_keyring_secret(Some("config-value".into()), Some("keyring-value".into())),
+            Some("keyring-value".into())
+        );
+        assert_eq!(
+            choose_keyring_secret(Some("config-value".into()), None),
+            Some("config-value".into())
         );
     }
 }
