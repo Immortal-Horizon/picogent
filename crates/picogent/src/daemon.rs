@@ -277,6 +277,7 @@ impl DaemonState {
                     crate::runtime::FrontEnd::Terminal,
                 )
                 .await?;
+                self.restore_task_tool_policies(&runtime).await?;
                 let recoveries = runtime.recover().await?;
                 for recovery in recoveries {
                     tracing::info!(
@@ -290,6 +291,33 @@ impl DaemonState {
             })
             .await?;
         Ok(Arc::clone(runtime))
+    }
+
+    async fn restore_task_tool_policies(
+        &self,
+        runtime: &crate::runtime::Runtime,
+    ) -> Result<(), String> {
+        let runs = self.store.active_task_runs().map_err(|err| err.to_string())?;
+        for run in runs {
+            let Some(session_id) = run.session_id.as_deref() else { continue };
+            let Ok(session) = runtime.manager.get(session_id).await else { continue };
+            if session.project_id != runtime.project {
+                continue;
+            }
+            let policy_json = run.effective_policy_json.as_deref().ok_or_else(|| {
+                format!("active task run {:?} has no persisted tool policy", run.id)
+            })?;
+            let policy: neurust::permission::ToolAccessPolicy = serde_json::from_str(policy_json)
+                .map_err(|error| {
+                format!("active task run {:?} has invalid tool policy: {error}", run.id)
+            })?;
+            runtime
+                .manager
+                .set_session_tool_access_policy(session_id, Some(policy))
+                .await
+                .map_err(|error| error.to_string())?;
+        }
+        Ok(())
     }
 }
 
