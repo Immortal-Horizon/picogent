@@ -33,9 +33,37 @@ use neurust_store::Store;
 use neurust_tools::search::consent::ConsentGate;
 #[cfg(not(target_os = "linux"))]
 use serde_json::Value;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::Mutex;
+
+/// Stable workspace identity across Windows' normal and verbatim path forms.
+///
+/// The daemon canonicalizes workspace paths before opening a runtime. On
+/// Windows that may add the `\\?\` prefix, while a TUI runtime created from
+/// `current_dir()` usually has the ordinary drive path. Project IDs must be
+/// identical for both representations, even though runtime filesystem access
+/// can keep using the canonical path.
+fn project_path_key(path: &Path) -> Result<String, String> {
+    let canonical = std::fs::canonicalize(path)
+        .map_err(|error| format!("cannot resolve workspace {}: {error}", path.display()))?;
+    let value = canonical.to_string_lossy();
+    #[cfg(windows)]
+    let value = {
+        if let Some(unc) = value.strip_prefix("\\\\?\\UNC\\") {
+            format!("\\\\{unc}")
+        } else if let Some(drive) = value.strip_prefix("\\\\?\\")
+            && drive.as_bytes().get(1) == Some(&b':')
+        {
+            drive.to_owned()
+        } else {
+            value.into_owned()
+        }
+    };
+    #[cfg(not(windows))]
+    let value = value.into_owned();
+    Ok(value)
+}
 
 /// Which front end is driving, and what it can answer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -258,8 +286,8 @@ impl Runtime {
         // One log behind the bus, so a durable fact is recorded before it is
         // broadcast.
         let bus = bus.unwrap_or_else(|| Bus::with_log(4096, storage.log().clone()));
-        let project =
-            store.ensure_project(&cwd.to_string_lossy()).map_err(|err| err.to_string())?;
+        let project_path = project_path_key(&cwd)?;
+        let project = store.ensure_project(&project_path).map_err(|err| err.to_string())?;
 
         let consent =
             Arc::new(ConsentGate::new(Some(storage.state().clone()), config.websearch.consent));

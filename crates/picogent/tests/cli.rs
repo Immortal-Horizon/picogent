@@ -47,7 +47,7 @@ fn invoke(dir: &tempfile::TempDir, args: &[&str]) -> Output {
     // Auto-started daemons are intentionally persistent in production. Stop
     // this test's isolated daemon before its temporary state directory drops.
     let _ = Command::new(binary())
-        .args(["daemon", "stop"])
+        .args(["daemon-stop"])
         .env("PICOGENT_DATA", &data)
         .env("PICOGENT_CONFIG", &config)
         .env("PICOGENT_STATE", &state)

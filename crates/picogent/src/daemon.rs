@@ -663,6 +663,19 @@ impl DaemonState {
     ) -> Result<Arc<crate::runtime::Runtime>, String> {
         let workspace = std::fs::canonicalize(workspace)
             .map_err(|err| format!("cannot resolve workspace `{workspace}`: {err}"))?;
+        #[cfg(windows)]
+        let workspace = {
+            let value = workspace.to_string_lossy();
+            if let Some(unc) = value.strip_prefix("\\\\?\\UNC\\") {
+                PathBuf::from(format!("\\\\{unc}"))
+            } else if let Some(drive) = value.strip_prefix("\\\\?\\")
+                && drive.as_bytes().get(1) == Some(&b':')
+            {
+                PathBuf::from(drive)
+            } else {
+                workspace
+            }
+        };
         if !workspace.is_dir() {
             return Err(format!("{} is not a directory", workspace.display()));
         }
@@ -1258,19 +1271,14 @@ where
                     request.session.as_deref(),
                 ) {
                     (Some(workspace), Some(mode), Some(id)) => {
-                        state.runtime(workspace, mode).await.and_then(|runtime| {
-                            let session = runtime
-                                .store
-                                .session(id)
-                                .map_err(|err| err.to_string())?
-                                .filter(|session| session.project_id == runtime.project)
-                                .ok_or_else(|| format!("session `{id}` not found"))?;
-                            let page = runtime
-                                .manager
-                                .replay(&session.id, request.after.unwrap_or_default())
-                                .map_err(|err| err.to_string())?;
-                            serde_json::to_value(page).map_err(|err| err.to_string())
-                        })
+                        session_replay_in_daemon(
+                            &state,
+                            workspace,
+                            mode,
+                            id,
+                            request.after.unwrap_or_default(),
+                        )
+                        .await
                     }
                     _ => Err("session.replay requires workspace, mode, and session".to_string()),
                 };
@@ -1541,6 +1549,27 @@ async fn session_shell_kill_in_daemon(
         return Err(format!("shell job `{job_id}` not found in this session"));
     }
     Ok(runtime.manager.shell.kill(job_id).await)
+}
+
+async fn session_replay_in_daemon(
+    state: &DaemonState,
+    workspace: &str,
+    mode: &str,
+    session_id: &str,
+    after: i64,
+) -> Result<serde_json::Value, String> {
+    let runtime = state.runtime(workspace, mode).await?;
+    let session = runtime
+        .store
+        .session(session_id)
+        .map_err(|err| err.to_string())?
+        .filter(|session| session.project_id == runtime.project);
+    let Some(session) = session else {
+        return serde_json::to_value(neurust::log::EventPage::default())
+            .map_err(|err| err.to_string());
+    };
+    let page = runtime.manager.replay(&session.id, after).map_err(|err| err.to_string())?;
+    serde_json::to_value(page).map_err(|err| err.to_string())
 }
 
 async fn session_revert_state_in_daemon(
@@ -2935,9 +2964,20 @@ async fn request(
     use tokio::net::windows::named_pipe::ClientOptions;
 
     let name = pipe_name();
-    let mut stream = ClientOptions::new()
-        .open(&name)
-        .map_err(|err| format!("picogent daemon is not available at {name}: {err}"))?;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    let mut stream = loop {
+        match ClientOptions::new().open(&name) {
+            Ok(stream) => break stream,
+            Err(error)
+                if error.raw_os_error() == Some(231) && tokio::time::Instant::now() < deadline =>
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            Err(error) => {
+                return Err(format!("picogent daemon is not available at {name}: {error}"));
+            }
+        }
+    };
     let bytes = encode_request(operation, workspace, mode, limit, session, after, data)?;
     stream.write_all(&(bytes.len() as u32).to_be_bytes()).await.map_err(|err| err.to_string())?;
     stream.write_all(&bytes).await.map_err(|err| err.to_string())?;
@@ -3108,6 +3148,8 @@ pub async fn ensure_running() -> Result<(), String> {
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
+    #[cfg(windows)]
+    let capture_handles = prevent_inheriting_standard_handles()?;
 
     #[cfg(unix)]
     {
@@ -3117,13 +3159,19 @@ pub async fn ensure_running() -> Result<(), String> {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
+        // `Command::output()` gives this client inheritable pipe handles. A
+        // detached daemon must not retain those handles, or the caller waits
+        // for EOF until the daemon exits even after the CLI process has exited.
         command.creation_flags(
-            windows_sys::Win32::System::Threading::DETACHED_PROCESS
+            windows_sys::Win32::System::Threading::CREATE_NO_WINDOW
                 | windows_sys::Win32::System::Threading::CREATE_NEW_PROCESS_GROUP,
         );
     }
 
-    let _child = command.spawn().map_err(|err| format!("cannot start picogent daemon: {err}"))?;
+    let child = command.spawn();
+    #[cfg(windows)]
+    drop(capture_handles);
+    let _child = child.map_err(|err| format!("cannot start picogent daemon: {err}"))?;
 
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
     loop {
@@ -3135,6 +3183,66 @@ pub async fn ensure_running() -> Result<(), String> {
             Err(_) => tokio::time::sleep(std::time::Duration::from_millis(50)).await,
         }
     }
+}
+
+#[cfg(windows)]
+struct StandardHandleInheritance(Vec<(windows_sys::Win32::Foundation::HANDLE, u32)>);
+
+#[cfg(windows)]
+impl Drop for StandardHandleInheritance {
+    fn drop(&mut self) {
+        use windows_sys::Win32::Foundation::{HANDLE_FLAG_INHERIT, SetHandleInformation};
+
+        for &(handle, flags) in &self.0 {
+            // SAFETY: each handle was returned by GetStdHandle and its original
+            // inheritance flags were recorded before the guard was created.
+            unsafe {
+                SetHandleInformation(handle, HANDLE_FLAG_INHERIT, flags & HANDLE_FLAG_INHERIT);
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+fn prevent_inheriting_standard_handles() -> Result<StandardHandleInheritance, String> {
+    use windows_sys::Win32::Foundation::{
+        GetHandleInformation, HANDLE_FLAG_INHERIT, SetHandleInformation,
+    };
+    use windows_sys::Win32::System::Console::{
+        GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
+    };
+
+    let mut changed = StandardHandleInheritance(Vec::new());
+    for standard in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+        // SAFETY: GetStdHandle accepts these documented standard-handle IDs.
+        let handle = unsafe { GetStdHandle(standard) };
+        if handle.is_null() || handle as isize == -1 {
+            continue;
+        }
+
+        let mut flags = 0;
+        // SAFETY: `handle` is a non-null standard handle and `flags` is writable.
+        if unsafe { GetHandleInformation(handle, &mut flags) } == 0 {
+            return Err(format!(
+                "cannot inspect a standard handle before daemon startup: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        if flags & HANDLE_FLAG_INHERIT == 0 {
+            continue;
+        }
+
+        // SAFETY: this only changes the inheritance bit on the current process's
+        // standard handle. The guard restores its original bit after spawn.
+        if unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0) } == 0 {
+            return Err(format!(
+                "cannot prevent a standard handle from reaching the daemon: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        changed.0.push((handle, flags));
+    }
+    Ok(changed)
 }
 
 /// Reads the sessions for one workspace through the daemon's shared store.
@@ -3161,6 +3269,29 @@ pub async fn sessions(
             .unwrap_or_else(|| format!("daemon rejected sessions.list: {}", response.status)));
     }
     serde_json::from_value(response.data).map_err(|err| format!("invalid sessions response: {err}"))
+}
+
+/// Opens a workspace runtime and returns its canonical path and project ID.
+pub async fn workspace_open(workspace: &std::path::Path) -> Result<serde_json::Value, String> {
+    let response = request(
+        "workspace.open",
+        Some(&workspace.to_string_lossy()),
+        Some("terminal"),
+        None,
+        None,
+        None,
+        serde_json::Value::Null,
+    )
+    .await?;
+    if response.protocol != PROTOCOL_VERSION || response.status != "ok" {
+        return Err(response
+            .data
+            .get("error")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("daemon rejected workspace.open: {}", response.status)));
+    }
+    Ok(response.data)
 }
 
 /// Reads a bounded usage report for one workspace through the daemon.
