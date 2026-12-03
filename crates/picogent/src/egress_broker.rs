@@ -6,7 +6,7 @@
 
 use neurust::permission::ToolAccessPolicy;
 use neurust::tool::NetworkDestination;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite};
 
@@ -173,15 +173,15 @@ fn validate_hostname_addresses(addresses: &[SocketAddr]) -> Result<(), String> {
 
 fn is_allowed_hostname_address(ip: IpAddr) -> bool {
     match ip {
-        IpAddr::V4(ip) => {
-            !ip.is_private()
-                && !ip.is_loopback()
-                && !ip.is_link_local()
-                && !ip.is_unspecified()
-                && !ip.is_multicast()
-                && !ip.is_broadcast()
-        }
+        IpAddr::V4(ip) => is_allowed_hostname_ipv4(ip),
         IpAddr::V6(ip) => {
+            let octets = ip.octets();
+            let mapped_ipv4 = octets[..10] == [0; 10] && octets[10..12] == [0xff, 0xff];
+            if mapped_ipv4 {
+                return is_allowed_hostname_ipv4(Ipv4Addr::new(
+                    octets[12], octets[13], octets[14], octets[15],
+                ));
+            }
             !ip.is_loopback()
                 && !ip.is_unspecified()
                 && !ip.is_multicast()
@@ -189,6 +189,27 @@ fn is_allowed_hostname_address(ip: IpAddr) -> bool {
                 && !ip.is_unicast_link_local()
         }
     }
+}
+
+fn is_allowed_hostname_ipv4(ip: Ipv4Addr) -> bool {
+    let [a, b, c, _] = ip.octets();
+    !ip.is_private()
+        && !ip.is_loopback()
+        && !ip.is_link_local()
+        && !ip.is_unspecified()
+        && !ip.is_multicast()
+        && !ip.is_broadcast()
+        // Shared address space, protocol assignments, documentation, retired
+        // relay space, benchmarking and reserved ranges are not ordinary
+        // public unicast destinations.
+        && !(a == 100 && (64..=127).contains(&b))
+        && !(a == 192 && b == 0 && c == 0)
+        && !(a == 192 && b == 88 && c == 99)
+        && !(a == 192 && b == 0 && c == 2)
+        && !(a == 198 && (b == 18 || b == 19))
+        && !(a == 198 && b == 51 && c == 100)
+        && !(a == 203 && b == 0 && c == 113)
+        && a < 240
 }
 
 #[cfg(test)]
@@ -223,6 +244,21 @@ mod tests {
         assert!(validate_hostname_addresses(&[local]).is_err());
         let unique_local = SocketAddr::new("fc00::1".parse().unwrap(), 443);
         assert!(validate_hostname_addresses(&[unique_local]).is_err());
+        let mapped_loopback = SocketAddr::new("::ffff:127.0.0.1".parse().unwrap(), 443);
+        assert!(validate_hostname_addresses(&[mapped_loopback]).is_err());
+    }
+
+    #[test]
+    fn hostname_resolution_rejects_non_public_ipv4_special_ranges() {
+        for address in [
+            Ipv4Addr::new(100, 64, 0, 1),
+            Ipv4Addr::new(192, 0, 2, 1),
+            Ipv4Addr::new(198, 18, 0, 1),
+            Ipv4Addr::new(203, 0, 113, 1),
+        ] {
+            assert!(!is_allowed_hostname_address(IpAddr::V4(address)));
+        }
+        assert!(is_allowed_hostname_address(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))));
     }
 
     #[tokio::test]
