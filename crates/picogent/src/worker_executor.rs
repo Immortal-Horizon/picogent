@@ -61,6 +61,7 @@ impl LinuxSandboxExecutor {
             input,
             execution_id.clone(),
             1,
+            context.session_id.clone(),
             capabilities.policy_generation,
             context.call_id.clone(),
         )?;
