@@ -133,6 +133,9 @@ pub struct ProviderDraft {
     pub base_url: String,
     pub api_key: String,
     pub authorization: String,
+    pub api_key_configured: bool,
+    pub authorization_configured: bool,
+    pub other_secret_headers_configured: bool,
     pub timeout_ms: String,
     pub headers: String,
     pub enabled: bool,
@@ -184,8 +187,19 @@ impl ProviderDraft {
             .find(|key| key.eq_ignore_ascii_case("authorization"))
             .cloned()
             .and_then(|key| headers.remove(&key))
-            .and_then(|value| value.as_str().map(str::to_owned))
-            .unwrap_or_default();
+            .and_then(|value| value.as_str().map(str::to_owned));
+        let other_secret_headers_configured = headers.keys().any(|name| is_secret_header(name));
+        headers.retain(|name, _| !is_secret_header(name));
+        let api_key = entry
+            .and_then(|value| value.get("apiKey").or_else(|| value.get("api_key")))
+            .or_else(|| {
+                entry.and_then(|value| {
+                    ["apiKey", "api_key", "key", "token"]
+                        .iter()
+                        .find_map(|key| value.get("options")?.get(*key))
+                })
+            })
+            .and_then(Value::as_str);
         Self {
             id: id.into(),
             name: string("name"),
@@ -211,19 +225,11 @@ impl ProviderDraft {
                 .or_else(|| template.map(|template| template.base_url))
                 .unwrap_or_default()
                 .to_string(),
-            api_key: entry
-                .and_then(|value| value.get("apiKey").or_else(|| value.get("api_key")))
-                .or_else(|| {
-                    entry.and_then(|value| {
-                        ["apiKey", "api_key", "key", "token"]
-                            .iter()
-                            .find_map(|key| value.get("options")?.get(*key))
-                    })
-                })
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_string(),
-            authorization,
+            api_key: String::new(),
+            authorization: String::new(),
+            api_key_configured: api_key.is_some_and(|value| !value.is_empty()),
+            authorization_configured: authorization.is_some_and(|value| !value.is_empty()),
+            other_secret_headers_configured,
             timeout_ms: entry
                 .and_then(|value| value.get("timeoutMs"))
                 .and_then(Value::as_u64)
@@ -308,14 +314,9 @@ impl ProviderDraft {
                 Value::String(self.name.trim().into())
             },
         );
-        provider.insert(
-            "apiKey".into(),
-            if self.api_key.is_empty() || !self.authorization.trim().is_empty() {
-                Value::Null
-            } else {
-                Value::String(self.api_key.clone())
-            },
-        );
+        if !self.api_key.is_empty() && self.authorization.trim().is_empty() {
+            provider.insert("apiKey".into(), Value::String(self.api_key.clone()));
+        }
         let timeout = if !self.timeout_ms.trim().is_empty() {
             let timeout = self
                 .timeout_ms
@@ -340,6 +341,13 @@ impl ProviderDraft {
         provider.insert("headers".into(), Value::Object(headers));
         Ok(Value::Object(provider))
     }
+}
+
+fn is_secret_header(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    ["auth", "key", "token", "secret", "cookie", "credential"]
+        .iter()
+        .any(|marker| name.contains(marker))
 }
 
 #[derive(Clone, Debug, Default)]
@@ -367,3 +375,55 @@ pub const FIELDS: &[&str] = &[
 ];
 
 pub const DIALECTS: &[&str] = &["openai-compatible", "openai", "anthropic", "google", "responses"];
+
+#[cfg(test)]
+mod tests {
+    use super::ProviderDraft;
+    use serde_json::json;
+
+    #[test]
+    fn existing_credentials_are_not_copied_into_the_draft() {
+        let config = json!({
+            "model": "example/model",
+            "provider": { "example": {
+                "api": "openai-compatible",
+                "baseURL": "https://example.invalid/v1",
+                "apiKey": "provider-secret",
+                "headers": {
+                    "Authorization": "Bearer header-secret",
+                    "X-API-Key": "custom-secret",
+                    "X-Tenant": "tenant-a"
+                }
+            }}
+        });
+
+        let draft = ProviderDraft::from_config("example", &config);
+
+        assert!(draft.api_key.is_empty());
+        assert!(draft.authorization.is_empty());
+        assert!(draft.api_key_configured);
+        assert!(draft.authorization_configured);
+        assert!(draft.other_secret_headers_configured);
+        assert_eq!(draft.headers, r#"{"X-Tenant":"tenant-a"}"#);
+
+        let saved = draft.to_value().expect("provider draft should validate");
+        assert!(saved.get("apiKey").is_none());
+        assert!(saved["headers"].get("Authorization").is_none());
+        assert!(saved["headers"].get("X-API-Key").is_none());
+    }
+
+    #[test]
+    fn configured_secret_headers_are_hidden() {
+        for name in ["Authorization", "X-API-Key", "X-Auth-Token", "Cookie", "X-Credential"] {
+            let config = json!({
+                "provider": { "example": {
+                    "api": "openai-compatible",
+                    "baseURL": "https://example.invalid/v1",
+                    "headers": { name: "secret-value" }
+                }}
+            });
+            let draft = ProviderDraft::from_config("example", &config);
+            assert!(!draft.headers.contains("secret-value"), "{name}");
+        }
+    }
+}

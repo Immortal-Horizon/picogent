@@ -1074,13 +1074,26 @@ fn handle_provider_setup_key(app: &mut App, runtime: &Runtime, key: KeyEvent) {
                 Choice::Delete(_) => None,
             };
             let Some(draft) = draft else { return };
-            app.provider_setup = SetupState {
-                form: true,
-                draft,
-                notice: "Enter edits · ↑/↓ fields · ←/→ dialect and enabled · save at bottom"
-                    .into(),
-                ..SetupState::default()
+            let notice = if draft.api_key_configured
+                || draft.authorization_configured
+                || draft.other_secret_headers_configured
+            {
+                let configured = [
+                    draft.api_key_configured.then_some("API key"),
+                    draft.authorization_configured.then_some("Authorization header"),
+                    draft.other_secret_headers_configured.then_some("sensitive header"),
+                ]
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>()
+                .join(", ");
+                format!(
+                    "{configured}; leave secret fields blank to keep them · ↑/↓ fields · save at bottom"
+                )
+            } else {
+                "Enter edits · ↑/↓ fields · ←/→ dialect and enabled · save at bottom".into()
             };
+            app.provider_setup = SetupState { form: true, draft, notice, ..SetupState::default() };
         }
         _ => {}
     }
@@ -1121,17 +1134,64 @@ fn persist_provider_setting(
         .and_then(serde_json::Value::as_object)
         .cloned()
         .unwrap_or_default();
-    let mut merged = existing;
-    if let Some(fields) = value.as_object() {
-        for (name, value) in fields {
-            merged.insert(name.clone(), value.clone());
+    let merged = provider_config_after_edit(existing, value.as_object());
+    walk.set(app.settings_area, key, serde_json::Value::Object(merged))?;
+    app.settings = crate::settings::Settings::from_config(&walk.structured).0;
+    app.theme = app.settings.theme;
+    Ok(())
+}
+
+fn provider_config_after_edit(
+    mut provider: serde_json::Map<String, serde_json::Value>,
+    updated: Option<&serde_json::Map<String, serde_json::Value>>,
+) -> serde_json::Map<String, serde_json::Value> {
+    let options = provider.get("options").and_then(serde_json::Value::as_object).cloned();
+
+    if !["apiKey", "api_key", "key", "token"].iter().any(|key| provider.contains_key(*key)) {
+        if let Some(secret) = options.as_ref().and_then(|options| {
+            ["apiKey", "api_key", "key", "token"].iter().find_map(|key| options.get(*key).cloned())
+        }) {
+            provider.insert("apiKey".into(), secret);
         }
     }
+    for alias in ["api_key", "key", "token"] {
+        if !provider.contains_key("apiKey") {
+            if let Some(secret) = provider.get(alias).cloned() {
+                provider.insert("apiKey".into(), secret);
+            }
+        }
+    }
+
+    let mut headers =
+        provider.get("headers").and_then(serde_json::Value::as_object).cloned().unwrap_or_default();
+    if let Some(legacy_headers) = options
+        .as_ref()
+        .and_then(|options| options.get("headers"))
+        .and_then(serde_json::Value::as_object)
+    {
+        headers.extend(legacy_headers.clone());
+    }
+    if let Some(updated_headers) =
+        updated.and_then(|fields| fields.get("headers")).and_then(serde_json::Value::as_object)
+    {
+        headers.extend(updated_headers.clone());
+    }
+    if !headers.is_empty() || provider.contains_key("headers") || options.is_some() {
+        provider.insert("headers".into(), serde_json::Value::Object(headers));
+    }
+
+    if let Some(updated) = updated {
+        for (name, value) in updated {
+            if name != "headers" {
+                provider.insert(name.clone(), value.clone());
+            }
+        }
+    }
+
     // Promote the supported connection fields to their canonical locations.
-    // Retain any other options already present in the config, such as model
-    // overrides, while preventing old OpenCode aliases from shadowing edits.
+    // Retain any other options, such as model overrides.
     let remove_options = if let Some(options) =
-        merged.get_mut("options").and_then(serde_json::Value::as_object_mut)
+        provider.get_mut("options").and_then(serde_json::Value::as_object_mut)
     {
         for name in [
             "apiKey", "api_key", "key", "token", "baseURL", "base_url", "baseUrl", "endpoint",
@@ -1144,12 +1204,12 @@ fn persist_provider_setting(
         false
     };
     if remove_options {
-        merged.remove("options");
+        provider.remove("options");
     }
-    walk.set(app.settings_area, key, serde_json::Value::Object(merged))?;
-    app.settings = crate::settings::Settings::from_config(&walk.structured).0;
-    app.theme = app.settings.theme;
-    Ok(())
+    for alias in ["api_key", "key", "token"] {
+        provider.remove(alias);
+    }
+    provider
 }
 
 fn request_config_recovery(app: &mut App, edit: crate::config_model::PendingConfigEdit) {
@@ -1394,7 +1454,7 @@ fn handle_palette_key(
 }
 
 #[cfg(test)]
-mod daemon_event_tests {
+mod tests {
     use super::*;
 
     #[test]
@@ -1418,6 +1478,38 @@ mod daemon_event_tests {
     #[test]
     fn malformed_followed_events_are_ignored() {
         assert!(followed_event(&serde_json::json!({"type": "session.text.delta"})).is_none());
+    }
+
+    #[test]
+    fn blank_provider_secret_fields_preserve_legacy_credentials() {
+        let existing = serde_json::json!({
+            "api": "openai-compatible",
+            "options": {
+                "api_key": "existing-key",
+                "headers": {
+                    "Authorization": "Bearer existing-token",
+                    "X-API-Key": "custom-existing-key"
+                },
+                "model": "custom-model"
+            }
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        let updated = serde_json::json!({
+            "name": "Example",
+            "headers": {"X-Tenant": "tenant-a"}
+        });
+
+        let merged = provider_config_after_edit(existing, updated.as_object());
+
+        assert_eq!(merged.get("apiKey").and_then(|value| value.as_str()), Some("existing-key"));
+        assert_eq!(merged["headers"]["Authorization"].as_str(), Some("Bearer existing-token"));
+        assert_eq!(merged["headers"]["X-API-Key"].as_str(), Some("custom-existing-key"));
+        assert_eq!(merged["headers"]["X-Tenant"].as_str(), Some("tenant-a"));
+        assert_eq!(merged["options"]["model"].as_str(), Some("custom-model"));
+        assert!(merged["options"].get("api_key").is_none());
+        assert!(merged["options"].get("headers").is_none());
     }
 }
 
