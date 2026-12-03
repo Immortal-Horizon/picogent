@@ -87,7 +87,9 @@ fn event_loop(
             if let Some(session_id) = followed_session.clone() {
                 let workspace = runtime.cwd.clone();
                 let sender = follow_tx.clone();
-                let after = runtime.manager.replay_cursor(&session_id).unwrap_or_default();
+                let after = tokio
+                    .block_on(crate::daemon::session_cursor(&workspace, &session_id))
+                    .unwrap_or_default();
                 follow_task = Some(tokio.spawn(async move {
                     let sender_on_end = sender.clone();
                     let result = crate::daemon::follow(

@@ -1137,6 +1137,22 @@ where
                     Err(error) => ("error", serde_json::json!({"error": error})),
                 }
             }
+            "session.cursor" => {
+                let result = match (
+                    request.workspace.as_deref(),
+                    request.mode.as_deref(),
+                    request.session.as_deref(),
+                ) {
+                    (Some(workspace), Some(mode), Some(id)) => {
+                        session_cursor_in_daemon(&state, workspace, mode, id).await
+                    }
+                    _ => Err("session.cursor requires workspace, mode, and session".to_string()),
+                };
+                match result {
+                    Ok(cursor) => ("ok", serde_json::json!({"cursor": cursor})),
+                    Err(error) => ("error", serde_json::json!({"error": error})),
+                }
+            }
             "session.replay" => {
                 let result = match (
                     request.workspace.as_deref(),
@@ -1405,6 +1421,17 @@ async fn session_revert_state_in_daemon(
             "parts": parts,
         })),
     }))
+}
+
+async fn session_cursor_in_daemon(
+    state: &DaemonState,
+    workspace: &str,
+    mode: &str,
+    session_id: &str,
+) -> Result<i64, String> {
+    let runtime = state.runtime(workspace, mode).await?;
+    let session = session_in_workspace(&runtime, session_id)?;
+    runtime.manager.replay_cursor(&session.id).map_err(|err| err.to_string())
 }
 
 async fn usage_report_in_daemon(
@@ -2097,6 +2124,53 @@ mod tests {
                 "terminal",
                 &session.id,
                 None,
+            )
+            .await
+            .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn session_cursor_is_workspace_scoped() {
+        let workspace = tempfile::tempdir().expect("temporary workspace");
+        let other_workspace = tempfile::tempdir().expect("other workspace");
+        let state = Arc::new(DaemonState {
+            store: Arc::new(neurust_store::Store::memory().expect("shared store")),
+            buses: tokio::sync::Mutex::default(),
+            runtimes: tokio::sync::Mutex::default(),
+            tasks: tokio::sync::RwLock::new(TaskSnapshot {
+                generation: 0,
+                config: crate::scheduled_tasks::TaskFile::default(),
+                last_error: None,
+            }),
+        });
+        let runtime = state
+            .runtime(&workspace.path().to_string_lossy(), "terminal")
+            .await
+            .expect("workspace runtime");
+        let session = runtime
+            .manager
+            .create(neurust::session::CreateOptions::default())
+            .await
+            .expect("session");
+
+        assert_eq!(
+            session_cursor_in_daemon(
+                &state,
+                &workspace.path().to_string_lossy(),
+                "terminal",
+                &session.id,
+            )
+            .await
+            .expect("cursor"),
+            1
+        );
+        assert!(
+            session_cursor_in_daemon(
+                &state,
+                &other_workspace.path().to_string_lossy(),
+                "terminal",
+                &session.id,
             )
             .await
             .is_err()
@@ -3005,6 +3079,33 @@ pub async fn session_revert_state(
             }));
     }
     Ok(response.data)
+}
+
+/// Reads the current replay cursor for one workspace-scoped session.
+pub async fn session_cursor(workspace: &std::path::Path, id: &str) -> Result<i64, String> {
+    let response = request(
+        "session.cursor",
+        Some(&workspace.to_string_lossy()),
+        Some("terminal"),
+        None,
+        Some(id),
+        None,
+        serde_json::Value::Null,
+    )
+    .await?;
+    if response.protocol != PROTOCOL_VERSION || response.status != "ok" {
+        return Err(response
+            .data
+            .get("error")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("daemon rejected session.cursor: {}", response.status)));
+    }
+    response
+        .data
+        .get("cursor")
+        .and_then(serde_json::Value::as_i64)
+        .ok_or_else(|| "daemon returned invalid session.cursor response".to_string())
 }
 
 pub async fn replay(
