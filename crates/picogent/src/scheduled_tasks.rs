@@ -97,6 +97,9 @@ pub struct ToolGrant {
     pub resources: Vec<String>,
     pub memory_bytes: u64,
     pub process_count: u32,
+    /// Explicitly permit this tool to read common secret files in the workspace.
+    #[serde(default)]
+    pub allow_sensitive_reads: bool,
     #[serde(default)]
     pub egress: Vec<EgressGrant>,
 }
@@ -215,6 +218,12 @@ pub fn validate(file: &TaskFile) -> Result<(), String> {
         }
         let mut tool_names = HashSet::with_capacity(task.policy.tools.len());
         for grant in &task.policy.tools {
+            if grant.allow_sensitive_reads && grant.name != "read" {
+                return Err(format!(
+                    "task {:?} can set allow_sensitive_reads only on the read tool grant",
+                    task.id
+                ));
+            }
             if grant.name.trim().is_empty() {
                 return Err(format!("task {:?} has an empty tool grant name", task.id));
             }
@@ -323,6 +332,7 @@ pub fn tool_access_policy(task: &TaskDefinition) -> neurust::permission::ToolAcc
                 resources: grant.resources.clone(),
                 memory_bytes: grant.memory_bytes,
                 process_count: grant.process_count,
+                allow_sensitive_reads: grant.allow_sensitive_reads,
             })
             .collect(),
         egress: task
@@ -527,6 +537,7 @@ overdue = "within_grace"
         assert_eq!(policy.tools[1].resources, ["https://docs.example.com/**"]);
         assert_eq!(policy.tools[1].memory_bytes, 256 * 1024 * 1024);
         assert_eq!(policy.tools[1].process_count, 1);
+        assert!(!policy.tools[0].allow_sensitive_reads);
         assert_eq!(policy.egress.len(), 1);
         assert_eq!(policy.egress[0].tool, "webfetch");
         assert_eq!(policy.egress[0].host, "docs.example.com");
@@ -621,6 +632,14 @@ overdue = "within_grace"
         let file = parse(&source).expect("invalid host parses");
         let error = validate(&file).expect_err("egress host is not a URL");
         assert!(error.contains("invalid egress host"));
+    }
+
+    #[test]
+    fn sensitive_read_opt_in_is_limited_to_read_grants() {
+        let mut task = parse(VALID).unwrap().tasks.remove(0);
+        task.policy.tools[1].allow_sensitive_reads = true;
+        let error = validate(&TaskFile { tasks: vec![task] }).unwrap_err();
+        assert!(error.contains("only on the read tool grant"));
     }
 
     #[test]

@@ -122,6 +122,10 @@ fn task_status_rows(
                 "timezone": task.schedule.timezone,
                 "next_fire_utc_ms": definition.next_fire_utc,
                 "allow_hardlink_writes": task.policy.allow_hardlink_writes,
+                "sensitive_read_tools": task.policy.tools.iter()
+                    .filter(|grant| grant.allow_sensitive_reads)
+                    .map(|grant| grant.name.clone())
+                    .collect::<Vec<_>>(),
             }))
         })
         .collect()
