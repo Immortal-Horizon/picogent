@@ -355,7 +355,7 @@ pub fn plan_due_occurrence(
         }));
     }
 
-    let window_start = now_utc_ms.saturating_sub(grace_ms);
+    let window_start = now_utc_ms.saturating_sub(grace_ms).max(scheduled_utc_ms);
     let search_after = window_start.saturating_sub(1);
     let mut candidate = match next_fire_utc(task, search_after)? {
         Some(candidate) if candidate <= now_utc_ms => candidate,
