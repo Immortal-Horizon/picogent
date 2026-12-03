@@ -39,6 +39,14 @@ struct Response {
     data: serde_json::Value,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AgentSummary {
+    pub id: String,
+    pub name: String,
+    pub selectable: bool,
+    pub tools: std::collections::HashMap<String, bool>,
+}
+
 struct DaemonState {
     store: Arc<neurust_store::Store>,
     buses: tokio::sync::Mutex<std::collections::HashMap<PathBuf, neurust::bus::Bus>>,
@@ -1153,6 +1161,17 @@ where
                     Err(error) => ("error", serde_json::json!({"error": error})),
                 }
             }
+            "workspace.agents" => match request.workspace.as_deref() {
+                Some(workspace) => {
+                    match workspace_agents_in_daemon(&state, workspace, "terminal").await {
+                        Ok(agents) => ("ok", serde_json::json!({"agents": agents})),
+                        Err(error) => ("error", serde_json::json!({"error": error})),
+                    }
+                }
+                None => {
+                    ("error", serde_json::json!({"error": "workspace.agents requires workspace"}))
+                }
+            },
             "session.replay" => {
                 let result = match (
                     request.workspace.as_deref(),
@@ -1432,6 +1451,23 @@ async fn session_cursor_in_daemon(
     let runtime = state.runtime(workspace, mode).await?;
     let session = session_in_workspace(&runtime, session_id)?;
     runtime.manager.replay_cursor(&session.id).map_err(|err| err.to_string())
+}
+
+async fn workspace_agents_in_daemon(
+    state: &DaemonState,
+    workspace: &str,
+    mode: &str,
+) -> Result<Vec<AgentSummary>, String> {
+    let runtime = state.runtime(workspace, mode).await?;
+    Ok(runtime
+        .manager
+        .agents()
+        .into_iter()
+        .map(|agent| {
+            let selectable = agent.is_selectable();
+            AgentSummary { id: agent.id, name: agent.name, selectable, tools: agent.tools }
+        })
+        .collect())
 }
 
 async fn usage_report_in_daemon(
@@ -3106,6 +3142,36 @@ pub async fn session_cursor(workspace: &std::path::Path, id: &str) -> Result<i64
         .get("cursor")
         .and_then(serde_json::Value::as_i64)
         .ok_or_else(|| "daemon returned invalid session.cursor response".to_string())
+}
+
+/// Lists agents configured for the daemon-owned workspace runtime.
+pub async fn workspace_agents(workspace: &std::path::Path) -> Result<Vec<AgentSummary>, String> {
+    let response = request(
+        "workspace.agents",
+        Some(&workspace.to_string_lossy()),
+        Some("terminal"),
+        None,
+        None,
+        None,
+        serde_json::Value::Null,
+    )
+    .await?;
+    if response.protocol != PROTOCOL_VERSION || response.status != "ok" {
+        return Err(response
+            .data
+            .get("error")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("daemon rejected workspace.agents: {}", response.status)));
+    }
+    serde_json::from_value(
+        response
+            .data
+            .get("agents")
+            .cloned()
+            .ok_or_else(|| "daemon returned invalid workspace.agents response".to_string())?,
+    )
+    .map_err(|error| format!("daemon returned invalid workspace.agents response: {error}"))
 }
 
 pub async fn replay(

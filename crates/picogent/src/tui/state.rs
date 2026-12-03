@@ -3302,7 +3302,13 @@ impl App {
     /// created before this command existed, or switched by something else, still
     /// reports correctly.
     fn agents(&mut self, runtime: &Runtime, tokio: &tokio::runtime::Handle, argument: &str) {
-        let agents = runtime.manager.agents();
+        let agents = match tokio.block_on(crate::daemon::workspace_agents(&runtime.cwd)) {
+            Ok(agents) => agents,
+            Err(error) => {
+                self.push_row(Row::Notice { text: format!("could not list agents: {error}") });
+                return;
+            }
+        };
         if agents.is_empty() {
             self.push_row(Row::Notice { text: "no agents are configured".into() });
             return;
@@ -3319,7 +3325,7 @@ impl App {
                 });
                 return;
             };
-            if !target.is_selectable() {
+            if !target.selectable {
                 // A subagent is not something a user switches a session to.
                 self.push_row(Row::Notice {
                     text: format!("`{}` runs inside another agent, not as a session", argument),
@@ -3347,7 +3353,7 @@ impl App {
                 agent.tools.iter().filter(|(_, on)| !**on).map(|(name, _)| name.as_str()).collect();
             let tools =
                 if off.is_empty() { String::new() } else { format!(" — no {}", off.join(", ")) };
-            let kind = if agent.is_selectable() { "" } else { " (subagent)" };
+            let kind = if agent.selectable { "" } else { " (subagent)" };
             write!(text, "\n{marker} {}{kind}{tools}", agent.name).ok();
         }
         text.push_str("\n/agents <name> to switch");
