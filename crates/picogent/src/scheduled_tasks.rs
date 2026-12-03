@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
 const VERIFIED_SCHEDULED_WORKER_TOOLS: &[&str] =
-    &["read", "glob", "grep", "write", "edit", "patch", "webfetch", "browser"];
+    &["read", "glob", "grep", "write", "edit", "patch", "shell", "webfetch", "browser"];
 
 /// Whether a task grant names a tool that the verified worker executor accepts.
 #[must_use]
@@ -649,7 +649,7 @@ overdue = "within_grace"
     }
 
     #[test]
-    fn parses_shell_command_grants_but_keeps_shell_backend_disabled() {
+    fn validates_structured_shell_command_grants() {
         let directory = tempfile::tempdir().expect("temporary workspace");
         let executable = std::env::current_exe()
             .expect("test executable exists")
@@ -672,9 +672,7 @@ overdue = "within_grace"
 
         assert_eq!(shell.commands.len(), 1);
         assert_eq!(shell.commands[0].args, ["status", "--short"]);
-        let error =
-            validate(&file).expect_err("shell remains unavailable without a verified backend");
-        assert!(error.contains("no verified scheduled worker backend"));
+        validate(&file).expect("structured shell grant uses the supervised worker backend");
     }
 
     #[test]
@@ -768,17 +766,8 @@ overdue = "within_grace"
     fn rejects_ambiguous_or_empty_task_policy_grants() {
         let directory = tempfile::tempdir().expect("temporary workspace");
         let source =
-            valid_in_workspace(directory.path()).replace("name = \"webfetch\"", "name = \"shell\"");
-        let mut file = parse(&source).expect("unsupported worker grant parses");
-        file.tasks[0].policy.tools[1].commands.push(CommandGrant {
-            executable: std::env::current_exe()
-                .expect("test executable exists")
-                .canonicalize()
-                .expect("test executable is canonical")
-                .to_string_lossy()
-                .into_owned(),
-            args: vec!["--version".into()],
-        });
+            valid_in_workspace(directory.path()).replace("name = \"webfetch\"", "name = \"mcp\"");
+        let file = parse(&source).expect("unsupported worker grant parses");
         let error = validate(&file).expect_err("unverified tools cannot run unattended");
         assert!(error.contains("no verified scheduled worker backend"));
 
