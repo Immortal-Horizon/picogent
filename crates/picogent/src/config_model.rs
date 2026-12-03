@@ -211,6 +211,214 @@ impl ConfigWalk {
         self.set(area, &format!("provider.{provider_id}"), Value::Object(merged))
     }
 
+    /// Writes one provider secret into the selected layer. This method is
+    /// called only by the daemon's credential RPC; the TUI sends the secret in
+    /// a dedicated request and never includes it in a config profile update.
+    pub fn set_provider_secret(
+        &mut self,
+        area: ConfigArea,
+        provider_id: &str,
+        field: &str,
+        value: &str,
+    ) -> Result<(), ConfigEditError> {
+        let mut provider = self.target_provider(area, provider_id);
+        match field {
+            "api_key" => {
+                provider.insert("apiKey".into(), Value::String(value.into()));
+            }
+            header if header.strip_prefix("header:").is_some() => {
+                let name = &header[7..];
+                validate_provider_secret_header(name).map_err(ConfigEditError::Other)?;
+                let headers = provider
+                    .entry("headers")
+                    .or_insert_with(|| Value::Object(Map::new()))
+                    .as_object_mut()
+                    .ok_or_else(|| {
+                        ConfigEditError::Other("provider headers must be an object".into())
+                    })?;
+                headers.insert(name.into(), Value::String(value.into()));
+            }
+            _ => return Err(ConfigEditError::Other("unsupported provider secret field".into())),
+        }
+        self.set_provider(area, provider_id, Value::Object(provider))
+    }
+
+    /// Removes one provider secret from a specific source layer after the
+    /// daemon has verified the corresponding keyring write.
+    pub fn remove_provider_secret(
+        &mut self,
+        area: ConfigArea,
+        provider_id: &str,
+        field: &str,
+    ) -> Result<(), ConfigEditError> {
+        let mut provider = self.target_provider(area, provider_id);
+        match field {
+            "api_key" => {
+                for alias in ["apiKey", "api_key", "key", "token"] {
+                    provider.remove(alias);
+                }
+                if let Some(options) = provider.get_mut("options").and_then(Value::as_object_mut) {
+                    for alias in ["apiKey", "api_key", "key", "token"] {
+                        options.remove(alias);
+                    }
+                }
+            }
+            header if header.strip_prefix("header:").is_some() => {
+                let name = &header[7..];
+                validate_provider_secret_header(name).map_err(ConfigEditError::Other)?;
+                if let Some(headers) = provider.get_mut("headers").and_then(Value::as_object_mut) {
+                    headers.remove(name);
+                }
+            }
+            _ => return Err(ConfigEditError::Other("unsupported provider secret field".into())),
+        }
+        self.set(area, &format!("provider.{provider_id}"), Value::Object(provider))
+    }
+
+    fn target_provider(&self, area: ConfigArea, provider_id: &str) -> Map<String, Value> {
+        let target = self.target_for(area);
+        self.layers
+            .iter()
+            .find(|layer| layer.path == target)
+            .and_then(|layer| layer.values.get("provider"))
+            .and_then(|providers| providers.get(provider_id))
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    pub fn provider_secrets(&self) -> Vec<(PathBuf, String, String, String)> {
+        let mut secrets = Vec::new();
+        for layer in &self.layers {
+            let Some(providers) = layer.values.get("provider").and_then(Value::as_object) else {
+                continue;
+            };
+            for (provider_id, provider) in providers {
+                let Some(provider) = provider.as_object() else { continue };
+                let api_key = ["apiKey", "api_key", "key", "token"]
+                    .iter()
+                    .find_map(|name| {
+                        provider.get(*name).and_then(Value::as_str).filter(|v| !v.is_empty())
+                    })
+                    .or_else(|| {
+                        provider.get("options").and_then(Value::as_object).and_then(|options| {
+                            ["apiKey", "api_key", "key", "token"].iter().find_map(|name| {
+                                options.get(*name).and_then(Value::as_str).filter(|v| !v.is_empty())
+                            })
+                        })
+                    });
+                if let Some(value) = api_key {
+                    secrets.push((
+                        layer.path.clone(),
+                        provider_id.clone(),
+                        "api_key".into(),
+                        value.into(),
+                    ));
+                }
+                if let Some(headers) = provider.get("headers").and_then(Value::as_object) {
+                    for (name, value) in headers {
+                        if is_secret_header(name) {
+                            if let Some(value) = value.as_str().filter(|v| !v.is_empty()) {
+                                secrets.push((
+                                    layer.path.clone(),
+                                    provider_id.clone(),
+                                    format!("header:{name}"),
+                                    value.into(),
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        secrets
+    }
+
+    pub fn provider_secret_source(&self, provider_id: &str, field: &str) -> Option<&Path> {
+        self.layers.iter().rev().find_map(|layer| {
+            let provider = layer.values.get("provider")?.get(provider_id)?.as_object()?;
+            let present = match field {
+                "api_key" => {
+                    ["apiKey", "api_key", "key", "token"]
+                        .iter()
+                        .any(|name| provider.contains_key(*name))
+                        || provider.get("options").and_then(Value::as_object).is_some_and(
+                            |options| {
+                                ["apiKey", "api_key", "key", "token"]
+                                    .iter()
+                                    .any(|name| options.contains_key(*name))
+                            },
+                        )
+                }
+                header if header.starts_with("header:") => {
+                    provider.get("headers").and_then(Value::as_object).is_some_and(|headers| {
+                        headers.keys().any(|name| name.eq_ignore_ascii_case(&header[7..]))
+                    })
+                }
+                _ => false,
+            };
+            present.then_some(layer.path.as_path())
+        })
+    }
+
+    pub fn remove_provider_secret_at(
+        &mut self,
+        path: &Path,
+        provider_id: &str,
+        field: &str,
+    ) -> Result<(), ConfigEditError> {
+        let layer = self.layers.iter().find(|layer| layer.path == path).ok_or_else(|| {
+            ConfigEditError::Other(format!("config source disappeared: {}", path.display()))
+        })?;
+        let area = layer.area;
+        let original = fs::read_to_string(path).map_err(|error| {
+            ConfigEditError::Other(format!("cannot read {}: {error}", path.display()))
+        })?;
+        let mut provider = layer
+            .values
+            .get("provider")
+            .and_then(|providers| providers.get(provider_id))
+            .and_then(Value::as_object)
+            .cloned()
+            .ok_or_else(|| {
+                ConfigEditError::Other(format!("provider `{provider_id}` disappeared"))
+            })?;
+        match field {
+            "api_key" => {
+                provider.insert("apiKey".into(), Value::String(String::new()));
+                for alias in ["apiKey", "api_key", "key", "token"] {
+                    if alias != "apiKey" {
+                        provider.remove(alias);
+                    }
+                }
+                if let Some(options) = provider.get_mut("options").and_then(Value::as_object_mut) {
+                    for alias in ["apiKey", "api_key", "key", "token"] {
+                        options.remove(alias);
+                    }
+                }
+            }
+            header if header.starts_with("header:") => {
+                let name = &header[7..];
+                validate_provider_secret_header(name).map_err(ConfigEditError::Other)?;
+                if let Some(headers) = provider.get_mut("headers").and_then(Value::as_object_mut) {
+                    let key = headers.keys().find(|key| key.eq_ignore_ascii_case(name)).cloned();
+                    if let Some(key) = key {
+                        headers.insert(key, Value::String(String::new()));
+                    }
+                }
+            }
+            _ => return Err(ConfigEditError::Other("unsupported provider secret field".into())),
+        }
+        self.apply_edit(
+            area,
+            path,
+            &format!("provider.{provider_id}"),
+            Value::Object(provider),
+            &original,
+        )
+        .map_err(ConfigEditError::Other)
+    }
+
     /// Persist one setting while retaining comments, formatting, and all other
     /// bytes in the selected JSONC document. The live KV tree changes only once
     /// the disk edit succeeds.
@@ -433,6 +641,41 @@ fn merge_provider_update(
     provider
 }
 
+pub fn validate_provider_secret_header(name: &str) -> Result<(), String> {
+    if name.is_empty()
+        || !name.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric()
+                || matches!(
+                    byte,
+                    b'!' | b'#'
+                        | b'$'
+                        | b'%'
+                        | b'&'
+                        | b'\''
+                        | b'*'
+                        | b'+'
+                        | b'-'
+                        | b'.'
+                        | b'^'
+                        | b'_'
+                        | b'`'
+                        | b'|'
+                        | b'~'
+                )
+        })
+    {
+        return Err("provider secret header name is invalid".into());
+    }
+    let lowered = name.to_ascii_lowercase();
+    if !["auth", "key", "token", "secret", "cookie", "credential"]
+        .iter()
+        .any(|marker| lowered.contains(marker))
+    {
+        return Err("only sensitive provider headers can use the credential store".into());
+    }
+    Ok(())
+}
+
 fn redact_provider_secrets(config: &Value) -> Value {
     let mut safe = config.clone();
     let Some(providers) = safe.get_mut("provider").and_then(Value::as_object_mut) else {
@@ -638,6 +881,47 @@ mod tests {
         assert_eq!(merged["options"]["model"].as_str(), Some("custom-model"));
         assert!(merged["options"].get("api_key").is_none());
         assert!(merged["options"].get("headers").is_none());
+    }
+
+    #[test]
+    fn migration_keeps_secret_source_markers_after_verified_removal() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("picogent.json");
+        let contents =
+            r#"{"provider":{"example":{"apiKey":"old-key","headers":{"X-API-Key":"old-header"}}}}"#;
+        std::fs::write(&path, contents).unwrap();
+        let values: Value = serde_json::from_str(contents).unwrap();
+        let walk_config = values.clone();
+        let mut walk = ConfigWalk {
+            layers: vec![ConfigLayer {
+                area: ConfigArea::Global,
+                path: path.clone(),
+                values,
+                contents: contents.into(),
+            }],
+            tree: walk_config,
+            values: BTreeMap::new(),
+            structured: neurust::config::Config::default(),
+            global_dir: root.path().to_path_buf(),
+            project_dir: root.path().to_path_buf(),
+        };
+
+        let secrets = walk.provider_secrets();
+        assert_eq!(secrets.len(), 2);
+        assert_eq!(walk.provider_secret_source("example", "api_key"), Some(path.as_path()));
+        for (scope, provider, field, _) in secrets {
+            walk.remove_provider_secret_at(&scope, &provider, &field).unwrap();
+        }
+
+        let updated = std::fs::read_to_string(&path).unwrap();
+        assert!(!updated.contains("old-key"));
+        assert!(!updated.contains("old-header"));
+        assert_eq!(walk.provider_secret_source("example", "api_key"), Some(path.as_path()));
+        assert_eq!(
+            walk.provider_secret_source("example", "header:x-api-key"),
+            Some(path.as_path())
+        );
+        assert!(walk.provider_secrets().is_empty());
     }
 
     #[test]

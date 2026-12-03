@@ -316,7 +316,7 @@ impl Runtime {
 
     async fn with_config_and_walk(
         cwd: PathBuf,
-        config: Config,
+        mut config: Config,
         config_walk: ConfigWalk,
         store: Arc<Store>,
         front_end: FrontEnd,
@@ -325,6 +325,15 @@ impl Runtime {
         tool_access: Option<neurust::permission::ToolAccessPolicy>,
         connect_mcp: bool,
     ) -> Result<Self, String> {
+        if connect_mcp {
+            let backend = crate::credential_store::backend(&identity.paths().config_dir)?;
+            config = crate::credential_store::resolve_provider_secrets(
+                config,
+                backend,
+                &config_walk,
+                &cwd,
+            )?;
+        }
         let (settings, settings_problems) = Settings::from_config(&config);
         for problem in &settings_problems {
             tracing::warn!(target: "picogent::settings", "{problem}");
@@ -470,13 +479,25 @@ impl Runtime {
     /// Returns a message naming the problem if the configuration cannot be read.
     pub async fn reload(&self) -> Result<ReloadReport, String> {
         let config = Config::load(&self.identity, &self.cwd).map_err(|err| err.to_string())?;
-        Ok(self.apply_reload(&config, discover_skills(&self.cwd, &self.cwd, &self.identity)).await)
+        self.apply_reload(&config, discover_skills(&self.cwd, &self.cwd, &self.identity)).await
     }
 
     /// The reload itself, with discovery passed in rather than done here, so a
     /// test can drive it without a config on disk.
-    async fn apply_reload(&self, config: &Config, skills: Vec<Skill>) -> ReloadReport {
-        let providers = Arc::new(Registry::build(config, Catalog::bundled(), &self.identity));
+    async fn apply_reload(
+        &self,
+        config: &Config,
+        skills: Vec<Skill>,
+    ) -> Result<ReloadReport, String> {
+        let backend = crate::credential_store::backend(&self.identity.paths().config_dir)?;
+        let config_walk = ConfigWalk::from_config(config, &self.identity, &self.cwd)?;
+        let config = crate::credential_store::resolve_provider_secrets(
+            config.clone(),
+            backend,
+            &config_walk,
+            &self.cwd,
+        )?;
+        let providers = Arc::new(Registry::build(&config, Catalog::bundled(), &self.identity));
         let before = neurust::registry::tool_names(&self.tools.scope());
 
         // Remove first, or a reload is a union of everything ever configured and
@@ -516,8 +537,10 @@ impl Runtime {
         let after = neurust::registry::tool_names(&self.tools.scope());
         report.removed = before.iter().filter(|name| !after.contains(name)).cloned().collect();
         report.tools = after;
-        self.manager.reload_configuration(Arc::new(config.clone()), providers);
-        report
+        *self.config_walk.lock().map_err(|_| "workspace config is unavailable".to_string())? =
+            config_walk;
+        self.manager.reload_configuration(Arc::new(config), providers);
+        Ok(report)
     }
 
     /// Servers that could not be reached, as one line each.

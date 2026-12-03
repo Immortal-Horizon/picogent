@@ -16,6 +16,7 @@
 pub mod cli;
 pub mod commands;
 pub mod config_model;
+pub mod credential_store;
 pub mod daemon;
 pub mod egress_broker;
 pub mod identity;
@@ -93,6 +94,21 @@ pub fn dispatch(args: Cli) -> Result<(), String> {
     if let Some(cli::Commands::Replay { id, after, format }) = &args.command {
         let page = tokio.block_on(daemon::replay(&cwd, id, *after))?;
         return commands::sessions::replay_data(id, *after, &page, *format);
+    }
+    if let Some(cli::Commands::Credentials { command }) = &args.command {
+        return match command {
+            cli::CredentialCommands::Status {} => {
+                tokio.block_on(daemon::credential_backend_status())
+            }
+            cli::CredentialCommands::Backend { backend } => {
+                let backend = match backend {
+                    cli::CredentialBackend::Config => credential_store::Backend::Config,
+                    cli::CredentialBackend::Keyring => credential_store::Backend::Keyring,
+                };
+                tokio.block_on(daemon::credential_backend_set(backend))
+            }
+            cli::CredentialCommands::Migrate {} => tokio.block_on(daemon::credential_migrate(&cwd)),
+        };
     }
     if let Some(cli::Commands::Run { message, session, r#continue, model, agent, format, .. }) =
         &args.command

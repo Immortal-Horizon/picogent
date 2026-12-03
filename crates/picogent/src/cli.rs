@@ -146,6 +146,11 @@ pub enum Commands {
         #[command(subcommand)]
         command: ScheduleCommands,
     },
+    /// Inspect or change provider credential storage
+    Credentials {
+        #[command(subcommand)]
+        command: CredentialCommands,
+    },
     /// Show whether the per-user daemon is reachable
     DaemonStatus {},
     /// Internal daemon process entry point
@@ -161,6 +166,22 @@ pub enum ScheduleCommands {
     Reload {},
     /// Show the active task configuration generation
     Status {},
+}
+
+#[derive(Subcommand, Debug, Clone)]
+pub enum CredentialCommands {
+    /// Show the active provider credential backend
+    Status {},
+    /// Select config-file or operating-system keyring storage
+    Backend { backend: CredentialBackend },
+    /// Move provider secrets from config files into the selected keyring
+    Migrate {},
+}
+
+#[derive(clap::ValueEnum, Debug, Clone, Copy)]
+pub enum CredentialBackend {
+    Config,
+    Keyring,
 }
 
 impl Cli {
@@ -254,4 +275,27 @@ pub enum Format {
     Table,
     Json,
     Silent,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn credential_backend_and_migration_commands_parse() {
+        let backend =
+            Cli::try_parse_from(["picogent", "credentials", "backend", "keyring"]).unwrap();
+        assert!(matches!(
+            backend.command,
+            Some(Commands::Credentials {
+                command: CredentialCommands::Backend { backend: CredentialBackend::Keyring }
+            })
+        ));
+
+        let migration = Cli::try_parse_from(["picogent", "credentials", "migrate"]).unwrap();
+        assert!(matches!(
+            migration.command,
+            Some(Commands::Credentials { command: CredentialCommands::Migrate {} })
+        ));
+    }
 }

@@ -324,9 +324,6 @@ impl ProviderDraft {
                 Value::String(self.name.trim().into())
             },
         );
-        if !self.api_key.is_empty() && self.authorization.trim().is_empty() {
-            provider.insert("apiKey".into(), Value::String(self.api_key.clone()));
-        }
         let timeout = if !self.timeout_ms.trim().is_empty() {
             let timeout = self
                 .timeout_ms
@@ -344,12 +341,44 @@ impl ProviderDraft {
         let Value::Object(mut headers) = headers else {
             return Err("headers must be a JSON object".into());
         };
-        headers.retain(|key, _| !key.eq_ignore_ascii_case("authorization"));
+        for (name, value) in &mut headers {
+            if is_secret_header(name) {
+                *value = Value::String(String::new());
+            }
+        }
         if !self.authorization.trim().is_empty() {
-            headers.insert("Authorization".into(), Value::String(self.authorization.trim().into()));
+            headers.insert("Authorization".into(), Value::String(String::new()));
         }
         provider.insert("headers".into(), Value::Object(headers));
         Ok(Value::Object(provider))
+    }
+
+    /// Returns entered credentials separately from the provider profile so
+    /// they can be sent only to the daemon's credential RPC.
+    pub fn secret_updates(&self) -> Result<Vec<(String, String)>, String> {
+        let mut updates = Vec::new();
+        if !self.api_key.is_empty() {
+            updates.push(("api_key".into(), self.api_key.clone()));
+        }
+        if !self.authorization.trim().is_empty() {
+            updates.push(("header:Authorization".into(), self.authorization.trim().into()));
+        }
+        let headers: Value = serde_json::from_str(&self.headers)
+            .map_err(|error| format!("headers must be valid JSON: {error}"))?;
+        let Value::Object(headers) = headers else {
+            return Err("headers must be a JSON object".into());
+        };
+        for (name, value) in headers {
+            if is_secret_header(&name) {
+                let value = value
+                    .as_str()
+                    .ok_or_else(|| format!("secret header {name:?} must have a string value"))?;
+                if !value.is_empty() && !name.eq_ignore_ascii_case("authorization") {
+                    updates.push((format!("header:{name}"), value.into()));
+                }
+            }
+        }
+        Ok(updates)
     }
 }
 
@@ -420,6 +449,30 @@ mod tests {
         assert!(saved.get("apiKey").is_none());
         assert!(saved["headers"].get("Authorization").is_none());
         assert!(saved["headers"].get("X-API-Key").is_none());
+    }
+
+    #[test]
+    fn entered_secrets_are_separated_from_provider_profile_values() {
+        let mut draft = ProviderDraft::custom("openai-compatible");
+        draft.id = "example".into();
+        draft.base_url = "https://example.invalid/v1".into();
+        draft.api_key = "api-secret".into();
+        draft.authorization = "Bearer header-secret".into();
+        draft.headers = r#"{"X-API-Key":"custom-secret","X-Tenant":"tenant-a"}"#.into();
+
+        let profile = draft.to_value().unwrap();
+        assert!(profile.get("apiKey").is_none());
+        assert_eq!(profile["headers"]["Authorization"], "");
+        assert_eq!(profile["headers"]["X-API-Key"], "");
+        assert_eq!(profile["headers"]["X-Tenant"], "tenant-a");
+        assert_eq!(
+            draft.secret_updates().unwrap(),
+            vec![
+                ("api_key".into(), "api-secret".into()),
+                ("header:Authorization".into(), "Bearer header-secret".into()),
+                ("header:X-API-Key".into(), "custom-secret".into()),
+            ]
+        );
     }
 
     #[test]

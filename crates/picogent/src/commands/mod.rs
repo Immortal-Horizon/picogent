@@ -61,6 +61,7 @@ pub async fn run(runtime: &Runtime, args: Cli) -> Result<(), String> {
         | Commands::DaemonStop {}
         | Commands::DaemonStatus {}
         | Commands::Schedule { .. }
+        | Commands::Credentials { .. }
         | Commands::InternalDaemon {} => {
             Err("daemon commands must run before the workspace runtime is created".to_string())
         }

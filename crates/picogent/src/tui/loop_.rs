@@ -944,6 +944,13 @@ fn handle_provider_setup_key(
                             return;
                         }
                     };
+                    let secrets = match draft.secret_updates() {
+                        Ok(secrets) => secrets,
+                        Err(error) => {
+                            app.provider_setup.notice = error;
+                            return;
+                        }
+                    };
                     let key = format!("provider.{}", draft.id.trim());
                     match persist_config_setting(app, runtime, tokio, &key, value) {
                         Ok(()) => {
@@ -971,10 +978,27 @@ fn handle_provider_setup_key(
                                     }
                                 }
                             }
+                            if !secrets.is_empty() {
+                                match persist_provider_secrets(
+                                    app,
+                                    runtime,
+                                    tokio,
+                                    draft.id.trim(),
+                                    &secrets,
+                                ) {
+                                    Ok(()) => {}
+                                    Err(error) => {
+                                        app.provider_setup.notice = format!(
+                                            "Provider profile saved, but credentials failed: {error}"
+                                        );
+                                        return;
+                                    }
+                                }
+                            }
                             app.provider_setup.form = false;
                             app.provider_setup.notice.clear();
                             app.settings_notice = format!(
-                                "Provider `{}`{} saved to {} · restart Picogent to use it",
+                                "Provider `{}`{} saved and reloaded in {}",
                                 draft.id.trim(),
                                 if draft.default_model.trim().is_empty() {
                                     ""
@@ -1111,6 +1135,32 @@ fn persist_config_setting(
         app.settings_area,
         key,
         value,
+    ))?;
+    let snapshot: crate::config_model::ConfigSnapshot = serde_json::from_value(
+        result.get("snapshot").cloned().ok_or("daemon omitted config snapshot")?,
+    )
+    .map_err(|error| error.to_string())?;
+    let config_walk =
+        crate::config_model::ConfigWalk::from_snapshot(snapshot, &runtime.identity, &runtime.cwd)?;
+    app.settings = crate::settings::Settings::from_config(&config_walk.structured).0;
+    app.theme = app.settings.theme;
+    *runtime.config_walk.lock().map_err(|_| "config lock is unavailable".to_string())? =
+        config_walk;
+    Ok(())
+}
+
+fn persist_provider_secrets(
+    app: &mut App,
+    runtime: &Runtime,
+    tokio: &tokio::runtime::Handle,
+    provider: &str,
+    secrets: &[(String, String)],
+) -> Result<(), String> {
+    let result = tokio.block_on(crate::daemon::provider_secrets_set(
+        &runtime.cwd,
+        app.settings_area,
+        provider,
+        secrets,
     ))?;
     let snapshot: crate::config_model::ConfigSnapshot = serde_json::from_value(
         result.get("snapshot").cloned().ok_or("daemon omitted config snapshot")?,

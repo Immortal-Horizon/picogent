@@ -930,6 +930,37 @@ where
                 ),
                 Err(error) => ("error", serde_json::json!({ "error": error })),
             },
+            "credentials.backend.status" => {
+                let identity = crate::identity::identity();
+                match crate::credential_store::backend(&identity.paths().config_dir) {
+                    Ok(backend) => ("ok", serde_json::json!({"backend": backend})),
+                    Err(error) => ("error", serde_json::json!({"error": error})),
+                }
+            }
+            "credentials.backend.set" => match request.data.get("backend") {
+                Some(backend) => match serde_json::from_value::<crate::credential_store::Backend>(
+                    backend.clone(),
+                ) {
+                    Ok(backend) => match set_credential_backend(&state, backend).await {
+                        Ok(()) => ("ok", serde_json::json!({"backend": backend})),
+                        Err(error) => ("error", serde_json::json!({"error": error})),
+                    },
+                    Err(error) => ("error", serde_json::json!({"error": error.to_string()})),
+                },
+                None => ("error", serde_json::json!({"error": "backend is required"})),
+            },
+            "credentials.migrate" => {
+                let result = match (request.workspace.as_deref(), request.mode.as_deref()) {
+                    (Some(workspace), Some(mode)) => {
+                        migrate_provider_secrets(&state, workspace, mode).await
+                    }
+                    _ => Err("credentials.migrate requires workspace and mode".into()),
+                };
+                match result {
+                    Ok(count) => ("ok", serde_json::json!({"migrated": count})),
+                    Err(error) => ("error", serde_json::json!({"error": error})),
+                }
+            }
             "shutdown" => ("stopping", serde_json::Value::Null),
             "workspace.open" => {
                 let result = match (request.workspace.as_deref(), request.mode.as_deref()) {
@@ -952,13 +983,7 @@ where
                 let result = match (request.workspace.as_deref(), request.mode.as_deref()) {
                     (Some(workspace), Some(mode)) => {
                         state.runtime(workspace, mode).await.and_then(|runtime| {
-                            let walk = runtime
-                                .config_walk
-                                .lock()
-                                .map_err(|_| "workspace config is unavailable".to_string())?;
-                            let snapshot = crate::config_model::checked_config_snapshot(
-                                walk.redacted_snapshot(),
-                            )?;
+                            let snapshot = runtime_config_snapshot(&runtime)?;
                             serde_json::to_value(snapshot).map_err(|error| error.to_string())
                         })
                     }
@@ -975,6 +1000,18 @@ where
                         apply_workspace_config_set(&state, workspace, mode, request.data).await
                     }
                     _ => Err("workspace.config.set requires workspace and mode".to_string()),
+                };
+                match result {
+                    Ok(data) => ("ok", data),
+                    Err(error) => ("error", serde_json::json!({"error": error})),
+                }
+            }
+            "provider.secrets.set" => {
+                let result = match (request.workspace.as_deref(), request.mode.as_deref()) {
+                    (Some(workspace), Some(mode)) => {
+                        apply_provider_secrets(&state, workspace, mode, request.data).await
+                    }
+                    _ => Err("provider.secrets.set requires workspace and mode".to_string()),
                 };
                 match result {
                     Ok(data) => ("ok", data),
@@ -1452,13 +1489,7 @@ async fn apply_workspace_config_set(
     }
 
     let reload = runtime.reload().await?;
-    let snapshot = {
-        let walk = runtime
-            .config_walk
-            .lock()
-            .map_err(|_| "workspace config is unavailable".to_string())?;
-        crate::config_model::checked_config_snapshot(walk.redacted_snapshot())?
-    };
+    let snapshot = runtime_config_snapshot(&runtime)?;
     Ok(serde_json::json!({
         "snapshot": snapshot,
         "reconnected": reload.reconnected,
@@ -1466,6 +1497,163 @@ async fn apply_workspace_config_set(
         "failed": reload.failed,
         "tools": reload.tools,
     }))
+}
+
+async fn apply_provider_secrets(
+    state: &DaemonState,
+    workspace: &str,
+    mode: &str,
+    data: serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    let area: crate::config_model::ConfigArea =
+        serde_json::from_value(data.get("area").cloned().ok_or("secret update requires an area")?)
+            .map_err(|error| format!("invalid config area: {error}"))?;
+    let provider = data
+        .get("provider")
+        .and_then(serde_json::Value::as_str)
+        .filter(|provider| {
+            !provider.is_empty()
+                && provider
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+        })
+        .ok_or("secret update requires a valid provider id")?;
+    let updates = data
+        .get("secrets")
+        .and_then(serde_json::Value::as_array)
+        .filter(|updates| !updates.is_empty())
+        .ok_or("secret update requires at least one secret")?;
+    let runtime = state.runtime(workspace, mode).await?;
+    let backend = crate::credential_store::backend(&runtime.identity.paths().config_dir)?;
+    let scope = runtime
+        .config_walk
+        .lock()
+        .map_err(|_| "workspace config is unavailable".to_string())?
+        .target_for(area);
+
+    for update in updates {
+        let field = update
+            .get("field")
+            .and_then(serde_json::Value::as_str)
+            .ok_or("provider secret is missing its field")?;
+        let value = update
+            .get("value")
+            .and_then(serde_json::Value::as_str)
+            .filter(|value| !value.is_empty())
+            .ok_or("provider secret value cannot be empty")?;
+        let field = match field {
+            "api_key" => crate::credential_store::SecretField::ApiKey,
+            header if header.strip_prefix("header:").is_some() => {
+                let name = header[7..].to_string();
+                crate::config_model::validate_provider_secret_header(&name)?;
+                crate::credential_store::SecretField::Header(name)
+            }
+            _ => return Err("unsupported provider secret field".into()),
+        };
+        match backend {
+            crate::credential_store::Backend::Config => {
+                let field_name = match &field {
+                    crate::credential_store::SecretField::ApiKey => "api_key".to_string(),
+                    crate::credential_store::SecretField::Header(name) => {
+                        format!("header:{name}")
+                    }
+                };
+                runtime
+                    .config_walk
+                    .lock()
+                    .map_err(|_| "workspace config is unavailable".to_string())?
+                    .set_provider_secret(area, provider, &field_name, value)
+                    .map_err(|error| error.to_string())?;
+            }
+            crate::credential_store::Backend::Keyring => {
+                crate::credential_store::Keyring::set(provider, &scope, &field, value)?;
+            }
+        }
+    }
+
+    let reload = runtime.reload().await?;
+    let snapshot = runtime_config_snapshot(&runtime)?;
+    Ok(serde_json::json!({
+        "snapshot": snapshot,
+        "reconnected": reload.reconnected,
+        "removed": reload.removed,
+        "failed": reload.failed,
+        "tools": reload.tools,
+    }))
+}
+
+async fn set_credential_backend(
+    state: &DaemonState,
+    backend: crate::credential_store::Backend,
+) -> Result<(), String> {
+    if backend == crate::credential_store::Backend::Keyring {
+        crate::credential_store::Keyring::probe()?;
+    }
+    let identity = crate::identity::identity();
+    let previous = crate::credential_store::backend(&identity.paths().config_dir)?;
+    if previous == backend {
+        return Ok(());
+    }
+    let runtimes = {
+        let runtimes = state.runtimes.lock().await;
+        runtimes.values().filter_map(|cell| cell.get().cloned()).collect::<Vec<_>>()
+    };
+    crate::credential_store::set_backend(&identity.paths().config_dir, backend)?;
+    for runtime in &runtimes {
+        if let Err(error) = runtime.reload().await {
+            let rollback =
+                crate::credential_store::set_backend(&identity.paths().config_dir, previous);
+            for runtime in &runtimes {
+                let _ = runtime.reload().await;
+            }
+            return match rollback {
+                Ok(()) => Err(format!("credential backend change was rolled back: {error}")),
+                Err(rollback_error) => Err(format!(
+                    "credential backend reload failed: {error}; rollback failed: {rollback_error}"
+                )),
+            };
+        }
+    }
+    Ok(())
+}
+
+async fn migrate_provider_secrets(
+    state: &DaemonState,
+    workspace: &str,
+    mode: &str,
+) -> Result<usize, String> {
+    crate::credential_store::Keyring::probe()?;
+    let runtime = state.runtime(workspace, mode).await?;
+    let secrets = runtime
+        .config_walk
+        .lock()
+        .map_err(|_| "workspace config is unavailable".to_string())?
+        .provider_secrets();
+
+    for (scope, provider, field, value) in &secrets {
+        let field = if field == "api_key" {
+            crate::credential_store::SecretField::ApiKey
+        } else if let Some(name) = field.strip_prefix("header:") {
+            crate::credential_store::SecretField::Header(name.to_string())
+        } else {
+            return Err("unsupported provider secret field during migration".into());
+        };
+        crate::credential_store::Keyring::set(provider, scope, &field, value)?;
+    }
+
+    set_credential_backend(state, crate::credential_store::Backend::Keyring).await?;
+    {
+        let mut walk = runtime
+            .config_walk
+            .lock()
+            .map_err(|_| "workspace config is unavailable".to_string())?;
+        for (scope, provider, field, _) in &secrets {
+            walk.remove_provider_secret_at(scope, provider, field)
+                .map_err(|error| error.to_string())?;
+        }
+    }
+    runtime.reload().await?;
+    Ok(secrets.len())
 }
 
 async fn apply_workspace_config_remove(
@@ -1491,13 +1679,7 @@ async fn apply_workspace_config_remove(
         walk.remove(area, key).map_err(|error| error.to_string())?;
     }
     let reload = runtime.reload().await?;
-    let snapshot = {
-        let walk = runtime
-            .config_walk
-            .lock()
-            .map_err(|_| "workspace config is unavailable".to_string())?;
-        crate::config_model::checked_config_snapshot(walk.redacted_snapshot())?
-    };
+    let snapshot = runtime_config_snapshot(&runtime)?;
     Ok(serde_json::json!({
         "snapshot": snapshot,
         "reconnected": reload.reconnected,
@@ -1505,6 +1687,74 @@ async fn apply_workspace_config_remove(
         "failed": reload.failed,
         "tools": reload.tools,
     }))
+}
+
+fn runtime_config_snapshot(
+    runtime: &crate::runtime::Runtime,
+) -> Result<crate::config_model::ConfigSnapshot, String> {
+    let backend = crate::credential_store::backend(&runtime.identity.paths().config_dir)?;
+    let walk =
+        runtime.config_walk.lock().map_err(|_| "workspace config is unavailable".to_string())?;
+    let mut snapshot = walk.redacted_snapshot();
+    if backend == crate::credential_store::Backend::Keyring {
+        if let Some(providers) = walk.tree.get("provider").and_then(serde_json::Value::as_object) {
+            for (provider_id, provider) in providers {
+                let fallback =
+                    walk.source_for(&format!("provider.{provider_id}")).unwrap_or(&runtime.cwd);
+                let api_scope =
+                    walk.provider_secret_source(provider_id, "api_key").unwrap_or(fallback);
+                let api_key = crate::credential_store::Keyring::get(
+                    provider_id,
+                    api_scope,
+                    &crate::credential_store::SecretField::ApiKey,
+                )?
+                .is_some();
+                let mut authorization = false;
+                let mut other_headers = false;
+                if let Some(headers) =
+                    provider.get("headers").and_then(serde_json::Value::as_object)
+                {
+                    for name in headers.keys().filter(|name| {
+                        crate::config_model::validate_provider_secret_header(name).is_ok()
+                    }) {
+                        let scope = walk
+                            .provider_secret_source(provider_id, &format!("header:{name}"))
+                            .unwrap_or(api_scope);
+                        if crate::credential_store::Keyring::get(
+                            provider_id,
+                            scope,
+                            &crate::credential_store::SecretField::Header(name.clone()),
+                        )?
+                        .is_some()
+                        {
+                            if name.eq_ignore_ascii_case("authorization") {
+                                authorization = true;
+                            } else {
+                                other_headers = true;
+                            }
+                        }
+                    }
+                }
+                if let Some(entry) = snapshot
+                    .tree
+                    .get_mut("provider")
+                    .and_then(serde_json::Value::as_object_mut)
+                    .and_then(|providers| providers.get_mut(provider_id))
+                    .and_then(serde_json::Value::as_object_mut)
+                {
+                    entry.insert(
+                        "_picogentSecretPresence".into(),
+                        serde_json::json!({
+                            "apiKey": api_key,
+                            "authorization": authorization,
+                            "otherHeaders": other_headers,
+                        }),
+                    );
+                }
+            }
+        }
+    }
+    crate::config_model::checked_config_snapshot(snapshot)
 }
 
 async fn permission_reply(
@@ -3265,6 +3515,132 @@ pub async fn workspace_config_set(
             }));
     }
     Ok(response.data)
+}
+
+#[cfg(any(unix, windows))]
+pub async fn provider_secrets_set(
+    workspace: &std::path::Path,
+    area: crate::config_model::ConfigArea,
+    provider: &str,
+    secrets: &[(String, String)],
+) -> Result<serde_json::Value, String> {
+    let response = request(
+        "provider.secrets.set",
+        Some(&workspace.to_string_lossy()),
+        Some("terminal"),
+        None,
+        None,
+        None,
+        serde_json::json!({
+            "area": area,
+            "provider": provider,
+            "secrets": secrets.iter().map(|(field, value)| serde_json::json!({
+                "field": field,
+                "value": value,
+            })).collect::<Vec<_>>(),
+        }),
+    )
+    .await?;
+    if response.status != "ok" {
+        return Err(response
+            .data
+            .get("error")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                format!("daemon rejected provider.secrets.set: {}", response.status)
+            }));
+    }
+    Ok(response.data)
+}
+
+#[cfg(any(unix, windows))]
+pub async fn credential_backend_status() -> Result<(), String> {
+    let response = request(
+        "credentials.backend.status",
+        None,
+        None,
+        None,
+        None,
+        None,
+        serde_json::Value::Null,
+    )
+    .await?;
+    if response.status != "ok" {
+        return Err(response
+            .data
+            .get("error")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                format!("daemon rejected credentials status: {}", response.status)
+            }));
+    }
+    println!(
+        "provider credential backend: {}",
+        response.data["backend"].as_str().unwrap_or("unknown")
+    );
+    Ok(())
+}
+
+#[cfg(any(unix, windows))]
+pub async fn credential_backend_set(
+    backend: crate::credential_store::Backend,
+) -> Result<(), String> {
+    let response = request(
+        "credentials.backend.set",
+        None,
+        None,
+        None,
+        None,
+        None,
+        serde_json::json!({ "backend": backend }),
+    )
+    .await?;
+    if response.status != "ok" {
+        return Err(response
+            .data
+            .get("error")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                format!("daemon rejected credential backend change: {}", response.status)
+            }));
+    }
+    println!(
+        "provider credential backend: {}",
+        response.data["backend"].as_str().unwrap_or("unknown")
+    );
+    Ok(())
+}
+
+#[cfg(any(unix, windows))]
+pub async fn credential_migrate(workspace: &std::path::Path) -> Result<(), String> {
+    let response = request(
+        "credentials.migrate",
+        Some(&workspace.to_string_lossy()),
+        Some("terminal"),
+        None,
+        None,
+        None,
+        serde_json::Value::Null,
+    )
+    .await?;
+    if response.status != "ok" {
+        return Err(response
+            .data
+            .get("error")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                format!("daemon rejected credential migration: {}", response.status)
+            }));
+    }
+    println!(
+        "migrated {} provider credential(s) to the OS keyring",
+        response.data["migrated"].as_u64().unwrap_or_default()
+    );
+    Ok(())
 }
 
 #[cfg(any(unix, windows))]

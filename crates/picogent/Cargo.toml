@@ -29,10 +29,12 @@ chrono-tz.workspace = true
 crossterm = "0.27"
 futures-util.workspace = true
 ignore.workspace = true
+keyring.workspace = true
 ratatui = { version = "0.26", features = ["all-widgets"] }
 png.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 toml.workspace = true
 tpt-cron-parse.workspace = true
 tokio.workspace = true
