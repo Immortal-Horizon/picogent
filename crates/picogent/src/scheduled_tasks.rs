@@ -643,6 +643,35 @@ overdue = "within_grace"
     }
 
     #[test]
+    fn parses_shell_command_grants_but_keeps_shell_backend_disabled() {
+        let directory = tempfile::tempdir().expect("temporary workspace");
+        let executable = std::env::current_exe()
+            .expect("test executable exists")
+            .canonicalize()
+            .expect("test executable is canonical")
+            .to_string_lossy()
+            .replace('\\', "\\\\");
+        let shell_grant = format!(
+            "[[tasks.policy.tools]]\nname = \"shell\"\nresources = [\"src/**\"]\nmemory_bytes = 268435456\nprocess_count = 8\n\n[[tasks.policy.tools.commands]]\nexecutable = \"{executable}\"\nargs = [\"status\", \"--short\"]\n\n"
+        );
+        let source = valid_in_workspace(directory.path())
+            .replace("[tasks.misfire]", &format!("{shell_grant}[tasks.misfire]"));
+        let file = parse(&source).expect("structured shell policy parses");
+        let shell = file.tasks[0]
+            .policy
+            .tools
+            .iter()
+            .find(|grant| grant.name == "shell")
+            .expect("shell grant parses");
+
+        assert_eq!(shell.commands.len(), 1);
+        assert_eq!(shell.commands[0].args, ["status", "--short"]);
+        let error =
+            validate(&file).expect_err("shell remains unavailable without a verified backend");
+        assert!(error.contains("no verified scheduled worker backend"));
+    }
+
+    #[test]
     fn converts_structured_command_grants_to_neurust() {
         let mut task = parse(VALID).expect("task parses").tasks.remove(0);
         task.policy.tools.push(ToolGrant {
