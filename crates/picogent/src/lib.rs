@@ -25,6 +25,8 @@ pub mod scheduled_tasks;
 pub mod settings;
 pub mod theme;
 pub mod tui;
+#[cfg(target_os = "linux")]
+mod worker_executor;
 mod worker_sandbox;
 
 use cli::Cli;

@@ -3,6 +3,7 @@
 //! The executor may use this module only after Bubblewrap and cgroup v2
 //! controls have been verified. A Bubblewrap command plan on its own is not a
 //! sandbox; the cgroup lease must contain the gated launcher before it runs.
+#![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
 use neurust::tool::worker::WorkspaceAccess;
 use std::path::{Path, PathBuf};
@@ -232,24 +233,41 @@ pub(crate) struct GatedWorker {
 
 #[cfg(target_os = "linux")]
 impl GatedWorker {
-    pub(crate) fn stdin(&mut self) -> Option<&mut tokio::process::ChildStdin> {
-        self.child.stdin.as_mut()
+    pub(crate) fn take_stdin(&mut self) -> Option<tokio::process::ChildStdin> {
+        self.child.stdin.take()
     }
 
-    pub(crate) fn stdout(&mut self) -> Option<&mut tokio::process::ChildStdout> {
-        self.child.stdout.as_mut()
+    pub(crate) fn take_stdout(&mut self) -> Option<tokio::process::ChildStdout> {
+        self.child.stdout.take()
     }
 
-    pub(crate) fn stderr(&mut self) -> Option<&mut tokio::process::ChildStderr> {
-        self.child.stderr.as_mut()
+    pub(crate) fn take_stderr(&mut self) -> Option<tokio::process::ChildStderr> {
+        self.child.stderr.take()
     }
 
-    pub(crate) async fn wait_and_reap(mut self) -> Result<std::process::ExitStatus, String> {
-        let status = self
-            .child
-            .wait()
-            .await
-            .map_err(|error| format!("cannot wait for sandbox worker: {error}"))?;
+    pub(crate) async fn wait_and_reap(
+        mut self,
+        timeout: Duration,
+    ) -> Result<std::process::ExitStatus, String> {
+        let status = match tokio::time::timeout(timeout, self.child.wait()).await {
+            Ok(Ok(status)) => status,
+            Ok(Err(error)) => {
+                let _ = self.child.start_kill();
+                let _ = self.child.wait().await;
+                if let Some(cgroup) = self.cgroup.take() {
+                    let _ = cgroup.kill_and_remove().await;
+                }
+                return Err(format!("cannot wait for sandbox worker: {error}"));
+            }
+            Err(_) => {
+                let _ = self.child.start_kill();
+                let _ = self.child.wait().await;
+                if let Some(cgroup) = self.cgroup.take() {
+                    cgroup.kill_and_remove().await?;
+                }
+                return Err("sandbox worker did not exit after its response".to_owned());
+            }
+        };
         if let Some(cgroup) = self.cgroup.take() {
             cgroup.kill_and_remove().await?;
         }
@@ -646,9 +664,38 @@ fn append_runtime_mounts(args: &mut Vec<std::ffi::OsString>) {
             args.extend(["--ro-bind".into(), root.into(), root.into()]);
         }
     }
-    for certs in ["/etc/ssl/certs", "/etc/ca-certificates"] {
+    let cert_roots = ["/etc/ssl/certs", "/etc/ca-certificates"];
+    if cert_roots.iter().any(|path| Path::new(path).is_dir()) {
+        args.extend(["--dir".into(), "/etc".into()]);
+    }
+    if Path::new("/etc/ssl/certs").is_dir() {
+        args.extend(["--dir".into(), "/etc/ssl".into()]);
+    }
+    for certs in cert_roots {
         if Path::new(certs).is_dir() {
             args.extend(["--ro-bind".into(), certs.into(), certs.into()]);
+        }
+    }
+    // Common Linux browser packages keep the actual executable and resources
+    // outside /usr/bin. These roots are fixed and read-only; no worker request
+    // can nominate another host mount.
+    let browser_roots = [
+        "/opt/google/chrome",
+        "/opt/microsoft/msedge",
+        "/opt/brave.com/brave",
+        "/usr/lib/chromium",
+        "/usr/lib/chromium-browser",
+        "/usr/lib64/chromium",
+    ];
+    if browser_roots.iter().any(|path| path.starts_with("/opt/") && Path::new(path).is_dir()) {
+        args.extend(["--dir".into(), "/opt".into()]);
+    }
+    if Path::new("/opt/brave.com/brave").is_dir() {
+        args.extend(["--dir".into(), "/opt/brave.com".into()]);
+    }
+    for browser_root in browser_roots {
+        if Path::new(browser_root).is_dir() {
+            args.extend(["--ro-bind".into(), browser_root.into(), browser_root.into()]);
         }
     }
 }

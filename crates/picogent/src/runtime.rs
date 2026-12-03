@@ -291,6 +291,9 @@ impl Runtime {
             cwd.clone(),
             Arc::clone(&identity),
         );
+        #[cfg(target_os = "linux")]
+        let manager = manager
+            .with_tool_executor(Arc::new(crate::worker_executor::LinuxSandboxExecutor::new()));
         // The channel starts unanswerable and every front end has to say it can
         // take questions, because the failure for forgetting is a headless run
         // parked on a prompt nobody will ever read.
