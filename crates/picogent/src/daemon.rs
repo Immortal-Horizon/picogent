@@ -179,6 +179,17 @@ const TASK_RUN_LEASE_SECONDS: i64 = 30;
 const TASK_RUN_HEARTBEAT_SECONDS: u64 = 10;
 const MAX_CONCURRENT_TASK_RUNS: usize = 2;
 
+async fn verified_worker_backend_status() -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    {
+        return crate::worker_executor::LinuxSandboxExecutor::new().verify_backend().await;
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Err("verified worker sandbox is available only on Linux".to_owned())
+    }
+}
+
 /// Record all due work for the active task generation. Occurrence insertion
 /// and cursor advancement share one database transaction, so a repeated tick
 /// cannot enqueue the same scheduled instant twice.
@@ -603,6 +614,11 @@ impl DaemonState {
     }
 
     async fn task_status(&self) -> serde_json::Value {
+        let worker_backend = verified_worker_backend_status().await;
+        let (worker_backend_available, worker_backend_error) = match worker_backend {
+            Ok(()) => (true, None),
+            Err(error) => (false, Some(error)),
+        };
         let active = self.tasks.read().await;
         let (stored_generation, definitions) = match self.store.active_task_generation() {
             Ok(snapshot) => snapshot,
@@ -610,7 +626,8 @@ impl DaemonState {
                 return serde_json::json!({
                     "generation": active.generation,
                     "enabled_tasks": active.config.tasks.iter().filter(|task| task.enabled).count(),
-                    "verified_worker_backend_available": cfg!(target_os = "linux"),
+                    "verified_worker_backend_available": worker_backend_available,
+                    "worker_backend_error": worker_backend_error,
                     "hardlink_override_tasks": active.config.tasks.iter()
                         .filter(|task| task.enabled && task.policy.allow_hardlink_writes)
                         .map(|task| task.id.clone())
@@ -643,7 +660,8 @@ impl DaemonState {
         serde_json::json!({
             "generation": stored_generation,
             "enabled_tasks": definitions.iter().filter(|task| task.enabled).count(),
-            "verified_worker_backend_available": cfg!(target_os = "linux"),
+            "verified_worker_backend_available": worker_backend_available,
+            "worker_backend_error": worker_backend_error,
             "tasks": tasks,
             "recent_runs": runs,
             "reload_required": reload_required,
@@ -3085,9 +3103,10 @@ pub async fn schedule_status() -> Result<(), String> {
         response.data["enabled_tasks"].as_u64().unwrap_or_default()
     );
     if !response.data["verified_worker_backend_available"].as_bool().unwrap_or(false) {
-        println!(
-            "warning: scheduled AI execution is unavailable on this platform; runs fail closed"
-        );
+        let reason = response.data["worker_backend_error"]
+            .as_str()
+            .unwrap_or("required sandbox controls are unavailable");
+        println!("warning: scheduled AI execution is unavailable; runs fail closed ({reason})");
     }
     if response.data["reload_required"].as_bool().unwrap_or(false) {
         println!(

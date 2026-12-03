@@ -36,6 +36,18 @@ impl LinuxSandboxExecutor {
         self.bubblewrap.get_or_try_init(VerifiedBubblewrap::discover_and_verify).await
     }
 
+    pub(crate) async fn verify_backend(&self) -> Result<(), String> {
+        self.bubblewrap().await?;
+        CgroupLease::create(WorkerLimits {
+            memory_bytes: 256 * 1024 * 1024,
+            process_count: 1,
+            timeout: Duration::from_secs(5),
+            output_bytes: 1,
+        })?
+        .kill_and_remove()
+        .await
+    }
+
     async fn execute_worker(
         &self,
         tool: Arc<dyn Tool>,
