@@ -105,10 +105,7 @@ fn admitted_external_files(
                 approved.host_path.display()
             )
         })?;
-        let mount_path = approved.tool_path.clone();
-        if !mount_path.is_absolute() || mount_path == Path::new("/") {
-            return Err("approved external target has an invalid worker path".into());
-        }
+        let mount_path = validated_external_mount_path(&approved.tool_path)?;
         if canonical.starts_with(workspace) {
             continue;
         }
@@ -163,6 +160,25 @@ fn protected_runtime_path(path: &Path) -> bool {
 
 fn reserved_worker_mount_path(path: &Path) -> bool {
     protected_runtime_path(path) || path == Path::new("/workspace") || path.starts_with("/tmp")
+}
+
+fn validated_external_mount_path(path: &Path) -> Result<PathBuf, String> {
+    let text = path
+        .to_str()
+        .ok_or_else(|| "approved external worker path must be valid UTF-8".to_owned())?;
+    if !text.starts_with('/') || text == "/" {
+        return Err("approved external target has an invalid worker path".into());
+    }
+    if text[1..].split('/').any(|component| matches!(component, "" | "." | "..")) {
+        return Err("approved external worker path must be normalized".into());
+    }
+    if reserved_worker_mount_path(path) {
+        return Err(format!(
+            "approved external worker path {} overlaps a reserved mount",
+            path.display()
+        ));
+    }
+    Ok(path.to_path_buf())
 }
 
 fn fixed_runtime_directory(path: &Path) -> bool {
@@ -936,6 +952,28 @@ mod tests {
                 .root
                 .is_none()
         );
+    }
+
+    #[test]
+    fn external_mount_paths_must_be_normalized_and_avoid_reserved_mounts() {
+        assert_eq!(
+            validated_external_mount_path(Path::new("/workspace/.external/file.txt"))
+                .expect("workspace alias is available"),
+            PathBuf::from("/workspace/.external/file.txt")
+        );
+        for invalid in [
+            Path::new("/"),
+            Path::new("workspace/file.txt"),
+            Path::new("/workspace/../../etc/passwd"),
+            Path::new("/tmp/worker-file"),
+            Path::new("/run/picogent/broker.sock"),
+        ] {
+            assert!(
+                validated_external_mount_path(invalid).is_err(),
+                "accepted {}",
+                invalid.display()
+            );
+        }
     }
 
     #[cfg(unix)]
