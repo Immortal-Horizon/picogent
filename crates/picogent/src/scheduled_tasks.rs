@@ -323,6 +323,7 @@ pub fn tool_access_policy(task: &TaskDefinition) -> neurust::permission::ToolAcc
                 })
             })
             .collect(),
+        allow_hardlink_writes: task.policy.allow_hardlink_writes,
     }
 }
 

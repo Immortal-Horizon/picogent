@@ -226,6 +226,7 @@ mod tests {
                 host: host.to_owned(),
                 ports: vec![443],
             }],
+            allow_hardlink_writes: false,
         }
     }
 
@@ -304,6 +305,7 @@ mod tests {
                 host: Ipv4Addr::LOCALHOST.to_string(),
                 ports: vec![destination_port],
             }],
+            allow_hardlink_writes: false,
         };
         let execution_id = "exec_test".to_owned();
         let (mut worker, daemon) = duplex(4096);

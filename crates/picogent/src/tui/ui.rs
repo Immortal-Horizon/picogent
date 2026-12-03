@@ -1793,7 +1793,7 @@ fn draw_permission(
     ask: &crate::tui::state::Ask,
     palette: &Palette,
 ) {
-    let popup = sized_popup(area, 9, 8, 30);
+    let popup = sized_popup(area, if ask.message.is_some() { 12 } else { 9 }, 8, 30);
     let height = popup.height;
 
     let mut lines = vec![
@@ -1804,6 +1804,7 @@ fn draw_permission(
         Line::from(""),
         Line::from(format!("  action:  {}", ask.action)),
         Line::from(format!("  targets: {}", ask.resources.join(", "))),
+        Line::from(ask.message.as_deref().unwrap_or("")),
         Line::from(""),
         Line::from(Span::styled(
             "  y  allow once     a  allow always     n  reject",

@@ -549,6 +549,7 @@ pub struct Ask {
     pub id: String,
     pub action: String,
     pub resources: Vec<String>,
+    pub message: Option<String>,
 }
 
 /// A question the model asked, waiting to be answered.
@@ -1780,10 +1781,11 @@ impl App {
                     .collect::<Vec<_>>()
             })
             .unwrap_or_default();
+        let message = data.get("message").and_then(|value| value.as_str()).map(str::to_string);
         if id.is_empty() {
             return;
         }
-        self.ask = Some(Ask { id: id.to_string(), action: action.to_string(), resources });
+        self.ask = Some(Ask { id: id.to_string(), action: action.to_string(), resources, message });
     }
 
     fn finish(&mut self, message: &str, ok: bool) {
