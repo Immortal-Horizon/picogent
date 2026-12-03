@@ -74,7 +74,9 @@ impl LinuxSandboxExecutor {
             .map_err(|_| "sandbox worker timed out during sandbox verification".to_owned())??;
         let plan = bubblewrap_arguments(bwrap, &worker, &workspace, &broker)?;
         let cgroup = CgroupLease::create(limits)?;
-        let mut process = spawn_gated(&plan, cgroup).await?;
+        let mut process = tokio::time::timeout_at(deadline, spawn_gated(&plan, cgroup))
+            .await
+            .map_err(|_| "sandbox worker timed out during startup".to_owned())??;
 
         let stdin = process
             .take_stdin()
