@@ -139,6 +139,92 @@ fn task_snapshot_from_generation(
     }
 }
 
+fn task_occurrence_id(task_id: &str, generation: u64, occurrence_utc: i64) -> String {
+    format!("task_{task_id}_g{generation}_{occurrence_utc}")
+}
+
+/// Record all due work for the active task generation. Occurrence insertion
+/// and cursor advancement share one database transaction, so a repeated tick
+/// cannot enqueue the same scheduled instant twice.
+fn record_due_task_occurrences(
+    store: &neurust_store::Store,
+    now_utc_ms: i64,
+) -> Result<usize, String> {
+    use neurust_store::scheduled_tasks::{Run, RunState};
+
+    let (generation, definitions) =
+        store.active_task_generation().map_err(|error| error.to_string())?;
+    let mut recorded = 0;
+    for definition in definitions {
+        if !definition.enabled || !definition.next_fire_utc.is_some_and(|fire| fire <= now_utc_ms) {
+            continue;
+        }
+        let task: crate::scheduled_tasks::TaskDefinition =
+            serde_json::from_str(&definition.config_json)
+                .map_err(|error| format!("stored task {:?} is invalid: {error}", definition.id))?;
+        let scheduled = definition
+            .next_fire_utc
+            .ok_or_else(|| format!("enabled task {:?} has no schedule cursor", definition.id))?;
+        let Some(plan) = crate::scheduled_tasks::plan_due_occurrence(&task, scheduled, now_utc_ms)?
+        else {
+            continue;
+        };
+        let active = plan.action == crate::scheduled_tasks::DueAction::Run
+            && store.task_has_active_run(&definition.id).map_err(|error| error.to_string())?;
+        let state = if plan.action == crate::scheduled_tasks::DueAction::Skip || active {
+            RunState::Skipped
+        } else {
+            RunState::Queued
+        };
+        let policy = crate::scheduled_tasks::tool_access_policy(&task);
+        let effective_policy_json =
+            serde_json::to_string(&policy).map_err(|error| error.to_string())?;
+        let run = Run {
+            id: task_occurrence_id(&definition.id, generation, plan.occurrence_utc),
+            task_id: definition.id,
+            generation,
+            occurrence_utc: plan.occurrence_utc,
+            state,
+            created_at: now_utc_ms,
+            session_id: None,
+            effective_policy_json: Some(effective_policy_json),
+            error: if active {
+                Some("overlap policy skipped this occurrence".to_owned())
+            } else {
+                None
+            },
+        };
+        if store
+            .record_task_occurrence(run, plan.next_fire_utc)
+            .map_err(|error| error.to_string())?
+        {
+            recorded += 1;
+        }
+    }
+    Ok(recorded)
+}
+
+async fn scheduler_loop(state: Arc<DaemonState>, mut shutdown: tokio::sync::watch::Receiver<bool>) {
+    let mut interval = tokio::time::interval(std::time::Duration::from_secs(1));
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        tokio::select! {
+            changed = shutdown.changed() => {
+                if changed.is_err() || *shutdown.borrow() {
+                    break;
+                }
+            }
+            _ = interval.tick() => {
+                match record_due_task_occurrences(&state.store, neurust_store::store::now_ms()) {
+                    Ok(0) => {}
+                    Ok(count) => tracing::info!(target: "picogent::scheduler", count, "recorded due task occurrences"),
+                    Err(error) => tracing::error!(target: "picogent::scheduler", %error, "scheduler tick failed"),
+                }
+            }
+        }
+    }
+}
+
 impl DaemonState {
     fn new() -> Result<Self, String> {
         let identity = crate::identity::identity();
@@ -385,6 +471,7 @@ pub async fn serve() -> Result<(), String> {
     tracing::info!(socket = %path.display(), "daemon listening");
 
     let (shutdown, mut stopped) = tokio::sync::watch::channel(false);
+    let scheduler = tokio::spawn(scheduler_loop(Arc::clone(&state), shutdown.subscribe()));
     loop {
         tokio::select! {
             changed = stopped.changed() => {
@@ -403,6 +490,9 @@ pub async fn serve() -> Result<(), String> {
                 });
             }
         }
+    }
+    if let Err(error) = scheduler.await {
+        tracing::warn!(target: "picogent::scheduler", %error, "scheduler task did not stop cleanly");
     }
     drop(listener);
     std::fs::remove_file(&path)
@@ -1345,6 +1435,79 @@ where
 mod tests {
     use super::*;
 
+    fn scheduler_store(workspace: &std::path::Path) -> neurust_store::Store {
+        let task = serde_json::json!({
+            "id": "nightly",
+            "enabled": true,
+            "workspace": workspace,
+            "prompt": "Review the project.",
+            "agent": null,
+            "model": null,
+            "session": "new_per_run",
+            "overlap": "skip",
+            "timeout_seconds": 60,
+            "sandbox": "strong",
+            "schedule": {"cron": "* * * * *", "timezone": "UTC"},
+            "policy": {"default": "deny", "network_default": "deny", "tools": []},
+            "misfire": {"policy": "run_once", "grace_seconds": 3600}
+        });
+        let store = neurust_store::Store::memory().expect("in-memory scheduler store");
+        store
+            .activate_task_generation(
+                1,
+                vec![neurust_store::scheduled_tasks::Definition {
+                    id: "nightly".into(),
+                    enabled: true,
+                    config_json: task.to_string(),
+                    next_fire_utc: Some(0),
+                }],
+                0,
+            )
+            .expect("activate test task");
+        store
+    }
+
+    #[test]
+    fn scheduler_records_due_occurrence_once_and_advances_cursor() {
+        let workspace = tempfile::tempdir().expect("temporary workspace");
+        let store = scheduler_store(workspace.path());
+
+        assert_eq!(record_due_task_occurrences(&store, 60_000).expect("scheduler tick"), 1);
+        assert_eq!(record_due_task_occurrences(&store, 60_000).expect("repeated tick"), 0);
+        let (_, definitions) = store.active_task_generation().expect("active task config");
+        assert_eq!(definitions[0].next_fire_utc, Some(120_000));
+        let runs = store.claimable_task_runs(60_000, 30, 10).expect("queued runs");
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].state, neurust_store::scheduled_tasks::RunState::Queued);
+        let policy: neurust::permission::ToolAccessPolicy = serde_json::from_str(
+            runs[0].effective_policy_json.as_deref().expect("persisted run policy"),
+        )
+        .expect("valid effective run policy");
+        assert!(policy.tools.is_empty());
+        assert!(policy.egress.is_empty());
+        assert!(!policy.allow_hardlink_writes);
+    }
+
+    #[test]
+    fn scheduler_marks_overlapping_occurrence_skipped() {
+        let workspace = tempfile::tempdir().expect("temporary workspace");
+        let store = scheduler_store(workspace.path());
+
+        assert_eq!(record_due_task_occurrences(&store, 60_000).expect("first tick"), 1);
+        assert_eq!(record_due_task_occurrences(&store, 120_000).expect("overlap tick"), 1);
+        let runs = store.claimable_task_runs(120_000, 30, 10).expect("queued runs");
+        assert_eq!(runs.len(), 1, "the skipped overlap is not claimable");
+        assert_eq!(runs[0].state, neurust_store::scheduled_tasks::RunState::Queued);
+        let skipped = store
+            .task_run("task_nightly_g1_120000")
+            .expect("read overlap record")
+            .expect("overlap occurrence persisted");
+        assert_eq!(skipped.state, neurust_store::scheduled_tasks::RunState::Skipped);
+        assert_eq!(skipped.error.as_deref(), Some("overlap policy skipped this occurrence"));
+        let (_, definitions) = store.active_task_generation().expect("active task config");
+        assert_eq!(definitions[0].next_fire_utc, Some(180_000));
+    }
+
     #[test]
     fn task_status_lists_schedule_without_exposing_prompt_or_grants() {
         let definition = neurust_store::scheduled_tasks::Definition {
@@ -1736,6 +1899,7 @@ pub async fn serve() -> Result<(), String> {
     let mut server = create_user_pipe(&name, true)?;
     tracing::info!(pipe = %name, "daemon listening");
     let (shutdown, mut stopped) = tokio::sync::watch::channel(false);
+    let scheduler = tokio::spawn(scheduler_loop(Arc::clone(&state), shutdown.subscribe()));
     loop {
         tokio::select! {
             changed = stopped.changed() => {
@@ -1756,6 +1920,9 @@ pub async fn serve() -> Result<(), String> {
                 server = create_user_pipe(&name, false)?;
             }
         }
+    }
+    if let Err(error) = scheduler.await {
+        tracing::warn!(target: "picogent::scheduler", %error, "scheduler task did not stop cleanly");
     }
     Ok(())
 }
