@@ -3537,7 +3537,29 @@ impl App {
                 _ => short_id(&session.id),
             },
         );
-        let (messages, parts) = runtime.store.count_from(&session, None).unwrap_or((0, 0));
+        let counts =
+            match self.tokio.block_on(crate::daemon::session_transcript(&runtime.cwd, &session, 0))
+            {
+                Ok(transcript) => match (
+                    transcript.get("message_count").and_then(serde_json::Value::as_u64),
+                    transcript.get("part_count").and_then(serde_json::Value::as_u64),
+                ) {
+                    (Some(messages), Some(parts)) => {
+                        usize::try_from(messages).ok().zip(usize::try_from(parts).ok())
+                    }
+                    _ => None,
+                },
+                Err(error) => {
+                    self.push_row(Row::Notice {
+                        text: format!("could not inspect session from daemon: {error}"),
+                    });
+                    return;
+                }
+            };
+        let Some((messages, parts)) = counts else {
+            self.push_row(Row::Notice { text: "daemon returned invalid session counts".into() });
+            return;
+        };
         self.enter(Mode::Confirm(Box::new(Confirm {
             kind: ConfirmKind::DeleteSession { session, title },
             preview: String::new(),
