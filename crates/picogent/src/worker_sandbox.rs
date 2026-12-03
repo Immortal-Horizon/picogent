@@ -47,14 +47,14 @@ impl WorkerLimits {
 /// A daemon-verified workspace grant. Fields remain private so callers cannot
 /// substitute an arbitrary mount root after permission admission.
 pub(crate) struct WorkspaceGrant {
-    root: PathBuf,
+    root: Option<PathBuf>,
     access: WorkspaceAccess,
 }
 
 impl WorkspaceGrant {
     pub(crate) fn from_admitted_path(path: &Path, access: WorkspaceAccess) -> Result<Self, String> {
         if access == WorkspaceAccess::None {
-            return Err("worker has no workspace grant".to_owned());
+            return Ok(Self { root: None, access });
         }
         let root = path
             .canonicalize()
@@ -62,7 +62,7 @@ impl WorkspaceGrant {
         if !root.is_dir() {
             return Err("admitted workspace is not a directory".to_owned());
         }
-        Ok(Self { root, access })
+        Ok(Self { root: Some(root), access })
     }
 }
 
@@ -171,28 +171,27 @@ impl VerifiedBubblewrap {
             return Err("Bubblewrap version check failed".to_owned());
         }
 
+        let mut probe_args: Vec<std::ffi::OsString> = [
+            "--die-with-parent",
+            "--new-session",
+            "--unshare-all",
+            "--clearenv",
+            "--proc",
+            "/proc",
+            "--dev",
+            "/dev",
+            "--tmpfs",
+            "/tmp",
+        ]
+        .into_iter()
+        .map(Into::into)
+        .collect();
+        append_runtime_mounts(&mut probe_args);
+        probe_args.extend(["--".into(), "/usr/bin/true".into()]);
+
         let probe = tokio::time::timeout(
             Duration::from_secs(5),
-            Command::new(&executable)
-                .env_clear()
-                .args([
-                    "--die-with-parent",
-                    "--new-session",
-                    "--unshare-all",
-                    "--clearenv",
-                    "--proc",
-                    "/proc",
-                    "--dev",
-                    "/dev",
-                    "--tmpfs",
-                    "/tmp",
-                    "--ro-bind",
-                    "/usr",
-                    "/usr",
-                    "--",
-                    "/usr/bin/true",
-                ])
-                .output(),
+            Command::new(&executable).env_clear().args(probe_args).output(),
         )
         .await
         .map_err(|_| "Bubblewrap namespace probe timed out".to_owned())?
@@ -443,30 +442,22 @@ pub(crate) fn bubblewrap_arguments(
         "/run",
         "--dir",
         "/run/picogent",
-        "--ro-bind",
-        "/usr",
-        "/usr",
     ]
     .into_iter()
     .map(Into::into)
     .collect();
 
-    for certs in ["/etc/ssl/certs", "/etc/ca-certificates"] {
-        if Path::new(certs).is_dir() {
-            args.extend(["--ro-bind".into(), certs.into(), certs.into()]);
-        }
-    }
+    append_runtime_mounts(&mut args);
     args.extend(["--ro-bind".into(), worker.0.as_os_str().into(), "/run/picogent/worker".into()]);
-    match workspace.access {
-        WorkspaceAccess::ReadOnly => args.extend([
-            "--ro-bind".into(),
-            workspace.root.as_os_str().into(),
-            "/workspace".into(),
-        ]),
-        WorkspaceAccess::ReadWrite => {
-            args.extend(["--bind".into(), workspace.root.as_os_str().into(), "/workspace".into()])
+    match (workspace.access, workspace.root.as_ref()) {
+        (WorkspaceAccess::ReadOnly, Some(root)) => {
+            args.extend(["--ro-bind".into(), root.as_os_str().into(), "/workspace".into()])
         }
-        WorkspaceAccess::None => return Err("worker has no workspace grant".to_owned()),
+        (WorkspaceAccess::ReadWrite, Some(root)) => {
+            args.extend(["--bind".into(), root.as_os_str().into(), "/workspace".into()])
+        }
+        (WorkspaceAccess::None, None) => {}
+        _ => return Err("workspace grant does not match its resolved path".to_owned()),
     }
     args.extend([
         "--bind".into(),
@@ -482,12 +473,27 @@ pub(crate) fn bubblewrap_arguments(
         "PATH".into(),
         "/usr/bin".into(),
         "--chdir".into(),
-        "/workspace".into(),
+        if workspace.access == WorkspaceAccess::None { "/tmp" } else { "/workspace" }.into(),
         "--".into(),
         "/run/picogent/worker".into(),
         "__worker".into(),
     ]);
     Ok((bwrap.0.clone(), args))
+}
+
+fn append_runtime_mounts(args: &mut Vec<std::ffi::OsString>) {
+    // This fixed host-owned runtime list covers merged and split-/usr Linux
+    // layouts. Destinations are constants; callers cannot add mounts.
+    for root in ["/usr", "/bin", "/sbin", "/lib", "/lib64"] {
+        if Path::new(root).exists() {
+            args.extend(["--ro-bind".into(), root.into(), root.into()]);
+        }
+    }
+    for certs in ["/etc/ssl/certs", "/etc/ca-certificates"] {
+        if Path::new(certs).is_dir() {
+            args.extend(["--ro-bind".into(), certs.into(), certs.into()]);
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -536,7 +542,10 @@ mod tests {
             WorkspaceGrant::from_admitted_path(directory.path(), WorkspaceAccess::ReadOnly).is_ok()
         );
         assert!(
-            WorkspaceGrant::from_admitted_path(directory.path(), WorkspaceAccess::None).is_err()
+            WorkspaceGrant::from_admitted_path(directory.path(), WorkspaceAccess::None)
+                .expect("no-workspace capability")
+                .root
+                .is_none()
         );
     }
 
