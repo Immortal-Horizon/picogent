@@ -182,6 +182,59 @@ impl WorkspaceGrant {
     }
 }
 
+/// Map a resolved cwd into the worker's workspace view.
+///
+/// Outside directories are usable only when the session admitted that exact
+/// directory (or one of its parents) and assigned it a mount path below
+/// `/workspace`. The worker receives only the mapped path.
+pub(crate) fn admitted_worker_cwd(
+    workspace_root: &Path,
+    workdir: &Path,
+    approved_external_paths: &[ApprovedExternalPath],
+) -> Result<PathBuf, String> {
+    let root = workspace_root
+        .canonicalize()
+        .map_err(|error| format!("cannot resolve admitted workspace: {error}"))?;
+    let workdir = workdir
+        .canonicalize()
+        .map_err(|error| format!("cannot resolve admitted working directory: {error}"))?;
+    if let Ok(relative) = workdir.strip_prefix(&root) {
+        return Ok(Path::new("/workspace").join(relative));
+    }
+
+    let mut matches = Vec::new();
+    for grant in approved_external_paths {
+        let host_path = grant.host_path.canonicalize().map_err(|error| {
+            format!("cannot resolve approved external path {}: {error}", grant.host_path.display())
+        })?;
+        if !host_path.is_dir() {
+            continue;
+        }
+        let Ok(relative) = workdir.strip_prefix(&host_path) else { continue };
+        let mount_relative = grant
+            .tool_path
+            .strip_prefix(Path::new("/workspace"))
+            .map_err(|_| "approved shell directory must be mounted below /workspace".to_owned())?;
+        if mount_relative.as_os_str().is_empty()
+            || mount_relative.is_absolute()
+            || mount_relative
+                .components()
+                .any(|part| !matches!(part, std::path::Component::Normal(_)))
+        {
+            return Err("approved shell directory has an invalid workspace mount path".to_owned());
+        }
+        matches.push((
+            host_path.components().count(),
+            Path::new("/workspace").join(mount_relative).join(relative),
+        ));
+    }
+    matches
+        .into_iter()
+        .max_by_key(|(depth, _)| *depth)
+        .map(|(_, path)| path)
+        .ok_or_else(|| "working directory is outside the granted workspace".to_owned())
+}
+
 fn sensitive_workspace_mounts(root: &Path) -> Result<Vec<SensitiveWorkspaceMount>, String> {
     const MAX_ENTRIES: usize = 250_000;
     const MAX_DEPTH: usize = 128;
@@ -1264,6 +1317,33 @@ fn find_executable(name: &str) -> Result<PathBuf, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn external_working_directories_require_an_explicit_workspace_mount() {
+        let directory = tempfile::tempdir().expect("temporary root");
+        let workspace = directory.path().join("workspace");
+        let external = directory.path().join("external");
+        std::fs::create_dir(&workspace).expect("workspace directory");
+        std::fs::create_dir_all(external.join("nested")).expect("external nested directory");
+        let workdir = external.join("nested");
+
+        assert!(admitted_worker_cwd(&workspace, &workdir, &[]).is_err());
+
+        let approved = ApprovedExternalPath {
+            host_path: external.clone(),
+            tool_path: PathBuf::from("/workspace/approved-link"),
+        };
+        let mapped = admitted_worker_cwd(&workspace, &workdir, &[approved])
+            .expect("approved external directory maps into the workspace view");
+        assert_eq!(mapped, PathBuf::from("/workspace/approved-link/nested"));
+
+        let internal = workspace.join("src");
+        std::fs::create_dir(&internal).expect("internal directory");
+        assert_eq!(
+            admitted_worker_cwd(&workspace, &internal, &[]).expect("workspace cwd"),
+            PathBuf::from("/workspace/src")
+        );
+    }
 
     struct RouteFixture {
         worker: bool,

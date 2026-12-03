@@ -6,6 +6,7 @@
 
 use crate::egress_broker::{self, ExecutionGrant};
 use crate::worker_sandbox::ToolExecutionRoute;
+use crate::worker_sandbox::admitted_worker_cwd;
 use crate::worker_sandbox::execution_route;
 use crate::worker_sandbox::{
     BrokerSocket, CgroupLease, GatedWorker, VerifiedBubblewrap, VerifiedWorker, WorkerLimits,
@@ -203,14 +204,9 @@ impl LinuxSandboxExecutor {
             .ok_or_else(|| "background shell has no admitted working directory".to_owned())?
             .canonicalize()
             .map_err(|error| format!("cannot resolve background shell cwd: {error}"))?;
-        let relative_workdir = workdir
-            .strip_prefix(&workspace_root)
-            .map_err(|_| "background shell cwd is outside the granted workspace".to_owned())?;
-        request.input["cwd"] = Value::String(if relative_workdir.as_os_str().is_empty() {
-            ".".into()
-        } else {
-            relative_workdir.to_string_lossy().into_owned()
-        });
+        let worker_cwd =
+            admitted_worker_cwd(&workspace_root, &workdir, &capabilities.approved_external_paths)?;
+        request.input["cwd"] = Value::String(worker_cwd.to_string_lossy().into_owned());
         let pinned_executables = pin_shell_executables(&mut request)?;
         let limits = WorkerLimits {
             memory_bytes: request.capabilities.memory_bytes,
