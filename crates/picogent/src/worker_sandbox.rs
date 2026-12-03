@@ -5,6 +5,7 @@
 //! sandbox; the cgroup lease must contain the gated launcher before it runs.
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
+use neurust::tool::ApprovedExternalPath;
 use neurust::tool::worker::WorkspaceAccess;
 use std::path::{Path, PathBuf};
 #[cfg(target_os = "linux")]
@@ -50,12 +51,27 @@ impl WorkerLimits {
 pub(crate) struct WorkspaceGrant {
     root: Option<PathBuf>,
     access: WorkspaceAccess,
+    external_files: Vec<ExternalPathGrant>,
+}
+
+struct ExternalPathGrant {
+    source_path: PathBuf,
+    mount_path: PathBuf,
+    #[cfg(target_os = "linux")]
+    source: std::fs::File,
 }
 
 impl WorkspaceGrant {
-    pub(crate) fn from_admitted_path(path: &Path, access: WorkspaceAccess) -> Result<Self, String> {
+    pub(crate) fn from_admitted_path(
+        path: &Path,
+        access: WorkspaceAccess,
+        approved_external_paths: &[ApprovedExternalPath],
+    ) -> Result<Self, String> {
         if access == WorkspaceAccess::None {
-            return Ok(Self { root: None, access });
+            if !approved_external_paths.is_empty() {
+                return Err("external file grants require workspace access".to_owned());
+            }
+            return Ok(Self { root: None, access, external_files: Vec::new() });
         }
         let root = path
             .canonicalize()
@@ -63,8 +79,96 @@ impl WorkspaceGrant {
         if !root.is_dir() {
             return Err("admitted workspace is not a directory".to_owned());
         }
-        Ok(Self { root: Some(root), access })
+        let external_files = admitted_external_files(&root, access, approved_external_paths)?;
+        Ok(Self { root: Some(root), access, external_files })
     }
+}
+
+fn admitted_external_files(
+    workspace: &Path,
+    access: WorkspaceAccess,
+    approved_paths: &[ApprovedExternalPath],
+) -> Result<Vec<ExternalPathGrant>, String> {
+    #[cfg(not(target_os = "linux"))]
+    if !approved_paths.is_empty() {
+        let _ = (workspace, access);
+        return Err(
+            "approved external file mounts are available only with the Linux sandbox".into()
+        );
+    }
+
+    let mut grants: Vec<ExternalPathGrant> = Vec::with_capacity(approved_paths.len());
+    for approved in approved_paths {
+        let canonical = approved.host_path.canonicalize().map_err(|error| {
+            format!(
+                "cannot resolve approved external target {}: {error}",
+                approved.host_path.display()
+            )
+        })?;
+        let mount_path = approved.tool_path.clone();
+        if !mount_path.is_absolute() || mount_path == Path::new("/") {
+            return Err("approved external target has an invalid worker path".into());
+        }
+        if canonical.starts_with(workspace) {
+            continue;
+        }
+        let metadata = std::fs::metadata(&canonical).map_err(|error| {
+            format!("cannot inspect approved external target {}: {error}", canonical.display())
+        })?;
+        if !canonical.is_absolute() || (!metadata.is_file() && !metadata.is_dir()) {
+            return Err(format!(
+                "approved external target {} must be an existing regular file or directory",
+                canonical.display()
+            ));
+        }
+        if protected_runtime_path(&canonical) || reserved_worker_mount_path(&mount_path) {
+            return Err(format!(
+                "approved external target {} overlaps a host-owned runtime mount",
+                mount_path.display()
+            ));
+        }
+        if grants.iter().any(|grant: &ExternalPathGrant| {
+            grant.source_path == canonical && grant.mount_path == mount_path
+        }) {
+            continue;
+        }
+        #[cfg(target_os = "linux")]
+        let source = {
+            use std::os::unix::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_PATH | libc::O_CLOEXEC)
+                .open(&canonical)
+                .map_err(|error| {
+                    format!("cannot pin approved external target {}: {error}", canonical.display())
+                })?
+        };
+        #[cfg(not(target_os = "linux"))]
+        let _ = access;
+        grants.push(ExternalPathGrant {
+            source_path: canonical,
+            mount_path,
+            #[cfg(target_os = "linux")]
+            source,
+        });
+    }
+    Ok(grants)
+}
+
+fn protected_runtime_path(path: &Path) -> bool {
+    ["/usr", "/bin", "/sbin", "/lib", "/lib64", "/etc", "/opt", "/proc", "/dev", "/run"]
+        .iter()
+        .any(|root| path.starts_with(root))
+}
+
+fn reserved_worker_mount_path(path: &Path) -> bool {
+    protected_runtime_path(path) || path == Path::new("/workspace") || path.starts_with("/tmp")
+}
+
+fn fixed_runtime_directory(path: &Path) -> bool {
+    ["/etc", "/etc/ssl", "/opt", "/workspace", "/run", "/run/picogent", "/tmp", "/proc", "/dev"]
+        .iter()
+        .any(|directory| path == Path::new(directory))
 }
 
 /// A verified daemon-created private Unix socket path for one execution.
@@ -148,6 +252,8 @@ pub(crate) struct VerifiedBubblewrap(PathBuf);
 pub(crate) struct SandboxCommand {
     program: PathBuf,
     args: Vec<std::ffi::OsString>,
+    #[cfg(target_os = "linux")]
+    inherited_fds: Vec<std::os::fd::RawFd>,
 }
 
 #[cfg(target_os = "linux")]
@@ -177,6 +283,21 @@ impl VerifiedBubblewrap {
             || !String::from_utf8_lossy(&version.stdout).contains("bubblewrap")
         {
             return Err("Bubblewrap version check failed".to_owned());
+        }
+        let help = tokio::time::timeout(
+            Duration::from_secs(5),
+            Command::new(&executable).env_clear().arg("--help").output(),
+        )
+        .await
+        .map_err(|_| "Bubblewrap capability check timed out".to_owned())?
+        .map_err(|error| format!("cannot inspect Bubblewrap capabilities: {error}"))?;
+        let help = format!(
+            "{}{}",
+            String::from_utf8_lossy(&help.stdout),
+            String::from_utf8_lossy(&help.stderr)
+        );
+        if !help.contains("--ro-bind-fd") || !help.contains("--bind-fd") {
+            return Err("Bubblewrap must support pinned file-descriptor bind mounts".into());
         }
 
         let mut probe_args: Vec<std::ffi::OsString> = [
@@ -322,6 +443,29 @@ pub(crate) async fn spawn_gated(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    if !command_plan.inherited_fds.is_empty() {
+        let inherited_fds = command_plan.inherited_fds.clone();
+        // SAFETY: the descriptor list contains only daemon-opened O_PATH file
+        // handles; setting FD_CLOEXEC on their duplicates preserves them across
+        // this launcher exec, while the worker process is placed in its cgroup
+        // before the gate releases. The hook only mutates those private flags.
+        unsafe {
+            command.as_std_mut().pre_exec(move || {
+                for fd in &inherited_fds {
+                    // SAFETY: each raw descriptor is owned by `command_plan`
+                    // and remains open through spawn; F_GETFD/F_SETFD operate
+                    // on that valid descriptor and do not retain the pointer.
+                    let flags = unsafe { libc::fcntl(*fd, libc::F_GETFD) };
+                    if flags < 0
+                        || unsafe { libc::fcntl(*fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) } < 0
+                    {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                }
+                Ok(())
+            });
+        }
+    }
     // SAFETY: this child hook performs one blocking read from an already-open
     // private socket. It allocates no memory and does not access shared state.
     unsafe {
@@ -634,6 +778,36 @@ pub(crate) fn bubblewrap_arguments(
         (WorkspaceAccess::None, None) => {}
         _ => return Err("workspace grant does not match its resolved path".to_owned()),
     }
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+
+        let mut created_directories = std::collections::HashSet::new();
+        for grant in &workspace.external_files {
+            let mut ancestors = grant.mount_path.ancestors().collect::<Vec<_>>();
+            ancestors.reverse();
+            for ancestor in
+                ancestors.into_iter().skip(1).take_while(|path| *path != grant.mount_path)
+            {
+                if !protected_runtime_path(ancestor)
+                    && !fixed_runtime_directory(ancestor)
+                    && created_directories.insert(ancestor.to_path_buf())
+                {
+                    args.extend(["--dir".into(), ancestor.as_os_str().into()]);
+                }
+            }
+            let bind_flag = if workspace.access == WorkspaceAccess::ReadWrite {
+                "--bind-fd"
+            } else {
+                "--ro-bind-fd"
+            };
+            args.extend([
+                bind_flag.into(),
+                grant.source.as_raw_fd().to_string().into(),
+                grant.mount_path.as_os_str().into(),
+            ]);
+        }
+    }
     args.extend([
         "--bind".into(),
         broker.0.as_os_str().into(),
@@ -653,7 +827,17 @@ pub(crate) fn bubblewrap_arguments(
         "/run/picogent/worker".into(),
         "__worker".into(),
     ]);
-    Ok(SandboxCommand { program: bwrap.0.clone(), args })
+    #[cfg(target_os = "linux")]
+    let inherited_fds = {
+        use std::os::fd::AsRawFd;
+        workspace.external_files.iter().map(|grant| grant.source.as_raw_fd()).collect()
+    };
+    Ok(SandboxCommand {
+        program: bwrap.0.clone(),
+        args,
+        #[cfg(target_os = "linux")]
+        inherited_fds,
+    })
 }
 
 fn append_runtime_mounts(args: &mut Vec<std::ffi::OsString>) {
@@ -743,10 +927,11 @@ mod tests {
     fn workspace_grant_resolves_a_real_directory_and_rejects_none() {
         let directory = tempfile::tempdir().expect("temporary workspace");
         assert!(
-            WorkspaceGrant::from_admitted_path(directory.path(), WorkspaceAccess::ReadOnly).is_ok()
+            WorkspaceGrant::from_admitted_path(directory.path(), WorkspaceAccess::ReadOnly, &[])
+                .is_ok()
         );
         assert!(
-            WorkspaceGrant::from_admitted_path(directory.path(), WorkspaceAccess::None)
+            WorkspaceGrant::from_admitted_path(directory.path(), WorkspaceAccess::None, &[])
                 .expect("no-workspace capability")
                 .root
                 .is_none()
@@ -770,7 +955,7 @@ mod tests {
             .expect("private socket mode");
         std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700))
             .expect("private socket directory");
-        let grant = WorkspaceGrant::from_admitted_path(&workspace, WorkspaceAccess::ReadOnly)
+        let grant = WorkspaceGrant::from_admitted_path(&workspace, WorkspaceAccess::ReadOnly, &[])
             .expect("workspace grant");
 
         let plan = bubblewrap_arguments(
@@ -797,5 +982,67 @@ mod tests {
             "a read-only capability must never create a writable workspace bind"
         );
         assert!(args.ends_with(&["/run/picogent/worker".to_owned(), "__worker".to_owned()]));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn external_approval_mounts_only_the_pinned_target() {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = tempfile::tempdir().expect("temporary root");
+        let workspace = directory.path().join("workspace");
+        std::fs::create_dir(&workspace).expect("workspace directory");
+        let outside = directory.path().join("outside");
+        std::fs::create_dir(&outside).expect("external directory");
+        let secret = outside.join("approved.txt");
+        std::fs::write(&secret, "approved").expect("approved file");
+        let sibling = outside.join("sibling.txt");
+        std::fs::write(&sibling, "not approved").expect("unapproved sibling");
+
+        let grant = WorkspaceGrant::from_admitted_path(
+            &workspace,
+            WorkspaceAccess::ReadOnly,
+            &[ApprovedExternalPath {
+                host_path: secret.clone(),
+                tool_path: Path::new("/workspace/.external/approved.txt").to_path_buf(),
+            }],
+        )
+        .expect("exact external file grant");
+        let broker_dir = directory.path().join("broker");
+        std::fs::create_dir(&broker_dir).expect("broker directory");
+        std::fs::set_permissions(&broker_dir, std::fs::Permissions::from_mode(0o700))
+            .expect("private broker directory");
+        let socket = broker_dir.join("broker.sock");
+        let _listener = std::os::unix::net::UnixListener::bind(&socket).expect("broker socket");
+        std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600))
+            .expect("private broker socket");
+        let worker_path = directory.path().join("worker");
+        std::fs::write(&worker_path, b"worker").expect("worker binary");
+        let worker = VerifiedWorker::for_test(&worker_path).expect("verified test worker");
+
+        let plan = bubblewrap_arguments(
+            &VerifiedBubblewrap(directory.path().join("bwrap")),
+            &worker,
+            &grant,
+            &BrokerSocket(socket),
+        )
+        .expect("pinned bind plan");
+        let args =
+            plan.args.iter().map(|arg| arg.to_string_lossy().into_owned()).collect::<Vec<_>>();
+        let fd = grant.external_files[0].source.as_raw_fd().to_string();
+        let bind = args
+            .windows(3)
+            .find(|triple| triple[0] == "--ro-bind-fd")
+            .expect("exact read-only fd bind");
+
+        assert_eq!(bind, ["--ro-bind-fd", fd.as_str(), "/workspace/.external/approved.txt"]);
+        assert_eq!(plan.inherited_fds, [grant.external_files[0].source.as_raw_fd()]);
+        assert!(!args.iter().any(|arg| arg == sibling.to_str().unwrap()));
+        assert!(args.iter().any(|arg| arg == "--dir"));
+        assert!(!args.windows(3).any(|triple| {
+            matches!(triple[0].as_str(), "--bind" | "--ro-bind")
+                && triple[1] == outside.to_str().unwrap()
+        }));
     }
 }

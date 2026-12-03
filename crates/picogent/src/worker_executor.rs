@@ -63,6 +63,7 @@ impl LinuxSandboxExecutor {
         let workspace = WorkspaceGrant::from_admitted_path(
             &context.workspace_root,
             request.capabilities.workspace,
+            &capabilities.approved_external_paths,
         )?;
         let worker = VerifiedWorker::current_executable()?;
         let bwrap = self.bubblewrap().await?;
