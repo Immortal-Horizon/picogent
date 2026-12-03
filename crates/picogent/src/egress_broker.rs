@@ -7,6 +7,19 @@
 use neurust::permission::ToolAccessPolicy;
 use neurust::tool::NetworkDestination;
 use std::net::{IpAddr, SocketAddr};
+use std::time::Duration;
+use tokio::io::{AsyncRead, AsyncWrite};
+
+const EGRESS_OPEN_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The daemon's immutable authority for one worker execution. The tool name is
+/// held here so the worker cannot select a different tool's egress grant.
+pub struct ExecutionGrant<'a> {
+    pub execution_id: &'a str,
+    pub fence_generation: u64,
+    pub tool: &'a str,
+    pub policy: &'a ToolAccessPolicy,
+}
 
 /// A destination admitted by the active execution's immutable tool policy.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -63,6 +76,65 @@ pub async fn admit(
         port: destination.port,
         addresses,
     })
+}
+
+/// Handle one worker-private egress channel. The channel begins with one
+/// bounded open request, receives a generic decision, then carries raw bytes
+/// until either side closes the connection.
+pub async fn serve_connection<C>(
+    mut channel: C,
+    execution: ExecutionGrant<'_>,
+) -> Result<(), String>
+where
+    C: AsyncRead + AsyncWrite + Unpin,
+{
+    use neurust::tool::worker::{
+        EgressOpenResponse, EgressOpenStatus, read_egress_open, write_egress_open_response,
+    };
+
+    let request = read_egress_open(&mut channel).await?;
+    if request.execution_id != execution.execution_id
+        || request.fence_generation != execution.fence_generation
+    {
+        return Err("egress open does not match the active execution fence".to_owned());
+    }
+
+    let remote = match tokio::time::timeout(EGRESS_OPEN_TIMEOUT, async {
+        let destination = admit(execution.policy, execution.tool, &request.destination).await?;
+        connect_pinned(&destination.addresses)
+            .await
+            .map_err(|()| "daemon could not connect to the granted destination".to_owned())
+    })
+    .await
+    {
+        Ok(Ok(stream)) => Some(stream),
+        Ok(Err(_)) | Err(_) => None,
+    };
+    let status =
+        if remote.is_some() { EgressOpenStatus::Connected } else { EgressOpenStatus::Denied };
+    let response = EgressOpenResponse {
+        protocol: neurust::tool::worker::PROTOCOL_VERSION,
+        execution_id: request.execution_id.clone(),
+        fence_generation: request.fence_generation,
+        request_id: request.request_id.clone(),
+        status,
+    };
+    write_egress_open_response(&mut channel, &request, &response).await?;
+    if let Some(mut remote) = remote {
+        tokio::io::copy_bidirectional(&mut channel, &mut remote)
+            .await
+            .map_err(|_| "egress stream relay failed".to_owned())?;
+    }
+    Ok(())
+}
+
+async fn connect_pinned(addresses: &[SocketAddr]) -> Result<tokio::net::TcpStream, ()> {
+    for address in addresses {
+        if let Ok(stream) = tokio::net::TcpStream::connect(address).await {
+            return Ok(stream);
+        }
+    }
+    Err(())
 }
 
 fn validate_destination(destination: &NetworkDestination) -> Result<(), String> {
@@ -168,6 +240,73 @@ mod tests {
             .await
             .expect("bracketed IPv6 URL host matches its exact literal grant");
         assert_eq!(admitted.addresses, [SocketAddr::new("fd00::2".parse().unwrap(), 443)]);
+    }
+
+    #[tokio::test]
+    async fn private_channel_opens_only_the_daemon_granted_tool_and_relays_bytes() {
+        use neurust::tool::worker::{
+            EgressOpenRequest, EgressOpenStatus, PROTOCOL_VERSION, read_egress_open_response,
+            write_egress_open,
+        };
+        use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
+
+        let echo_listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("test echo listener binds");
+        let destination_port = echo_listener.local_addr().unwrap().port();
+        let echo = tokio::spawn(async move {
+            let (mut stream, _) = echo_listener.accept().await.expect("echo accepts connection");
+            let mut bytes = [0; 4];
+            stream.read_exact(&mut bytes).await.expect("echo reads request bytes");
+            stream.write_all(&bytes).await.expect("echo returns request bytes");
+        });
+
+        let task_policy = ToolAccessPolicy {
+            tools: Vec::new(),
+            egress: vec![EgressGrant {
+                tool: "webfetch".into(),
+                host: Ipv4Addr::LOCALHOST.to_string(),
+                ports: vec![destination_port],
+            }],
+        };
+        let execution_id = "exec_test".to_owned();
+        let (mut worker, daemon) = duplex(4096);
+        let broker = tokio::spawn(async move {
+            serve_connection(
+                daemon,
+                ExecutionGrant {
+                    execution_id: &execution_id,
+                    fence_generation: 9,
+                    tool: "webfetch",
+                    policy: &task_policy,
+                },
+            )
+            .await
+        });
+
+        let request = EgressOpenRequest {
+            protocol: PROTOCOL_VERSION,
+            execution_id: "exec_test".into(),
+            fence_generation: 9,
+            request_id: "open_test".into(),
+            destination: NetworkDestination {
+                host: Ipv4Addr::LOCALHOST.to_string(),
+                port: destination_port,
+            },
+        };
+        write_egress_open(&mut worker, &request).await.expect("worker asks daemon to open");
+        let response = read_egress_open_response(&mut worker, &request)
+            .await
+            .expect("worker reads daemon decision");
+        assert_eq!(response.status, EgressOpenStatus::Connected);
+
+        worker.write_all(b"ping").await.expect("worker sends stream bytes");
+        let mut echoed = [0; 4];
+        worker.read_exact(&mut echoed).await.expect("worker receives relayed bytes");
+        assert_eq!(&echoed, b"ping");
+        worker.shutdown().await.expect("worker closes channel");
+        broker.await.expect("broker task completes").expect("broker relay succeeds");
+        echo.await.expect("echo task completes");
     }
 
     #[test]
