@@ -1579,6 +1579,7 @@ fn draw_jobs(frame: &mut Frame, area: Rect, app: &App, palette: &Palette) {
                 neurust::shell::Outcome::Exited(0) => ("ok", palette.ok),
                 neurust::shell::Outcome::Exited(_) => ("failed", palette.danger),
                 neurust::shell::Outcome::Killed => ("stopped", palette.warn),
+                neurust::shell::Outcome::Interrupted => ("interrupted", palette.warn),
             };
             let command_style = Style::default()
                 .fg(if selected { palette.accent } else { palette.text })
@@ -1652,6 +1653,7 @@ fn draw_output(frame: &mut Frame, area: Rect, app: &mut App, palette: &Palette) 
         Some(neurust::shell::Outcome::Exited(0)) => "finished".to_string(),
         Some(neurust::shell::Outcome::Exited(code)) => format!("exit {code}"),
         Some(neurust::shell::Outcome::Killed) => "stopped".to_string(),
+        Some(neurust::shell::Outcome::Interrupted) => "interrupted".to_string(),
         Some(neurust::shell::Outcome::Running) => "running".to_string(),
     };
 
