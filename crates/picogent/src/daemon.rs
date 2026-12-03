@@ -111,6 +111,20 @@ fn task_status_rows(
         .collect()
 }
 
+fn same_task_configuration(
+    active: &[neurust_store::scheduled_tasks::Definition],
+    candidate: &[neurust_store::scheduled_tasks::Definition],
+) -> bool {
+    active.len() == candidate.len()
+        && active.iter().all(|active| {
+            candidate.iter().any(|candidate| {
+                active.id == candidate.id
+                    && active.enabled == candidate.enabled
+                    && active.config_json == candidate.config_json
+            })
+        })
+}
+
 fn task_snapshot_from_generation(
     generation: u64,
     definitions: Vec<neurust_store::scheduled_tasks::Definition>,
@@ -189,10 +203,23 @@ impl DaemonState {
                         .filter(|task| task.enabled && task.policy.allow_hardlink_writes)
                         .map(|task| task.id.clone())
                         .collect::<Vec<_>>(),
+                    "reload_required": true,
                     "last_error": format!("cannot read active task generation: {error}"),
                 });
             }
         };
+        let (reload_required, candidate_error) =
+            match crate::scheduled_tasks::load(crate::paths::config_dir().join("tasks.toml")) {
+                Ok(candidate) => {
+                    match task_definitions(&candidate.config, neurust_store::store::now_ms()) {
+                        Ok(candidate_definitions) => {
+                            (!same_task_configuration(&definitions, &candidate_definitions), None)
+                        }
+                        Err(error) => (true, Some(error)),
+                    }
+                }
+                Err(error) => (true, Some(error)),
+            };
         let (tasks, stored_error) = match task_status_rows(&definitions) {
             Ok(tasks) => (tasks, None),
             Err(error) => (Vec::new(), Some(error)),
@@ -201,6 +228,8 @@ impl DaemonState {
             "generation": stored_generation,
             "enabled_tasks": definitions.iter().filter(|task| task.enabled).count(),
             "tasks": tasks,
+            "reload_required": reload_required,
+            "candidate_error": candidate_error,
             "hardlink_override_tasks": active.config.tasks.iter()
                 .filter(|task| task.enabled && task.policy.allow_hardlink_writes)
                 .map(|task| task.id.clone())
@@ -1532,6 +1561,22 @@ mod tests {
         assert_eq!(snapshot.config.tasks.len(), 1);
         assert_eq!(snapshot.config.tasks[0].id, "approved");
         assert!(snapshot.last_error.is_none());
+    }
+
+    #[test]
+    fn task_configuration_comparison_ignores_the_schedule_cursor() {
+        let active = neurust_store::scheduled_tasks::Definition {
+            id: "daily".to_string(),
+            enabled: true,
+            config_json: "{\"id\":\"daily\"}".to_string(),
+            next_fire_utc: Some(10),
+        };
+        let candidate = neurust_store::scheduled_tasks::Definition {
+            next_fire_utc: Some(20),
+            ..active.clone()
+        };
+
+        assert!(same_task_configuration(&[active], &[candidate]));
     }
 
     #[test]
