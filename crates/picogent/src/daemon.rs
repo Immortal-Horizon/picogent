@@ -1112,6 +1112,31 @@ where
                     Err(error) => ("error", serde_json::json!({"error": error})),
                 }
             }
+            "session.revert_state" => {
+                let result =
+                    match (
+                        request.workspace.as_deref(),
+                        request.mode.as_deref(),
+                        request.session.as_deref(),
+                    ) {
+                        (Some(workspace), Some(mode), Some(id)) => {
+                            session_revert_state_in_daemon(
+                                &state,
+                                workspace,
+                                mode,
+                                id,
+                                request.data.get("from").and_then(serde_json::Value::as_str),
+                            )
+                            .await
+                        }
+                        _ => Err("session.revert_state requires workspace, mode, and session"
+                            .to_string()),
+                    };
+                match result {
+                    Ok(data) => ("ok", data),
+                    Err(error) => ("error", serde_json::json!({"error": error})),
+                }
+            }
             "session.replay" => {
                 let result = match (
                     request.workspace.as_deref(),
@@ -1348,6 +1373,38 @@ async fn session_inbox_in_daemon(
             })
             .collect(),
     ))
+}
+
+async fn session_revert_state_in_daemon(
+    state: &DaemonState,
+    workspace: &str,
+    mode: &str,
+    session_id: &str,
+    from: Option<&str>,
+) -> Result<serde_json::Value, String> {
+    let runtime = state.runtime(workspace, mode).await?;
+    let session = session_in_workspace(&runtime, session_id)?;
+    let revert_count = runtime.store.revert_count(&session.id).map_err(|err| err.to_string())?;
+    let said_since = runtime
+        .store
+        .anything_said_since_last_revert(&session.id)
+        .map_err(|err| err.to_string())?;
+    let undoable = runtime.store.undoable_revert(&session.id).map_err(|err| err.to_string())?;
+    let counts = from
+        .map(|from| runtime.store.count_from(&session.id, Some(from)))
+        .transpose()
+        .map_err(|err| err.to_string())?;
+    Ok(serde_json::json!({
+        "revert_guard": {
+            "undoable": revert_count == 0 || !said_since,
+            "previous_reverts": revert_count,
+        },
+        "undoable_revert": undoable,
+        "removed_counts": counts.map(|(messages, parts)| serde_json::json!({
+            "messages": messages,
+            "parts": parts,
+        })),
+    }))
 }
 
 async fn usage_report_in_daemon(
@@ -1989,6 +2046,57 @@ mod tests {
                 &other_workspace.path().to_string_lossy(),
                 "terminal",
                 &session.id,
+            )
+            .await
+            .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn session_revert_state_is_workspace_scoped_and_reports_empty_state() {
+        let workspace = tempfile::tempdir().expect("temporary workspace");
+        let other_workspace = tempfile::tempdir().expect("other workspace");
+        let state = Arc::new(DaemonState {
+            store: Arc::new(neurust_store::Store::memory().expect("shared store")),
+            buses: tokio::sync::Mutex::default(),
+            runtimes: tokio::sync::Mutex::default(),
+            tasks: tokio::sync::RwLock::new(TaskSnapshot {
+                generation: 0,
+                config: crate::scheduled_tasks::TaskFile::default(),
+                last_error: None,
+            }),
+        });
+        let runtime = state
+            .runtime(&workspace.path().to_string_lossy(), "terminal")
+            .await
+            .expect("workspace runtime");
+        let session = runtime
+            .manager
+            .create(neurust::session::CreateOptions::default())
+            .await
+            .expect("session");
+
+        let inspected = session_revert_state_in_daemon(
+            &state,
+            &workspace.path().to_string_lossy(),
+            "terminal",
+            &session.id,
+            Some("missing-message"),
+        )
+        .await
+        .expect("revert state");
+        assert_eq!(inspected["revert_guard"]["undoable"], true);
+        assert_eq!(inspected["revert_guard"]["previous_reverts"], 0);
+        assert!(inspected["undoable_revert"].is_null());
+        assert_eq!(inspected["removed_counts"]["messages"], 0);
+        assert_eq!(inspected["removed_counts"]["parts"], 0);
+        assert!(
+            session_revert_state_in_daemon(
+                &state,
+                &other_workspace.path().to_string_lossy(),
+                "terminal",
+                &session.id,
+                None,
             )
             .await
             .is_err()
@@ -2866,6 +2974,35 @@ pub async fn session_inbox(
             .and_then(serde_json::Value::as_str)
             .map(str::to_string)
             .unwrap_or_else(|| format!("daemon rejected session.inbox: {}", response.status)));
+    }
+    Ok(response.data)
+}
+
+/// Reads undo/revert confirmation state for one workspace-scoped session.
+pub async fn session_revert_state(
+    workspace: &std::path::Path,
+    id: &str,
+    from: Option<&str>,
+) -> Result<serde_json::Value, String> {
+    let response = request(
+        "session.revert_state",
+        Some(&workspace.to_string_lossy()),
+        Some("terminal"),
+        None,
+        Some(id),
+        None,
+        serde_json::json!({ "from": from }),
+    )
+    .await?;
+    if response.protocol != PROTOCOL_VERSION || response.status != "ok" {
+        return Err(response
+            .data
+            .get("error")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                format!("daemon rejected session.revert_state: {}", response.status)
+            }));
     }
     Ok(response.data)
 }

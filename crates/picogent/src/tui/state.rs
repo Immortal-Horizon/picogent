@@ -373,6 +373,8 @@ pub struct App {
     pub sessions: Vec<neurust_store::Session>,
     pub session_index: usize,
     pub session_id: Option<String>,
+    /// Cached undo availability for the open transcript, refreshed on load.
+    can_undo: bool,
     pub rows: Vec<Row>,
     /// When each row arrived, parallel to `rows`.
     ///
@@ -841,6 +843,7 @@ impl App {
             sessions,
             session_index: 0,
             session_id,
+            can_undo: false,
             // Taken once here rather than per `/skills`: the picker snapshots the
             // list so it cannot change under the cursor, and an empty list at
             // startup is corrected by `/reload`.
@@ -1074,10 +1077,16 @@ impl App {
         // Reset with the rows. Leaving the previous session's totals on screen
         // under a new transcript is a number attached to the wrong thing.
         self.spent = Spent::default();
+        self.can_undo = false;
         let Some(session_id) = self.session_id.clone() else {
             self.set_status("no session".to_string());
             return;
         };
+        self.can_undo = self
+            .tokio
+            .block_on(crate::daemon::session_revert_state(&runtime.cwd, &session_id, None))
+            .ok()
+            .is_some_and(|state| !state["undoable_revert"].is_null());
         let transcript = self.tokio.block_on(crate::daemon::session_transcript(
             &runtime.cwd,
             &session_id,
@@ -1293,7 +1302,10 @@ impl App {
                     self.push_reasoning(delta);
                 }
             }
-            kind::MESSAGE_UPDATED => self.adopt_message(&event.data),
+            kind::MESSAGE_UPDATED => {
+                self.can_undo = false;
+                self.adopt_message(&event.data);
+            }
             kind::MESSAGE_PART_UPDATED => self.on_part(&event.data),
             kind::TOOL_CALLED => {
                 if let (Some(id), Some(name)) = (
@@ -2813,21 +2825,46 @@ impl App {
                         return;
                     }
                 };
-                let guard = runtime.manager.revert_guard(&session);
-                if guard.undoable {
+                let revert_state = match tokio.block_on(crate::daemon::session_revert_state(
+                    &runtime.cwd,
+                    &session,
+                    Some(&menu.message),
+                )) {
+                    Ok(state) => state,
+                    Err(error) => {
+                        self.push_row(Row::Notice {
+                            text: format!("could not inspect revert from daemon: {error}"),
+                        });
+                        return;
+                    }
+                };
+                if revert_state["revert_guard"]["undoable"].as_bool() == Some(true) {
                     if let Err(err) = self.revert_from(runtime, tokio, &session, &menu.message) {
                         self.push_row(Row::Notice { text: err });
                     }
                     return;
                 }
                 // Counted now, while the messages are still there to count.
-                let removed =
-                    runtime.store.count_from(&session, Some(&menu.message)).unwrap_or((0, 0));
+                let removed = match (
+                    revert_state["removed_counts"]["messages"].as_u64(),
+                    revert_state["removed_counts"]["parts"].as_u64(),
+                ) {
+                    (Some(messages), Some(parts)) => {
+                        usize::try_from(messages).ok().zip(usize::try_from(parts).ok())
+                    }
+                    _ => None,
+                };
+                let Some((messages, parts)) = removed else {
+                    self.push_row(Row::Notice {
+                        text: "daemon returned invalid revert counts".into(),
+                    });
+                    return;
+                };
                 self.enter(Mode::Confirm(Box::new(Confirm {
                     kind: ConfirmKind::RevertFrom { session, message: menu.message },
                     preview: menu.preview,
-                    removed_messages: removed.0,
-                    removed_parts: removed.1,
+                    removed_messages: messages,
+                    removed_parts: parts,
                     choice: 0,
                 })));
             }
@@ -3036,7 +3073,16 @@ impl App {
                 return;
             }
         };
-        let Some(undoable) = runtime.store.undoable_revert(&session).ok().flatten() else {
+        let undoable =
+            match tokio.block_on(crate::daemon::session_revert_state(&runtime.cwd, &session, None))
+            {
+                Ok(state) => state.get("undoable_revert").filter(|value| !value.is_null()).cloned(),
+                Err(error) => {
+                    self.push_row(Row::Notice { text: format!("undo inspection failed: {error}") });
+                    return;
+                }
+            };
+        let Some(_undoable) = undoable else {
             // The two reasons are different problems, so name both rather than
             // leaving the user to guess which one they hit.
             self.push_row(Row::Notice {
@@ -3064,7 +3110,7 @@ impl App {
                 self.clear_rows();
                 self.load_current(runtime);
                 self.set_status(format!("restored {} message(s)", report.restored_messages));
-                let _ = undoable;
+                self.can_undo = false;
             }
             Err(err) => self.push_row(Row::Notice { text: format!("undo failed: {err}") }),
         }
@@ -3072,11 +3118,8 @@ impl App {
 
     /// Whether `/undo` would do anything, read fresh from the log.
     #[must_use]
-    pub fn can_undo(&self, runtime: &Runtime) -> bool {
-        self.session_id
-            .as_ref()
-            .and_then(|id| runtime.store.undoable_revert(id).ok().flatten())
-            .is_some()
+    pub fn can_undo(&self, _runtime: &Runtime) -> bool {
+        self.can_undo
     }
 
     fn rename(&mut self, runtime: &Runtime, tokio: &tokio::runtime::Handle, title: &str) {
