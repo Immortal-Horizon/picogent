@@ -969,6 +969,30 @@ where
                     Err(error) => ("error", serde_json::json!({"error": error})),
                 }
             }
+            "workspace.config.set" => {
+                let result = match (request.workspace.as_deref(), request.mode.as_deref()) {
+                    (Some(workspace), Some(mode)) => {
+                        apply_workspace_config_set(&state, workspace, mode, request.data).await
+                    }
+                    _ => Err("workspace.config.set requires workspace and mode".to_string()),
+                };
+                match result {
+                    Ok(data) => ("ok", data),
+                    Err(error) => ("error", serde_json::json!({"error": error})),
+                }
+            }
+            "workspace.config.remove" => {
+                let result = match (request.workspace.as_deref(), request.mode.as_deref()) {
+                    (Some(workspace), Some(mode)) => {
+                        apply_workspace_config_remove(&state, workspace, mode, request.data).await
+                    }
+                    _ => Err("workspace.config.remove requires workspace and mode".to_string()),
+                };
+                match result {
+                    Ok(data) => ("ok", data),
+                    Err(error) => ("error", serde_json::json!({"error": error})),
+                }
+            }
             "workspace.mcp_status" => {
                 let result = match (request.workspace.as_deref(), request.mode.as_deref()) {
                     (Some(workspace), Some(mode)) => {
@@ -1390,6 +1414,97 @@ where
         let _ = shutdown.send(true);
     }
     Ok(())
+}
+
+async fn apply_workspace_config_set(
+    state: &DaemonState,
+    workspace: &str,
+    mode: &str,
+    data: serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    let area: crate::config_model::ConfigArea =
+        serde_json::from_value(data.get("area").cloned().ok_or("config update requires an area")?)
+            .map_err(|error| format!("invalid config area: {error}"))?;
+    let key = data
+        .get("key")
+        .and_then(serde_json::Value::as_str)
+        .filter(|key| !key.is_empty())
+        .ok_or("config update requires a key")?;
+    let value = data.get("value").cloned().ok_or("config update requires a value")?;
+    if key.split('.').any(|part| part.is_empty() || part == "..") {
+        return Err("config key contains an invalid path component".into());
+    }
+
+    let runtime = state.runtime(workspace, mode).await?;
+    {
+        let mut walk = runtime
+            .config_walk
+            .lock()
+            .map_err(|_| "workspace config is unavailable".to_string())?;
+        if let Some(provider_id) = key.strip_prefix("provider.") {
+            if provider_id.is_empty() || provider_id.contains('.') {
+                return Err("provider config update requires a provider id".into());
+            }
+            walk.set_provider(area, provider_id, value).map_err(|error| error.to_string())?;
+        } else {
+            walk.set(area, key, value).map_err(|error| error.to_string())?;
+        }
+    }
+
+    let reload = runtime.reload().await?;
+    let snapshot = {
+        let walk = runtime
+            .config_walk
+            .lock()
+            .map_err(|_| "workspace config is unavailable".to_string())?;
+        crate::config_model::checked_config_snapshot(walk.redacted_snapshot())?
+    };
+    Ok(serde_json::json!({
+        "snapshot": snapshot,
+        "reconnected": reload.reconnected,
+        "removed": reload.removed,
+        "failed": reload.failed,
+        "tools": reload.tools,
+    }))
+}
+
+async fn apply_workspace_config_remove(
+    state: &DaemonState,
+    workspace: &str,
+    mode: &str,
+    data: serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    let area: crate::config_model::ConfigArea =
+        serde_json::from_value(data.get("area").cloned().ok_or("config removal requires an area")?)
+            .map_err(|error| format!("invalid config area: {error}"))?;
+    let key = data
+        .get("key")
+        .and_then(serde_json::Value::as_str)
+        .filter(|key| !key.is_empty())
+        .ok_or("config removal requires a key")?;
+    let runtime = state.runtime(workspace, mode).await?;
+    {
+        let mut walk = runtime
+            .config_walk
+            .lock()
+            .map_err(|_| "workspace config is unavailable".to_string())?;
+        walk.remove(area, key).map_err(|error| error.to_string())?;
+    }
+    let reload = runtime.reload().await?;
+    let snapshot = {
+        let walk = runtime
+            .config_walk
+            .lock()
+            .map_err(|_| "workspace config is unavailable".to_string())?;
+        crate::config_model::checked_config_snapshot(walk.redacted_snapshot())?
+    };
+    Ok(serde_json::json!({
+        "snapshot": snapshot,
+        "reconnected": reload.reconnected,
+        "removed": reload.removed,
+        "failed": reload.failed,
+        "tools": reload.tools,
+    }))
 }
 
 async fn permission_reply(
@@ -3120,6 +3235,65 @@ pub async fn workspace_config_snapshot(
             }));
     }
     serde_json::from_value(response.data).map_err(|error| error.to_string())
+}
+
+#[cfg(any(unix, windows))]
+pub async fn workspace_config_set(
+    workspace: &std::path::Path,
+    area: crate::config_model::ConfigArea,
+    key: &str,
+    value: serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    let response = request(
+        "workspace.config.set",
+        Some(&workspace.to_string_lossy()),
+        Some("terminal"),
+        None,
+        None,
+        None,
+        serde_json::json!({ "area": area, "key": key, "value": value }),
+    )
+    .await?;
+    if response.status != "ok" {
+        return Err(response
+            .data
+            .get("error")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                format!("daemon rejected workspace.config.set: {}", response.status)
+            }));
+    }
+    Ok(response.data)
+}
+
+#[cfg(any(unix, windows))]
+pub async fn workspace_config_remove(
+    workspace: &std::path::Path,
+    area: crate::config_model::ConfigArea,
+    key: &str,
+) -> Result<serde_json::Value, String> {
+    let response = request(
+        "workspace.config.remove",
+        Some(&workspace.to_string_lossy()),
+        Some("terminal"),
+        None,
+        None,
+        None,
+        serde_json::json!({ "area": area, "key": key }),
+    )
+    .await?;
+    if response.status != "ok" {
+        return Err(response
+            .data
+            .get("error")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                format!("daemon rejected workspace.config.remove: {}", response.status)
+            }));
+    }
+    Ok(response.data)
 }
 
 #[cfg(any(unix, windows))]

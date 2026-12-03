@@ -78,7 +78,7 @@ async fn ui_runtime_uses_only_the_redacted_daemon_config_snapshot() {
     .expect("replace source config");
     let database_before_ui = std::fs::read(&database).expect("daemon database should exist");
 
-    let runtime = Runtime::new_ui_client(workspace).await.expect("UI client runtime");
+    let runtime = Runtime::new_ui_client(workspace.clone()).await.expect("UI client runtime");
     let mcp = runtime.mcp.lock().await.clone();
 
     assert_eq!(mcp.server_count(), 0, "the UI attempted to own MCP connections");
@@ -90,6 +90,22 @@ async fn ui_runtime_uses_only_the_redacted_daemon_config_snapshot() {
     );
     assert_eq!(runtime.config.model.as_deref(), Some("original/model"));
     assert!(!runtime.config.document.to_string().contains("client-secret"));
+
+    let edit = picogent::daemon::workspace_config_set(
+        &runtime.cwd,
+        picogent::config_model::ConfigArea::Project,
+        "tui.themeMode",
+        serde_json::json!("light"),
+    )
+    .await
+    .expect("persist config through daemon");
+    assert_eq!(edit["snapshot"]["tree"]["tui"]["themeMode"], "light");
+    let source = std::fs::read_to_string(workspace.join("picogent.json"))
+        .expect("source config should remain available");
+    assert!(
+        source.contains("client-secret"),
+        "daemon config edit dropped another provider's secret"
+    );
     picogent::daemon::stop().await.expect("stop test daemon");
     daemon.0.wait().expect("wait for daemon shutdown");
 }

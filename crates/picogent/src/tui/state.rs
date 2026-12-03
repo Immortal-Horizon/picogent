@@ -2964,15 +2964,23 @@ impl App {
             }
             ConfirmKind::DeleteProviderProfile { id, name, area } => {
                 let key = format!("provider.{id}");
-                let result = runtime
-                    .config_walk
-                    .lock()
-                    .map_err(|_| {
-                        crate::config_model::ConfigEditError::Other(
-                            "config lock is unavailable".into(),
-                        )
-                    })
-                    .and_then(|mut walk| walk.remove(*area, &key));
+                let result = tokio
+                    .block_on(crate::daemon::workspace_config_remove(&runtime.cwd, *area, &key))
+                    .and_then(|response| {
+                        let snapshot: crate::config_model::ConfigSnapshot =
+                            serde_json::from_value(response["snapshot"].clone())
+                                .map_err(|error| error.to_string())?;
+                        let walk = crate::config_model::ConfigWalk::from_snapshot(
+                            snapshot,
+                            &runtime.identity,
+                            &runtime.cwd,
+                        )?;
+                        *runtime
+                            .config_walk
+                            .lock()
+                            .map_err(|_| "config lock is unavailable".to_string())? = walk;
+                        Ok(())
+                    });
                 match result {
                     Ok(()) => {
                         if let Ok(walk) = runtime.config_walk.lock() {
@@ -2989,13 +2997,6 @@ impl App {
                         );
                         self.provider_setup.notice = self.settings_notice.clone();
                         self.enter(Mode::ProviderSetup);
-                    }
-                    Err(crate::config_model::ConfigEditError::MissingFile(edit)) => {
-                        self.settings_notice = format!(
-                            "The selected config disappeared · restore it to delete `{name}`"
-                        );
-                        self.pending_config_edit = Some(edit);
-                        self.enter(Mode::ConfigRecovery);
                     }
                     Err(error) => {
                         self.settings_notice = format!("Provider deletion failed: {error}");

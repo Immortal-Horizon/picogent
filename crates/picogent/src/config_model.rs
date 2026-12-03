@@ -188,6 +188,29 @@ impl ConfigWalk {
             })
     }
 
+    /// Persists a provider profile while retaining configured secret values
+    /// omitted from a redacted client update.
+    pub fn set_provider(
+        &mut self,
+        area: ConfigArea,
+        provider_id: &str,
+        value: Value,
+    ) -> Result<(), ConfigEditError> {
+        let target = self.target_for(area);
+        let existing = self
+            .layers
+            .iter()
+            .find(|layer| layer.path == target)
+            .and_then(|layer| layer.values.get("provider"))
+            .and_then(|providers| providers.get(provider_id))
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        let updated = value.as_object();
+        let merged = merge_provider_update(existing, updated);
+        self.set(area, &format!("provider.{provider_id}"), Value::Object(merged))
+    }
+
     /// Persist one setting while retaining comments, formatting, and all other
     /// bytes in the selected JSONC document. The live KV tree changes only once
     /// the disk edit succeeds.
@@ -344,6 +367,72 @@ impl ConfigWalk {
     }
 }
 
+fn merge_provider_update(
+    mut provider: Map<String, Value>,
+    updated: Option<&Map<String, Value>>,
+) -> Map<String, Value> {
+    let options = provider.get("options").and_then(Value::as_object).cloned();
+
+    if !["apiKey", "api_key", "key", "token"].iter().any(|key| provider.contains_key(*key)) {
+        if let Some(secret) = options.as_ref().and_then(|options| {
+            ["apiKey", "api_key", "key", "token"].iter().find_map(|key| options.get(*key).cloned())
+        }) {
+            provider.insert("apiKey".into(), secret);
+        }
+    }
+    for alias in ["api_key", "key", "token"] {
+        if !provider.contains_key("apiKey") {
+            if let Some(secret) = provider.get(alias).cloned() {
+                provider.insert("apiKey".into(), secret);
+            }
+        }
+    }
+
+    let mut headers =
+        provider.get("headers").and_then(Value::as_object).cloned().unwrap_or_default();
+    if let Some(legacy_headers) =
+        options.as_ref().and_then(|options| options.get("headers")).and_then(Value::as_object)
+    {
+        headers.extend(legacy_headers.clone());
+    }
+    if let Some(updated_headers) =
+        updated.and_then(|fields| fields.get("headers")).and_then(Value::as_object)
+    {
+        headers.extend(updated_headers.clone());
+    }
+    if !headers.is_empty() || provider.contains_key("headers") || options.is_some() {
+        provider.insert("headers".into(), Value::Object(headers));
+    }
+
+    if let Some(updated) = updated {
+        for (name, value) in updated {
+            if name != "headers" {
+                provider.insert(name.clone(), value.clone());
+            }
+        }
+    }
+
+    let remove_options =
+        if let Some(options) = provider.get_mut("options").and_then(Value::as_object_mut) {
+            for name in [
+                "apiKey", "api_key", "key", "token", "baseURL", "base_url", "baseUrl", "endpoint",
+                "headers",
+            ] {
+                options.remove(name);
+            }
+            options.is_empty()
+        } else {
+            false
+        };
+    if remove_options {
+        provider.remove("options");
+    }
+    for alias in ["api_key", "key", "token"] {
+        provider.remove(alias);
+    }
+    provider
+}
+
 fn redact_provider_secrets(config: &Value) -> Value {
     let mut safe = config.clone();
     let Some(providers) = safe.get_mut("provider").and_then(Value::as_object_mut) else {
@@ -471,6 +560,35 @@ mod tests {
 
         assert!(error.contains("redacted workspace config snapshot"));
         assert!(error.contains("limit is 1048576 bytes"));
+    }
+
+    #[test]
+    fn provider_update_preserves_existing_secrets_and_unrelated_options() {
+        let existing = json!({
+            "api": "openai-compatible",
+            "options": {
+                "api_key": "existing-key",
+                "headers": {
+                    "Authorization": "Bearer existing-token",
+                    "X-API-Key": "custom-existing-key"
+                },
+                "model": "custom-model"
+            }
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        let updated = json!({ "name": "Example", "headers": {"X-Tenant": "tenant-a"} });
+
+        let merged = merge_provider_update(existing, updated.as_object());
+
+        assert_eq!(merged.get("apiKey").and_then(Value::as_str), Some("existing-key"));
+        assert_eq!(merged["headers"]["Authorization"].as_str(), Some("Bearer existing-token"));
+        assert_eq!(merged["headers"]["X-API-Key"].as_str(), Some("custom-existing-key"));
+        assert_eq!(merged["headers"]["X-Tenant"].as_str(), Some("tenant-a"));
+        assert_eq!(merged["options"]["model"].as_str(), Some("custom-model"));
+        assert!(merged["options"].get("api_key").is_none());
+        assert!(merged["options"].get("headers").is_none());
     }
 
     #[test]

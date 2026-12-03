@@ -433,8 +433,8 @@ pub fn handle_key(app: &mut App, runtime: &Runtime, tokio: &tokio::runtime::Hand
     match app.mode() {
         ModeKind::Confirm => handle_confirm_key(app, runtime, tokio, key),
         ModeKind::Palette => handle_palette_key(app, runtime, tokio, key),
-        ModeKind::Settings => handle_settings_key(app, runtime, key),
-        ModeKind::ProviderSetup => handle_provider_setup_key(app, runtime, key),
+        ModeKind::Settings => handle_settings_key(app, runtime, tokio, key),
+        ModeKind::ProviderSetup => handle_provider_setup_key(app, runtime, tokio, key),
         ModeKind::ConfigRecovery => handle_config_recovery_key(app, runtime, key),
         ModeKind::Menu => handle_menu_key(app, runtime, tokio, key),
         ModeKind::Picking => handle_pick_key(app, key),
@@ -699,7 +699,12 @@ fn handle_transcript_key(
     }
 }
 
-fn handle_settings_key(app: &mut App, runtime: &Runtime, key: KeyEvent) {
+fn handle_settings_key(
+    app: &mut App,
+    runtime: &Runtime,
+    tokio: &tokio::runtime::Handle,
+    key: KeyEvent,
+) {
     if let Some(input) = &mut app.settings_input {
         match key.code {
             KeyCode::Esc => app.settings_input = None,
@@ -710,14 +715,17 @@ fn handle_settings_key(app: &mut App, runtime: &Runtime, key: KeyEvent) {
             KeyCode::Enter => {
                 let value = input.clone();
                 let key = if app.settings_index == 0 { "model" } else { "defaultAgent" };
-                match persist_config_setting(app, runtime, key, serde_json::Value::String(value)) {
+                match persist_config_setting(
+                    app,
+                    runtime,
+                    tokio,
+                    key,
+                    serde_json::Value::String(value),
+                ) {
                     Ok(()) => {
                         app.settings_input = None;
                         app.settings_notice =
                             "Saved · the new default applies to new runs after restart".into();
-                    }
-                    Err(crate::config_model::ConfigEditError::MissingFile(edit)) => {
-                        request_config_recovery(app, edit);
                     }
                     Err(error) => app.settings_notice = format!("Save failed: {error}"),
                 }
@@ -838,7 +846,7 @@ fn handle_settings_key(app: &mut App, runtime: &Runtime, key: KeyEvent) {
                     ("tui.sessions", json!(app.settings.sessions))
                 }
             };
-            let result = persist_config_setting(app, runtime, key, value);
+            let result = persist_config_setting(app, runtime, tokio, key, value);
             match result {
                 Ok(()) => {
                     if key == "tui.thinkingExpanded" {
@@ -857,11 +865,6 @@ fn handle_settings_key(app: &mut App, runtime: &Runtime, key: KeyEvent) {
                         }
                     )
                 }
-                Err(crate::config_model::ConfigEditError::MissingFile(edit)) => {
-                    app.settings = previous_settings;
-                    app.theme = previous_theme;
-                    request_config_recovery(app, edit);
-                }
                 Err(error) => {
                     app.settings = previous_settings;
                     app.theme = previous_theme;
@@ -873,7 +876,12 @@ fn handle_settings_key(app: &mut App, runtime: &Runtime, key: KeyEvent) {
     }
 }
 
-fn handle_provider_setup_key(app: &mut App, runtime: &Runtime, key: KeyEvent) {
+fn handle_provider_setup_key(
+    app: &mut App,
+    runtime: &Runtime,
+    tokio: &tokio::runtime::Handle,
+    key: KeyEvent,
+) {
     use crate::tui::providers::{Choice, DIALECTS, SetupState, TEMPLATES};
     use crate::tui::state::Mode;
 
@@ -937,7 +945,7 @@ fn handle_provider_setup_key(app: &mut App, runtime: &Runtime, key: KeyEvent) {
                         }
                     };
                     let key = format!("provider.{}", draft.id.trim());
-                    match persist_provider_setting(app, runtime, &key, value) {
+                    match persist_config_setting(app, runtime, tokio, &key, value) {
                         Ok(()) => {
                             if !draft.default_model.trim().is_empty() {
                                 let prefix = format!("{}/", draft.id.trim());
@@ -950,16 +958,11 @@ fn handle_provider_setup_key(app: &mut App, runtime: &Runtime, key: KeyEvent) {
                                 match persist_config_setting(
                                     app,
                                     runtime,
+                                    tokio,
                                     "model",
                                     serde_json::Value::String(model),
                                 ) {
                                     Ok(()) => {}
-                                    Err(crate::config_model::ConfigEditError::MissingFile(
-                                        edit,
-                                    )) => {
-                                        request_config_recovery(app, edit);
-                                        return;
-                                    }
                                     Err(error) => {
                                         app.provider_setup.notice = format!(
                                             "Provider saved, but default model failed: {error}"
@@ -985,9 +988,6 @@ fn handle_provider_setup_key(app: &mut App, runtime: &Runtime, key: KeyEvent) {
                                 },
                             );
                             app.enter(Mode::Settings);
-                        }
-                        Err(crate::config_model::ConfigEditError::MissingFile(edit)) => {
-                            request_config_recovery(app, edit);
                         }
                         Err(error) => app.provider_setup.notice = format!("Save failed: {error}"),
                     }
@@ -1102,121 +1102,27 @@ fn handle_provider_setup_key(app: &mut App, runtime: &Runtime, key: KeyEvent) {
 fn persist_config_setting(
     app: &mut App,
     runtime: &Runtime,
+    tokio: &tokio::runtime::Handle,
     key: &str,
     value: serde_json::Value,
-) -> Result<(), crate::config_model::ConfigEditError> {
-    let mut walk = runtime.config_walk.lock().map_err(|_| {
-        crate::config_model::ConfigEditError::Other("config lock is unavailable".to_string())
-    })?;
-    walk.set(app.settings_area, key, value)?;
-    app.settings = crate::settings::Settings::from_config(&walk.structured).0;
+) -> Result<(), String> {
+    let result = tokio.block_on(crate::daemon::workspace_config_set(
+        &runtime.cwd,
+        app.settings_area,
+        key,
+        value,
+    ))?;
+    let snapshot: crate::config_model::ConfigSnapshot = serde_json::from_value(
+        result.get("snapshot").cloned().ok_or("daemon omitted config snapshot")?,
+    )
+    .map_err(|error| error.to_string())?;
+    let config_walk =
+        crate::config_model::ConfigWalk::from_snapshot(snapshot, &runtime.identity, &runtime.cwd)?;
+    app.settings = crate::settings::Settings::from_config(&config_walk.structured).0;
     app.theme = app.settings.theme;
+    *runtime.config_walk.lock().map_err(|_| "config lock is unavailable".to_string())? =
+        config_walk;
     Ok(())
-}
-
-fn persist_provider_setting(
-    app: &mut App,
-    runtime: &Runtime,
-    key: &str,
-    value: serde_json::Value,
-) -> Result<(), crate::config_model::ConfigEditError> {
-    let mut walk = runtime.config_walk.lock().map_err(|_| {
-        crate::config_model::ConfigEditError::Other("config lock is unavailable".to_string())
-    })?;
-    let target = walk.target_for(app.settings_area);
-    let provider_id = key.strip_prefix("provider.").unwrap_or_default();
-    let existing = walk
-        .layers
-        .iter()
-        .find(|layer| layer.path == target)
-        .and_then(|layer| layer.values.get("provider"))
-        .and_then(|providers| providers.get(provider_id))
-        .and_then(serde_json::Value::as_object)
-        .cloned()
-        .unwrap_or_default();
-    let merged = provider_config_after_edit(existing, value.as_object());
-    walk.set(app.settings_area, key, serde_json::Value::Object(merged))?;
-    app.settings = crate::settings::Settings::from_config(&walk.structured).0;
-    app.theme = app.settings.theme;
-    Ok(())
-}
-
-fn provider_config_after_edit(
-    mut provider: serde_json::Map<String, serde_json::Value>,
-    updated: Option<&serde_json::Map<String, serde_json::Value>>,
-) -> serde_json::Map<String, serde_json::Value> {
-    let options = provider.get("options").and_then(serde_json::Value::as_object).cloned();
-
-    if !["apiKey", "api_key", "key", "token"].iter().any(|key| provider.contains_key(*key)) {
-        if let Some(secret) = options.as_ref().and_then(|options| {
-            ["apiKey", "api_key", "key", "token"].iter().find_map(|key| options.get(*key).cloned())
-        }) {
-            provider.insert("apiKey".into(), secret);
-        }
-    }
-    for alias in ["api_key", "key", "token"] {
-        if !provider.contains_key("apiKey") {
-            if let Some(secret) = provider.get(alias).cloned() {
-                provider.insert("apiKey".into(), secret);
-            }
-        }
-    }
-
-    let mut headers =
-        provider.get("headers").and_then(serde_json::Value::as_object).cloned().unwrap_or_default();
-    if let Some(legacy_headers) = options
-        .as_ref()
-        .and_then(|options| options.get("headers"))
-        .and_then(serde_json::Value::as_object)
-    {
-        headers.extend(legacy_headers.clone());
-    }
-    if let Some(updated_headers) =
-        updated.and_then(|fields| fields.get("headers")).and_then(serde_json::Value::as_object)
-    {
-        headers.extend(updated_headers.clone());
-    }
-    if !headers.is_empty() || provider.contains_key("headers") || options.is_some() {
-        provider.insert("headers".into(), serde_json::Value::Object(headers));
-    }
-
-    if let Some(updated) = updated {
-        for (name, value) in updated {
-            if name != "headers" {
-                provider.insert(name.clone(), value.clone());
-            }
-        }
-    }
-
-    // Promote the supported connection fields to their canonical locations.
-    // Retain any other options, such as model overrides.
-    let remove_options = if let Some(options) =
-        provider.get_mut("options").and_then(serde_json::Value::as_object_mut)
-    {
-        for name in [
-            "apiKey", "api_key", "key", "token", "baseURL", "base_url", "baseUrl", "endpoint",
-            "headers",
-        ] {
-            options.remove(name);
-        }
-        options.is_empty()
-    } else {
-        false
-    };
-    if remove_options {
-        provider.remove("options");
-    }
-    for alias in ["api_key", "key", "token"] {
-        provider.remove(alias);
-    }
-    provider
-}
-
-fn request_config_recovery(app: &mut App, edit: crate::config_model::PendingConfigEdit) {
-    app.settings_input = None;
-    app.pending_config_edit = Some(edit);
-    app.settings_notice = "No changes have been written yet".into();
-    app.enter(crate::tui::state::Mode::ConfigRecovery);
 }
 
 fn handle_config_recovery_key(app: &mut App, runtime: &Runtime, key: KeyEvent) {
@@ -1478,38 +1384,6 @@ mod tests {
     #[test]
     fn malformed_followed_events_are_ignored() {
         assert!(followed_event(&serde_json::json!({"type": "session.text.delta"})).is_none());
-    }
-
-    #[test]
-    fn blank_provider_secret_fields_preserve_legacy_credentials() {
-        let existing = serde_json::json!({
-            "api": "openai-compatible",
-            "options": {
-                "api_key": "existing-key",
-                "headers": {
-                    "Authorization": "Bearer existing-token",
-                    "X-API-Key": "custom-existing-key"
-                },
-                "model": "custom-model"
-            }
-        })
-        .as_object()
-        .unwrap()
-        .clone();
-        let updated = serde_json::json!({
-            "name": "Example",
-            "headers": {"X-Tenant": "tenant-a"}
-        });
-
-        let merged = provider_config_after_edit(existing, updated.as_object());
-
-        assert_eq!(merged.get("apiKey").and_then(|value| value.as_str()), Some("existing-key"));
-        assert_eq!(merged["headers"]["Authorization"].as_str(), Some("Bearer existing-token"));
-        assert_eq!(merged["headers"]["X-API-Key"].as_str(), Some("custom-existing-key"));
-        assert_eq!(merged["headers"]["X-Tenant"].as_str(), Some("tenant-a"));
-        assert_eq!(merged["options"]["model"].as_str(), Some("custom-model"));
-        assert!(merged["options"].get("api_key").is_none());
-        assert!(merged["options"].get("headers").is_none());
     }
 }
 
