@@ -791,7 +791,9 @@ mod tests {
             args.windows(3).any(|triple| triple[0] == "--ro-bind" && triple[2] == "/workspace")
         );
         assert!(
-            !args.windows(3).any(|triple| triple == ["--bind", workspace.to_str().unwrap(), "/workspace"]),
+            !args
+                .windows(3)
+                .any(|triple| triple == ["--bind", workspace.to_str().unwrap(), "/workspace"]),
             "a read-only capability must never create a writable workspace bind"
         );
         assert!(args.ends_with(&["/run/picogent/worker".to_owned(), "__worker".to_owned()]));
