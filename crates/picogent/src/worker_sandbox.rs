@@ -5,8 +5,8 @@
 //! sandbox; the cgroup lease must contain the gated launcher before it runs.
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
-use neurust::tool::ApprovedExternalPath;
 use neurust::tool::worker::WorkspaceAccess;
+use neurust::tool::{ApprovedExternalPath, Tool};
 use std::path::{Path, PathBuf};
 #[cfg(target_os = "linux")]
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -185,6 +185,23 @@ fn fixed_runtime_directory(path: &Path) -> bool {
     ["/etc", "/etc/ssl", "/opt", "/workspace", "/run", "/run/picogent", "/tmp", "/proc", "/dev"]
         .iter()
         .any(|directory| path == Path::new(directory))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ToolExecutionRoute {
+    Worker,
+    DaemonService,
+    Reject,
+}
+
+pub(crate) fn execution_route(tool: &dyn Tool) -> ToolExecutionRoute {
+    if tool.worker_spec().is_some() {
+        ToolExecutionRoute::Worker
+    } else if tool.runs_in_daemon() {
+        ToolExecutionRoute::DaemonService
+    } else {
+        ToolExecutionRoute::Reject
+    }
 }
 
 /// A verified daemon-created private Unix socket path for one execution.
@@ -912,6 +929,53 @@ fn find_executable(name: &str) -> Result<PathBuf, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct RouteFixture {
+        worker: bool,
+        daemon_service: bool,
+    }
+
+    impl Tool for RouteFixture {
+        fn name(&self) -> &'static str {
+            "route_fixture"
+        }
+
+        fn description(&self) -> &'static str {
+            "execution route fixture"
+        }
+
+        fn worker_spec(&self) -> Option<neurust::tool::worker::WorkerTool> {
+            self.worker.then_some(neurust::tool::worker::WorkerTool::Read)
+        }
+
+        fn runs_in_daemon(&self) -> bool {
+            self.daemon_service
+        }
+
+        fn schema(&self) -> serde_json::Value {
+            serde_json::json!({"type": "object"})
+        }
+
+        fn execute<'a>(
+            &'a self,
+            _context: &'a neurust::tool::ToolContext,
+            _input: serde_json::Value,
+        ) -> futures_util::future::BoxFuture<'a, neurust::Result<neurust::tool::ToolOutput>>
+        {
+            Box::pin(async { Ok(neurust::tool::ToolOutput::default()) })
+        }
+    }
+
+    #[test]
+    fn only_explicit_daemon_services_can_bypass_the_worker() {
+        let ordinary = RouteFixture { worker: false, daemon_service: false };
+        let question = RouteFixture { worker: false, daemon_service: true };
+        let worker = RouteFixture { worker: true, daemon_service: true };
+
+        assert_eq!(execution_route(&ordinary), ToolExecutionRoute::Reject);
+        assert_eq!(execution_route(&question), ToolExecutionRoute::DaemonService);
+        assert_eq!(execution_route(&worker), ToolExecutionRoute::Worker);
+    }
 
     #[test]
     fn worker_limits_reject_unbounded_or_zero_values() {

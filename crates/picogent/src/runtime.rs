@@ -10,10 +10,16 @@
 
 use crate::config_model::ConfigWalk;
 use crate::settings::Settings;
+#[cfg(not(target_os = "linux"))]
+use crate::worker_sandbox::{ToolExecutionRoute, execution_route};
+#[cfg(not(target_os = "linux"))]
+use futures_util::future::BoxFuture;
 use neurust::bus::Bus;
 use neurust::catalog::Catalog;
 use neurust::command::Command;
 use neurust::config::Config;
+#[cfg(not(target_os = "linux"))]
+use neurust::error::Error;
 use neurust::mcp::McpRegistry;
 use neurust::permission::{Mode, Permissions};
 use neurust::provider::registry::Registry;
@@ -21,8 +27,12 @@ use neurust::registry::{ReloadReport, ToolEdit};
 use neurust::session::{Recovery, SessionManager, discover_commands, discover_skills};
 use neurust::skill::Skill;
 use neurust::tool::ToolRegistry;
+#[cfg(not(target_os = "linux"))]
+use neurust::tool::{Tool, ToolContext, ToolExecutionCapabilities, ToolExecutor, ToolOutput};
 use neurust_store::Store;
 use neurust_tools::search::consent::ConsentGate;
+#[cfg(not(target_os = "linux"))]
+use serde_json::Value;
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::Mutex;
@@ -294,6 +304,8 @@ impl Runtime {
         #[cfg(target_os = "linux")]
         let manager = manager
             .with_tool_executor(Arc::new(crate::worker_executor::LinuxSandboxExecutor::new()));
+        #[cfg(not(target_os = "linux"))]
+        let manager = manager.with_tool_executor(Arc::new(UnsupportedSandboxExecutor));
         // The channel starts unanswerable and every front end has to say it can
         // take questions, because the failure for forgetting is a headless run
         // parked on a prompt nobody will ever read.
@@ -450,6 +462,28 @@ impl Runtime {
             .unwrap_or_else(|| {
                 "none configured (set `model` or export a provider API key)".to_string()
             })
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+struct UnsupportedSandboxExecutor;
+
+#[cfg(not(target_os = "linux"))]
+impl ToolExecutor for UnsupportedSandboxExecutor {
+    fn execute<'a>(
+        &'a self,
+        tool: Arc<dyn Tool>,
+        context: &'a ToolContext,
+        input: Value,
+        _capabilities: ToolExecutionCapabilities,
+    ) -> BoxFuture<'a, neurust::Result<ToolOutput>> {
+        Box::pin(async move {
+            match execution_route(tool.as_ref()) {
+                ToolExecutionRoute::DaemonService => return tool.execute(context, input).await,
+                ToolExecutionRoute::Worker | ToolExecutionRoute::Reject => {}
+            }
+            Err(Error::tool(tool.name(), "verified worker sandbox is unavailable on this platform"))
+        })
     }
 }
 

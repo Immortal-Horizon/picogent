@@ -5,6 +5,8 @@
 //! executor.
 
 use crate::egress_broker::{self, ExecutionGrant};
+use crate::worker_sandbox::ToolExecutionRoute;
+use crate::worker_sandbox::execution_route;
 use crate::worker_sandbox::{
     BrokerSocket, CgroupLease, GatedWorker, VerifiedBubblewrap, VerifiedWorker, WorkerLimits,
     WorkspaceGrant, bubblewrap_arguments, spawn_gated,
@@ -143,8 +145,15 @@ impl ToolExecutor for LinuxSandboxExecutor {
         capabilities: ToolExecutionCapabilities,
     ) -> BoxFuture<'a, neurust::Result<ToolOutput>> {
         Box::pin(async move {
-            if tool.worker_spec().is_none() {
-                return tool.execute(context, input).await;
+            match execution_route(tool.as_ref()) {
+                ToolExecutionRoute::DaemonService => return tool.execute(context, input).await,
+                ToolExecutionRoute::Reject => {
+                    return Err(Error::tool(
+                        tool.name(),
+                        "has no verified isolated worker contract",
+                    ));
+                }
+                ToolExecutionRoute::Worker => {}
             }
             self.execute_worker(tool.clone(), context, input, capabilities)
                 .await
