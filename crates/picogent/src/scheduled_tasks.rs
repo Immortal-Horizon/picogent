@@ -6,6 +6,8 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
+const VERIFIED_SCHEDULED_WORKER_TOOLS: &[&str] =
+    &["read", "glob", "grep", "write", "edit", "patch", "webfetch", "browser"];
 
 #[derive(Clone, Debug)]
 pub struct Candidate {
@@ -209,6 +211,12 @@ pub fn validate(file: &TaskFile) -> Result<(), String> {
         for grant in &task.policy.tools {
             if grant.name.trim().is_empty() {
                 return Err(format!("task {:?} has an empty tool grant name", task.id));
+            }
+            if !VERIFIED_SCHEDULED_WORKER_TOOLS.contains(&grant.name.as_str()) {
+                return Err(format!(
+                    "task {:?} tool {:?} has no verified scheduled worker backend",
+                    task.id, grant.name
+                ));
             }
             if !tool_names.insert(grant.name.as_str()) {
                 return Err(format!(
@@ -584,6 +592,12 @@ overdue = "within_grace"
     #[test]
     fn rejects_ambiguous_or_empty_task_policy_grants() {
         let directory = tempfile::tempdir().expect("temporary workspace");
+        let source =
+            valid_in_workspace(directory.path()).replace("name = \"webfetch\"", "name = \"shell\"");
+        let file = parse(&source).expect("unsupported worker grant parses");
+        let error = validate(&file).expect_err("unverified tools cannot run unattended");
+        assert!(error.contains("no verified scheduled worker backend"));
+
         let source = valid_in_workspace(directory.path())
             + "\n[[tasks.policy.tools]]\nname = \"read\"\nresources = [\"**\"]\nmemory_bytes = 16777216\nprocess_count = 1\n";
         let file = parse(&source).expect("duplicate grants parse");
