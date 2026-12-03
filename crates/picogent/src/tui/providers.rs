@@ -200,6 +200,7 @@ impl ProviderDraft {
                 })
             })
             .and_then(Value::as_str);
+        let secret_presence = entry.and_then(|value| value.get("_picogentSecretPresence"));
         Self {
             id: id.into(),
             name: string("name"),
@@ -227,9 +228,18 @@ impl ProviderDraft {
                 .to_string(),
             api_key: String::new(),
             authorization: String::new(),
-            api_key_configured: api_key.is_some_and(|value| !value.is_empty()),
-            authorization_configured: authorization.is_some_and(|value| !value.is_empty()),
-            other_secret_headers_configured,
+            api_key_configured: secret_presence
+                .and_then(|presence| presence.get("apiKey"))
+                .and_then(Value::as_bool)
+                .unwrap_or_else(|| api_key.is_some_and(|value| !value.is_empty())),
+            authorization_configured: secret_presence
+                .and_then(|presence| presence.get("authorization"))
+                .and_then(Value::as_bool)
+                .unwrap_or_else(|| authorization.is_some_and(|value| !value.is_empty())),
+            other_secret_headers_configured: secret_presence
+                .and_then(|presence| presence.get("otherHeaders"))
+                .and_then(Value::as_bool)
+                .unwrap_or(other_secret_headers_configured),
             timeout_ms: entry
                 .and_then(|value| value.get("timeoutMs"))
                 .and_then(Value::as_u64)

@@ -90,6 +90,10 @@ async fn ui_runtime_uses_only_the_redacted_daemon_config_snapshot() {
     );
     assert_eq!(runtime.config.model.as_deref(), Some("original/model"));
     assert!(!runtime.config.document.to_string().contains("client-secret"));
+    let provider =
+        picogent::tui::providers::ProviderDraft::from_config("original", &runtime.config.document);
+    assert!(provider.api_key_configured, "redacted UI should know a key exists");
+    assert!(provider.api_key.is_empty(), "redacted UI config must not contain the key");
 
     let edit = picogent::daemon::workspace_config_set(
         &runtime.cwd,

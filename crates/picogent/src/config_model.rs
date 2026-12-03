@@ -439,9 +439,53 @@ fn redact_provider_secrets(config: &Value) -> Value {
         return safe;
     };
     for provider in providers.values_mut() {
+        let presence = provider_secret_presence(provider);
         redact_provider_value(provider);
+        if let Some(provider) = provider.as_object_mut() {
+            provider.insert("_picogentSecretPresence".into(), presence);
+        }
     }
     safe
+}
+
+fn provider_secret_presence(provider: &Value) -> Value {
+    let key_configured =
+        ["apiKey", "api_key", "key", "token"].iter().any(|name| {
+            provider.get(*name).and_then(Value::as_str).is_some_and(|secret| !secret.is_empty())
+        }) || provider.get("options").and_then(Value::as_object).is_some_and(|options| {
+            ["apiKey", "api_key", "key", "token"].iter().any(|name| {
+                options.get(*name).and_then(Value::as_str).is_some_and(|secret| !secret.is_empty())
+            })
+        });
+    let headers = provider
+        .get("headers")
+        .and_then(Value::as_object)
+        .into_iter()
+        .flat_map(|headers| headers.iter())
+        .chain(
+            provider
+                .get("options")
+                .and_then(|options| options.get("headers"))
+                .and_then(Value::as_object)
+                .into_iter()
+                .flat_map(|headers| headers.iter()),
+        );
+    let mut authorization = false;
+    let mut other_headers = false;
+    for (name, value) in headers {
+        if value.as_str().is_some_and(|secret| !secret.is_empty()) && is_secret_header(name) {
+            if name.eq_ignore_ascii_case("authorization") {
+                authorization = true;
+            } else {
+                other_headers = true;
+            }
+        }
+    }
+    serde_json::json!({
+        "apiKey": key_configured,
+        "authorization": authorization,
+        "otherHeaders": other_headers,
+    })
 }
 
 fn redact_provider_value(value: &mut Value) {
@@ -545,6 +589,11 @@ mod tests {
         ] {
             assert!(!encoded.contains(secret), "snapshot leaked {secret}");
         }
+        assert!(
+            snapshot.tree["provider"]["example"]["_picogentSecretPresence"]["apiKey"]
+                .as_bool()
+                .unwrap()
+        );
         assert_eq!(snapshot.tree["provider"]["example"]["headers"]["X-Tenant"], "tenant-a");
         assert_eq!(snapshot.layers[0].values["provider"]["example"]["options"]["model"], "model-a");
     }
