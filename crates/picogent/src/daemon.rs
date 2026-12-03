@@ -578,6 +578,7 @@ impl DaemonState {
                 return serde_json::json!({
                     "generation": active.generation,
                     "enabled_tasks": active.config.tasks.iter().filter(|task| task.enabled).count(),
+                    "verified_worker_backend_available": cfg!(target_os = "linux"),
                     "hardlink_override_tasks": active.config.tasks.iter()
                         .filter(|task| task.enabled && task.policy.allow_hardlink_writes)
                         .map(|task| task.id.clone())
@@ -606,6 +607,7 @@ impl DaemonState {
         serde_json::json!({
             "generation": stored_generation,
             "enabled_tasks": definitions.iter().filter(|task| task.enabled).count(),
+            "verified_worker_backend_available": cfg!(target_os = "linux"),
             "tasks": tasks,
             "reload_required": reload_required,
             "candidate_error": candidate_error,
@@ -2434,6 +2436,11 @@ pub async fn schedule_status() -> Result<(), String> {
         response.data["generation"].as_u64().unwrap_or_default(),
         response.data["enabled_tasks"].as_u64().unwrap_or_default()
     );
+    if !response.data["verified_worker_backend_available"].as_bool().unwrap_or(false) {
+        println!(
+            "warning: scheduled AI execution is unavailable on this platform; runs fail closed"
+        );
+    }
     if response.data["reload_required"].as_bool().unwrap_or(false) {
         println!(
             "tasks.toml has unapplied changes; run `picogent schedule reload` to activate them"
