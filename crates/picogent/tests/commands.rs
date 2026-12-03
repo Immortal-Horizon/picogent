@@ -41,6 +41,19 @@ fn notice(app: &App) -> String {
     text
 }
 
+#[test]
+fn mcp_status_comes_from_the_daemon_workspace() {
+    let harness = harness();
+    let status = harness
+        .tokio
+        .block_on(picogent::daemon::workspace_mcp_status(&harness.runtime.cwd))
+        .expect("daemon workspace MCP status");
+
+    assert!(status["servers"].is_array());
+    assert!(status["failures"].is_array());
+    assert!(status["tool_count"].is_u64());
+}
+
 // The palette must not lie
 
 /// Every command in the palette is one `App::command` actually handles.

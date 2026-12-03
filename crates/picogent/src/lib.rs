@@ -117,10 +117,16 @@ pub fn dispatch(args: Cli) -> Result<(), String> {
             *format,
         ));
     }
-    let runtime = tokio.block_on(Runtime::new(cwd, front_end)).map_err(|err| err.to_string())?;
-
     match front_end {
-        FrontEnd::Terminal => tui::run(&runtime, tokio.handle()).map_err(|err| err.to_string()),
-        FrontEnd::Headless(_) => tokio.block_on(commands::run(&runtime, args)),
+        FrontEnd::Terminal => {
+            let runtime =
+                tokio.block_on(Runtime::new_ui_client(cwd)).map_err(|err| err.to_string())?;
+            tui::run(&runtime, tokio.handle()).map_err(|err| err.to_string())
+        }
+        FrontEnd::Headless(_) => {
+            let runtime =
+                tokio.block_on(Runtime::new(cwd, front_end)).map_err(|err| err.to_string())?;
+            tokio.block_on(commands::run(&runtime, args))
+        }
     }
 }

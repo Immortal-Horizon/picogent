@@ -930,6 +930,18 @@ where
                     Err(error) => ("error", serde_json::json!({"error": error})),
                 }
             }
+            "workspace.mcp_status" => {
+                let result = match (request.workspace.as_deref(), request.mode.as_deref()) {
+                    (Some(workspace), Some(mode)) => {
+                        workspace_mcp_status_in_daemon(&state, workspace, mode).await
+                    }
+                    _ => Err("workspace.mcp_status requires workspace and mode".to_string()),
+                };
+                match result {
+                    Ok(data) => ("ok", data),
+                    Err(error) => ("error", serde_json::json!({"error": error})),
+                }
+            }
             "workspace.reload" => {
                 let result = match (request.workspace.as_deref(), request.mode.as_deref()) {
                     (Some(workspace), Some(mode)) => state.runtime(workspace, mode).await,
@@ -1613,6 +1625,22 @@ async fn session_cursor_in_daemon(
     let runtime = state.runtime(workspace, mode).await?;
     let session = session_in_workspace(&runtime, session_id)?;
     runtime.manager.replay_cursor(&session.id).map_err(|err| err.to_string())
+}
+
+async fn workspace_mcp_status_in_daemon(
+    state: &DaemonState,
+    workspace: &str,
+    mode: &str,
+) -> Result<serde_json::Value, String> {
+    let runtime = state.runtime(workspace, mode).await?;
+    let registry = runtime.mcp.lock().await.clone();
+    Ok(serde_json::json!({
+        "servers": registry.server_names(),
+        "failures": registry.failures().iter().map(|failure| {
+            serde_json::json!({ "server": failure.server, "reason": failure.reason })
+        }).collect::<Vec<_>>(),
+        "tool_count": registry.tools().len(),
+    }))
 }
 
 async fn workspace_agents_in_daemon(
@@ -3481,6 +3509,33 @@ pub async fn workspace_agents(workspace: &std::path::Path) -> Result<Vec<AgentSu
             .ok_or_else(|| "daemon returned invalid workspace.agents response".to_string())?,
     )
     .map_err(|error| format!("daemon returned invalid workspace.agents response: {error}"))
+}
+
+/// Reports the MCP connections owned by the daemon's workspace runtime.
+pub async fn workspace_mcp_status(
+    workspace: &std::path::Path,
+) -> Result<serde_json::Value, String> {
+    let response = request(
+        "workspace.mcp_status",
+        Some(&workspace.to_string_lossy()),
+        Some("terminal"),
+        None,
+        None,
+        None,
+        serde_json::Value::Null,
+    )
+    .await?;
+    if response.protocol != PROTOCOL_VERSION || response.status != "ok" {
+        return Err(response
+            .data
+            .get("error")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                format!("daemon rejected workspace.mcp_status: {}", response.status)
+            }));
+    }
+    Ok(response.data)
 }
 
 pub async fn session_shell_jobs(

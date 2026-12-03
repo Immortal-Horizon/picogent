@@ -3699,29 +3699,33 @@ impl App {
 
     /// `/mcp` — which configured servers are connected and which are not.
     async fn mcp(&mut self, runtime: &Runtime) {
-        // Cloned out of the mutex rather than held across the `rows.push`, so a redraw
-        // cannot block on a lock this method is holding.
-        let registry = runtime.mcp.lock().await.clone();
-        let names = registry.server_names();
-        let failures = registry.failures();
-        let mut text = if names.is_empty() {
-            "no MCP servers are connected".to_string()
-        } else {
-            format!("{} MCP server(s) connected", names.len())
-        };
-        for name in &names {
-            write!(text, "\n  {name}").ok();
+        match crate::daemon::workspace_mcp_status(&runtime.cwd).await {
+            Ok(status) => {
+                let names = status["servers"].as_array().cloned().unwrap_or_default();
+                let failures = status["failures"].as_array().cloned().unwrap_or_default();
+                let mut text = if names.is_empty() {
+                    "no MCP servers are connected".to_string()
+                } else {
+                    format!("{} MCP server(s) connected", names.len())
+                };
+                for name in names.iter().filter_map(serde_json::Value::as_str) {
+                    write!(text, "\n  {name}").ok();
+                }
+                for failure in failures {
+                    let server = failure["server"].as_str().unwrap_or("unknown server");
+                    let reason = failure["reason"].as_str().unwrap_or("connection failed");
+                    write!(text, "\n  {server} — {reason}").ok();
+                }
+                if !names.is_empty() {
+                    let count = status["tool_count"].as_u64().unwrap_or_default();
+                    write!(text, "\n{count} tool(s) offered").ok();
+                }
+                self.push_row(Row::Notice { text });
+            }
+            Err(error) => {
+                self.push_row(Row::Notice { text: format!("could not read MCP status: {error}") })
+            }
         }
-        // Failures are listed even when nothing connected, because "no servers"
-        // and "every server you configured failed" are different situations and
-        // the second is the one worth knowing about.
-        for failure in failures {
-            write!(text, "\n  {} — {}", failure.server, failure.reason).ok();
-        }
-        if !names.is_empty() {
-            write!(text, "\n{} tool(s) offered", registry.tools().len()).ok();
-        }
-        self.push_row(Row::Notice { text });
     }
 
     /// `/context` — how much of the model's context window this session is using.

@@ -198,7 +198,17 @@ impl Runtime {
         let config = Config::load(&identity, &cwd)?;
         let store =
             Arc::new(Store::open(&identity.paths().database).map_err(|err| err.to_string())?);
-        Self::with_config(cwd, config, store, front_end, identity, None, None).await
+        Self::with_config(cwd, config, store, front_end, identity, None, None, true).await
+    }
+
+    /// Builds the terminal client's local view without opening the user database
+    /// or connecting to MCP servers. Agent state and tool connections belong to
+    /// the daemon; the terminal keeps only its local configuration view.
+    pub async fn new_ui_client(cwd: PathBuf) -> Result<Self, String> {
+        let identity = Arc::new(crate::identity::identity());
+        let config = Config::load(&identity, &cwd)?;
+        let store = Arc::new(Store::memory().map_err(|err| err.to_string())?);
+        Self::with_config(cwd, config, store, FrontEnd::Terminal, identity, None, None, false).await
     }
 
     /// Builds a runtime over an existing store, so tests can inject one.
@@ -214,7 +224,7 @@ impl Runtime {
     ) -> Result<Self, String> {
         let identity = Arc::new(crate::identity::identity());
         let config = Config::load(&identity, &cwd)?;
-        Self::with_config(cwd, config, Arc::new(store), front_end, identity, None, None).await
+        Self::with_config(cwd, config, Arc::new(store), front_end, identity, None, None, true).await
     }
 
     /// Builds a workspace runtime over the daemon's shared per-user store.
@@ -235,7 +245,7 @@ impl Runtime {
     ) -> Result<Self, String> {
         let identity = Arc::new(crate::identity::identity());
         let config = Config::load(&identity, &cwd)?;
-        Self::with_config(cwd, config, store, front_end, identity, None, None).await
+        Self::with_config(cwd, config, store, front_end, identity, None, None, true).await
     }
 
     /// Builds a daemon workspace runtime using the daemon's workspace event bus.
@@ -262,7 +272,8 @@ impl Runtime {
     ) -> Result<Self, String> {
         let identity = Arc::new(crate::identity::identity());
         let config = Config::load(&identity, &cwd)?;
-        Self::with_config(cwd, config, store, front_end, identity, Some(bus), tool_access).await
+        Self::with_config(cwd, config, store, front_end, identity, Some(bus), tool_access, true)
+            .await
     }
 
     /// The wiring, given everything it needs.
@@ -274,6 +285,7 @@ impl Runtime {
         identity: Arc<neurust::Identity>,
         bus: Option<Bus>,
         tool_access: Option<neurust::permission::ToolAccessPolicy>,
+        connect_mcp: bool,
     ) -> Result<Self, String> {
         let (settings, settings_problems) = Settings::from_config(&config);
         let config_walk = ConfigWalk::from_config(&config, &identity, &cwd)?;
@@ -298,8 +310,12 @@ impl Runtime {
         let tools =
             Arc::new(neurust_tools::from_config_with_consent(&config, Some(consent), &identity));
 
-        let mcp =
-            Arc::new(Mutex::new(Arc::new(McpRegistry::connect_all(&config.mcp, &identity).await)));
+        let mcp_registry = if connect_mcp {
+            McpRegistry::connect_all(&config.mcp, &identity).await
+        } else {
+            McpRegistry::new()
+        };
+        let mcp = Arc::new(Mutex::new(Arc::new(mcp_registry)));
         let skills = Arc::new(std::sync::Mutex::new(discover_skills(&cwd, &cwd, &identity)));
         let commands = Arc::new(std::sync::Mutex::new(discover_commands(&cwd, &cwd, &identity)));
         {
