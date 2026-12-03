@@ -196,8 +196,7 @@ fn scrolling_is_clamped_to_the_transcript() {
 #[test]
 fn every_palette_command_is_implemented() {
     let harness = harness();
-    let tokio = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("tokio");
-    let handle = tokio.handle().clone();
+    let handle = harness.tokio.handle().clone();
     let mut app = harness.app();
 
     for (command, _) in picogent::tui::ui::palette_entries() {
@@ -225,8 +224,7 @@ fn every_palette_command_is_implemented() {
 #[test]
 fn rename_from_the_palette_actually_renames() {
     let harness = harness();
-    let tokio = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("tokio");
-    let handle = tokio.handle().clone();
+    let handle = harness.tokio.handle().clone();
     let mut app = harness.app();
     // A fresh store has no sessions, and the app opens on the newest one.
     app.new_session(&harness.runtime, &handle);
@@ -247,8 +245,7 @@ fn rename_from_the_palette_actually_renames() {
 #[test]
 fn palette_commands_survive_an_empty_app() {
     let harness = harness();
-    let tokio = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("tokio");
-    let handle = tokio.handle().clone();
+    let handle = harness.tokio.handle().clone();
     let mut app = harness.app();
     app.session_id = None;
     app.rows.clear();
@@ -368,24 +365,20 @@ fn a_step_with_no_usage_prints_nothing() {
 fn the_view_total_matches_the_session_row() {
     let harness = harness();
     let store = &harness.runtime.store;
-    store
-        .exec(|connection| {
-            connection.execute(
-                "INSERT INTO project (id, directory, created_at) VALUES ('prj_x', '/w', 0)",
-                [],
-            )?;
-            connection.execute(
-                "INSERT INTO session (id, project_id, created_at, updated_at)
-                 VALUES ('ses_cost', 'prj_x', 0, 0)",
-                [],
-            )?;
-            Ok(())
-        })
-        .expect("seed");
+    let session = harness
+        .tokio
+        .block_on(picogent::daemon::create_session(
+            &harness.runtime.cwd,
+            "terminal",
+            picogent::daemon::CreateSessionRequest::default(),
+        ))
+        .expect("create session through daemon");
+    let session_id = session.id;
+    let message_id = format!("msg_{session_id}");
 
     let message = neurust_store::Message {
-        id: "msg_a1".to_string(),
-        session_id: "ses_cost".to_string(),
+        id: message_id.clone(),
+        session_id: session_id.clone(),
         role: neurust_store::Role::Assistant,
         created_at: 1,
         completed_at: Some(1),
@@ -399,20 +392,29 @@ fn the_view_total_matches_the_session_row() {
     store.insert_message(&message).expect("message");
     store
         .append_event_and_project(
-            "ses_cost",
+            &session_id,
             "session.step.ended",
-            "{\"assistantMessageID\":\"msg_a1\",\"sessionID\":\"ses_cost\",\"finish\":\"stop\",\"cost\":0.25,\"tokens\":{\"input\":1000,\"output\":500,\"reasoning\":100,\"cacheRead\":200}}")
+            &serde_json::json!({
+                "assistantMessageID": message_id,
+                "sessionID": session_id,
+                "finish": "stop",
+                "cost": 0.25,
+                "tokens": {"input": 1000, "output": 500, "reasoning": 100, "cacheRead": 200}
+            })
+            .to_string(),
+        )
         .expect("step");
 
     let mut app = harness.app();
-    app.session_id = Some("ses_cost".to_string());
+    app.session_id = Some(session_id.clone());
+    app.spent = picogent::tui::state::Spent::default();
     app.on_event(
         &harness.runtime,
         &event_with_session(
-            "ses_cost",
+            &session_id,
             "session.step.ended",
             serde_json::json!({
-                "assistantMessageID": "msg_a1",
+                "assistantMessageID": message_id,
                 "tokens": {"input": 1000, "output": 500, "reasoning": 100, "cacheRead": 200},
                 "cost": 0.25,
                 "durationMs": 1500,
@@ -420,7 +422,7 @@ fn the_view_total_matches_the_session_row() {
         ),
     );
 
-    let row = store.session("ses_cost").unwrap().unwrap();
+    let row = store.session(&session_id).unwrap().unwrap();
     assert_eq!(row.tokens.input, 1000, "the projection did not roll the step up");
     assert_eq!(app.spent.tokens, row.tokens.input + row.tokens.output + row.tokens.reasoning);
     assert_eq!(app.spent.cached, row.tokens.cache_read);
@@ -439,29 +441,27 @@ fn the_view_total_matches_the_session_row() {
 fn reopening_a_session_restores_its_totals() {
     let harness = harness();
     let store = &harness.runtime.store;
-    store
-        .exec(|connection| {
-            connection.execute(
-                "INSERT INTO project (id, directory, created_at) VALUES ('prj_y', '/w', 0)",
-                [],
-            )?;
-            // Sessions first: a message is foreign-keyed to one, so inserting it
-            // before the row exists fails — which is the constraint working.
-            for (id, _) in [("ses_a", 0.10), ("ses_b", 0.40)] {
-                connection.execute(
-                    "INSERT INTO session (id, project_id, created_at, updated_at) VALUES (?1, 'prj_y', 0, 0)",
-                    [id],
-                )?;
-            }
-
-            Ok(())
+    let sessions = ["session a", "session b"]
+        .into_iter()
+        .map(|title| {
+            harness
+                .tokio
+                .block_on(picogent::daemon::create_session(
+                    &harness.runtime.cwd,
+                    "terminal",
+                    picogent::daemon::CreateSessionRequest {
+                        title: Some(title.to_string()),
+                        ..Default::default()
+                    },
+                ))
+                .expect("create session through daemon")
         })
-        .expect("seed");
+        .collect::<Vec<_>>();
 
-    for (id, cost) in [("ses_a", 0.10), ("ses_b", 0.40)] {
+    for (session, cost) in sessions.iter().zip([0.10, 0.40]) {
         let message = neurust_store::Message {
-            id: format!("msg_{id}"),
-            session_id: id.to_string(),
+            id: format!("msg_{}", session.id),
+            session_id: session.id.clone(),
             role: neurust_store::Role::Assistant,
             created_at: 1,
             completed_at: Some(1),
@@ -481,11 +481,11 @@ fn reopening_a_session_restores_its_totals() {
         store.insert_message(&message).expect("message");
     }
     let mut app = harness.app();
-    app.session_id = Some("ses_a".to_string());
+    app.session_id = Some(sessions[0].id.clone());
     app.load_current(&harness.runtime);
     assert!((app.spent.cost - 0.10).abs() < 1e-9, "{:?}", app.spent);
 
-    app.session_id = Some("ses_b".to_string());
+    app.session_id = Some(sessions[1].id.clone());
     app.load_current(&harness.runtime);
     assert!(
         (app.spent.cost - 0.40).abs() < 1e-9,

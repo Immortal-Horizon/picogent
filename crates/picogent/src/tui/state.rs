@@ -2229,7 +2229,12 @@ impl App {
     /// screen's business, and listing it would invite the user to stop someone
     /// else's work by pressing `k`.
     pub fn begin_jobs(&mut self, runtime: &Runtime, tokio: &tokio::runtime::Handle) {
-        let session = self.session_id.clone().unwrap_or_default();
+        let Some(session) = self.session_id.clone() else {
+            self.jobs.clear();
+            self.jobs_index = 0;
+            self.enter(Mode::Jobs);
+            return;
+        };
         self.jobs = match tokio.block_on(crate::daemon::session_shell_jobs(&runtime.cwd, &session))
         {
             Ok(jobs) => jobs,

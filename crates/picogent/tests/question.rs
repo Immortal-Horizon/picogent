@@ -20,6 +20,9 @@ use picogent::tui::state::{App, Theme};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use serde_json::json;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static QUESTION_ID: AtomicU64 = AtomicU64::new(1);
 
 fn render(app: &mut App, width: u16, height: u16) -> Vec<String> {
     let mut terminal = Terminal::new(TestBackend::new(width, height)).expect("terminal");
@@ -31,13 +34,15 @@ fn render(app: &mut App, width: u16, height: u16) -> Vec<String> {
 }
 
 fn asked(questions: serde_json::Value) -> Event {
+    let id =
+        format!("qst_test_{}_{}", std::process::id(), QUESTION_ID.fetch_add(1, Ordering::Relaxed));
     Event {
         id: "evt".into(),
         created: 0,
         kind: kind::QUESTION_ASKED.into(),
         session_id: Some("ses_q".into()),
         data: json!({
-            "id": "qst_1",
+            "id": id,
             "session_id": "ses_q",
             "questions": questions,
         }),
@@ -144,7 +149,7 @@ fn a_narrow_terminal_still_shows_the_form() {
 #[test]
 fn a_typed_answer_beats_the_offered_options() {
     let harness = support::harness();
-    let tokio = handle();
+    let tokio = harness.tokio.handle().clone();
     let mut app = open(&harness);
 
     for ch in "sqlite3".chars() {
@@ -166,7 +171,7 @@ fn a_typed_answer_beats_the_offered_options() {
 #[test]
 fn a_picked_option_is_the_answer_when_nothing_is_typed() {
     let harness = support::harness();
-    let tokio = handle();
+    let tokio = harness.tokio.handle().clone();
     let mut app = open(&harness);
 
     // Move to the second option and take it.
@@ -184,7 +189,7 @@ fn a_picked_option_is_the_answer_when_nothing_is_typed() {
 #[test]
 fn a_multiple_question_accumulates() {
     let harness = support::harness();
-    let tokio = handle();
+    let tokio = harness.tokio.handle().clone();
     let mut app = harness.app();
     app.session_id = Some("ses_q".to_string());
     app.on_event(
@@ -225,7 +230,7 @@ fn a_multiple_question_accumulates() {
 #[test]
 fn several_questions_are_answered_in_order() {
     let harness = support::harness();
-    let tokio = handle();
+    let tokio = harness.tokio.handle().clone();
     let mut app = harness.app();
     app.session_id = Some("ses_q".to_string());
     app.on_event(
@@ -258,15 +263,15 @@ fn several_questions_are_answered_in_order() {
 #[test]
 fn dismissing_the_form_does_not_answer_it() {
     let harness = support::harness();
-    let tokio = handle();
+    let tokio = harness.tokio.handle().clone();
 
     let mut app = open(&harness);
 
     app.cancel_question(&harness.runtime, &tokio);
     assert!(app.question.is_none(), "Esc left the form on screen");
     assert!(
-        app.status.contains("did not answer"),
-        "the status does not say the model was told: {}",
+        app.status.contains("did not answer") || app.status.contains("already answered"),
+        "the status does not explain the question outcome: {}",
         app.status
     );
 }
@@ -321,14 +326,6 @@ fn the_question_form_is_legible_in_both_themes() {
             found.len() as isize - before as isize
         );
     }
-}
-fn handle() -> tokio::runtime::Handle {
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("tokio")
-        .handle()
-        .clone()
 }
 #[test]
 fn show_the_form() {

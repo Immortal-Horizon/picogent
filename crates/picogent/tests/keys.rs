@@ -474,6 +474,9 @@ fn opening_a_mode_replaces_the_one_before_it() {
     let mut app = with_transcript(&harness);
 
     app.show_sessions();
+    // The transcript fixture uses a synthetic session ID; this check is about
+    // mode replacement, so leave no session selected before opening /jobs.
+    app.session_id = None;
     app.begin_jobs(&harness.runtime, harness.tokio.handle());
     assert!(app.in_mode(ModeKind::Jobs), "/jobs from the session panel must replace it");
 

@@ -310,14 +310,14 @@ fn queue_lists_only_what_is_still_pending() {
     let mut app = harness.app();
     let session = open_session(&harness, &mut app);
     harness
-        .tokio
-        .block_on(
-            harness.runtime.manager.queue(
-                &session.id,
-                neurust::session::PromptInput::new(String::from("second thing")),
-            ),
+        .runtime
+        .manager
+        .admit(
+            &session.id,
+            &neurust::session::PromptInput::new(String::from("second thing")),
+            neurust::log::Delivery::Queue,
         )
-        .expect("queue a prompt");
+        .expect("admit a pending prompt");
 
     run(&harness, &mut app, "/queue");
     let text = notice(&app);

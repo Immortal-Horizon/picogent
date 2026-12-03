@@ -13,16 +13,6 @@ use picogent::tui::ui::preview;
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use serde_json::json;
-
-fn handle() -> tokio::runtime::Handle {
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("tokio")
-        .handle()
-        .clone()
-}
-
 /// A session with a few exchanges already in it, as ids the view can act on.
 ///
 /// `prior_revert` seeds the state that makes the *next* revert permanent: one
@@ -30,26 +20,21 @@ fn handle() -> tokio::runtime::Handle {
 /// messages, because a revert with no boundary empties the transcript — issued
 /// afterwards it would delete the very messages these tests are about.
 fn seeded_with(harness: &support::Harness, app: &mut App, prior_revert: bool) {
+    let session = harness
+        .tokio
+        .block_on(picogent::daemon::create_session(
+            &harness.runtime.cwd,
+            "terminal",
+            picogent::daemon::CreateSessionRequest::default(),
+        ))
+        .expect("create test session through daemon");
+    let session_id = session.id;
     let store = &harness.runtime.store;
-    store
-        .exec(|connection| {
-            connection.execute(
-                "INSERT INTO project (id, directory, created_at) VALUES ('prj_p', '/w', 0)",
-                [],
-            )?;
-            connection.execute(
-                "INSERT INTO session (id, project_id, created_at, updated_at)
-                 VALUES ('ses_p', 'prj_p', 0, 0)",
-                [],
-            )?;
-            Ok(())
-        })
-        .expect("seed session");
 
     if prior_revert {
         store
             .append_event_and_project(
-                "ses_p",
+                &session_id,
                 "session.reverted",
                 &json!({"at": null, "removedMessages": 0, "removedParts": 0}).to_string(),
             )
@@ -58,14 +43,14 @@ fn seeded_with(harness: &support::Harness, app: &mut App, prior_revert: bool) {
 
     let mut rows = Vec::new();
     for index in 0..3 {
-        let user = format!("msg_u{index}");
-        let assistant = format!("msg_a{index}");
-        publish_message(store, &user, index as i64);
-        publish_message(store, &assistant, index as i64 + 1);
+        let user = format!("{}_u{index}", session_id);
+        let assistant = format!("{}_a{index}", session_id);
+        publish_message(store, &session_id, &user, index as i64);
+        publish_message(store, &session_id, &assistant, index as i64 + 1);
         rows.push(Row::User { id: user, text: format!("question {index}") });
         rows.push(Row::Assistant { id: assistant, text: format!("answer {index}") });
     }
-    app.session_id = Some("ses_p".to_string());
+    app.session_id = Some(session_id);
     app.rows = rows;
 }
 
@@ -80,10 +65,10 @@ fn seeded(harness: &support::Harness, app: &mut App) {
 /// back. Using the shortcut here would make the undo tests pass against a
 /// transcript the real code could never have produced — or rather, fail, and
 /// look like a bug in the undo.
-fn publish_message(store: &neurust_store::Store, id: &str, created_at: i64) {
+fn publish_message(store: &neurust_store::Store, session_id: &str, id: &str, created_at: i64) {
     let message = neurust_store::Message {
         id: id.to_string(),
-        session_id: "ses_p".to_string(),
+        session_id: session_id.to_string(),
         role: neurust_store::Role::User,
         created_at,
         completed_at: Some(created_at),
@@ -95,8 +80,24 @@ fn publish_message(store: &neurust_store::Store, id: &str, created_at: i64) {
         cost: 0.0,
     };
     store
-        .append_event_and_project("ses_p", "message.updated", &json!({"info": message}).to_string())
+        .append_event_and_project(
+            session_id,
+            "message.updated",
+            &json!({"info": message}).to_string(),
+        )
         .expect("message event");
+}
+
+fn seeded_message(app: &App, index: usize) -> String {
+    app.rows
+        .iter()
+        .filter_map(|row| match row {
+            Row::User { id, .. } | Row::Assistant { id, .. } => Some(id),
+            _ => None,
+        })
+        .nth(index)
+        .unwrap_or_else(|| panic!("seed message {index} is missing"))
+        .clone()
 }
 
 fn render(app: &mut App, width: u16, height: u16) -> String {
@@ -121,7 +122,7 @@ fn picking_starts_on_the_last_message() {
     app.begin_pick().expect("there are messages");
     assert!(app.in_mode(ModeKind::Picking));
     let (id, quote) = app.picked().expect("a message");
-    assert_eq!(id, "msg_a2");
+    assert_eq!(id, seeded_message(&app, 5));
     assert_eq!(quote, "answer 2");
 }
 
@@ -152,9 +153,9 @@ fn the_pick_moves_between_messages_not_lines() {
     app.begin_pick().unwrap();
     app.move_pick(-2);
     // The assistant row above the tool line, not the tool line itself.
-    assert_eq!(app.picked().unwrap().0, "msg_a1");
+    assert_eq!(app.picked().unwrap().0, seeded_message(&app, 3));
     app.move_pick(-1);
-    assert_eq!(app.picked().unwrap().0, "msg_u1");
+    assert_eq!(app.picked().unwrap().0, seeded_message(&app, 2));
 }
 
 /// Clamps, not wraps. Wrapping silently jumps from the oldest message to the
@@ -169,11 +170,15 @@ fn the_pick_clamps_at_both_ends() {
     for _ in 0..20 {
         app.move_pick(-1);
     }
-    assert_eq!(app.picked().unwrap().0, "msg_u0", "the pick wrapped to the newest message");
+    assert_eq!(
+        app.picked().unwrap().0,
+        seeded_message(&app, 0),
+        "the pick wrapped to the newest message"
+    );
     for _ in 0..20 {
         app.move_pick(1);
     }
-    assert_eq!(app.picked().unwrap().0, "msg_a2");
+    assert_eq!(app.picked().unwrap().0, seeded_message(&app, 5));
 }
 
 /// A session with nothing in it says so, rather than entering a mode where the
@@ -200,7 +205,7 @@ fn the_menu_shows_both_actions_and_the_message() {
     app.open_menu().expect("a message is picked");
 
     let menu = app.menu().expect("the menu is open");
-    assert_eq!(menu.message, "msg_u1");
+    assert_eq!(menu.message, seeded_message(&app, 2));
     assert_eq!(menu.preview, "question 1");
     assert_eq!(menu.choice, 0);
     assert_eq!(menu.selected(), MessageAction::ForkHere);
@@ -231,9 +236,10 @@ fn the_menu_choice_clamps() {
 #[test]
 fn revert_here_deletes_the_picked_message() {
     let harness = support::harness();
-    let tokio = handle();
+    let tokio = harness.tokio.handle().clone();
     let mut app = harness.app();
     seeded(&harness, &mut app);
+    let expected_remaining = vec![seeded_message(&app, 0), seeded_message(&app, 1)];
 
     app.begin_pick().unwrap();
     app.move_pick(-3); // onto msg_u1
@@ -242,17 +248,10 @@ fn revert_here_deletes_the_picked_message() {
     app.menu_mut().unwrap().move_by(1); // Revert until here
     app.apply_menu(&harness.runtime, &tokio, MessageAction::RevertHere);
 
-    let remaining: Vec<String> = harness
-        .runtime
-        .store
-        .transcript("ses_p", None, 50)
-        .unwrap()
-        .into_iter()
-        .map(|entry| entry.message.id)
-        .collect();
+    let remaining = stored(&harness, &app);
     // `msg_u1` and everything after it is gone. `msg_a0` predates the boundary and
     // stays: the assistant's first answer is not part of what the user aimed at.
-    assert_eq!(remaining, vec!["msg_u0", "msg_a0"], "the wrong messages were removed");
+    assert_eq!(remaining, expected_remaining, "the wrong messages were removed");
     assert!(!remaining.contains(&target));
 
     // And the undo window is now open.
@@ -264,18 +263,11 @@ fn revert_here_deletes_the_picked_message() {
 #[test]
 fn revert_then_undo_from_the_palette_restores_the_transcript() {
     let harness = support::harness();
-    let tokio = handle();
+    let tokio = harness.tokio.handle().clone();
     let mut app = harness.app();
     seeded(&harness, &mut app);
 
-    let before: Vec<String> = harness
-        .runtime
-        .store
-        .transcript("ses_p", None, 50)
-        .unwrap()
-        .into_iter()
-        .map(|entry| entry.message.id)
-        .collect();
+    let before = stored(&harness, &app);
 
     app.begin_pick().unwrap();
     app.move_pick(-3);
@@ -286,14 +278,7 @@ fn revert_then_undo_from_the_palette_restores_the_transcript() {
 
     app.command(&harness.runtime, &tokio, "/undo");
 
-    let after: Vec<String> = harness
-        .runtime
-        .store
-        .transcript("ses_p", None, 50)
-        .unwrap()
-        .into_iter()
-        .map(|entry| entry.message.id)
-        .collect();
+    let after = stored(&harness, &app);
     assert_eq!(after, before, "the undo did not restore the transcript");
     assert!(!app.can_undo(&harness.runtime), "the undo window stayed open after being used");
 }
@@ -302,7 +287,7 @@ fn revert_then_undo_from_the_palette_restores_the_transcript() {
 #[test]
 fn the_status_line_only_advertises_a_live_undo() {
     let harness = support::harness();
-    let tokio = handle();
+    let tokio = harness.tokio.handle().clone();
     let mut app = harness.app();
     seeded(&harness, &mut app);
 
@@ -317,7 +302,7 @@ fn the_status_line_only_advertises_a_live_undo() {
     for _ in 0..10 {
         app.move_pick(-1);
     }
-    assert_eq!(app.picked().unwrap().0, "msg_u0");
+    assert_eq!(app.picked().unwrap().0, seeded_message(&app, 0));
     app.open_menu().unwrap();
     app.menu_mut().unwrap().move_by(1);
     app.apply_menu(&harness.runtime, &tokio, MessageAction::RevertHere);
@@ -413,11 +398,12 @@ fn render_with(
 // Confirming a permanent revert
 
 /// What the store holds, as ids.
-fn stored(harness: &support::Harness) -> Vec<String> {
+fn stored(harness: &support::Harness, app: &App) -> Vec<String> {
+    let session = app.session_id.as_deref().expect("seeded session");
     harness
         .runtime
         .store
-        .transcript("ses_p", None, 50)
+        .transcript(session, None, 50)
         .unwrap()
         .into_iter()
         .map(|entry| entry.message.id)
@@ -431,7 +417,7 @@ fn stored(harness: &support::Harness) -> Vec<String> {
 #[test]
 fn a_recoverable_revert_does_not_ask() {
     let harness = support::harness();
-    let tokio = handle();
+    let tokio = harness.tokio.handle().clone();
     let mut app = harness.app();
     seeded(&harness, &mut app);
 
@@ -442,7 +428,7 @@ fn a_recoverable_revert_does_not_ask() {
     app.apply_menu(&harness.runtime, &tokio, MessageAction::RevertHere);
 
     assert!(app.confirm().is_none(), "a recoverable revert stopped to ask");
-    assert!(harness.runtime.store.transcript("ses_p", None, 50).unwrap().len() < 6);
+    assert!(stored(&harness, &app).len() < 6);
 }
 
 /// The second revert, after something has been said, is the point of no return
@@ -450,7 +436,7 @@ fn a_recoverable_revert_does_not_ask() {
 #[test]
 fn a_permanent_revert_asks_first() {
     let harness = support::harness();
-    let tokio = handle();
+    let tokio = harness.tokio.handle().clone();
     let mut app = harness.app();
     seeded_with(&harness, &mut app, true);
 
@@ -465,15 +451,19 @@ fn a_permanent_revert_asks_first() {
     assert_eq!(
         confirm.kind,
         picogent::tui::state::ConfirmKind::RevertFrom {
-            session: "ses_p".into(),
+            session: app.session_id.clone().unwrap(),
             message: target.0
         }
     );
     assert_eq!(confirm.preview, target.1);
     assert!(confirm.removed_messages > 0, "the dialog does not say how much will go");
     // Nothing has happened yet. That is the entire point.
-    let before = stored(&harness);
-    assert_eq!(stored(&harness), before, "the transcript changed before the user agreed to it");
+    let before = stored(&harness, &app);
+    assert_eq!(
+        stored(&harness, &app),
+        before,
+        "the transcript changed before the user agreed to it"
+    );
 }
 
 /// The dialog defaults to **Cancel**. Every other control here is Enter-to-
@@ -482,7 +472,7 @@ fn a_permanent_revert_asks_first() {
 #[test]
 fn the_dialog_opens_on_cancel() {
     let harness = support::harness();
-    let tokio = handle();
+    let tokio = harness.tokio.handle().clone();
     let mut app = harness.app();
     seeded_with(&harness, &mut app, true);
 
@@ -501,7 +491,7 @@ fn the_dialog_opens_on_cancel() {
 #[test]
 fn declining_changes_nothing() {
     let harness = support::harness();
-    let tokio = handle();
+    let tokio = harness.tokio.handle().clone();
     let mut app = harness.app();
     seeded_with(&harness, &mut app, true);
 
@@ -510,13 +500,13 @@ fn declining_changes_nothing() {
     app.open_menu().unwrap();
     app.menu_mut().unwrap().move_by(1);
     app.apply_menu(&harness.runtime, &tokio, MessageAction::RevertHere);
-    let before = stored(&harness);
+    let before = stored(&harness, &app);
     assert!(app.confirm().is_some());
 
     app.answer_confirm(&harness.runtime, &tokio, false);
 
     assert!(app.confirm().is_none());
-    assert_eq!(stored(&harness), before, "declining still removed messages");
+    assert_eq!(stored(&harness, &app), before, "declining still removed messages");
     assert_eq!(app.status, "revert cancelled");
 }
 
@@ -524,9 +514,10 @@ fn declining_changes_nothing() {
 #[test]
 fn agreeing_performs_the_revert() {
     let harness = support::harness();
-    let tokio = handle();
+    let tokio = harness.tokio.handle().clone();
     let mut app = harness.app();
     seeded_with(&harness, &mut app, true);
+    let expected_remaining = vec![seeded_message(&app, 0), seeded_message(&app, 1)];
 
     app.begin_pick().unwrap();
     app.move_pick(-3);
@@ -535,15 +526,8 @@ fn agreeing_performs_the_revert() {
     app.apply_menu(&harness.runtime, &tokio, MessageAction::RevertHere);
     app.answer_confirm(&harness.runtime, &tokio, true);
 
-    let remaining: Vec<String> = harness
-        .runtime
-        .store
-        .transcript("ses_p", None, 50)
-        .unwrap()
-        .into_iter()
-        .map(|entry| entry.message.id)
-        .collect();
-    assert_eq!(remaining, vec!["msg_u0", "msg_a0"]);
+    let remaining = stored(&harness, &app);
+    assert_eq!(remaining, expected_remaining);
     // Still recoverable: nothing has been said since this revert. That is the whole
     // subtlety the dialog has to convey — the safety net is here *now* and gone
     // after the next message.
@@ -564,7 +548,7 @@ fn agreeing_performs_the_revert() {
 #[test]
 fn the_dialog_says_why_it_is_permanent() {
     let harness = support::harness();
-    let tokio = handle();
+    let tokio = harness.tokio.handle().clone();
     let mut app = harness.app();
     seeded_with(&harness, &mut app, true);
 
@@ -589,7 +573,7 @@ fn the_dialog_says_why_it_is_permanent() {
 #[test]
 fn answering_with_nothing_open_is_harmless() {
     let harness = support::harness();
-    let tokio = handle();
+    let tokio = harness.tokio.handle().clone();
     let mut app = harness.app();
     app.answer_confirm(&harness.runtime, &tokio, true);
     assert!(app.confirm().is_none());

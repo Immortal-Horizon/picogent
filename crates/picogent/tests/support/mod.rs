@@ -1,8 +1,93 @@
 use picogent::runtime::{FrontEnd, Runtime};
 use picogent::tui::state::App;
+use std::sync::{Mutex, OnceLock};
 
-/// A runtime rooted in a temp directory, backed by an in-memory store.
+struct TestDaemon {
+    _dir: tempfile::TempDir,
+}
+
+struct TestDaemonState {
+    daemon: Option<TestDaemon>,
+    leases: usize,
+}
+
+static TEST_DAEMON: OnceLock<Mutex<TestDaemonState>> = OnceLock::new();
+
+struct DaemonLease;
+
+impl Drop for DaemonLease {
+    fn drop(&mut self) {
+        let lock = TEST_DAEMON.get().expect("test daemon initialized");
+        let mut state = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.leases -= 1;
+        if state.leases != 0 {
+            return;
+        }
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_picogent"))
+            .arg("daemon-stop")
+            .output();
+        if let Ok(output) = output
+            && !output.status.success()
+        {
+            eprintln!("test daemon did not stop cleanly: {}", String::from_utf8_lossy(&output.stderr));
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            let stopped = std::process::Command::new(env!("CARGO_BIN_EXE_picogent"))
+                .arg("daemon-status")
+                .output()
+                .is_ok_and(|status| !status.status.success());
+            if stopped {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        state.daemon.take();
+    }
+}
+
+fn acquire_daemon() -> DaemonLease {
+    let lock = TEST_DAEMON.get_or_init(|| Mutex::new(TestDaemonState { daemon: None, leases: 0 }));
+    let mut state = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if state.daemon.is_none() {
+        let dir = tempfile::tempdir().expect("test daemon directory");
+        for name in ["data", "config", "state"] {
+            std::fs::create_dir_all(dir.path().join(name)).expect("test daemon directory tree");
+        }
+        let root = dir.path();
+        // SAFETY: every harness acquires this mutex before creating a runtime or
+        // sending daemon requests. Initialization happens once while no harness
+        // exists, and the environment paths stay fixed until the final lease
+        // drops and shuts down the daemon.
+        unsafe {
+            std::env::set_var("PICOGENT_DATA", root.join("data"));
+            std::env::set_var("PICOGENT_CONFIG", root.join("config"));
+            std::env::set_var("PICOGENT_STATE", root.join("state"));
+            std::env::set_var("PICOGENT_DB", root.join("picogent.db"));
+            std::env::set_var("PICOGENT_LOG", "");
+            std::env::remove_var("ANTHROPIC_API_KEY");
+            std::env::remove_var("OPENAI_API_KEY");
+            std::env::remove_var("GEMINI_API_KEY");
+        }
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_picogent"))
+            .arg("daemon-start")
+            .output()
+            .expect("start test daemon");
+        assert!(
+            output.status.success(),
+            "test daemon failed to start: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        state.daemon = Some(TestDaemon { _dir: dir });
+    }
+
+    state.leases += 1;
+    DaemonLease
+}
+
+/// A runtime rooted in a temp directory, backed by the isolated shared test database.
 pub struct Harness {
+    _daemon: DaemonLease,
     pub _dir: tempfile::TempDir,
     pub runtime: Runtime,
     /// Kept, not built-and-dropped.
@@ -45,11 +130,15 @@ pub fn harness_with_config(config: &str) -> Harness {
 /// Those settings have to arrive the way a user's arrive: through a config file
 /// read at startup.
 pub fn harness_configured<F: FnOnce(&std::path::Path)>(config: &str, seed: F) -> Harness {
+    let daemon = acquire_daemon();
     let dir = tempfile::tempdir().expect("tempdir");
     let root = dir.path().to_path_buf();
     std::fs::write(root.join("picogent.json"), config).expect("config");
     seed(&root);
-    let store = neurust_store::Store::memory().expect("store");
+    let store = neurust_store::Store::open(
+        std::env::var_os("PICOGENT_DB").expect("test daemon database path"),
+    )
+    .expect("shared test store");
     // Building a runtime contacts MCP servers, so it needs a runtime of its own.
     let tokio = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -57,5 +146,13 @@ pub fn harness_configured<F: FnOnce(&std::path::Path)>(config: &str, seed: F) ->
         .build()
         .expect("tokio");
     let runtime = tokio.block_on(Runtime::with_store(root, store, FrontEnd::Terminal)).expect("runtime");
-    Harness { _dir: dir, runtime, tokio }
+    let daemon_workspace = tokio
+        .block_on(picogent::daemon::workspace_open(&runtime.cwd))
+        .expect("open test workspace through daemon");
+    assert_eq!(
+        daemon_workspace["project"].as_str(),
+        Some(runtime.project.as_str()),
+        "local and daemon runtimes must agree on workspace identity"
+    );
+    Harness { _daemon: daemon, _dir: dir, runtime, tokio }
 }

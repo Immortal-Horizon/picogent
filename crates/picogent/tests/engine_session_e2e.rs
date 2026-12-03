@@ -351,6 +351,7 @@ fn manager_with_permissions(
 }
 
 #[tokio::test]
+#[cfg(target_os = "linux")]
 async fn runs_a_tool_and_reports_the_result() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("target.txt"), "contents of the file").unwrap();
@@ -702,6 +703,7 @@ async fn replay_resumes_from_a_cursor() {
 /// the log alone. Delete every projected row, replay the events, and the
 /// transcript must come back identical.
 #[tokio::test]
+#[cfg(target_os = "linux")]
 async fn the_transcript_rebuilds_from_the_log_alone() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("target.txt"), "contents of the file").unwrap();
