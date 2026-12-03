@@ -566,6 +566,19 @@ fn is_terminal_execution_event(kind: &str) -> bool {
 }
 
 impl DaemonState {
+    async fn shutdown_workspaces(&self) {
+        let runtimes = self
+            .runtimes
+            .lock()
+            .await
+            .values()
+            .filter_map(|runtime| runtime.get().cloned())
+            .collect::<Vec<_>>();
+        for runtime in runtimes {
+            runtime.manager.shutdown().await;
+        }
+    }
+
     fn new() -> Result<Self, String> {
         let identity = crate::identity::identity();
         let store = neurust_store::Store::open(&identity.paths().database)
@@ -861,6 +874,7 @@ pub async fn serve() -> Result<(), String> {
     if let Err(error) = scheduler.await {
         tracing::warn!(target: "picogent::scheduler", %error, "scheduler task did not stop cleanly");
     }
+    state.shutdown_workspaces().await;
     drop(listener);
     std::fs::remove_file(&path)
         .map_err(|err| format!("cannot remove daemon socket {}: {err}", path.display()))?;
@@ -3301,6 +3315,7 @@ pub async fn serve() -> Result<(), String> {
     if let Err(error) = scheduler.await {
         tracing::warn!(target: "picogent::scheduler", %error, "scheduler task did not stop cleanly");
     }
+    state.shutdown_workspaces().await;
     Ok(())
 }
 
