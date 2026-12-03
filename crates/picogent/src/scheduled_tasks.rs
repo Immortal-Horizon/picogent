@@ -136,6 +136,21 @@ pub enum MisfireMode {
     RunOnce,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DueAction {
+    Run,
+    Skip,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DueOccurrencePlan {
+    pub occurrence_utc: i64,
+    pub next_fire_utc: Option<i64>,
+    pub action: DueAction,
+}
+
+const MAX_RUN_ONCE_WINDOW_OCCURRENCES: usize = 10_081;
+
 /// Parse an entire TOML candidate. Struct-level unknown-key rejection prevents
 /// misspelled policy fields from silently taking effect with weaker defaults.
 /// Semantic validation (cron, timezone, paths, grants) follows separately.
@@ -147,14 +162,32 @@ pub fn parse(source: &str) -> Result<TaskFile, toml::de::Error> {
 pub fn validate(file: &TaskFile) -> Result<(), String> {
     let mut ids = HashSet::with_capacity(file.tasks.len());
     for task in &file.tasks {
-        if task.id.trim().is_empty() {
-            return Err("task id cannot be empty".to_owned());
+        if task.id.is_empty()
+            || task.id.len() > 64
+            || !task
+                .id
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+        {
+            return Err(format!(
+                "task id {:?} must contain 1 to 64 ASCII letters, digits, hyphens, or underscores",
+                task.id
+            ));
         }
         if !ids.insert(task.id.as_str()) {
             return Err(format!("duplicate task id {:?}", task.id));
         }
         if task.prompt.trim().is_empty() {
             return Err(format!("task {:?} has an empty prompt", task.id));
+        }
+        if !(1..=86_400).contains(&task.timeout_seconds) {
+            return Err(format!("task {:?} timeout_seconds must be between 1 and 86400", task.id));
+        }
+        if task.misfire.grace_seconds > 604_800 {
+            return Err(format!(
+                "task {:?} misfire grace_seconds cannot exceed seven days",
+                task.id
+            ));
         }
         let mut tool_names = HashSet::with_capacity(task.policy.tools.len());
         for grant in &task.policy.tools {
@@ -295,6 +328,61 @@ pub fn next_fire_utc(task: &TaskDefinition, after_utc_ms: i64) -> Result<Option<
     Ok(None)
 }
 
+/// Plans one durable occurrence from a due schedule cursor.
+///
+/// `skip` processes an eligible cursor once and coalesces a stale backlog into
+/// one skipped record. `run_once` chooses the latest occurrence within the
+/// configured grace window and advances directly to the next future fire.
+pub fn plan_due_occurrence(
+    task: &TaskDefinition,
+    scheduled_utc_ms: i64,
+    now_utc_ms: i64,
+) -> Result<Option<DueOccurrencePlan>, String> {
+    if !task.enabled || scheduled_utc_ms > now_utc_ms {
+        return Ok(None);
+    }
+    let grace_ms =
+        i64::try_from(task.misfire.grace_seconds).unwrap_or(i64::MAX).saturating_mul(1000);
+    let overdue_ms = now_utc_ms.saturating_sub(scheduled_utc_ms);
+
+    if task.misfire.policy == MisfireMode::Skip {
+        let stale = overdue_ms > grace_ms;
+        let next_fire_utc = next_fire_utc(task, if stale { now_utc_ms } else { scheduled_utc_ms })?;
+        return Ok(Some(DueOccurrencePlan {
+            occurrence_utc: scheduled_utc_ms,
+            next_fire_utc,
+            action: if stale { DueAction::Skip } else { DueAction::Run },
+        }));
+    }
+
+    let window_start = now_utc_ms.saturating_sub(grace_ms);
+    let search_after = window_start.saturating_sub(1);
+    let mut candidate = match next_fire_utc(task, search_after)? {
+        Some(candidate) if candidate <= now_utc_ms => candidate,
+        _ => {
+            return Ok(Some(DueOccurrencePlan {
+                occurrence_utc: scheduled_utc_ms,
+                next_fire_utc: next_fire_utc(task, now_utc_ms)?,
+                action: DueAction::Skip,
+            }));
+        }
+    };
+    let mut latest = candidate;
+    for _ in 0..MAX_RUN_ONCE_WINDOW_OCCURRENCES {
+        let Some(next) = next_fire_utc(task, candidate)? else { break };
+        if next > now_utc_ms {
+            break;
+        }
+        latest = next;
+        candidate = next;
+    }
+    Ok(Some(DueOccurrencePlan {
+        occurrence_utc: latest,
+        next_fire_utc: next_fire_utc(task, now_utc_ms)?,
+        action: DueAction::Run,
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -337,6 +425,21 @@ grace_seconds = 3600
 
     fn valid_in_workspace(path: &Path) -> String {
         VALID.replace("/home/alex/project", &path.to_string_lossy().replace('\\', "/"))
+    }
+
+    fn every_minute_task(policy: MisfireMode, grace_seconds: u64) -> TaskDefinition {
+        let mut task = parse(VALID).expect("task parses").tasks.remove(0);
+        task.schedule.cron = "* * * * *".to_owned();
+        task.schedule.timezone = "UTC".to_owned();
+        task.misfire.policy = policy;
+        task.misfire.grace_seconds = grace_seconds;
+        task
+    }
+
+    fn utc_ms(minute: u32) -> i64 {
+        use chrono::TimeZone;
+
+        chrono::Utc.with_ymd_and_hms(2024, 1, 1, 0, minute, 0).unwrap().timestamp_millis()
     }
 
     #[test]
@@ -499,5 +602,73 @@ grace_seconds = 3600
             next,
             chrono::Utc.with_ymd_and_hms(2024, 10, 27, 0, 30, 0).unwrap().timestamp_millis()
         );
+    }
+
+    #[test]
+    fn skip_misfire_runs_a_due_occurrence_within_grace() {
+        let task = every_minute_task(MisfireMode::Skip, 60);
+
+        let plan = plan_due_occurrence(&task, utc_ms(1), utc_ms(2))
+            .expect("schedule is valid")
+            .expect("cursor is due");
+
+        assert_eq!(plan.action, DueAction::Run);
+        assert_eq!(plan.occurrence_utc, utc_ms(1));
+        assert_eq!(plan.next_fire_utc, Some(utc_ms(2)));
+    }
+
+    #[test]
+    fn skip_misfire_coalesces_stale_backlog_and_advances_cursor() {
+        let task = every_minute_task(MisfireMode::Skip, 60);
+
+        let plan = plan_due_occurrence(&task, utc_ms(1), utc_ms(4))
+            .expect("schedule is valid")
+            .expect("cursor is due");
+
+        assert_eq!(plan.action, DueAction::Skip);
+        assert_eq!(plan.occurrence_utc, utc_ms(1));
+        assert_eq!(plan.next_fire_utc, Some(utc_ms(5)));
+    }
+
+    #[test]
+    fn run_once_uses_latest_occurrence_inside_grace() {
+        let task = every_minute_task(MisfireMode::RunOnce, 180);
+
+        let plan = plan_due_occurrence(&task, utc_ms(1), utc_ms(4))
+            .expect("schedule is valid")
+            .expect("cursor is due");
+
+        assert_eq!(plan.action, DueAction::Run);
+        assert_eq!(plan.occurrence_utc, utc_ms(4));
+        assert_eq!(plan.next_fire_utc, Some(utc_ms(5)));
+    }
+
+    #[test]
+    fn run_once_skips_when_no_occurrence_is_inside_grace() {
+        let task = every_minute_task(MisfireMode::RunOnce, 0);
+        let now = utc_ms(4) + 30_000;
+
+        let plan = plan_due_occurrence(&task, utc_ms(1), now)
+            .expect("schedule is valid")
+            .expect("cursor is due");
+
+        assert_eq!(plan.action, DueAction::Skip);
+        assert_eq!(plan.occurrence_utc, utc_ms(1));
+        assert_eq!(plan.next_fire_utc, Some(utc_ms(5)));
+    }
+
+    #[test]
+    fn rejects_invalid_id_timeout_and_misfire_bounds() {
+        for (needle, replacement, expected) in [
+            ("id = \"review-project\"", "id = \"bad/id\"", "task id"),
+            ("timeout_seconds = 1800", "timeout_seconds = 0", "timeout_seconds"),
+            ("grace_seconds = 3600", "grace_seconds = 604801", "grace_seconds"),
+        ] {
+            let directory = tempfile::tempdir().expect("temporary workspace");
+            let source = valid_in_workspace(directory.path()).replace(needle, replacement);
+            let parsed = parse(&source).expect("candidate parses");
+            let error = validate(&parsed).expect_err("invalid bound rejected");
+            assert!(error.contains(expected), "{error}");
+        }
     }
 }
