@@ -88,6 +88,29 @@ fn task_config_from_definitions(
     Ok(crate::scheduled_tasks::TaskFile { tasks })
 }
 
+fn task_status_rows(
+    definitions: &[neurust_store::scheduled_tasks::Definition],
+) -> Result<Vec<serde_json::Value>, String> {
+    definitions
+        .iter()
+        .map(|definition| {
+            let task: crate::scheduled_tasks::TaskDefinition =
+                serde_json::from_str(&definition.config_json).map_err(|error| {
+                    format!("stored task {:?} is invalid: {error}", definition.id)
+                })?;
+            Ok(serde_json::json!({
+                "id": definition.id,
+                "enabled": definition.enabled,
+                "workspace": task.workspace,
+                "cron": task.schedule.cron,
+                "timezone": task.schedule.timezone,
+                "next_fire_utc_ms": definition.next_fire_utc,
+                "allow_hardlink_writes": task.policy.allow_hardlink_writes,
+            }))
+        })
+        .collect()
+}
+
 fn same_task_generation(
     active: &[neurust_store::scheduled_tasks::Definition],
     candidate: &[neurust_store::scheduled_tasks::Definition],
@@ -186,14 +209,33 @@ impl DaemonState {
 
     async fn task_status(&self) -> serde_json::Value {
         let active = self.tasks.read().await;
+        let (stored_generation, definitions) = match self.store.active_task_generation() {
+            Ok(snapshot) => snapshot,
+            Err(error) => {
+                return serde_json::json!({
+                    "generation": active.generation,
+                    "enabled_tasks": active.config.tasks.iter().filter(|task| task.enabled).count(),
+                    "hardlink_override_tasks": active.config.tasks.iter()
+                        .filter(|task| task.enabled && task.policy.allow_hardlink_writes)
+                        .map(|task| task.id.clone())
+                        .collect::<Vec<_>>(),
+                    "last_error": format!("cannot read active task generation: {error}"),
+                });
+            }
+        };
+        let (tasks, stored_error) = match task_status_rows(&definitions) {
+            Ok(tasks) => (tasks, None),
+            Err(error) => (Vec::new(), Some(error)),
+        };
         serde_json::json!({
-            "generation": active.generation,
-            "enabled_tasks": active.config.tasks.iter().filter(|task| task.enabled).count(),
+            "generation": stored_generation,
+            "enabled_tasks": definitions.iter().filter(|task| task.enabled).count(),
+            "tasks": tasks,
             "hardlink_override_tasks": active.config.tasks.iter()
                 .filter(|task| task.enabled && task.policy.allow_hardlink_writes)
                 .map(|task| task.id.clone())
                 .collect::<Vec<_>>(),
-            "last_error": active.last_error,
+            "last_error": active.last_error.as_ref().or(stored_error.as_ref()),
         })
     }
 
@@ -1277,6 +1319,36 @@ mod tests {
     use super::*;
 
     #[test]
+    fn task_status_lists_schedule_without_exposing_prompt_or_grants() {
+        let definition = neurust_store::scheduled_tasks::Definition {
+            id: "nightly".into(),
+            enabled: true,
+            config_json: serde_json::json!({
+                "id": "nightly",
+                "enabled": true,
+                "workspace": "C:/work/project",
+                "prompt": "private task prompt",
+                "session": "new_per_run",
+                "overlap": "skip",
+                "timeout_seconds": 600,
+                "sandbox": "strong",
+                "schedule": {"cron": "0 9 * * 1-5", "timezone": "UTC"},
+                "policy": {"default": "deny", "network_default": "deny"},
+                "misfire": {"policy": "run_once", "grace_seconds": 300}
+            })
+            .to_string(),
+            next_fire_utc: Some(1_800_000_000_000),
+        };
+
+        let rows = task_status_rows(&[definition]).expect("valid stored task");
+        assert_eq!(rows[0]["id"], "nightly");
+        assert_eq!(rows[0]["next_fire_utc_ms"], 1_800_000_000_000_i64);
+        assert_eq!(rows[0]["cron"], "0 9 * * 1-5");
+        assert!(rows[0].get("prompt").is_none());
+        assert!(rows[0].get("policy").is_none());
+    }
+
+    #[test]
     fn hardlink_override_warning_names_enabled_tasks() {
         let warning = hardlink_override_warning(&serde_json::json!(["nightly-review"]));
 
@@ -1799,6 +1871,21 @@ pub async fn schedule_status() -> Result<(), String> {
         response.data["generation"].as_u64().unwrap_or_default(),
         response.data["enabled_tasks"].as_u64().unwrap_or_default()
     );
+    if let Some(tasks) = response.data["tasks"].as_array() {
+        for task in tasks {
+            let id = task["id"].as_str().unwrap_or("<invalid task>");
+            let enabled =
+                if task["enabled"].as_bool().unwrap_or(false) { "enabled" } else { "disabled" };
+            let cron = task["cron"].as_str().unwrap_or("<invalid schedule>");
+            let timezone = task["timezone"].as_str().unwrap_or("unknown timezone");
+            let next = task["next_fire_utc_ms"]
+                .as_i64()
+                .and_then(chrono::DateTime::<chrono::Utc>::from_timestamp_millis)
+                .map(|time| time.to_rfc3339())
+                .unwrap_or_else(|| "none".to_owned());
+            println!("  {id}: {enabled}; {cron} ({timezone}); next {next}");
+        }
+    }
     print_hardlink_override_warning(&response.data["hardlink_override_tasks"]);
     if let Some(error) = response.data["last_error"].as_str() {
         return Err(format!("task configuration error: {error}"));
