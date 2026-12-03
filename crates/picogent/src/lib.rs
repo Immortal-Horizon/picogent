@@ -17,6 +17,7 @@ pub mod cli;
 pub mod commands;
 pub mod config_model;
 pub mod daemon;
+pub mod egress_broker;
 pub mod identity;
 pub mod paths;
 pub mod runtime;
