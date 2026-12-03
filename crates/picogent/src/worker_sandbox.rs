@@ -131,7 +131,7 @@ impl WorkspaceGrant {
             return Err("admitted workspace is not a directory".to_owned());
         }
         let external_files = admitted_external_files(&root, access, approved_external_paths)?;
-        let sensitive_files = sensitive_workspace_mounts(&root)?;
+        let sensitive_files = sensitive_workspace_mounts(&root, &external_files)?;
         let mut canonical_approved_sensitive_paths = Vec::new();
         for approved in approved_sensitive_paths {
             if approved.is_absolute()
@@ -235,108 +235,126 @@ pub(crate) fn admitted_worker_cwd(
         .ok_or_else(|| "working directory is outside the granted workspace".to_owned())
 }
 
-fn sensitive_workspace_mounts(root: &Path) -> Result<Vec<SensitiveWorkspaceMount>, String> {
+fn sensitive_workspace_mounts(
+    root: &Path,
+    external_files: &[ExternalPathGrant],
+) -> Result<Vec<SensitiveWorkspaceMount>, String> {
     const MAX_ENTRIES: usize = 250_000;
     const MAX_DEPTH: usize = 128;
 
-    struct Candidate {
-        path: PathBuf,
+    let mut scan_roots = vec![(root.to_path_buf(), PathBuf::from("/workspace"))];
+    for grant in external_files {
+        if grant.source_path.is_dir() && grant.mount_path.starts_with(Path::new("/workspace")) {
+            scan_roots.push((grant.source_path.clone(), grant.mount_path.clone()));
+        }
     }
-
     let mut candidates = Vec::new();
     #[cfg(unix)]
     let mut all_files = Vec::new();
     #[cfg(unix)]
     let mut sensitive_hard_link_ids = std::collections::HashSet::new();
-    let mut stack = vec![(root.to_path_buf(), 0usize)];
     let mut visited = 0usize;
-    while let Some((directory, depth)) = stack.pop() {
-        if depth > MAX_DEPTH {
-            return Err(format!("workspace secret scan exceeds {MAX_DEPTH} directory levels"));
-        }
-        let entries = std::fs::read_dir(&directory).map_err(|error| {
-            format!("cannot inspect workspace directory {}: {error}", directory.display())
-        })?;
-        for entry in entries {
-            let entry = entry.map_err(|error| {
-                format!("cannot inspect workspace entry in {}: {error}", directory.display())
-            })?;
-            visited = visited.saturating_add(1);
-            if visited > MAX_ENTRIES {
-                return Err(format!("workspace secret scan exceeds {MAX_ENTRIES} entries"));
+    for (source_root, mount_root) in &scan_roots {
+        let mut stack = vec![(source_root.clone(), 0usize)];
+        while let Some((directory, depth)) = stack.pop() {
+            if depth > MAX_DEPTH {
+                return Err(format!("workspace secret scan exceeds {MAX_DEPTH} directory levels"));
             }
-            let path = entry.path();
-            let metadata = std::fs::symlink_metadata(&path).map_err(|error| {
-                format!("cannot inspect workspace entry {}: {error}", path.display())
+            let entries = std::fs::read_dir(&directory).map_err(|error| {
+                format!("cannot inspect workspace directory {}: {error}", directory.display())
             })?;
-            if metadata.file_type().is_symlink() {
-                let lexical_relative = path.strip_prefix(root).map_err(|_| {
-                    format!("workspace symlink escaped during scan: {}", path.display())
+            for entry in entries {
+                let entry = entry.map_err(|error| {
+                    format!("cannot inspect workspace entry in {}: {error}", directory.display())
                 })?;
-                let sensitive = neurust::tool::worker::sensitive_workspace_path(lexical_relative)
-                    || neurust::tool::worker::is_sensitive_workspace_file(root, &path);
-                if sensitive {
-                    let resolved = path.canonicalize().map_err(|error| {
-                        format!(
-                            "cannot resolve sensitive workspace symlink {}: {error}",
+                visited = visited.saturating_add(1);
+                if visited > MAX_ENTRIES {
+                    return Err(format!("workspace secret scan exceeds {MAX_ENTRIES} entries"));
+                }
+                let path = entry.path();
+                let metadata = std::fs::symlink_metadata(&path).map_err(|error| {
+                    format!("cannot inspect workspace entry {}: {error}", path.display())
+                })?;
+                let relative = path.strip_prefix(source_root).map_err(|_| {
+                    format!("workspace entry escaped during scan: {}", path.display())
+                })?;
+                let mount_path = mount_root.join(relative);
+                if metadata.file_type().is_symlink() {
+                    let lexical_sensitive =
+                        neurust::tool::worker::sensitive_workspace_path(relative);
+                    let Ok(resolved) = path.canonicalize() else {
+                        if lexical_sensitive {
+                            return Err(format!(
+                                "cannot resolve sensitive workspace symlink {}",
+                                path.display()
+                            ));
+                        }
+                        continue;
+                    };
+                    let sensitive = lexical_sensitive
+                        || scan_roots.iter().any(|(candidate_root, _)| {
+                            neurust::tool::worker::is_sensitive_workspace_file(
+                                candidate_root,
+                                &resolved,
+                            )
+                        });
+                    if sensitive && resolved.is_dir() {
+                        return Err(format!(
+                            "cannot safely mask sensitive workspace directory symlink {}",
                             path.display()
-                        )
-                    })?;
-                    let relative = resolved.strip_prefix(root).map_err(|_| {
-                        format!(
-                            "sensitive workspace symlink resolves outside workspace: {}",
-                            path.display()
-                        )
-                    })?;
-                    if resolved.is_file() {
-                        candidates.push(Candidate { path: Path::new("/workspace").join(relative) });
+                        ));
+                    }
+                    if sensitive && resolved.is_file() {
+                        let mapped = scan_roots
+                            .iter()
+                            .find_map(|(candidate_root, candidate_mount)| {
+                                resolved
+                                    .strip_prefix(candidate_root)
+                                    .ok()
+                                    .map(|relative| candidate_mount.join(relative))
+                            })
+                            .ok_or_else(|| {
+                                format!(
+                                    "sensitive workspace symlink resolves outside granted mounts: {}",
+                                    path.display()
+                                )
+                            })?;
+                        candidates.push(mapped);
+                    }
+                    continue;
+                }
+                let sensitive = neurust::tool::worker::sensitive_workspace_path(relative);
+                if metadata.is_dir() {
+                    stack.push((path.clone(), depth + 1));
+                }
+                if !metadata.is_file() {
+                    continue;
+                }
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    let id = (metadata.dev(), metadata.ino());
+                    all_files.push((mount_path.clone(), id));
+                    if sensitive && metadata.nlink() > 1 {
+                        sensitive_hard_link_ids.insert(id);
                     }
                 }
-                continue;
-            }
-            let is_directory = metadata.is_dir();
-            let sensitive = neurust::tool::worker::is_sensitive_workspace_file(root, &path);
-            if is_directory {
-                stack.push((path.clone(), depth + 1));
-            }
-            if !metadata.is_file() {
-                continue;
-            }
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::MetadataExt;
-                let id = (metadata.dev(), metadata.ino());
-                all_files.push((path.clone(), id));
-                if sensitive && metadata.nlink() > 1 {
-                    sensitive_hard_link_ids.insert(id);
+                if sensitive {
+                    candidates.push(mount_path);
                 }
-            }
-            if sensitive {
-                let relative = path.strip_prefix(root).map_err(|_| {
-                    format!("sensitive file escaped workspace during scan: {}", path.display())
-                })?;
-                candidates.push(Candidate { path: Path::new("/workspace").join(relative) });
             }
         }
     }
 
     #[cfg(unix)]
-    for (path, inode) in all_files {
-        let relative = path
-            .strip_prefix(root)
-            .map_err(|_| format!("workspace hard link escaped during scan: {}", path.display()))?;
-        let mount_path = Path::new("/workspace").join(relative);
-        if sensitive_hard_link_ids.contains(&inode)
-            && !candidates.iter().any(|candidate| candidate.path == mount_path)
-        {
-            candidates.push(Candidate { path: Path::new("/workspace").join(relative) });
+    for (mount_path, inode) in all_files {
+        if sensitive_hard_link_ids.contains(&inode) && !candidates.contains(&mount_path) {
+            candidates.push(mount_path);
         }
     }
 
-    let mut mounts = candidates
-        .into_iter()
-        .map(|candidate| SensitiveWorkspaceMount { path: candidate.path })
-        .collect::<Vec<_>>();
+    let mut mounts =
+        candidates.into_iter().map(|path| SensitiveWorkspaceMount { path }).collect::<Vec<_>>();
     mounts.sort_by(|left, right| left.path.cmp(&right.path));
     mounts.dedup_by(|left, right| left.path == right.path);
     Ok(mounts)
@@ -1533,6 +1551,37 @@ mod tests {
             grant.sensitive_files.iter().map(|mount| mount.path.as_path()).collect::<Vec<_>>(),
             [Path::new("/workspace/settings.txt")]
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn approved_external_directories_keep_secret_files_and_aliases_masked() {
+        let directory = tempfile::tempdir().expect("temporary root");
+        let workspace = directory.path().join("workspace");
+        let external = directory.path().join("external");
+        std::fs::create_dir(&workspace).expect("workspace directory");
+        std::fs::create_dir(&external).expect("external directory");
+        let secret = external.join(".env");
+        std::fs::write(&secret, "token=secret").expect("secret file");
+        std::fs::hard_link(&secret, workspace.join("public-alias")).expect("workspace hard link");
+
+        let grant = WorkspaceGrant::from_admitted_path(
+            &workspace,
+            WorkspaceAccess::ReadWrite,
+            &[ApprovedExternalPath {
+                host_path: external,
+                tool_path: PathBuf::from("/workspace/approved-link"),
+            }],
+            &[],
+        )
+        .expect("explicit external directory grant");
+        let masked = grant
+            .sensitive_files
+            .iter()
+            .map(|mount| mount.path.as_path())
+            .collect::<std::collections::HashSet<_>>();
+        assert!(masked.contains(Path::new("/workspace/approved-link/.env")));
+        assert!(masked.contains(Path::new("/workspace/public-alias")));
     }
 
     #[test]
