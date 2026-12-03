@@ -142,6 +142,13 @@ impl VerifiedWorker {
 /// namespaces and mount controls on this host.
 pub(crate) struct VerifiedBubblewrap(PathBuf);
 
+/// Fixed, already validated command plan. Its fields cannot be populated by
+/// the daemon request path or any code outside this module.
+pub(crate) struct SandboxCommand {
+    program: PathBuf,
+    args: Vec<std::ffi::OsString>,
+}
+
 #[cfg(target_os = "linux")]
 impl VerifiedBubblewrap {
     pub(crate) async fn discover_and_verify() -> Result<Self, String> {
@@ -214,21 +221,131 @@ pub(crate) struct CgroupLease {
     path: PathBuf,
 }
 
+/// A launcher whose first instruction after `fork` waits for the daemon to
+/// attach it to its cgroup. Dropping the handle kills the process and its
+/// descendants; normal completion must call [`Self::wait_and_reap`].
+#[cfg(target_os = "linux")]
+pub(crate) struct GatedWorker {
+    child: tokio::process::Child,
+    cgroup: Option<CgroupLease>,
+}
+
+#[cfg(target_os = "linux")]
+impl GatedWorker {
+    pub(crate) fn stdin(&mut self) -> Option<&mut tokio::process::ChildStdin> {
+        self.child.stdin.as_mut()
+    }
+
+    pub(crate) fn stdout(&mut self) -> Option<&mut tokio::process::ChildStdout> {
+        self.child.stdout.as_mut()
+    }
+
+    pub(crate) fn stderr(&mut self) -> Option<&mut tokio::process::ChildStderr> {
+        self.child.stderr.as_mut()
+    }
+
+    pub(crate) async fn wait_and_reap(mut self) -> Result<std::process::ExitStatus, String> {
+        let status = self
+            .child
+            .wait()
+            .await
+            .map_err(|error| format!("cannot wait for sandbox worker: {error}"))?;
+        if let Some(cgroup) = self.cgroup.take() {
+            cgroup.kill_and_remove().await?;
+        }
+        Ok(status)
+    }
+
+    pub(crate) async fn terminate_and_reap(mut self) -> Result<(), String> {
+        let _ = self.child.start_kill();
+        let _ = self.child.wait().await;
+        if let Some(cgroup) = self.cgroup.take() {
+            cgroup.kill_and_remove().await?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for GatedWorker {
+    fn drop(&mut self) {
+        self.child.kill_on_drop(true);
+        let Some(cgroup) = self.cgroup.take() else { return };
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                let _ = cgroup.kill_and_remove().await;
+            });
+        }
+    }
+}
+
+/// Start the already-verified Bubblewrap command behind a private gate, attach
+/// its blocked PID to the prepared resource cgroup, and only then release it.
+#[cfg(target_os = "linux")]
+pub(crate) async fn spawn_gated(
+    command_plan: SandboxCommand,
+    cgroup: CgroupLease,
+) -> Result<GatedWorker, String> {
+    use std::io::{Read, Write};
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::net::UnixStream;
+    use std::process::Stdio;
+    use tokio::process::Command;
+
+    let (mut release, blocked) =
+        UnixStream::pair().map_err(|error| format!("cannot create worker start gate: {error}"))?;
+    let blocked_fd = blocked.as_raw_fd();
+    let release_fd = release.as_raw_fd();
+    let mut command = Command::new(command_plan.program);
+    command
+        .args(command_plan.args)
+        .env_clear()
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    // SAFETY: this child hook performs one blocking read from an already-open
+    // private socket. It allocates no memory and does not access shared state.
+    unsafe {
+        command.as_std_mut().pre_exec(move || {
+            // Close the child's copy of the writer so parent death becomes an
+            // EOF at the gate instead of leaving a blocked pre-exec child.
+            drop(UnixStream::from_raw_fd(release_fd));
+            let mut gate = std::mem::ManuallyDrop::new(UnixStream::from_raw_fd(blocked_fd));
+            let mut release_byte = [0_u8; 1];
+            match gate.read(&mut release_byte) {
+                Ok(1) if release_byte[0] == 1 => Ok(()),
+                _ => Err(std::io::Error::from_raw_os_error(125)),
+            }
+        });
+    }
+
+    let mut child =
+        command.spawn().map_err(|error| format!("cannot start Bubblewrap worker: {error}"))?;
+    drop(blocked);
+
+    let pid = child.id().ok_or_else(|| "sandbox worker has no process ID".to_owned())?;
+    if let Err(error) = cgroup.attach_gated_pid(pid) {
+        let _ = child.start_kill();
+        let _ = child.wait().await;
+        let _ = cgroup.kill_and_remove().await;
+        return Err(error);
+    }
+    if let Err(error) = release.write_all(&[1]) {
+        let _ = child.start_kill();
+        let _ = child.wait().await;
+        let _ = cgroup.kill_and_remove().await;
+        return Err(format!("cannot release sandbox worker start gate: {error}"));
+    }
+    drop(release);
+    Ok(GatedWorker { child, cgroup: Some(cgroup) })
+}
+
 #[cfg(target_os = "linux")]
 impl CgroupLease {
     pub(crate) fn create(limits: WorkerLimits) -> Result<Self, String> {
         let limits = limits.validate()?;
-        let parent = delegated_cgroup()?;
-        let suffix = NEXT_CGROUP.fetch_add(1, Ordering::Relaxed);
-        let root = parent.join(format!("picogent-run-{}-{suffix}", std::process::id()));
-        std::fs::create_dir(&root).map_err(|error| {
-            format!("cannot create delegated worker subtree {}: {error}", root.display())
-        })?;
-
-        if let Err(error) = enable_required_controllers(&root) {
-            let _ = std::fs::remove_dir(&root);
-            return Err(error);
-        }
+        let root = create_delegated_run_root()?;
 
         let path = root.join("worker");
         if let Err(error) = std::fs::create_dir(&path) {
@@ -295,7 +412,7 @@ impl Drop for CgroupLease {
 }
 
 #[cfg(target_os = "linux")]
-fn delegated_cgroup() -> Result<PathBuf, String> {
+fn delegated_cgroup_candidates() -> Result<Vec<PathBuf>, String> {
     let membership = std::fs::read_to_string("/proc/self/cgroup")
         .map_err(|error| format!("cannot read daemon cgroup membership: {error}"))?
         .lines()
@@ -316,14 +433,54 @@ fn delegated_cgroup() -> Result<PathBuf, String> {
     let mount = mount_point
         .canonicalize()
         .map_err(|error| format!("cannot resolve the cgroup v2 mount point: {error}"))?;
-    let parent = mount
+    let current = mount
         .join(relative)
         .canonicalize()
         .map_err(|error| format!("cannot resolve delegated cgroup subtree: {error}"))?;
-    if !parent.starts_with(&mount) || !parent.is_dir() {
+    if !current.starts_with(&mount) || !current.is_dir() {
         return Err("daemon cgroup is outside the cgroup v2 mount".to_owned());
     }
-    Ok(parent)
+    let mut candidates = Vec::new();
+    let mut candidate = current;
+    loop {
+        candidates.push(candidate.clone());
+        if candidate == mount || !candidate.pop() || !candidate.starts_with(&mount) {
+            break;
+        }
+    }
+    Ok(candidates)
+}
+
+#[cfg(target_os = "linux")]
+fn create_delegated_run_root() -> Result<PathBuf, String> {
+    let mut failures = Vec::new();
+    for parent in delegated_cgroup_candidates()? {
+        let suffix = NEXT_CGROUP.fetch_add(1, Ordering::Relaxed);
+        let root = parent.join(format!("picogent-run-{}-{suffix}", std::process::id()));
+        match std::fs::create_dir(&root) {
+            Ok(()) => {}
+            Err(error) => {
+                failures.push(format!("{}: {error}", parent.display()));
+                continue;
+            }
+        }
+        match enable_required_controllers(&root) {
+            Ok(()) => return Ok(root),
+            Err(error) => {
+                if let Err(cleanup) = std::fs::remove_dir(&root) {
+                    return Err(format!(
+                        "cannot initialize delegated worker subtree ({error}) or remove {} ({cleanup})",
+                        root.display()
+                    ));
+                }
+                failures.push(format!("{}: {error}", root.display()));
+            }
+        }
+    }
+    Err(format!(
+        "no writable delegated cgroup v2 subtree exposes memory and pids controllers ({})",
+        failures.join("; ")
+    ))
 }
 
 fn find_cgroup2_mount(mountinfo: &str) -> Result<(PathBuf, PathBuf), String> {
@@ -424,7 +581,7 @@ pub(crate) fn bubblewrap_arguments(
     worker: &VerifiedWorker,
     workspace: &WorkspaceGrant,
     broker: &BrokerSocket,
-) -> Result<(PathBuf, Vec<std::ffi::OsString>), String> {
+) -> Result<SandboxCommand, String> {
     let broker = BrokerSocket::verify(&broker.0)?;
 
     let mut args: Vec<std::ffi::OsString> = [
@@ -478,7 +635,7 @@ pub(crate) fn bubblewrap_arguments(
         "/run/picogent/worker".into(),
         "__worker".into(),
     ]);
-    Ok((bwrap.0.clone(), args))
+    Ok(SandboxCommand { program: bwrap.0.clone(), args })
 }
 
 fn append_runtime_mounts(args: &mut Vec<std::ffi::OsString>) {
@@ -569,13 +726,14 @@ mod tests {
         let grant = WorkspaceGrant::from_admitted_path(&workspace, WorkspaceAccess::ReadOnly)
             .expect("workspace grant");
 
-        let (_program, args) = bubblewrap_arguments(
+        let plan = bubblewrap_arguments(
             &VerifiedBubblewrap(directory.path().join("bwrap")),
             &worker,
             &grant,
             &BrokerSocket(socket),
         )
         .expect("fixed command plan");
+        let args = plan.args;
         let args = args.iter().map(|arg| arg.to_string_lossy().into_owned()).collect::<Vec<_>>();
 
         assert!(args.iter().any(|arg| arg == "--unshare-all"));
