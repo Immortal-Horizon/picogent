@@ -201,14 +201,26 @@ impl Runtime {
         Self::with_config(cwd, config, store, front_end, identity, None, None, true).await
     }
 
-    /// Builds the terminal client's local view without opening the user database
-    /// or connecting to MCP servers. Agent state and tool connections belong to
-    /// the daemon; the terminal keeps only its local configuration view.
+    /// Builds the terminal client's view without opening config files, the user
+    /// database, or MCP servers. The daemon provides a redacted config snapshot.
     pub async fn new_ui_client(cwd: PathBuf) -> Result<Self, String> {
         let identity = Arc::new(crate::identity::identity());
-        let config = Config::load(&identity, &cwd)?;
+        let snapshot = crate::daemon::workspace_config_snapshot(&cwd).await?;
+        let config_walk = ConfigWalk::from_snapshot(snapshot, &identity, &cwd)?;
+        let config = config_walk.structured.clone();
         let store = Arc::new(Store::memory().map_err(|err| err.to_string())?);
-        Self::with_config(cwd, config, store, FrontEnd::Terminal, identity, None, None, false).await
+        Self::with_config_and_walk(
+            cwd,
+            config,
+            config_walk,
+            store,
+            FrontEnd::Terminal,
+            identity,
+            None,
+            None,
+            false,
+        )
+        .await
     }
 
     /// Builds a runtime over an existing store, so tests can inject one.
@@ -287,8 +299,33 @@ impl Runtime {
         tool_access: Option<neurust::permission::ToolAccessPolicy>,
         connect_mcp: bool,
     ) -> Result<Self, String> {
-        let (settings, settings_problems) = Settings::from_config(&config);
         let config_walk = ConfigWalk::from_config(&config, &identity, &cwd)?;
+        Self::with_config_and_walk(
+            cwd,
+            config,
+            config_walk,
+            store,
+            front_end,
+            identity,
+            bus,
+            tool_access,
+            connect_mcp,
+        )
+        .await
+    }
+
+    async fn with_config_and_walk(
+        cwd: PathBuf,
+        config: Config,
+        config_walk: ConfigWalk,
+        store: Arc<Store>,
+        front_end: FrontEnd,
+        identity: Arc<neurust::Identity>,
+        bus: Option<Bus>,
+        tool_access: Option<neurust::permission::ToolAccessPolicy>,
+        connect_mcp: bool,
+    ) -> Result<Self, String> {
+        let (settings, settings_problems) = Settings::from_config(&config);
         for problem in &settings_problems {
             tracing::warn!(target: "picogent::settings", "{problem}");
         }

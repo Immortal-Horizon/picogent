@@ -9,10 +9,24 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ConfigArea {
     Global,
     Project,
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct ConfigSnapshot {
+    pub tree: Value,
+    pub layers: Vec<ConfigSnapshotLayer>,
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct ConfigSnapshotLayer {
+    pub area: ConfigArea,
+    pub path: PathBuf,
+    pub values: Value,
 }
 
 #[derive(Clone, Debug)]
@@ -65,6 +79,57 @@ pub struct ConfigWalk {
 }
 
 impl ConfigWalk {
+    /// Produces a presentation snapshot with provider credentials removed.
+    /// The snapshot intentionally omits source text so client processes do not
+    /// receive comments or secret-bearing config bytes.
+    #[must_use]
+    pub fn redacted_snapshot(&self) -> ConfigSnapshot {
+        ConfigSnapshot {
+            tree: redact_provider_secrets(&self.tree),
+            layers: self
+                .layers
+                .iter()
+                .map(|layer| ConfigSnapshotLayer {
+                    area: layer.area,
+                    path: layer.path.clone(),
+                    values: redact_provider_secrets(&layer.values),
+                })
+                .collect(),
+        }
+    }
+
+    /// Builds a UI-side view from the daemon's redacted snapshot without
+    /// reading any config file on the client process.
+    pub fn from_snapshot(
+        snapshot: ConfigSnapshot,
+        identity: &neurust::Identity,
+        cwd: &Path,
+    ) -> Result<Self, String> {
+        let global_dir = identity.paths().config_dir.clone();
+        let project_root = neurust::config::project_dirs(cwd)
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| cwd.to_path_buf());
+        let project_dir = project_root.join(identity.project_dir());
+        let layers = snapshot
+            .layers
+            .into_iter()
+            .map(|layer| ConfigLayer {
+                area: layer.area,
+                path: layer.path,
+                contents: String::new(),
+                values: layer.values,
+            })
+            .collect::<Vec<_>>();
+        let mut values = BTreeMap::new();
+        flatten("", &snapshot.tree, &mut values);
+        let mut structured: neurust::config::Config =
+            serde_json::from_value(snapshot.tree.clone()).map_err(|error| error.to_string())?;
+        structured.document = snapshot.tree.clone();
+        structured.sources = layers.iter().map(|layer| layer.path.clone()).collect();
+        Ok(Self { layers, tree: snapshot.tree, values, structured, global_dir, project_dir })
+    }
+
     pub fn from_config(
         config: &neurust::config::Config,
         identity: &neurust::Identity,
@@ -276,6 +341,159 @@ impl ConfigWalk {
         self.values = values;
         self.structured = structured;
         Ok(())
+    }
+}
+
+fn redact_provider_secrets(config: &Value) -> Value {
+    let mut safe = config.clone();
+    let Some(providers) = safe.get_mut("provider").and_then(Value::as_object_mut) else {
+        return safe;
+    };
+    for provider in providers.values_mut() {
+        redact_provider_value(provider);
+    }
+    safe
+}
+
+fn redact_provider_value(value: &mut Value) {
+    match value {
+        Value::Object(object) => {
+            object.retain(|name, _| !is_secret_field(name));
+            for (name, value) in object.iter_mut() {
+                if name.eq_ignore_ascii_case("headers") {
+                    if let Some(headers) = value.as_object_mut() {
+                        headers.retain(|key, _| !is_secret_header(key));
+                    }
+                }
+                redact_provider_value(value);
+            }
+        }
+        Value::Array(items) => items.iter_mut().for_each(redact_provider_value),
+        _ => {}
+    }
+}
+
+fn is_secret_field(name: &str) -> bool {
+    let name = name.to_ascii_lowercase().replace(['_', '-'], "");
+    ["apikey", "token", "secret", "password", "credential"]
+        .iter()
+        .any(|marker| name.contains(marker))
+}
+
+fn is_secret_header(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    ["auth", "key", "token", "secret", "cookie", "credential"]
+        .iter()
+        .any(|marker| name.contains(marker))
+}
+
+const MAX_CONFIG_SNAPSHOT_BYTES: usize = 1024 * 1024;
+
+pub(crate) fn checked_config_snapshot(snapshot: ConfigSnapshot) -> Result<ConfigSnapshot, String> {
+    let size = serde_json::to_vec(&snapshot).map_err(|error| error.to_string())?.len();
+    if size > MAX_CONFIG_SNAPSHOT_BYTES {
+        return Err(format!(
+            "redacted workspace config snapshot is {size} bytes; limit is {MAX_CONFIG_SNAPSHOT_BYTES} bytes"
+        ));
+    }
+    Ok(snapshot)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn snapshot_redacts_provider_secrets_from_tree_and_each_layer() {
+        let config = json!({
+            "provider": {
+                "example": {
+                    "apiKey": "top-key",
+                    "access_token": "access-token",
+                    "clientSecret": "client-secret",
+                    "password": "password",
+                    "headers": {
+                        "Authorization": "auth-value",
+                        "X-Subscription-Key": "header-key",
+                        "X-Tenant": "tenant-a"
+                    },
+                    "options": {
+                        "token": "legacy-token",
+                        "headers": {"Proxy-Authorization": "proxy-value"},
+                        "model": "model-a"
+                    }
+                }
+            }
+        });
+        let walk = ConfigWalk {
+            layers: vec![ConfigLayer {
+                area: ConfigArea::Project,
+                path: PathBuf::from("config.json"),
+                values: config.clone(),
+                contents: "raw secret-bearing source".into(),
+            }],
+            tree: config.clone(),
+            values: BTreeMap::new(),
+            structured: neurust::config::Config::default(),
+            global_dir: PathBuf::new(),
+            project_dir: PathBuf::new(),
+        };
+
+        let snapshot = walk.redacted_snapshot();
+        let encoded = serde_json::to_string(&snapshot).unwrap();
+
+        for secret in [
+            "top-key",
+            "access-token",
+            "client-secret",
+            "password",
+            "auth-value",
+            "header-key",
+            "legacy-token",
+            "proxy-value",
+            "raw secret-bearing source",
+        ] {
+            assert!(!encoded.contains(secret), "snapshot leaked {secret}");
+        }
+        assert_eq!(snapshot.tree["provider"]["example"]["headers"]["X-Tenant"], "tenant-a");
+        assert_eq!(snapshot.layers[0].values["provider"]["example"]["options"]["model"], "model-a");
+    }
+
+    #[test]
+    fn snapshot_size_limit_returns_a_clear_error() {
+        let snapshot = ConfigSnapshot {
+            tree: json!({"large": "x".repeat(MAX_CONFIG_SNAPSHOT_BYTES)}),
+            layers: vec![],
+        };
+
+        let error = checked_config_snapshot(snapshot).unwrap_err();
+
+        assert!(error.contains("redacted workspace config snapshot"));
+        assert!(error.contains("limit is 1048576 bytes"));
+    }
+
+    #[test]
+    fn snapshot_from_daemon_does_not_reopen_source_files() {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path().join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let missing = workspace.join("does-not-exist.json");
+        let snapshot = ConfigSnapshot {
+            tree: json!({"model": "example/model"}),
+            layers: vec![ConfigSnapshotLayer {
+                area: ConfigArea::Project,
+                path: missing.clone(),
+                values: json!({"model": "example/model"}),
+            }],
+        };
+        let identity = crate::identity::identity();
+
+        let walk = ConfigWalk::from_snapshot(snapshot, &identity, &workspace).unwrap();
+
+        assert!(!missing.exists());
+        assert_eq!(walk.structured.model.as_deref(), Some("example/model"));
+        assert!(walk.layers[0].contents.is_empty());
     }
 }
 

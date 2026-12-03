@@ -948,6 +948,27 @@ where
                     Err(error) => ("error", serde_json::json!({"error": error})),
                 }
             }
+            "workspace.config.snapshot" => {
+                let result = match (request.workspace.as_deref(), request.mode.as_deref()) {
+                    (Some(workspace), Some(mode)) => {
+                        state.runtime(workspace, mode).await.and_then(|runtime| {
+                            let walk = runtime
+                                .config_walk
+                                .lock()
+                                .map_err(|_| "workspace config is unavailable".to_string())?;
+                            let snapshot = crate::config_model::checked_config_snapshot(
+                                walk.redacted_snapshot(),
+                            )?;
+                            serde_json::to_value(snapshot).map_err(|error| error.to_string())
+                        })
+                    }
+                    _ => Err("workspace.config.snapshot requires workspace and mode".to_string()),
+                };
+                match result {
+                    Ok(data) => ("ok", data),
+                    Err(error) => ("error", serde_json::json!({"error": error})),
+                }
+            }
             "workspace.mcp_status" => {
                 let result = match (request.workspace.as_deref(), request.mode.as_deref()) {
                     (Some(workspace), Some(mode)) => {
@@ -3072,6 +3093,33 @@ pub async fn workspace_reload(workspace: &std::path::Path) -> Result<serde_json:
             .unwrap_or_else(|| format!("daemon rejected workspace.reload: {}", response.status)));
     }
     Ok(response.data)
+}
+
+#[cfg(any(unix, windows))]
+pub async fn workspace_config_snapshot(
+    workspace: &std::path::Path,
+) -> Result<crate::config_model::ConfigSnapshot, String> {
+    let response = request(
+        "workspace.config.snapshot",
+        Some(&workspace.to_string_lossy()),
+        Some("terminal"),
+        None,
+        None,
+        None,
+        serde_json::Value::Null,
+    )
+    .await?;
+    if response.status != "ok" {
+        return Err(response
+            .data
+            .get("error")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                format!("daemon rejected workspace.config.snapshot: {}", response.status)
+            }));
+    }
+    serde_json::from_value(response.data).map_err(|error| error.to_string())
 }
 
 #[cfg(any(unix, windows))]
