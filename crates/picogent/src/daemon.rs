@@ -947,6 +947,22 @@ where
                     Err(error) => ("error", serde_json::json!({"error": error})),
                 }
             }
+            "usage.report" => {
+                let days = request.limit.unwrap_or(30);
+                let result = match (request.workspace.as_deref(), request.mode.as_deref()) {
+                    (Some(workspace), Some(mode)) if (1..=3650).contains(&days) => {
+                        usage_report_in_daemon(&state, workspace, mode, days as u32).await
+                    }
+                    (Some(_), Some(_)) => {
+                        Err("usage.report days must be between 1 and 3650".to_string())
+                    }
+                    _ => Err("usage.report requires workspace and mode".to_string()),
+                };
+                match result {
+                    Ok(data) => ("ok", data),
+                    Err(error) => ("error", serde_json::json!({"error": error})),
+                }
+            }
             "session.create" => {
                 let result = match (request.workspace.as_deref(), request.mode.as_deref()) {
                     (Some(workspace), Some(mode)) => {
@@ -1290,6 +1306,18 @@ async fn session_transcript_in_daemon(
         "message_count": message_count,
         "part_count": part_count,
     }))
+}
+
+async fn usage_report_in_daemon(
+    state: &DaemonState,
+    workspace: &str,
+    mode: &str,
+    days: u32,
+) -> Result<serde_json::Value, String> {
+    let runtime = state.runtime(workspace, mode).await?;
+    let report =
+        runtime.store.usage_report(Some(&runtime.project), days).map_err(|err| err.to_string())?;
+    serde_json::to_value(report).map_err(|err| err.to_string())
 }
 
 async fn prompt_session_in_daemon(
@@ -1850,6 +1878,34 @@ mod tests {
             execute_claimed_task(&state, &claim, shutdown).await.expect("terminal result");
         assert_eq!(outcome.0, neurust_store::scheduled_tasks::RunState::Failed);
         assert!(outcome.1.unwrap().contains("verified Linux worker sandbox"));
+    }
+
+    #[tokio::test]
+    async fn usage_report_uses_the_daemon_workspace_project_scope() {
+        let workspace = tempfile::tempdir().expect("temporary workspace");
+        let state = Arc::new(DaemonState {
+            store: Arc::new(neurust_store::Store::memory().expect("shared store")),
+            buses: tokio::sync::Mutex::default(),
+            runtimes: tokio::sync::Mutex::default(),
+            tasks: tokio::sync::RwLock::new(TaskSnapshot {
+                generation: 0,
+                config: crate::scheduled_tasks::TaskFile::default(),
+                last_error: None,
+            }),
+        });
+
+        let report =
+            usage_report_in_daemon(&state, &workspace.path().to_string_lossy(), "terminal", 30)
+                .await
+                .expect("workspace usage report");
+        let runtime = state
+            .runtime(&workspace.path().to_string_lossy(), "terminal")
+            .await
+            .expect("workspace runtime");
+
+        assert_eq!(report["scope"], runtime.project);
+        assert_eq!(report["sessions"], 0);
+        assert_eq!(report["input"], 0);
     }
 
     #[test]
@@ -2622,6 +2678,32 @@ pub async fn sessions(
             .unwrap_or_else(|| format!("daemon rejected sessions.list: {}", response.status)));
     }
     serde_json::from_value(response.data).map_err(|err| format!("invalid sessions response: {err}"))
+}
+
+/// Reads a bounded usage report for one workspace through the daemon.
+pub async fn usage_report(
+    workspace: &std::path::Path,
+    days: usize,
+) -> Result<serde_json::Value, String> {
+    let response = request(
+        "usage.report",
+        Some(&workspace.to_string_lossy()),
+        Some("terminal"),
+        Some(days),
+        None,
+        None,
+        serde_json::Value::Null,
+    )
+    .await?;
+    if response.protocol != PROTOCOL_VERSION || response.status != "ok" {
+        return Err(response
+            .data
+            .get("error")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("daemon rejected usage.report: {}", response.status)));
+    }
+    Ok(response.data)
 }
 
 pub async fn session(workspace: &std::path::Path, id: &str) -> Result<serde_json::Value, String> {

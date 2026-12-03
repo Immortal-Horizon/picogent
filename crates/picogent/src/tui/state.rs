@@ -2110,7 +2110,7 @@ impl App {
             "/checkpoints" => self.begin_checkpoints(runtime),
             "/revert" => self.revert(runtime, tokio),
             "/undo" => self.undo(runtime, tokio),
-            "/stats" => self.stats(runtime),
+            "/stats" => self.stats(runtime, tokio),
             "/diff" => self.show_diff(),
             "/reload" => self.reload(runtime, tokio),
             "/agents" => self.agents(runtime, tokio, argument),
@@ -3201,27 +3201,43 @@ impl App {
     }
 
     /// Spend for this project, pushed as a notice rather than a new screen.
-    fn stats(&mut self, runtime: &Runtime) {
-        let project = match runtime.project_id() {
-            Ok(project) => project,
-            Err(err) => {
-                self.push_row(Row::Notice { text: format!("stats failed: {err}") });
-                return;
-            }
-        };
-        let report = match runtime.store.usage_report(Some(&project), 30) {
+    fn stats(&mut self, runtime: &Runtime, tokio: &tokio::runtime::Handle) {
+        let report = match tokio.block_on(crate::daemon::usage_report(&runtime.cwd, 30)) {
             Ok(report) => report,
             Err(err) => {
                 self.push_row(Row::Notice { text: format!("stats failed: {err}") });
                 return;
             }
         };
-        let mut text = format!(
-            "last 30 days · {} in · {} out · ${:.4}",
-            report.input, report.output, report.cost
-        );
-        for row in report.by_model.iter().take(3) {
-            write!(text, "\n  {} · ${:.4}", row.key, row.cost).ok();
+        let Some(input) = report.get("input").and_then(serde_json::Value::as_u64) else {
+            self.push_row(Row::Notice {
+                text: "stats failed: daemon returned an invalid report".into(),
+            });
+            return;
+        };
+        let Some(output) = report.get("output").and_then(serde_json::Value::as_u64) else {
+            self.push_row(Row::Notice {
+                text: "stats failed: daemon returned an invalid report".into(),
+            });
+            return;
+        };
+        let Some(cost) = report.get("cost").and_then(serde_json::Value::as_f64) else {
+            self.push_row(Row::Notice {
+                text: "stats failed: daemon returned an invalid report".into(),
+            });
+            return;
+        };
+        let mut text = format!("last 30 days · {} in · {} out · ${:.4}", input, output, cost);
+        if let Some(rows) = report.get("by_model").and_then(serde_json::Value::as_array) {
+            for row in rows.iter().take(3) {
+                let (Some(key), Some(cost)) = (
+                    row.get("key").and_then(serde_json::Value::as_str),
+                    row.get("cost").and_then(serde_json::Value::as_f64),
+                ) else {
+                    continue;
+                };
+                write!(text, "\n  {} · ${:.4}", key, cost).ok();
+            }
         }
         self.push_row(Row::Notice { text });
     }
