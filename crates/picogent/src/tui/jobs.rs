@@ -23,7 +23,7 @@
 
 use std::time::Duration;
 
-use neurust::shell::{Job, Outcome, Shell};
+use neurust::shell::{Job, Outcome};
 
 /// Lines retained before the oldest are dropped.
 ///
@@ -207,6 +207,11 @@ impl OutputView {
         &self.rows
     }
 
+    #[must_use]
+    pub fn cursor(&self) -> u64 {
+        self.cursor
+    }
+
     /// Lines dropped off the front to stay within `MAX_ROWS`.
     #[must_use]
     pub fn dropped(&self) -> usize {
@@ -264,8 +269,8 @@ impl OutputView {
     }
 
     /// Reads whatever has been written since the last call.
-    pub fn refresh(&mut self, shell: &Shell, tokio: &tokio::runtime::Handle) {
-        let Ok(chunk) = tokio.block_on(shell.output(&self.id, self.cursor, 256 * 1024)) else {
+    pub fn refresh(&mut self, result: Result<crate::daemon::ShellChunk, String>) {
+        let Ok(chunk) = result else {
             self.gone = true;
             return;
         };

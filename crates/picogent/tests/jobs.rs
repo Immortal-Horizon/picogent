@@ -27,6 +27,53 @@ fn render(app: &mut App, width: u16, height: u16) -> Vec<String> {
         .collect()
 }
 
+fn local_chunk(
+    harness: &support::Harness,
+    job: &Job,
+    cursor: u64,
+) -> Result<picogent::daemon::ShellChunk, String> {
+    harness
+        .tokio
+        .handle()
+        .block_on(harness.runtime.manager.shell.output(&job.id, cursor, 256 * 1024))
+        .map(|chunk| picogent::daemon::ShellChunk {
+            text: chunk.text,
+            cursor: chunk.cursor,
+            remaining: chunk.remaining,
+            outcome: chunk.outcome,
+        })
+}
+
+fn open_local_view(app: &mut App, job: &Job, harness: &support::Harness, read: bool) {
+    let mut view = picogent::tui::jobs::OutputView::open(job);
+    if read {
+        view.refresh(local_chunk(harness, job, 0));
+    }
+    app.enter(Mode::Output(Box::new(view)));
+}
+
+fn refresh_local_view(app: &mut App, harness: &support::Harness) {
+    let Some((session, id, cursor)) = app
+        .output()
+        .map(|view| (app.session_id.clone().unwrap_or_default(), view.id.clone(), view.cursor()))
+    else {
+        return;
+    };
+    let Some(job) = harness
+        .tokio
+        .handle()
+        .block_on(harness.runtime.manager.shell.list(Some(&session)))
+        .into_iter()
+        .find(|job| job.id == id)
+    else {
+        return;
+    };
+    let chunk = local_chunk(harness, &job, cursor);
+    if let Some(view) = app.output_mut() {
+        view.refresh(chunk);
+    }
+}
+
 fn event(kind: &str, data: Value) -> neurust::bus::Event {
     neurust::bus::Event {
         id: "evt_1".into(),
@@ -227,7 +274,7 @@ fn viewing(harness: &support::Harness, command: &str) -> (App, String) {
     app.session_id = Some("ses_test".to_string());
     app.jobs = handle.block_on(harness.runtime.manager.shell.list(Some("ses_test")));
     app.jobs_index = 0;
-    app.open_job(&harness.runtime, handle);
+    open_local_view(&mut app, &job, harness, true);
 
     // Wait for the *first* thing it wrote, not for all of it. Draining the whole
     // file here would let a test about output arriving after the view opened
@@ -237,15 +284,15 @@ fn viewing(harness: &support::Harness, command: &str) -> (App, String) {
             break;
         }
         std::thread::sleep(std::time::Duration::from_millis(25));
-        app.refresh_output(&harness.runtime, handle);
+        refresh_local_view(&mut app, harness);
     }
     (app, job.id)
 }
 
 /// Waits for the command on screen to finish, rather than sleeping a guess.
-fn settle(app: &mut App, harness: &support::Harness, handle: &tokio::runtime::Handle) {
+fn settle(app: &mut App, harness: &support::Harness) {
     for _ in 0..200 {
-        app.refresh_output(&harness.runtime, handle);
+        refresh_local_view(app, harness);
         if app.output().is_some_and(|view| view.outcome.is_some()) {
             return;
         }
@@ -326,7 +373,8 @@ fn the_view_says_a_command_is_still_running() {
         bytes: 0,
     }];
     app.jobs_index = 0;
-    app.open_job(&harness.runtime, harness.tokio.handle());
+    let job = app.jobs[0].clone();
+    open_local_view(&mut app, &job, &harness, false);
 
     let screen = render(&mut app, 100, 24).join("\n");
     assert!(screen.contains("running"), "a running command is not labelled as such:\n{screen}");
@@ -353,7 +401,8 @@ fn the_same_view_stops_saying_running_once_the_command_exits() {
         bytes: 64,
     }];
     app.jobs_index = 0;
-    app.open_job(&harness.runtime, harness.tokio.handle());
+    let job = app.jobs[0].clone();
+    open_local_view(&mut app, &job, &harness, false);
 
     let screen = render(&mut app, 100, 24).join("\n");
     assert!(
@@ -372,7 +421,6 @@ fn output_written_after_opening_still_appears() {
     } else {
         "echo early; sleep 0.7; echo late-arrival"
     };
-    let handle = harness.tokio.handle();
     let (mut app, _) = viewing(&harness, late);
 
     // The first line is there and the second is not yet. Without this the test
@@ -387,7 +435,7 @@ fn output_written_after_opening_still_appears() {
 
     let mut appeared = false;
     for _ in 0..200 {
-        app.refresh_output(&harness.runtime, handle);
+        refresh_local_view(&mut app, &harness);
         if body(&mut app, 100, 24).contains("late-arrival") {
             appeared = true;
             break;
@@ -402,9 +450,8 @@ fn output_written_after_opening_still_appears() {
 #[test]
 fn a_failing_command_shows_its_exit_code() {
     let harness = support::harness();
-    let handle = harness.tokio.handle();
     let (mut app, _) = viewing(&harness, "exit 7");
-    settle(&mut app, &harness, handle);
+    settle(&mut app, &harness);
 
     let screen = render(&mut app, 100, 24).join("\n");
     assert!(screen.contains("exit 7"), "the exit code is not on screen:\n{screen}");
@@ -501,6 +548,7 @@ fn a_permission_asked_while_watching_is_still_visible() {
         id: "prm_1".into(),
         action: "run this command".into(),
         resources: vec!["rm -rf build".into()],
+        message: None,
     });
 
     let screen = render(&mut app, 100, 24).join("\n");

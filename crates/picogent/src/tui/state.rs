@@ -2230,7 +2230,16 @@ impl App {
     /// else's work by pressing `k`.
     pub fn begin_jobs(&mut self, runtime: &Runtime, tokio: &tokio::runtime::Handle) {
         let session = self.session_id.clone().unwrap_or_default();
-        self.jobs = tokio.block_on(runtime.manager.shell.list(Some(&session)));
+        self.jobs = match tokio.block_on(crate::daemon::session_shell_jobs(&runtime.cwd, &session))
+        {
+            Ok(jobs) => jobs,
+            Err(error) => {
+                self.push_row(Row::Notice {
+                    text: format!("could not list background jobs: {error}"),
+                });
+                return;
+            }
+        };
         self.jobs_index = 0;
         self.enter(Mode::Jobs);
     }
@@ -2275,7 +2284,14 @@ impl App {
     pub fn open_job(&mut self, runtime: &Runtime, tokio: &tokio::runtime::Handle) {
         let Some(job) = self.jobs.get(self.jobs_index).cloned() else { return };
         let mut view = crate::tui::jobs::OutputView::open(&job);
-        view.refresh(&runtime.manager.shell, tokio);
+        let chunk = tokio.block_on(crate::daemon::session_shell_output(
+            &runtime.cwd,
+            &job.session_id,
+            &job.id,
+            0,
+            256 * 1024,
+        ));
+        view.refresh(chunk);
         // The list is how you choose one; the view is what you chose. One mode,
         // so choosing replaces rather than stacks.
         self.enter(Mode::Output(Box::new(view)));
@@ -2367,8 +2383,21 @@ impl App {
     /// Reads anything new. Called on a timer while the view is open, which is
     /// what makes it live rather than a snapshot taken when it opened.
     pub fn refresh_output(&mut self, runtime: &Runtime, tokio: &tokio::runtime::Handle) {
-        let Some(view) = self.output_mut() else { return };
-        view.refresh(&runtime.manager.shell, tokio);
+        let Some((session_id, job_id, cursor)) = self.output().map(|view| {
+            (self.session_id.clone().unwrap_or_default(), view.id.clone(), view.cursor())
+        }) else {
+            return;
+        };
+        let chunk = tokio.block_on(crate::daemon::session_shell_output(
+            &runtime.cwd,
+            &session_id,
+            &job_id,
+            cursor,
+            256 * 1024,
+        ));
+        if let Some(view) = self.output_mut() {
+            view.refresh(chunk);
+        }
     }
 
     /// Stops the command on screen.
@@ -2378,9 +2407,14 @@ impl App {
     /// about the one thing the user just asked for.
     pub fn stop_job(&mut self, runtime: &Runtime, tokio: &tokio::runtime::Handle) {
         let Some(id) = self.output().map(|view| view.id.clone()) else { return };
-        let stopped = tokio.block_on(runtime.manager.shell.kill(&id));
+        let session_id = self.session_id.clone().unwrap_or_default();
         self.status =
-            if stopped { "stopping".to_string() } else { "it had already finished".to_string() };
+            match tokio.block_on(crate::daemon::session_shell_kill(&runtime.cwd, &session_id, &id))
+            {
+                Ok(true) => "stopping".to_string(),
+                Ok(false) => "it had already finished".to_string(),
+                Err(error) => format!("could not stop job: {error}"),
+            };
         self.refresh_output(runtime, tokio);
     }
 

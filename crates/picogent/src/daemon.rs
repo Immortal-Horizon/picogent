@@ -47,6 +47,14 @@ pub struct AgentSummary {
     pub tools: std::collections::HashMap<String, bool>,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ShellChunk {
+    pub text: String,
+    pub cursor: u64,
+    pub remaining: u64,
+    pub outcome: neurust::shell::Outcome,
+}
+
 struct DaemonState {
     store: Arc<neurust_store::Store>,
     buses: tokio::sync::Mutex<std::collections::HashMap<PathBuf, neurust::bus::Bus>>,
@@ -1172,6 +1180,77 @@ where
                     ("error", serde_json::json!({"error": "workspace.agents requires workspace"}))
                 }
             },
+            "session.shell_jobs" => {
+                let result = match (
+                    request.workspace.as_deref(),
+                    request.mode.as_deref(),
+                    request.session.as_deref(),
+                ) {
+                    (Some(workspace), Some(mode), Some(id)) => {
+                        session_shell_jobs_in_daemon(&state, workspace, mode, id).await
+                    }
+                    _ => {
+                        Err("session.shell_jobs requires workspace, mode, and session".to_string())
+                    }
+                };
+                match result {
+                    Ok(jobs) => ("ok", serde_json::json!({"jobs": jobs})),
+                    Err(error) => ("error", serde_json::json!({"error": error})),
+                }
+            }
+            "session.shell_output" => {
+                let result = match (
+                    request.workspace.as_deref(),
+                    request.mode.as_deref(),
+                    request.session.as_deref(),
+                    request.data.get("job_id").and_then(serde_json::Value::as_str),
+                    request.data.get("cursor").and_then(serde_json::Value::as_u64),
+                    request.data.get("limit").and_then(serde_json::Value::as_u64),
+                ) {
+                    (
+                        Some(workspace),
+                        Some(mode),
+                        Some(session),
+                        Some(job),
+                        Some(cursor),
+                        Some(limit),
+                    ) => {
+                        session_shell_output_in_daemon(
+                            &state,
+                            workspace,
+                            mode,
+                            session,
+                            job,
+                            cursor,
+                            usize::try_from(limit).unwrap_or(usize::MAX),
+                        )
+                        .await
+                    }
+                    _ => Err("session.shell_output requires workspace, mode, session, job_id, cursor, and limit".to_string()),
+                };
+                match result {
+                    Ok(chunk) => ("ok", serde_json::json!({"chunk": chunk})),
+                    Err(error) => ("error", serde_json::json!({"error": error})),
+                }
+            }
+            "session.shell_kill" => {
+                let result = match (
+                    request.workspace.as_deref(),
+                    request.mode.as_deref(),
+                    request.session.as_deref(),
+                    request.data.get("job_id").and_then(serde_json::Value::as_str),
+                ) {
+                    (Some(workspace), Some(mode), Some(session), Some(job)) => {
+                        session_shell_kill_in_daemon(&state, workspace, mode, session, job).await
+                    }
+                    _ => Err("session.shell_kill requires workspace, mode, session, and job_id"
+                        .to_string()),
+                };
+                match result {
+                    Ok(stopped) => ("ok", serde_json::json!({"stopped": stopped})),
+                    Err(error) => ("error", serde_json::json!({"error": error})),
+                }
+            }
             "session.replay" => {
                 let result = match (
                     request.workspace.as_deref(),
@@ -1408,6 +1487,60 @@ async fn session_inbox_in_daemon(
             })
             .collect(),
     ))
+}
+
+async fn session_shell_jobs_in_daemon(
+    state: &DaemonState,
+    workspace: &str,
+    mode: &str,
+    session_id: &str,
+) -> Result<Vec<neurust::shell::Job>, String> {
+    let runtime = state.runtime(workspace, mode).await?;
+    let session = session_in_workspace(&runtime, session_id)?;
+    Ok(runtime.manager.shell.list(Some(&session.id)).await)
+}
+
+async fn session_shell_output_in_daemon(
+    state: &DaemonState,
+    workspace: &str,
+    mode: &str,
+    session_id: &str,
+    job_id: &str,
+    cursor: u64,
+    limit: usize,
+) -> Result<ShellChunk, String> {
+    let runtime = state.runtime(workspace, mode).await?;
+    let session = session_in_workspace(&runtime, session_id)?;
+    let jobs = runtime.manager.shell.list(Some(&session.id)).await;
+    if !jobs.iter().any(|job| job.id == job_id) {
+        return Err(format!("shell job `{job_id}` not found in this session"));
+    }
+    if limit == 0 || limit > 256 * 1024 {
+        return Err("shell output limit must be between 1 and 262144 bytes".to_string());
+    }
+    let chunk = runtime.manager.shell.output(job_id, cursor, limit).await?;
+    Ok(ShellChunk {
+        text: chunk.text,
+        cursor: chunk.cursor,
+        remaining: chunk.remaining,
+        outcome: chunk.outcome,
+    })
+}
+
+async fn session_shell_kill_in_daemon(
+    state: &DaemonState,
+    workspace: &str,
+    mode: &str,
+    session_id: &str,
+    job_id: &str,
+) -> Result<bool, String> {
+    let runtime = state.runtime(workspace, mode).await?;
+    let session = session_in_workspace(&runtime, session_id)?;
+    let jobs = runtime.manager.shell.list(Some(&session.id)).await;
+    if !jobs.iter().any(|job| job.id == job_id) {
+        return Err(format!("shell job `{job_id}` not found in this session"));
+    }
+    Ok(runtime.manager.shell.kill(job_id).await)
 }
 
 async fn session_revert_state_in_daemon(
@@ -2203,6 +2336,51 @@ mod tests {
         );
         assert!(
             session_cursor_in_daemon(
+                &state,
+                &other_workspace.path().to_string_lossy(),
+                "terminal",
+                &session.id,
+            )
+            .await
+            .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn shell_jobs_require_a_session_in_the_requested_workspace() {
+        let workspace = tempfile::tempdir().expect("temporary workspace");
+        let other_workspace = tempfile::tempdir().expect("other workspace");
+        let state = Arc::new(DaemonState {
+            store: Arc::new(neurust_store::Store::memory().expect("shared store")),
+            buses: tokio::sync::Mutex::default(),
+            runtimes: tokio::sync::Mutex::default(),
+            tasks: tokio::sync::RwLock::new(TaskSnapshot {
+                generation: 0,
+                config: crate::scheduled_tasks::TaskFile::default(),
+                last_error: None,
+            }),
+        });
+        let runtime = state
+            .runtime(&workspace.path().to_string_lossy(), "terminal")
+            .await
+            .expect("workspace runtime");
+        let session = runtime
+            .manager
+            .create(neurust::session::CreateOptions::default())
+            .await
+            .expect("session");
+
+        let jobs = session_shell_jobs_in_daemon(
+            &state,
+            &workspace.path().to_string_lossy(),
+            "terminal",
+            &session.id,
+        )
+        .await
+        .expect("session jobs");
+        assert!(jobs.is_empty());
+        assert!(
+            session_shell_jobs_in_daemon(
                 &state,
                 &other_workspace.path().to_string_lossy(),
                 "terminal",
@@ -3172,6 +3350,109 @@ pub async fn workspace_agents(workspace: &std::path::Path) -> Result<Vec<AgentSu
             .ok_or_else(|| "daemon returned invalid workspace.agents response".to_string())?,
     )
     .map_err(|error| format!("daemon returned invalid workspace.agents response: {error}"))
+}
+
+pub async fn session_shell_jobs(
+    workspace: &std::path::Path,
+    session_id: &str,
+) -> Result<Vec<neurust::shell::Job>, String> {
+    let response = request(
+        "session.shell_jobs",
+        Some(&workspace.to_string_lossy()),
+        Some("terminal"),
+        None,
+        Some(session_id),
+        None,
+        serde_json::Value::Null,
+    )
+    .await?;
+    if response.protocol != PROTOCOL_VERSION || response.status != "ok" {
+        return Err(response
+            .data
+            .get("error")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                format!("daemon rejected session.shell_jobs: {}", response.status)
+            }));
+    }
+    serde_json::from_value(
+        response
+            .data
+            .get("jobs")
+            .cloned()
+            .ok_or_else(|| "daemon returned invalid session.shell_jobs response".to_string())?,
+    )
+    .map_err(|error| format!("daemon returned invalid session.shell_jobs response: {error}"))
+}
+
+pub async fn session_shell_output(
+    workspace: &std::path::Path,
+    session_id: &str,
+    job_id: &str,
+    cursor: u64,
+    limit: usize,
+) -> Result<ShellChunk, String> {
+    let response = request(
+        "session.shell_output",
+        Some(&workspace.to_string_lossy()),
+        Some("terminal"),
+        None,
+        Some(session_id),
+        None,
+        serde_json::json!({ "job_id": job_id, "cursor": cursor, "limit": limit }),
+    )
+    .await?;
+    if response.protocol != PROTOCOL_VERSION || response.status != "ok" {
+        return Err(response
+            .data
+            .get("error")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                format!("daemon rejected session.shell_output: {}", response.status)
+            }));
+    }
+    serde_json::from_value(
+        response
+            .data
+            .get("chunk")
+            .cloned()
+            .ok_or_else(|| "daemon returned invalid session.shell_output response".to_string())?,
+    )
+    .map_err(|error| format!("daemon returned invalid session.shell_output response: {error}"))
+}
+
+pub async fn session_shell_kill(
+    workspace: &std::path::Path,
+    session_id: &str,
+    job_id: &str,
+) -> Result<bool, String> {
+    let response = request(
+        "session.shell_kill",
+        Some(&workspace.to_string_lossy()),
+        Some("terminal"),
+        None,
+        Some(session_id),
+        None,
+        serde_json::json!({ "job_id": job_id }),
+    )
+    .await?;
+    if response.protocol != PROTOCOL_VERSION || response.status != "ok" {
+        return Err(response
+            .data
+            .get("error")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                format!("daemon rejected session.shell_kill: {}", response.status)
+            }));
+    }
+    response
+        .data
+        .get("stopped")
+        .and_then(serde_json::Value::as_bool)
+        .ok_or_else(|| "daemon returned invalid session.shell_kill response".to_string())
 }
 
 pub async fn replay(
