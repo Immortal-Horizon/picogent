@@ -3,7 +3,22 @@ use picogent::tui::state::App;
 use std::sync::{Mutex, OnceLock};
 
 struct TestDaemon {
-    _dir: tempfile::TempDir,
+    dir: tempfile::TempDir,
+}
+
+impl TestDaemon {
+    fn command(&self, args: &[&str]) -> std::process::Command {
+        let root = self.dir.path();
+        let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_picogent"));
+        command
+            .args(args)
+            .env("PICOGENT_DATA", root.join("data"))
+            .env("PICOGENT_CONFIG", root.join("config"))
+            .env("PICOGENT_STATE", root.join("state"))
+            .env("PICOGENT_DB", root.join("picogent.db"))
+            .env("PICOGENT_LOG", "");
+        command
+    }
 }
 
 struct TestDaemonState {
@@ -23,8 +38,9 @@ impl Drop for DaemonLease {
         if state.leases != 0 {
             return;
         }
-        let output = std::process::Command::new(env!("CARGO_BIN_EXE_picogent"))
-            .arg("daemon-stop")
+        let daemon = state.daemon.as_ref().expect("test daemon exists");
+        let output = daemon
+            .command(&["daemon-stop"])
             .output();
         if let Ok(output) = output
             && !output.status.success()
@@ -33,8 +49,8 @@ impl Drop for DaemonLease {
         }
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while std::time::Instant::now() < deadline {
-            let stopped = std::process::Command::new(env!("CARGO_BIN_EXE_picogent"))
-                .arg("daemon-status")
+            let stopped = daemon
+                .command(&["daemon-status"])
                 .output()
                 .is_ok_and(|status| !status.status.success());
             if stopped {
@@ -78,7 +94,7 @@ fn acquire_daemon() -> DaemonLease {
             "test daemon failed to start: {}",
             String::from_utf8_lossy(&output.stderr)
         );
-        state.daemon = Some(TestDaemon { _dir: dir });
+        state.daemon = Some(TestDaemon { dir });
     }
 
     state.leases += 1;
