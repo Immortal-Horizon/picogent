@@ -15,6 +15,11 @@ use std::time::Duration;
 const MIN_MEMORY_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_MEMORY_BYTES: u64 = 16 * 1024 * 1024 * 1024;
 const MAX_PROCESS_COUNT: u32 = 256;
+const MAX_CGROUP_PROCESS_COUNT: u32 = MAX_PROCESS_COUNT + BUBBLEWRAP_PROCESS_OVERHEAD;
+// The outer Bubblewrap monitor and the PID-namespace init process share the
+// worker cgroup with the tool tree. Keep those fixed launcher processes outside
+// the user-selected worker process budget.
+const BUBBLEWRAP_PROCESS_OVERHEAD: u32 = 2;
 #[cfg(target_os = "linux")]
 static NEXT_CGROUP: AtomicU64 = AtomicU64::new(1);
 
@@ -29,11 +34,19 @@ pub(crate) struct WorkerLimits {
 }
 
 impl WorkerLimits {
+    /// The cgroup limit includes Bubblewrap's monitor and PID-namespace init.
+    /// `process_count` remains the budget for the worker process tree itself.
+    pub(crate) fn cgroup_process_limit(self) -> u32 {
+        self.process_count.saturating_add(BUBBLEWRAP_PROCESS_OVERHEAD)
+    }
+
     pub(crate) fn validate(self) -> Result<Self, String> {
         if !(MIN_MEMORY_BYTES..=MAX_MEMORY_BYTES).contains(&self.memory_bytes) {
             return Err("worker memory limit is outside 16 MiB to 16 GiB".to_owned());
         }
-        if !(1..=MAX_PROCESS_COUNT).contains(&self.process_count) {
+        if !(1..=MAX_PROCESS_COUNT).contains(&self.process_count)
+            || self.cgroup_process_limit() > MAX_CGROUP_PROCESS_COUNT
+        {
             return Err("worker process limit is outside 1 to 256".to_owned());
         }
         if self.timeout < Duration::from_secs(1) || self.timeout > Duration::from_secs(86_400) {
@@ -553,7 +566,7 @@ impl CgroupLease {
             require_cgroup_file(&path, "pids.max")?;
             require_cgroup_file(&path, "cgroup.kill")?;
             write_cgroup_value(&path.join("memory.max"), &limits.memory_bytes.to_string())?;
-            write_cgroup_value(&path.join("pids.max"), &limits.process_count.to_string())?;
+            write_cgroup_value(&path.join("pids.max"), &limits.cgroup_process_limit().to_string())?;
             write_cgroup_value(&path.join("memory.oom.group"), "1")?;
             Ok::<(), String>(())
         })();
@@ -989,6 +1002,23 @@ mod tests {
         assert!(WorkerLimits { process_count: 0, ..valid }.validate().is_err());
         assert!(WorkerLimits { memory_bytes: 1, ..valid }.validate().is_err());
         assert!(WorkerLimits { output_bytes: 17 * 1024 * 1024, ..valid }.validate().is_err());
+    }
+
+    #[test]
+    fn cgroup_process_limit_reserves_bubblewrap_infrastructure() {
+        let limits = WorkerLimits {
+            memory_bytes: 256 * 1024 * 1024,
+            process_count: 1,
+            timeout: Duration::from_secs(30),
+            output_bytes: 256 * 1024,
+        };
+        assert_eq!(limits.cgroup_process_limit(), 3);
+        assert_eq!(WorkerLimits { process_count: 64, ..limits }.cgroup_process_limit(), 66);
+        let maximum = WorkerLimits { process_count: MAX_PROCESS_COUNT, ..limits };
+        assert_eq!(maximum.cgroup_process_limit(), MAX_CGROUP_PROCESS_COUNT);
+        assert!(
+            WorkerLimits { process_count: MAX_PROCESS_COUNT + 1, ..limits }.validate().is_err()
+        );
     }
 
     #[test]

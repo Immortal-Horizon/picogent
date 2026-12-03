@@ -59,6 +59,7 @@ impl LinuxSandboxExecutor {
             output_bytes: request.capabilities.output_bytes as usize,
         }
         .validate()?;
+        let deadline = tokio::time::Instant::now() + limits.timeout;
         let policy = capabilities.egress_policy(tool.name());
         let mut endpoint = create_broker_listener(&execution_id)?;
         let broker = BrokerSocket::verify(&endpoint.socket_path)?;
@@ -68,7 +69,9 @@ impl LinuxSandboxExecutor {
             &capabilities.approved_external_paths,
         )?;
         let worker = VerifiedWorker::current_executable()?;
-        let bwrap = self.bubblewrap().await?;
+        let bwrap = tokio::time::timeout_at(deadline, self.bubblewrap())
+            .await
+            .map_err(|_| "sandbox worker timed out during sandbox verification".to_owned())??;
         let plan = bubblewrap_arguments(bwrap, &worker, &workspace, &broker)?;
         let cgroup = CgroupLease::create(limits)?;
         let mut process = spawn_gated(&plan, cgroup).await?;
@@ -103,7 +106,7 @@ impl LinuxSandboxExecutor {
 
         let outcome = tokio::select! {
             response = &mut exchange => response,
-            () = tokio::time::sleep(limits.timeout) => Err("sandbox worker timed out".to_owned()),
+            () = tokio::time::sleep_until(deadline) => Err("sandbox worker timed out".to_owned()),
             () = wait_interrupt(context.interrupt.as_deref()) => Err("sandbox worker was cancelled".to_owned()),
         };
 
@@ -117,7 +120,8 @@ impl LinuxSandboxExecutor {
             return outcome.and_then(|_| unreachable!());
         }
 
-        let status = process.wait_and_reap(limits.timeout).await;
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let status = process.wait_and_reap(remaining).await;
         let _ = stop_broker.send(());
         let broker_result = broker_task.await.map_err(|error| error.to_string())?;
         if let Some(stderr_task) = stderr_task {
