@@ -127,6 +127,9 @@ pub enum DefaultPolicy {
 pub struct MisfirePolicy {
     pub policy: MisfireMode,
     pub grace_seconds: u64,
+    /// Which due times `skip` may run after the scheduler wakes late.
+    #[serde(default)]
+    pub overdue: SkipOverduePolicy,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -134,6 +137,17 @@ pub struct MisfirePolicy {
 pub enum MisfireMode {
     Skip,
     RunOnce,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SkipOverduePolicy {
+    /// Drop every due occurrence after a delayed wake and resume at the next
+    /// future fire time.
+    All,
+    /// Run each due occurrence that remains inside `grace_seconds`.
+    #[default]
+    WithinGrace,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -330,9 +344,11 @@ pub fn next_fire_utc(task: &TaskDefinition, after_utc_ms: i64) -> Result<Option<
 
 /// Plans one durable occurrence from a due schedule cursor.
 ///
-/// `skip` processes an eligible cursor once and coalesces a stale backlog into
-/// one skipped record. `run_once` chooses the latest occurrence within the
-/// configured grace window and advances directly to the next future fire.
+/// `skip` follows its configured overdue policy: it either drops all due fires
+/// after a delayed wake, or runs each one that remains within grace. Stale
+/// backlog is coalesced into one skipped record. `run_once` chooses the latest
+/// occurrence within the configured grace window and advances directly to the
+/// next future fire.
 pub fn plan_due_occurrence(
     task: &TaskDefinition,
     scheduled_utc_ms: i64,
@@ -346,12 +362,15 @@ pub fn plan_due_occurrence(
     let overdue_ms = now_utc_ms.saturating_sub(scheduled_utc_ms);
 
     if task.misfire.policy == MisfireMode::Skip {
+        let discard_all = task.misfire.overdue == SkipOverduePolicy::All;
         let stale = overdue_ms > grace_ms;
-        let next_fire_utc = next_fire_utc(task, if stale { now_utc_ms } else { scheduled_utc_ms })?;
+        let drop_due = discard_all || stale;
+        let next_fire_utc =
+            next_fire_utc(task, if drop_due { now_utc_ms } else { scheduled_utc_ms })?;
         return Ok(Some(DueOccurrencePlan {
             occurrence_utc: scheduled_utc_ms,
             next_fire_utc,
-            action: if stale { DueAction::Skip } else { DueAction::Run },
+            action: if drop_due { DueAction::Skip } else { DueAction::Run },
         }));
     }
 
@@ -421,6 +440,7 @@ ports = [443]
 [tasks.misfire]
 policy = "run_once"
 grace_seconds = 3600
+overdue = "within_grace"
 "#;
 
     fn valid_in_workspace(path: &Path) -> String {
@@ -433,6 +453,7 @@ grace_seconds = 3600
         task.schedule.timezone = "UTC".to_owned();
         task.misfire.policy = policy;
         task.misfire.grace_seconds = grace_seconds;
+        task.misfire.overdue = SkipOverduePolicy::WithinGrace;
         task
     }
 
@@ -612,6 +633,30 @@ grace_seconds = 3600
             .expect("schedule is valid")
             .expect("cursor is due");
 
+        assert_eq!(plan.action, DueAction::Run);
+        assert_eq!(plan.occurrence_utc, utc_ms(1));
+        assert_eq!(plan.next_fire_utc, Some(utc_ms(2)));
+    }
+
+    #[test]
+    fn skip_misfire_can_drop_all_due_times_after_a_late_wake() {
+        let mut task = every_minute_task(MisfireMode::Skip, 300);
+        task.misfire.overdue = SkipOverduePolicy::All;
+        let plan = plan_due_occurrence(&task, utc_ms(1), utc_ms(2))
+            .expect("schedule is valid")
+            .expect("cursor is due");
+        assert_eq!(plan.action, DueAction::Skip);
+        assert_eq!(plan.occurrence_utc, utc_ms(1));
+        assert_eq!(plan.next_fire_utc, Some(utc_ms(3)));
+    }
+
+    #[test]
+    fn skip_misfire_within_grace_runs_each_cursor() {
+        let mut task = every_minute_task(MisfireMode::Skip, 300);
+        task.misfire.overdue = SkipOverduePolicy::WithinGrace;
+        let plan = plan_due_occurrence(&task, utc_ms(1), utc_ms(2))
+            .expect("schedule is valid")
+            .expect("cursor is due");
         assert_eq!(plan.action, DueAction::Run);
         assert_eq!(plan.occurrence_utc, utc_ms(1));
         assert_eq!(plan.next_fire_utc, Some(utc_ms(2)));
