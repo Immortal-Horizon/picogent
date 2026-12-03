@@ -28,11 +28,11 @@ pub async fn admit(
     destination: &NetworkDestination,
 ) -> Result<AdmittedDestination, String> {
     validate_destination(destination)?;
-    let literal_ip = destination.host.parse::<IpAddr>().ok();
+    let literal_ip = parse_ip_host(&destination.host);
     let grant_matches = policy.egress.iter().any(|grant| {
         grant.tool == tool
             && grant.ports.contains(&destination.port)
-            && match (literal_ip, grant.host.parse::<IpAddr>().ok()) {
+            && match (literal_ip, parse_ip_host(&grant.host)) {
                 (Some(requested), Some(granted)) => requested == granted,
                 (None, None) => normalize_host(&grant.host) == normalize_host(&destination.host),
                 _ => false,
@@ -72,11 +72,17 @@ fn validate_destination(destination: &NetworkDestination) -> Result<(), String> 
         || destination.port == 0
         || host.chars().any(char::is_control)
         || host.chars().any(char::is_whitespace)
-        || host.contains(['/', '\\', '@', '#', '?', ':'])
+        || host.contains(['/', '\\', '@', '#', '?'])
+        || (host.contains(':') && parse_ip_host(host).is_none())
     {
         return Err("destination must be a host name or IP address and nonzero port".to_owned());
     }
     Ok(())
+}
+
+fn parse_ip_host(host: &str) -> Option<IpAddr> {
+    let unwrapped = host.strip_prefix('[').and_then(|host| host.strip_suffix(']')).unwrap_or(host);
+    unwrapped.parse().ok()
 }
 
 fn normalize_host(host: &str) -> String {
@@ -156,6 +162,12 @@ mod tests {
         assert_eq!(admitted.addresses, [SocketAddr::from(([192, 168, 1, 20], 443))]);
         assert!(admit(&policy("192.168.1.21"), "webfetch", &destination).await.is_err());
         assert!(admit(&policy("192.168.1.20"), "browser", &destination).await.is_err());
+
+        let ipv6 = NetworkDestination { host: "[fd00::2]".into(), port: 443 };
+        let admitted = admit(&policy("fd00::2"), "webfetch", &ipv6)
+            .await
+            .expect("bracketed IPv6 URL host matches its exact literal grant");
+        assert_eq!(admitted.addresses, [SocketAddr::new("fd00::2".parse().unwrap(), 443)]);
     }
 
     #[test]
