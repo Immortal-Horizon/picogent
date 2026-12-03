@@ -373,8 +373,10 @@ pub(crate) enum ToolExecutionRoute {
     Reject,
 }
 
-pub(crate) fn execution_route(tool: &dyn Tool) -> ToolExecutionRoute {
-    if tool.worker_spec().is_some() {
+pub(crate) fn execution_route(tool: &dyn Tool, input: &serde_json::Value) -> ToolExecutionRoute {
+    if tool.runs_in_daemon_for_input(input) {
+        ToolExecutionRoute::DaemonService
+    } else if tool.worker_spec().is_some() {
         ToolExecutionRoute::Worker
     } else if tool.runs_in_daemon() {
         ToolExecutionRoute::DaemonService
@@ -1122,6 +1124,7 @@ mod tests {
     struct RouteFixture {
         worker: bool,
         daemon_service: bool,
+        daemon_for_flagged_input: bool,
     }
 
     impl Tool for RouteFixture {
@@ -1141,6 +1144,12 @@ mod tests {
             self.daemon_service
         }
 
+        fn runs_in_daemon_for_input(&self, input: &serde_json::Value) -> bool {
+            self.daemon_service
+                || (self.daemon_for_flagged_input
+                    && input.get("daemonRead").and_then(serde_json::Value::as_bool) == Some(true))
+        }
+
         fn schema(&self) -> serde_json::Value {
             serde_json::json!({"type": "object"})
         }
@@ -1157,13 +1166,23 @@ mod tests {
 
     #[test]
     fn only_explicit_daemon_services_can_bypass_the_worker() {
-        let ordinary = RouteFixture { worker: false, daemon_service: false };
-        let question = RouteFixture { worker: false, daemon_service: true };
-        let worker = RouteFixture { worker: true, daemon_service: true };
+        let ordinary =
+            RouteFixture { worker: false, daemon_service: false, daemon_for_flagged_input: false };
+        let question =
+            RouteFixture { worker: false, daemon_service: true, daemon_for_flagged_input: false };
+        let worker =
+            RouteFixture { worker: true, daemon_service: false, daemon_for_flagged_input: false };
+        let dynamic =
+            RouteFixture { worker: true, daemon_service: false, daemon_for_flagged_input: true };
 
-        assert_eq!(execution_route(&ordinary), ToolExecutionRoute::Reject);
-        assert_eq!(execution_route(&question), ToolExecutionRoute::DaemonService);
-        assert_eq!(execution_route(&worker), ToolExecutionRoute::Worker);
+        let input = serde_json::Value::Null;
+        assert_eq!(execution_route(&ordinary, &input), ToolExecutionRoute::Reject);
+        assert_eq!(execution_route(&question, &input), ToolExecutionRoute::DaemonService);
+        assert_eq!(execution_route(&worker, &input), ToolExecutionRoute::Worker);
+        assert_eq!(
+            execution_route(&dynamic, &serde_json::json!({"daemonRead": true})),
+            ToolExecutionRoute::DaemonService
+        );
     }
 
     #[test]

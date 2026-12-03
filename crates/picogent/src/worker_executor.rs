@@ -455,7 +455,7 @@ impl ToolExecutor for LinuxSandboxExecutor {
         capabilities: ToolExecutionCapabilities,
     ) -> BoxFuture<'a, neurust::Result<ToolOutput>> {
         Box::pin(async move {
-            match execution_route(tool.as_ref()) {
+            match execution_route(tool.as_ref(), &input) {
                 ToolExecutionRoute::DaemonService => return tool.execute(context, input).await,
                 ToolExecutionRoute::Reject => {
                     return Err(Error::tool(
