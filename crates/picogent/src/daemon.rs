@@ -143,6 +143,10 @@ fn task_occurrence_id(task_id: &str, generation: u64, occurrence_utc: i64) -> St
     format!("task_{task_id}_g{generation}_{occurrence_utc}")
 }
 
+const TASK_RUN_LEASE_SECONDS: i64 = 30;
+const TASK_RUN_HEARTBEAT_SECONDS: u64 = 10;
+const MAX_CONCURRENT_TASK_RUNS: usize = 2;
+
 /// Record all due work for the active task generation. Occurrence insertion
 /// and cursor advancement share one database transaction, so a repeated tick
 /// cannot enqueue the same scheduled instant twice.
@@ -205,8 +209,11 @@ fn record_due_task_occurrences(
 }
 
 async fn scheduler_loop(state: Arc<DaemonState>, mut shutdown: tokio::sync::watch::Receiver<bool>) {
+    use tokio::task::JoinSet;
+
     let mut interval = tokio::time::interval(std::time::Duration::from_secs(1));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut workers = JoinSet::new();
     loop {
         tokio::select! {
             changed = shutdown.changed() => {
@@ -220,9 +227,295 @@ async fn scheduler_loop(state: Arc<DaemonState>, mut shutdown: tokio::sync::watc
                     Ok(count) => tracing::info!(target: "picogent::scheduler", count, "recorded due task occurrences"),
                     Err(error) => tracing::error!(target: "picogent::scheduler", %error, "scheduler tick failed"),
                 }
+                launch_claimable_task_runs(&state, &mut workers, &shutdown);
+            }
+            result = workers.join_next(), if !workers.is_empty() => {
+                if let Some(Err(error)) = result {
+                    tracing::error!(target: "picogent::scheduler", %error, "scheduled task worker panicked");
+                }
             }
         }
     }
+    // Every active run observes the shutdown signal, interrupts its session,
+    // and writes a fenced cancelled state before the daemon exits.
+    while let Some(result) = workers.join_next().await {
+        if let Err(error) = result {
+            tracing::error!(target: "picogent::scheduler", %error, "scheduled task worker did not stop cleanly");
+        }
+    }
+}
+
+fn launch_claimable_task_runs(
+    state: &Arc<DaemonState>,
+    workers: &mut tokio::task::JoinSet<()>,
+    shutdown: &tokio::sync::watch::Receiver<bool>,
+) {
+    let available = MAX_CONCURRENT_TASK_RUNS.saturating_sub(workers.len());
+    if available == 0 {
+        return;
+    }
+    let now = neurust_store::store::now_ms();
+    let candidates = match state.store.claimable_task_runs(now, TASK_RUN_LEASE_SECONDS, available) {
+        Ok(candidates) => candidates,
+        Err(error) => {
+            tracing::error!(target: "picogent::scheduler", %error, "cannot list claimable task runs");
+            return;
+        }
+    };
+    for candidate in candidates {
+        let owner = format!("picogent-daemon-{}", std::process::id());
+        let claim = match state.store.claim_task_run(
+            &candidate.id,
+            &owner,
+            neurust_store::store::now_ms(),
+            TASK_RUN_LEASE_SECONDS,
+        ) {
+            Ok(Some(claim)) => claim,
+            Ok(None) => continue,
+            Err(error) => {
+                tracing::error!(target: "picogent::scheduler", run = %candidate.id, %error, "cannot claim task run");
+                continue;
+            }
+        };
+        let state = Arc::clone(state);
+        let shutdown = shutdown.clone();
+        workers.spawn(async move {
+            let run_id = claim.run.id.clone();
+            let outcome = execute_claimed_task(&state, &claim, shutdown).await;
+            let Some((terminal, error)) = outcome else {
+                tracing::warn!(target: "picogent::scheduler", run = %run_id, "task run lost its lease; terminal state left to the current owner");
+                return;
+            };
+            match state.store.finish_task_run(
+                &claim,
+                terminal,
+                neurust_store::store::now_ms(),
+                error.as_deref(),
+            ) {
+                Ok(true) => tracing::info!(target: "picogent::scheduler", run = %run_id, state = ?terminal, "scheduled task finished"),
+                Ok(false) => tracing::warn!(target: "picogent::scheduler", run = %run_id, "stale task worker could not record its result"),
+                Err(error) => tracing::error!(target: "picogent::scheduler", run = %run_id, %error, "cannot persist scheduled task result"),
+            }
+        });
+    }
+}
+
+async fn execute_claimed_task(
+    state: &Arc<DaemonState>,
+    claim: &neurust_store::scheduled_tasks::Claim,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+) -> Option<(neurust_store::scheduled_tasks::RunState, Option<String>)> {
+    use neurust_store::scheduled_tasks::RunState;
+
+    let fail = |error: String| Some((RunState::Failed, Some(error)));
+    if !cfg!(target_os = "linux") {
+        let _ = (&state, &claim, &shutdown);
+        return fail("scheduled execution requires the verified Linux worker sandbox".to_owned());
+    }
+
+    let definitions = match state.store.task_generation(claim.run.generation) {
+        Ok(definitions) => definitions,
+        Err(error) => return fail(error.to_string()),
+    };
+    let Some(definition) = definitions.iter().find(|definition| definition.id == claim.run.task_id)
+    else {
+        return fail(format!(
+            "task {:?} is missing from generation {}",
+            claim.run.task_id, claim.run.generation
+        ));
+    };
+    let task: crate::scheduled_tasks::TaskDefinition =
+        match serde_json::from_str(&definition.config_json) {
+            Ok(task) => task,
+            Err(error) => {
+                return fail(format!("stored task {:?} is invalid: {error}", definition.id));
+            }
+        };
+    if task
+        .policy
+        .tools
+        .iter()
+        .any(|grant| !crate::scheduled_tasks::has_verified_worker_backend(&grant.name))
+    {
+        return fail(format!(
+            "task {:?} contains a tool without a verified worker backend",
+            task.id
+        ));
+    }
+    let timeout = std::time::Duration::from_secs(task.timeout_seconds);
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut heartbeat = tokio::time::interval_at(
+        tokio::time::Instant::now() + std::time::Duration::from_secs(TASK_RUN_HEARTBEAT_SECONDS),
+        std::time::Duration::from_secs(TASK_RUN_HEARTBEAT_SECONDS),
+    );
+    let runtime_future = state.runtime(&task.workspace, "auto");
+    tokio::pin!(runtime_future);
+    let runtime = loop {
+        tokio::select! {
+            result = &mut runtime_future => break match result {
+                Ok(runtime) => runtime,
+                Err(error) => return fail(error),
+            },
+            _ = heartbeat.tick() => match state.store.renew_task_run_claim(claim, neurust_store::store::now_ms(), TASK_RUN_LEASE_SECONDS) {
+                Ok(true) => {}
+                Ok(false) => return None,
+                Err(error) => return Some((RunState::OutcomeUnknown, Some(format!("task lease renewal failed during workspace setup: {error}")))),
+            },
+            _ = tokio::time::sleep_until(deadline) => {
+                return Some((RunState::TimedOut, Some(format!("task exceeded its {} second timeout during workspace setup", task.timeout_seconds))));
+            }
+            changed = shutdown.changed() => {
+                if changed.is_err() || *shutdown.borrow() {
+                    return Some((RunState::Cancelled, Some("daemon shutdown interrupted workspace setup".to_owned())));
+                }
+            }
+        }
+    };
+    let policy = match claim.run.effective_policy_json.as_deref() {
+        Some(json) => match serde_json::from_str::<neurust::permission::ToolAccessPolicy>(json) {
+            Ok(policy) => policy,
+            Err(error) => return fail(format!("task run policy snapshot is invalid: {error}")),
+        },
+        None => crate::scheduled_tasks::tool_access_policy(&task),
+    };
+    let session_id =
+        claim.run.session_id.clone().unwrap_or_else(|| format!("ses_{}", claim.run.id));
+    let session = match runtime.store.session(&session_id) {
+        Ok(Some(session)) if session.project_id == runtime.project => {
+            match runtime.manager.get(&session_id).await {
+                Ok(session) => session,
+                Err(error) => return fail(format!("cannot restore task session: {error}")),
+            }
+        }
+        Ok(Some(_)) => {
+            return fail("deterministic task session belongs to another workspace".to_owned());
+        }
+        Ok(None) => match runtime
+            .manager
+            .create(neurust::session::CreateOptions {
+                id: Some(session_id.clone()),
+                title: Some(format!("Scheduled task {}", task.id)),
+                agent: task.agent.clone(),
+                model: task.model.clone(),
+                permission_mode: Some(neurust::permission::Mode::AutoAccept),
+                ..Default::default()
+            })
+            .await
+        {
+            Ok(session) => session,
+            Err(error) => return fail(format!("cannot create task session: {error}")),
+        },
+        Err(error) => return fail(format!("cannot inspect task session: {error}")),
+    };
+    if let Err(error) =
+        runtime.manager.set_session_tool_access_policy(&session.id, Some(policy.clone())).await
+    {
+        return fail(format!("cannot install task policy: {error}"));
+    }
+    let policy_json = match serde_json::to_string(&policy) {
+        Ok(json) => json,
+        Err(error) => return fail(error.to_string()),
+    };
+    match state.store.set_task_run_session(claim, &session.id, &policy_json) {
+        Ok(true) => {}
+        Ok(false) => return None,
+        Err(error) => return fail(format!("cannot persist task session: {error}")),
+    }
+
+    let inbox_id = format!("inbox_{}", claim.run.id);
+    if let Ok(Some(item)) = runtime.store.inbox_item(&inbox_id, &session.id)
+        && item.delivered_at.is_some()
+        && !runtime.manager.is_running(&session.id)
+        && let Ok(page) = runtime.manager.replay(&session.id, 0)
+        && let Some(event) =
+            page.events.iter().rev().find(|event| is_terminal_execution_event(&event.kind))
+    {
+        let outcome = match event.kind.as_str() {
+            neurust::bus::kind::SESSION_EXECUTION_SUCCEEDED => RunState::Succeeded,
+            neurust::bus::kind::SESSION_EXECUTION_FAILED => RunState::Failed,
+            _ => RunState::OutcomeUnknown,
+        };
+        let error =
+            serde_json::from_str::<serde_json::Value>(&event.payload).ok().and_then(|data| {
+                data.get("error").and_then(serde_json::Value::as_str).map(str::to_owned)
+            });
+        return Some((outcome, error));
+    }
+
+    let mut events = runtime.bus.subscribe();
+    let prompt = neurust::session::PromptInput {
+        id: Some(inbox_id),
+        text: task.prompt.clone(),
+        agent: task.agent.clone(),
+        delivery: neurust::log::Delivery::Queue,
+        permission_mode: Some(neurust::permission::Mode::AutoAccept),
+        policy_generation: Some(claim.run.generation),
+        ..Default::default()
+    };
+    if let Err(error) = runtime.manager.queue(&session.id, prompt).await {
+        return fail(format!("cannot enqueue task prompt: {error}"));
+    }
+
+    loop {
+        tokio::select! {
+            event = events.recv() => match event {
+                Ok(event) if event.session_id.as_deref() == Some(&session.id) && is_terminal_execution_event(&event.kind) => {
+                    let outcome = match event.kind.as_str() {
+                        neurust::bus::kind::SESSION_EXECUTION_SUCCEEDED => RunState::Succeeded,
+                        neurust::bus::kind::SESSION_EXECUTION_FAILED => RunState::Failed,
+                        _ => RunState::Cancelled,
+                    };
+                    let error = event.data.get("error").and_then(serde_json::Value::as_str).map(str::to_owned);
+                    return Some((outcome, error));
+                }
+                Ok(_) => {}
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                    let _ = runtime.manager.interrupt(&session.id).await;
+                    let _ = runtime.manager.await_idle_timeout(&session.id, std::time::Duration::from_secs(5)).await;
+                    return Some((RunState::OutcomeUnknown, Some("task event stream overflowed before a terminal event was observed".to_owned())));
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                    return Some((RunState::OutcomeUnknown, Some("task event stream closed before completion".to_owned())));
+                }
+            },
+            _ = tokio::time::sleep_until(deadline) => {
+                let _ = runtime.manager.interrupt(&session.id).await;
+                let _ = runtime.manager.await_idle_timeout(&session.id, std::time::Duration::from_secs(5)).await;
+                return Some((RunState::TimedOut, Some(format!("task exceeded its {} second timeout", task.timeout_seconds))));
+            }
+            _ = heartbeat.tick() => {
+                match state.store.renew_task_run_claim(claim, neurust_store::store::now_ms(), TASK_RUN_LEASE_SECONDS) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        let _ = runtime.manager.interrupt(&session.id).await;
+                        let _ = runtime.manager.await_idle_timeout(&session.id, std::time::Duration::from_secs(5)).await;
+                        return None;
+                    }
+                    Err(error) => {
+                        let _ = runtime.manager.interrupt(&session.id).await;
+                        let _ = runtime.manager.await_idle_timeout(&session.id, std::time::Duration::from_secs(5)).await;
+                        return Some((RunState::OutcomeUnknown, Some(format!("task lease renewal failed: {error}"))));
+                    }
+                }
+            }
+            changed = shutdown.changed() => {
+                if changed.is_err() || *shutdown.borrow() {
+                    let _ = runtime.manager.interrupt(&session.id).await;
+                    let _ = runtime.manager.await_idle_timeout(&session.id, std::time::Duration::from_secs(5)).await;
+                    return Some((RunState::Cancelled, Some("daemon shutdown interrupted the scheduled run".to_owned())));
+                }
+            }
+        }
+    }
+}
+
+fn is_terminal_execution_event(kind: &str) -> bool {
+    matches!(
+        kind,
+        neurust::bus::kind::SESSION_EXECUTION_SUCCEEDED
+            | neurust::bus::kind::SESSION_EXECUTION_FAILED
+            | neurust::bus::kind::SESSION_EXECUTION_INTERRUPTED
+    )
 }
 
 impl DaemonState {
@@ -1506,6 +1799,34 @@ mod tests {
         assert_eq!(skipped.error.as_deref(), Some("overlap policy skipped this occurrence"));
         let (_, definitions) = store.active_task_generation().expect("active task config");
         assert_eq!(definitions[0].next_fire_utc, Some(180_000));
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    #[tokio::test]
+    async fn scheduled_runs_fail_closed_without_the_linux_worker_backend() {
+        let workspace = tempfile::tempdir().expect("temporary workspace");
+        let store = Arc::new(scheduler_store(workspace.path()));
+        assert_eq!(record_due_task_occurrences(&store, 60_000).expect("queue occurrence"), 1);
+        let claim = store
+            .claim_task_run("task_nightly_g1_60000", "test-worker", 60_000, TASK_RUN_LEASE_SECONDS)
+            .expect("claim queued task")
+            .expect("task was claimable");
+        let state = Arc::new(DaemonState {
+            store,
+            buses: tokio::sync::Mutex::default(),
+            runtimes: tokio::sync::Mutex::default(),
+            tasks: tokio::sync::RwLock::new(TaskSnapshot {
+                generation: 1,
+                config: crate::scheduled_tasks::TaskFile::default(),
+                last_error: None,
+            }),
+        });
+        let (_shutdown_tx, shutdown) = tokio::sync::watch::channel(false);
+
+        let outcome =
+            execute_claimed_task(&state, &claim, shutdown).await.expect("terminal result");
+        assert_eq!(outcome.0, neurust_store::scheduled_tasks::RunState::Failed);
+        assert!(outcome.1.unwrap().contains("verified Linux worker sandbox"));
     }
 
     #[test]

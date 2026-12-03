@@ -9,6 +9,12 @@ const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
 const VERIFIED_SCHEDULED_WORKER_TOOLS: &[&str] =
     &["read", "glob", "grep", "write", "edit", "patch", "webfetch", "browser"];
 
+/// Whether a task grant names a tool that the verified worker executor accepts.
+#[must_use]
+pub fn has_verified_worker_backend(name: &str) -> bool {
+    VERIFIED_SCHEDULED_WORKER_TOOLS.contains(&name)
+}
+
 #[derive(Clone, Debug)]
 pub struct Candidate {
     pub path: PathBuf,
@@ -212,7 +218,7 @@ pub fn validate(file: &TaskFile) -> Result<(), String> {
             if grant.name.trim().is_empty() {
                 return Err(format!("task {:?} has an empty tool grant name", task.id));
             }
-            if !VERIFIED_SCHEDULED_WORKER_TOOLS.contains(&grant.name.as_str()) {
+            if !has_verified_worker_backend(&grant.name) {
                 return Err(format!(
                     "task {:?} tool {:?} has no verified scheduled worker backend",
                     task.id, grant.name
