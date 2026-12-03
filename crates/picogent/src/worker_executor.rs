@@ -16,6 +16,7 @@ use neurust::error::Error;
 use neurust::tool::worker::{WorkerOutcome, read_response, write_request};
 use neurust::tool::{Tool, ToolContext, ToolExecutionCapabilities, ToolExecutor, ToolOutput};
 use serde_json::Value;
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -25,11 +26,15 @@ use tokio::task::JoinSet;
 
 pub(crate) struct LinuxSandboxExecutor {
     bubblewrap: tokio::sync::OnceCell<VerifiedBubblewrap>,
+    browser_workers: tokio::sync::Mutex<HashMap<String, Arc<BrowserWorkerSlot>>>,
 }
 
 impl LinuxSandboxExecutor {
     pub(crate) fn new() -> Self {
-        Self { bubblewrap: tokio::sync::OnceCell::new() }
+        Self {
+            bubblewrap: tokio::sync::OnceCell::new(),
+            browser_workers: tokio::sync::Mutex::new(HashMap::new()),
+        }
     }
 
     async fn bubblewrap(&self) -> Result<&VerifiedBubblewrap, String> {
@@ -55,6 +60,12 @@ impl LinuxSandboxExecutor {
         input: Value,
         capabilities: ToolExecutionCapabilities,
     ) -> Result<ToolOutput, String> {
+        if matches!(tool.worker_spec(), Some(neurust::tool::worker::WorkerTool::Browser { .. }))
+            && capabilities.task_policy.is_none()
+        {
+            return self.execute_persistent_browser(tool, context, input, capabilities).await;
+        }
+
         let execution_id = format!("exec_{}", neurust::id::ascending());
         let request = capabilities.worker_request(
             tool.as_ref(),
@@ -153,6 +164,284 @@ impl LinuxSandboxExecutor {
         }
         .and_then(|output| broker_result.map(|()| output))
     }
+
+    async fn execute_persistent_browser(
+        &self,
+        tool: Arc<dyn Tool>,
+        context: &ToolContext,
+        input: Value,
+        capabilities: ToolExecutionCapabilities,
+    ) -> Result<ToolOutput, String> {
+        let execution_id = format!("exec_{}", neurust::id::ascending());
+        let request = capabilities.worker_request(
+            tool.as_ref(),
+            input,
+            execution_id,
+            1,
+            context.session_id.clone(),
+            capabilities.policy_generation,
+            context.call_id.clone(),
+        )?;
+        let limits = WorkerLimits {
+            memory_bytes: request.capabilities.memory_bytes,
+            process_count: request.capabilities.process_count,
+            timeout: Duration::from_millis(request.capabilities.timeout_ms),
+            output_bytes: request.capabilities.output_bytes as usize,
+        }
+        .validate()?;
+        let key = context.session_id.clone();
+        let slot = {
+            let mut workers = self.browser_workers.lock().await;
+            Arc::clone(
+                workers
+                    .entry(key.clone())
+                    .or_insert_with(|| Arc::new(BrowserWorkerSlot::default())),
+            )
+        };
+        let mut worker = slot.worker.lock().await;
+        if slot.closed.load(std::sync::atomic::Ordering::Acquire) {
+            return Err("browser worker is closed because the session is ending".to_owned());
+        }
+        if worker.is_none() {
+            *worker = Some(self.start_persistent_browser(&request, context, limits).await?);
+        }
+        let result = worker
+            .as_mut()
+            .expect("persistent browser worker was initialized")
+            .execute_call(request, capabilities.egress_policy(tool.name()), context)
+            .await;
+        if result.is_err() {
+            if let Some(worker) = worker.take() {
+                let _ = worker.shutdown().await;
+            }
+        }
+        result
+    }
+
+    async fn start_persistent_browser(
+        &self,
+        request: &neurust::tool::worker::WorkerRequest,
+        context: &ToolContext,
+        limits: WorkerLimits,
+    ) -> Result<PersistentBrowserWorker, String> {
+        let mut endpoint = create_broker_listener(&request.execution_id)?;
+        let broker = BrokerSocket::verify(&endpoint.socket_path)?;
+        let workspace = WorkspaceGrant::from_admitted_path(
+            &context.workspace_root,
+            request.capabilities.workspace,
+            &[],
+        )?;
+        let worker = VerifiedWorker::current_executable()?;
+        let deadline = tokio::time::Instant::now() + limits.timeout;
+        let bwrap = tokio::time::timeout_at(deadline, self.bubblewrap())
+            .await
+            .map_err(|_| "sandbox worker timed out during sandbox verification".to_owned())??;
+        let plan = bubblewrap_arguments(bwrap, &worker, &workspace, &broker)?;
+        let cgroup = CgroupLease::create(limits)?;
+        let mut process = tokio::time::timeout_at(deadline, spawn_gated(&plan, cgroup))
+            .await
+            .map_err(|_| "sandbox worker timed out during startup".to_owned())??;
+        let stdin = process
+            .take_stdin()
+            .ok_or_else(|| "sandbox browser worker stdin was not created".to_owned())?;
+        let stdout = process
+            .take_stdout()
+            .ok_or_else(|| "sandbox browser worker stdout was not created".to_owned())?;
+        let stderr_task =
+            process.take_stderr().map(|stream| tokio::spawn(drain_capped(stream, 64 * 1024)));
+        let (broker_control, broker_task) =
+            start_dynamic_broker(endpoint.listener.take().expect("broker listener is present"));
+        Ok(PersistentBrowserWorker {
+            process: Some(process),
+            stdin,
+            stdout,
+            broker_control,
+            broker_task: Some(broker_task),
+            _broker_endpoint: Some(endpoint),
+            stderr_task,
+            next_fence: 1,
+        })
+    }
+}
+
+#[derive(Default)]
+struct BrowserWorkerSlot {
+    closed: std::sync::atomic::AtomicBool,
+    worker: tokio::sync::Mutex<Option<PersistentBrowserWorker>>,
+}
+
+struct PersistentBrowserWorker {
+    process: Option<GatedWorker>,
+    stdin: tokio::process::ChildStdin,
+    stdout: tokio::process::ChildStdout,
+    broker_control: BrokerControl,
+    broker_task: Option<tokio::task::JoinHandle<Result<(), String>>>,
+    // Owns the private socket directory for the full worker lifetime.
+    _broker_endpoint: Option<BrokerEndpoint>,
+    stderr_task: Option<tokio::task::JoinHandle<()>>,
+    next_fence: u64,
+}
+
+impl PersistentBrowserWorker {
+    async fn execute_call(
+        &mut self,
+        mut request: neurust::tool::worker::WorkerRequest,
+        policy: neurust::permission::ToolAccessPolicy,
+        context: &ToolContext,
+    ) -> Result<ToolOutput, String> {
+        request.fence_generation = self.next_fence;
+        self.next_fence = self
+            .next_fence
+            .checked_add(1)
+            .ok_or_else(|| "browser worker call fence exhausted".to_owned())?;
+        self.broker_control
+            .set_grant(Some(OwnedExecutionGrant {
+                policy,
+                tool: "browser".to_owned(),
+                execution_id: request.execution_id.clone(),
+                fence_generation: request.fence_generation,
+            }))
+            .await?;
+
+        let deadline =
+            tokio::time::Instant::now() + Duration::from_millis(request.capabilities.timeout_ms);
+        let exchange = async {
+            write_request(&mut self.stdin, &request).await?;
+            read_response(&mut self.stdout, &request).await
+        };
+        tokio::pin!(exchange);
+        let outcome = tokio::select! {
+            response = &mut exchange => response,
+            () = tokio::time::sleep_until(deadline) => Err("sandbox browser worker timed out".to_owned()),
+            () = wait_interrupt(context.interrupt.as_deref()) => Err("sandbox browser worker was cancelled".to_owned()),
+        };
+        let revoke = self.broker_control.set_grant(None).await;
+        let response = outcome?;
+        revoke?;
+        match response.outcome {
+            WorkerOutcome::Completed { output } => Ok(output),
+            WorkerOutcome::Failed { kind, message } => Err(format!("{kind:?}: {message}")),
+        }
+    }
+
+    async fn shutdown(mut self) -> Result<(), String> {
+        let _ = self.broker_control.set_grant(None).await;
+        let broker_shutdown = self.broker_control.shutdown().await;
+        let process_result = if let Some(process) = self.process.take() {
+            process.terminate_and_reap().await
+        } else {
+            Ok(())
+        };
+        if let Some(stderr_task) = self.stderr_task.take() {
+            let _ = stderr_task.await;
+        }
+        if let Some(broker_task) = self.broker_task.take() {
+            broker_task.await.map_err(|error| format!("browser broker task failed: {error}"))??;
+        }
+        drop(self._broker_endpoint.take());
+        broker_shutdown?;
+        process_result
+    }
+}
+
+#[derive(Clone)]
+struct OwnedExecutionGrant {
+    policy: neurust::permission::ToolAccessPolicy,
+    tool: String,
+    execution_id: String,
+    fence_generation: u64,
+}
+
+enum BrokerCommand {
+    SetGrant(Option<OwnedExecutionGrant>, tokio::sync::oneshot::Sender<()>),
+    Shutdown(tokio::sync::oneshot::Sender<()>),
+}
+
+#[derive(Clone)]
+struct BrokerControl {
+    commands: tokio::sync::mpsc::Sender<BrokerCommand>,
+}
+
+impl BrokerControl {
+    async fn set_grant(&self, grant: Option<OwnedExecutionGrant>) -> Result<(), String> {
+        let (acknowledged, wait) = tokio::sync::oneshot::channel();
+        self.commands
+            .send(BrokerCommand::SetGrant(grant, acknowledged))
+            .await
+            .map_err(|_| "browser egress broker stopped".to_owned())?;
+        wait.await.map_err(|_| "browser egress broker stopped before grant change".to_owned())
+    }
+
+    async fn shutdown(&self) -> Result<(), String> {
+        let (acknowledged, wait) = tokio::sync::oneshot::channel();
+        self.commands
+            .send(BrokerCommand::Shutdown(acknowledged))
+            .await
+            .map_err(|_| "browser egress broker stopped".to_owned())?;
+        wait.await.map_err(|_| "browser egress broker stopped before shutdown".to_owned())
+    }
+}
+
+fn start_dynamic_broker(
+    listener: UnixListener,
+) -> (BrokerControl, tokio::task::JoinHandle<Result<(), String>>) {
+    let (commands, mut command_rx) = tokio::sync::mpsc::channel(4);
+    let task = tokio::spawn(async move {
+        let mut active_grant: Option<OwnedExecutionGrant> = None;
+        let mut connections = JoinSet::new();
+        loop {
+            tokio::select! {
+                command = command_rx.recv() => match command {
+                    Some(BrokerCommand::SetGrant(grant, acknowledged)) => {
+                        connections.abort_all();
+                        while connections.join_next().await.is_some() {}
+                        loop {
+                            tokio::select! {
+                                biased;
+                                accepted = listener.accept() => match accepted {
+                                    Ok((stream, _)) => drop(stream),
+                                    Err(error) => return Err(format!("browser broker accept failed: {error}")),
+                                },
+                                () = tokio::task::yield_now() => break,
+                            }
+                        }
+                        active_grant = grant;
+                        let _ = acknowledged.send(());
+                    }
+                    Some(BrokerCommand::Shutdown(acknowledged)) => {
+                        connections.abort_all();
+                        while connections.join_next().await.is_some() {}
+                        let _ = acknowledged.send(());
+                        break;
+                    }
+                    None => break,
+                },
+                accepted = listener.accept(), if active_grant.is_some() => {
+                    let (stream, _) = accepted.map_err(|error| format!("browser broker accept failed: {error}"))?;
+                    let grant = active_grant.clone().expect("broker accepts only with an active grant");
+                    connections.spawn(async move {
+                        egress_broker::serve_connection(
+                            stream,
+                            ExecutionGrant {
+                                execution_id: &grant.execution_id,
+                                fence_generation: grant.fence_generation,
+                                tool: &grant.tool,
+                                policy: &grant.policy,
+                            },
+                        )
+                        .await
+                    });
+                }
+                Some(result) = connections.join_next(), if !connections.is_empty() => {
+                    if let Err(error) = result {
+                        tracing::debug!(target: "picogent::worker", %error, "browser broker connection task failed");
+                    }
+                }
+            }
+        }
+        Ok(())
+    });
+    (BrokerControl { commands }, task)
 }
 
 impl ToolExecutor for LinuxSandboxExecutor {
@@ -177,6 +466,47 @@ impl ToolExecutor for LinuxSandboxExecutor {
             self.execute_worker(tool.clone(), context, input, capabilities)
                 .await
                 .map_err(|error| Error::tool(tool.name(), error))
+        })
+    }
+
+    fn close_session<'a>(&'a self, session_id: &'a str) -> BoxFuture<'a, neurust::Result<()>> {
+        Box::pin(async move {
+            let slot = {
+                let mut workers = self.browser_workers.lock().await;
+                let slot = workers.get(session_id).cloned();
+                if let Some(slot) = &slot {
+                    slot.closed.store(true, std::sync::atomic::Ordering::Release);
+                    workers.remove(session_id);
+                }
+                slot
+            };
+            if let Some(slot) = slot {
+                if let Some(worker) = slot.worker.lock().await.take() {
+                    worker.shutdown().await.map_err(Error::msg)?;
+                }
+            }
+            Ok(())
+        })
+    }
+
+    fn shutdown<'a>(&'a self) -> BoxFuture<'a, neurust::Result<()>> {
+        Box::pin(async move {
+            let slots: Vec<_> = {
+                let mut workers = self.browser_workers.lock().await;
+                workers
+                    .drain()
+                    .map(|(_, slot)| {
+                        slot.closed.store(true, std::sync::atomic::Ordering::Release);
+                        slot
+                    })
+                    .collect()
+            };
+            for slot in slots {
+                if let Some(worker) = slot.worker.lock().await.take() {
+                    worker.shutdown().await.map_err(Error::msg)?;
+                }
+            }
+            Ok(())
         })
     }
 }
