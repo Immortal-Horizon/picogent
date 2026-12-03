@@ -111,19 +111,18 @@ fn task_status_rows(
         .collect()
 }
 
-fn same_task_generation(
-    active: &[neurust_store::scheduled_tasks::Definition],
-    candidate: &[neurust_store::scheduled_tasks::Definition],
-) -> bool {
-    active.len() == candidate.len()
-        && active.iter().all(|active| {
-            candidate.iter().any(|candidate| {
-                active.id == candidate.id
-                    && active.enabled == candidate.enabled
-                    && active.config_json == candidate.config_json
-                    && !(candidate.enabled && active.next_fire_utc.is_none())
-            })
-        })
+fn task_snapshot_from_generation(
+    generation: u64,
+    definitions: Vec<neurust_store::scheduled_tasks::Definition>,
+) -> TaskSnapshot {
+    match task_config_from_definitions(definitions) {
+        Ok(config) => TaskSnapshot { generation, config, last_error: None },
+        Err(error) => TaskSnapshot {
+            generation,
+            config: crate::scheduled_tasks::TaskFile::default(),
+            last_error: Some(error),
+        },
+    }
 }
 
 impl DaemonState {
@@ -133,39 +132,10 @@ impl DaemonState {
             .map_err(|err| err.to_string())?;
         let (stored_generation, stored_definitions) =
             store.active_task_generation().map_err(|err| err.to_string())?;
-        let task_path = crate::paths::config_dir().join("tasks.toml");
-        let tasks = match crate::scheduled_tasks::load(task_path) {
-            Ok(candidate) => {
-                let definitions =
-                    task_definitions(&candidate.config, neurust_store::store::now_ms())?;
-                let generation = if same_task_generation(&stored_definitions, &definitions) {
-                    stored_generation
-                } else {
-                    let generation = stored_generation
-                        .checked_add(1)
-                        .ok_or_else(|| "task configuration generation exhausted".to_string())?;
-                    store
-                        .activate_task_generation(
-                            generation,
-                            definitions,
-                            neurust_store::store::now_ms(),
-                        )
-                        .map_err(|err| err.to_string())?;
-                    generation
-                };
-                TaskSnapshot { generation, config: candidate.config, last_error: None }
-            }
-            Err(error) => {
-                let (config, last_error) = match task_config_from_definitions(stored_definitions) {
-                    Ok(config) => (config, Some(error)),
-                    Err(stored_error) => (
-                        crate::scheduled_tasks::TaskFile::default(),
-                        Some(format!("{error}; {stored_error}")),
-                    ),
-                };
-                TaskSnapshot { generation: stored_generation, config, last_error }
-            }
-        };
+        // A changed tasks.toml is an unapproved candidate until `schedule
+        // reload` commits a new generation. Startup always restores the last
+        // activated snapshot so daemon restarts cannot widen task authority.
+        let tasks = task_snapshot_from_generation(stored_generation, stored_definitions);
         Ok(Self {
             store: Arc::new(store),
             buses: tokio::sync::Mutex::default(),
@@ -1533,19 +1503,51 @@ mod tests {
     }
 
     #[test]
-    fn enabled_tasks_with_an_uninitialized_cursor_are_reactivated() {
-        let active = neurust_store::scheduled_tasks::Definition {
-            id: "daily".to_string(),
-            enabled: true,
-            config_json: "{}".to_string(),
+    fn daemon_task_snapshot_uses_only_the_activated_generation() {
+        let definition = neurust_store::scheduled_tasks::Definition {
+            id: "approved".to_string(),
+            enabled: false,
+            config_json: serde_json::json!({
+                "id": "approved",
+                "enabled": false,
+                "workspace": "/tmp/workspace",
+                "prompt": "summarize",
+                "agent": null,
+                "model": null,
+                "session": "new_per_run",
+                "overlap": "skip",
+                "timeout_seconds": 1800,
+                "sandbox": "strong",
+                "schedule": { "cron": "0 9 * * 1-5", "timezone": "UTC" },
+                "policy": { "default": "deny", "network_default": "deny", "tools": [] },
+                "misfire": { "policy": "run_once", "grace_seconds": 3600 }
+            })
+            .to_string(),
             next_fire_utc: None,
         };
-        let candidate = neurust_store::scheduled_tasks::Definition {
+
+        let snapshot = task_snapshot_from_generation(7, vec![definition]);
+
+        assert_eq!(snapshot.generation, 7);
+        assert_eq!(snapshot.config.tasks.len(), 1);
+        assert_eq!(snapshot.config.tasks[0].id, "approved");
+        assert!(snapshot.last_error.is_none());
+    }
+
+    #[test]
+    fn invalid_stored_task_generation_disables_restored_tasks() {
+        let definition = neurust_store::scheduled_tasks::Definition {
+            id: "corrupt".to_string(),
+            enabled: true,
+            config_json: "not json".to_string(),
             next_fire_utc: Some(10),
-            ..active.clone()
         };
 
-        assert!(!same_task_generation(&[active], &[candidate]));
+        let snapshot = task_snapshot_from_generation(3, vec![definition]);
+
+        assert_eq!(snapshot.generation, 3);
+        assert!(snapshot.config.tasks.is_empty());
+        assert!(snapshot.last_error.as_deref().unwrap().contains("stored task"));
     }
 
     #[test]
