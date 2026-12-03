@@ -172,6 +172,7 @@ impl VerifiedBubblewrap {
 /// from running outside the configured memory and process ceilings.
 #[cfg(target_os = "linux")]
 pub(crate) struct CgroupLease {
+    root: PathBuf,
     path: PathBuf,
 }
 
@@ -180,12 +181,22 @@ impl CgroupLease {
     pub(crate) fn create(limits: WorkerLimits) -> Result<Self, String> {
         let limits = limits.validate()?;
         let parent = delegated_cgroup()?;
-        enable_required_controllers(&parent)?;
         let suffix = NEXT_CGROUP.fetch_add(1, Ordering::Relaxed);
-        let path = parent.join(format!("picogent-worker-{}-{suffix}", std::process::id()));
-        std::fs::create_dir(&path).map_err(|error| {
-            format!("cannot create delegated worker cgroup {}: {error}", path.display())
+        let root = parent.join(format!("picogent-run-{}-{suffix}", std::process::id()));
+        std::fs::create_dir(&root).map_err(|error| {
+            format!("cannot create delegated worker subtree {}: {error}", root.display())
         })?;
+
+        if let Err(error) = enable_required_controllers(&root) {
+            let _ = std::fs::remove_dir(&root);
+            return Err(error);
+        }
+
+        let path = root.join("worker");
+        if let Err(error) = std::fs::create_dir(&path) {
+            let _ = std::fs::remove_dir(&root);
+            return Err(format!("cannot create worker cgroup {}: {error}", path.display()));
+        }
 
         let configured = (|| {
             require_cgroup_file(&path, "memory.max")?;
@@ -198,9 +209,10 @@ impl CgroupLease {
         })();
         if let Err(error) = configured {
             let _ = std::fs::remove_dir(&path);
+            let _ = std::fs::remove_dir(&root);
             return Err(error);
         }
-        Ok(Self { path })
+        Ok(Self { root, path })
     }
 
     /// Move a launcher that is blocked on its start gate into this cgroup.
@@ -223,6 +235,8 @@ impl CgroupLease {
             if events.lines().any(|line| line == "populated 0") {
                 std::fs::remove_dir(&self.path)
                     .map_err(|error| format!("cannot remove worker cgroup: {error}"))?;
+                std::fs::remove_dir(&self.root)
+                    .map_err(|error| format!("cannot remove worker cgroup parent: {error}"))?;
                 return Ok(());
             }
             if tokio::time::Instant::now() >= deadline {
@@ -237,6 +251,8 @@ impl CgroupLease {
 impl Drop for CgroupLease {
     fn drop(&mut self) {
         let _ = write_cgroup_value(&self.path.join("cgroup.kill"), "1");
+        let _ = std::fs::remove_dir(&self.path);
+        let _ = std::fs::remove_dir(&self.root);
     }
 }
 
@@ -319,7 +335,7 @@ fn enable_required_controllers(parent: &Path) -> Result<(), String> {
         .map_err(|error| format!("cannot read delegated cgroup controllers: {error}"))?;
     for controller in ["memory", "pids"] {
         if !available.split_whitespace().any(|name| name == controller) {
-            return Err(format!("delegated cgroup lacks the {controller} controller"));
+            return Err(format!("delegated cgroup does not provide the {controller} controller"));
         }
     }
     let active = std::fs::read_to_string(parent.join("cgroup.subtree_control"))
