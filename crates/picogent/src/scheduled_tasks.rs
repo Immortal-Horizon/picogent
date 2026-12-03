@@ -87,6 +87,8 @@ pub struct TaskPolicy {
 pub struct ToolGrant {
     pub name: String,
     pub resources: Vec<String>,
+    pub memory_bytes: u64,
+    pub process_count: u32,
     #[serde(default)]
     pub egress: Vec<EgressGrant>,
 }
@@ -222,6 +224,18 @@ pub fn validate(file: &TaskFile) -> Result<(), String> {
                     task.id, grant.name
                 ));
             }
+            if !(16 * 1024 * 1024..=16 * 1024 * 1024 * 1024).contains(&grant.memory_bytes) {
+                return Err(format!(
+                    "task {:?} tool {:?} memory_bytes must be between 16 MiB and 16 GiB",
+                    task.id, grant.name
+                ));
+            }
+            if !(1..=256).contains(&grant.process_count) {
+                return Err(format!(
+                    "task {:?} tool {:?} process_count must be between 1 and 256",
+                    task.id, grant.name
+                ));
+            }
             for egress in &grant.egress {
                 if egress.host.trim().is_empty()
                     || egress.ports.is_empty()
@@ -293,6 +307,8 @@ pub fn tool_access_policy(task: &TaskDefinition) -> neurust::permission::ToolAcc
             .map(|grant| neurust::permission::ToolResourceGrant {
                 name: grant.name.clone(),
                 resources: grant.resources.clone(),
+                memory_bytes: grant.memory_bytes,
+                process_count: grant.process_count,
             })
             .collect(),
         egress: task
@@ -428,10 +444,14 @@ network_default = "deny"
 [[tasks.policy.tools]]
 name = "read"
 resources = ["src/**"]
+memory_bytes = 16777216
+process_count = 1
 
 [[tasks.policy.tools]]
 name = "webfetch"
 resources = ["https://docs.example.com/**"]
+memory_bytes = 268435456
+process_count = 1
 
 [[tasks.policy.tools.egress]]
 host = "docs.example.com"
@@ -490,6 +510,8 @@ overdue = "within_grace"
         assert_eq!(policy.tools.len(), 2);
         assert_eq!(policy.tools[1].name, "webfetch");
         assert_eq!(policy.tools[1].resources, ["https://docs.example.com/**"]);
+        assert_eq!(policy.tools[1].memory_bytes, 256 * 1024 * 1024);
+        assert_eq!(policy.tools[1].process_count, 1);
         assert_eq!(policy.egress.len(), 1);
         assert_eq!(policy.egress[0].tool, "webfetch");
         assert_eq!(policy.egress[0].host, "docs.example.com");
@@ -510,6 +532,26 @@ overdue = "within_grace"
         );
         let error = parse(&source).expect_err("misspelled policy rejected");
         assert!(error.to_string().contains("unknown field"));
+    }
+
+    #[test]
+    fn rejects_missing_or_out_of_range_worker_limits() {
+        let missing = VALID.replace("memory_bytes = 268435456\n", "");
+        assert!(parse(&missing).is_err(), "worker limits must be explicit");
+
+        let directory = tempfile::tempdir().expect("temporary workspace");
+        let mut task = parse(&valid_in_workspace(directory.path()))
+            .expect("valid config parses")
+            .tasks
+            .remove(0);
+        task.policy.tools[1].memory_bytes = 1;
+        let error = validate(&TaskFile { tasks: vec![task.clone()] }).unwrap_err();
+        assert!(error.contains("memory_bytes"));
+
+        task.policy.tools[1].memory_bytes = 256 * 1024 * 1024;
+        task.policy.tools[1].process_count = 0;
+        let error = validate(&TaskFile { tasks: vec![task] }).unwrap_err();
+        assert!(error.contains("process_count"));
     }
 
     #[test]
@@ -542,7 +584,7 @@ overdue = "within_grace"
     fn rejects_ambiguous_or_empty_task_policy_grants() {
         let directory = tempfile::tempdir().expect("temporary workspace");
         let source = valid_in_workspace(directory.path())
-            + "\n[[tasks.policy.tools]]\nname = \"read\"\nresources = [\"**\"]\n";
+            + "\n[[tasks.policy.tools]]\nname = \"read\"\nresources = [\"**\"]\nmemory_bytes = 16777216\nprocess_count = 1\n";
         let file = parse(&source).expect("duplicate grants parse");
         let error = validate(&file).expect_err("duplicate tool grants are ambiguous");
         assert!(error.contains("duplicate tool grant"));
