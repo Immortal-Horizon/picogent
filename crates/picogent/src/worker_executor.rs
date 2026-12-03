@@ -17,7 +17,7 @@ use neurust::tool::worker::{WorkerOutcome, read_response, write_request};
 use neurust::tool::{Tool, ToolContext, ToolExecutionCapabilities, ToolExecutor, ToolOutput};
 use serde_json::Value;
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt};
@@ -67,7 +67,7 @@ impl LinuxSandboxExecutor {
         }
 
         let execution_id = format!("exec_{}", neurust::id::ascending());
-        let request = capabilities.worker_request(
+        let mut request = capabilities.worker_request(
             tool.as_ref(),
             input,
             execution_id.clone(),
@@ -76,6 +76,7 @@ impl LinuxSandboxExecutor {
             capabilities.policy_generation,
             context.call_id.clone(),
         )?;
+        let pinned_executables = pin_shell_executables(&mut request)?;
         let limits = WorkerLimits {
             memory_bytes: request.capabilities.memory_bytes,
             process_count: request.capabilities.process_count,
@@ -87,11 +88,12 @@ impl LinuxSandboxExecutor {
         let policy = capabilities.egress_policy(tool.name());
         let mut endpoint = create_broker_listener(&execution_id)?;
         let broker = BrokerSocket::verify(&endpoint.socket_path)?;
-        let workspace = WorkspaceGrant::from_admitted_path(
+        let workspace = WorkspaceGrant::from_admitted_path_with_executables(
             &context.workspace_root,
             request.capabilities.workspace,
             &capabilities.approved_external_paths,
             &request.capabilities.sensitive_read_paths,
+            &pinned_executables,
         )?;
         let worker = VerifiedWorker::current_executable()?;
         let bwrap = tokio::time::timeout_at(deadline, self.bubblewrap())
@@ -264,6 +266,55 @@ impl LinuxSandboxExecutor {
             next_fence: 1,
         })
     }
+}
+
+fn pin_shell_executables(
+    request: &mut neurust::tool::worker::WorkerRequest,
+) -> Result<Vec<PathBuf>, String> {
+    let neurust::tool::worker::WorkerTool::Shell { config } = &mut request.tool else {
+        return Ok(Vec::new());
+    };
+
+    let mut pinned = Vec::new();
+    if let Some(value) = request.input.get("executable") {
+        let executable =
+            value.as_str().ok_or_else(|| "shell executable must be an absolute path".to_owned())?;
+        let host_path = PathBuf::from(executable);
+        if !host_path.is_absolute() {
+            return Err("shell executable must be an absolute path".to_owned());
+        }
+        let canonical = host_path
+            .canonicalize()
+            .map_err(|error| format!("cannot resolve shell executable {executable}: {error}"))?;
+        if canonical != host_path {
+            return Err("shell executable must use its canonical absolute path".to_owned());
+        }
+        let mount = Path::new("/run/picogent/executables").join(pinned.len().to_string());
+        pinned.push(canonical);
+        request.input["executable"] =
+            serde_json::Value::String(mount.to_string_lossy().into_owned());
+    }
+
+    if let Some(configured) = config.path.as_deref() {
+        let path = Path::new(configured);
+        if path.is_absolute() {
+            let canonical = path.canonicalize().map_err(|error| {
+                format!("cannot resolve configured shell {}: {error}", path.display())
+            })?;
+            let mount = Path::new("/run/picogent/executables").join(pinned.len().to_string());
+            pinned.push(canonical);
+            config.path = Some(mount.to_string_lossy().into_owned());
+        } else if path.components().count() != 1
+            || path
+                .components()
+                .any(|component| !matches!(component, std::path::Component::Normal(_)))
+        {
+            return Err(
+                "configured shell must be an absolute path or a runtime executable name".into()
+            );
+        }
+    }
+    Ok(pinned)
 }
 
 #[derive(Default)]
@@ -614,5 +665,73 @@ where
                 retained.extend_from_slice(&buffer[..count.min(remaining)]);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn shell_request(input: Value, path: Option<String>) -> neurust::tool::worker::WorkerRequest {
+        use neurust::tool::worker::{
+            CapabilityManifest, PROTOCOL_VERSION, WorkerRequest, WorkerTool, WorkspaceAccess,
+        };
+        WorkerRequest {
+            protocol: PROTOCOL_VERSION,
+            execution_id: "exec_pin".into(),
+            fence_generation: 1,
+            session_id: "ses_pin".into(),
+            call_id: "call_pin".into(),
+            tool: WorkerTool::Shell {
+                config: neurust::config::ShellConfig { path, ..Default::default() },
+            },
+            input,
+            policy_generation: 1,
+            capabilities: CapabilityManifest {
+                workspace: WorkspaceAccess::ReadWrite,
+                sensitive_read_paths: Vec::new(),
+                allow_hardlink_writes: false,
+                egress: Vec::new(),
+                timeout_ms: 30_000,
+                memory_bytes: 256 * 1024 * 1024,
+                process_count: 1,
+                output_bytes: 64 * 1024,
+            },
+        }
+    }
+
+    #[test]
+    fn shell_executables_are_rewritten_to_host_owned_paths() {
+        let executable = std::env::current_exe()
+            .expect("test executable")
+            .canonicalize()
+            .expect("canonical test executable");
+        let mut request = shell_request(
+            serde_json::json!({"executable": executable.to_string_lossy(), "args": []}),
+            None,
+        );
+
+        let pinned = pin_shell_executables(&mut request).expect("canonical executable is pinned");
+        assert_eq!(pinned, [executable]);
+        assert_eq!(request.input["executable"], "/run/picogent/executables/0");
+    }
+
+    #[test]
+    fn shell_rejects_noncanonical_or_relative_structured_executables() {
+        let mut relative =
+            shell_request(serde_json::json!({"executable": "git", "args": []}), None);
+        assert!(pin_shell_executables(&mut relative).unwrap_err().contains("absolute path"));
+
+        let executable = std::env::current_exe().expect("test executable");
+        let noncanonical = executable
+            .parent()
+            .expect("test executable directory")
+            .join(".")
+            .join(executable.file_name().expect("test executable name"));
+        let mut request = shell_request(
+            serde_json::json!({"executable": noncanonical.to_string_lossy(), "args": []}),
+            None,
+        );
+        assert!(pin_shell_executables(&mut request).unwrap_err().contains("canonical"));
     }
 }

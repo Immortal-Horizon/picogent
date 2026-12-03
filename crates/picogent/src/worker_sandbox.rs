@@ -65,6 +65,7 @@ pub(crate) struct WorkspaceGrant {
     root: Option<PathBuf>,
     access: WorkspaceAccess,
     external_files: Vec<ExternalPathGrant>,
+    executable_files: Vec<PinnedExecutableGrant>,
     sensitive_files: Vec<SensitiveWorkspaceMount>,
     approved_sensitive_paths: Vec<PathBuf>,
 }
@@ -80,6 +81,12 @@ struct ExternalPathGrant {
     source: std::fs::File,
 }
 
+struct PinnedExecutableGrant {
+    mount_path: PathBuf,
+    #[cfg(target_os = "linux")]
+    source: std::fs::File,
+}
+
 impl WorkspaceGrant {
     pub(crate) fn from_admitted_path(
         path: &Path,
@@ -87,6 +94,23 @@ impl WorkspaceGrant {
         approved_external_paths: &[ApprovedExternalPath],
         approved_sensitive_paths: &[PathBuf],
     ) -> Result<Self, String> {
+        Self::from_admitted_path_with_executables(
+            path,
+            access,
+            approved_external_paths,
+            approved_sensitive_paths,
+            &[],
+        )
+    }
+
+    pub(crate) fn from_admitted_path_with_executables(
+        path: &Path,
+        access: WorkspaceAccess,
+        approved_external_paths: &[ApprovedExternalPath],
+        approved_sensitive_paths: &[PathBuf],
+        executables: &[PathBuf],
+    ) -> Result<Self, String> {
+        let executable_files = pin_executables(executables)?;
         if access == WorkspaceAccess::None {
             if !approved_external_paths.is_empty() || !approved_sensitive_paths.is_empty() {
                 return Err("workspace file grants require workspace access".to_owned());
@@ -95,6 +119,7 @@ impl WorkspaceGrant {
                 root: None,
                 access,
                 external_files: Vec::new(),
+                executable_files,
                 sensitive_files: Vec::new(),
                 approved_sensitive_paths: Vec::new(),
             });
@@ -150,6 +175,7 @@ impl WorkspaceGrant {
             root: Some(root),
             access,
             external_files,
+            executable_files,
             sensitive_files,
             approved_sensitive_paths: canonical_approved_sensitive_paths,
         })
@@ -324,6 +350,71 @@ fn admitted_external_files(
         grants.push(ExternalPathGrant {
             source_path: canonical,
             mount_path,
+            #[cfg(target_os = "linux")]
+            source,
+        });
+    }
+    Ok(grants)
+}
+
+fn pin_executables(paths: &[PathBuf]) -> Result<Vec<PinnedExecutableGrant>, String> {
+    if paths.len() > 8 {
+        return Err("a worker may pin at most eight executables".to_owned());
+    }
+    #[cfg(not(target_os = "linux"))]
+    if !paths.is_empty() {
+        return Err("pinned executables are available only with the Linux sandbox".to_owned());
+    }
+
+    let mut grants = Vec::with_capacity(paths.len());
+    for (index, path) in paths.iter().enumerate() {
+        let canonical = path.canonicalize().map_err(|error| {
+            format!("cannot resolve approved executable {}: {error}", path.display())
+        })?;
+        if !path.is_absolute() || canonical != *path {
+            return Err(format!(
+                "approved executable {} must already be canonical and absolute",
+                path.display()
+            ));
+        }
+        let metadata = std::fs::metadata(&canonical).map_err(|error| {
+            format!("cannot inspect approved executable {}: {error}", canonical.display())
+        })?;
+        if !metadata.is_file() {
+            return Err(format!(
+                "approved executable {} is not a regular file",
+                canonical.display()
+            ));
+        }
+        #[cfg(target_os = "linux")]
+        let source = {
+            use std::os::unix::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_PATH | libc::O_CLOEXEC)
+                .open(&canonical)
+                .map_err(|error| {
+                    format!("cannot pin approved executable {}: {error}", canonical.display())
+                })?
+        };
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            let opened = source.metadata().map_err(|error| {
+                format!("cannot inspect pinned executable {}: {error}", canonical.display())
+            })?;
+            if !opened.is_file()
+                || (opened.dev(), opened.ino()) != (metadata.dev(), metadata.ino())
+                || opened.permissions().mode() & 0o111 == 0
+            {
+                return Err(format!(
+                    "approved executable {} changed while it was being pinned or is not executable",
+                    canonical.display()
+                ));
+            }
+        }
+        grants.push(PinnedExecutableGrant {
+            mount_path: Path::new("/run/picogent/executables").join(index.to_string()),
             #[cfg(target_os = "linux")]
             source,
         });
@@ -996,6 +1087,16 @@ pub(crate) fn bubblewrap_arguments(
     {
         use std::os::fd::AsRawFd;
 
+        if !workspace.executable_files.is_empty() {
+            args.extend(["--dir".into(), "/run/picogent/executables".into()]);
+        }
+        for grant in &workspace.executable_files {
+            args.extend([
+                "--ro-bind-fd".into(),
+                grant.source.as_raw_fd().to_string().into(),
+                grant.mount_path.as_os_str().into(),
+            ]);
+        }
         let mut created_directories = std::collections::HashSet::new();
         for grant in &workspace.external_files {
             let mut ancestors = grant.mount_path.ancestors().collect::<Vec<_>>();
@@ -1054,7 +1155,12 @@ pub(crate) fn bubblewrap_arguments(
     #[cfg(target_os = "linux")]
     let inherited_fds = {
         use std::os::fd::AsRawFd;
-        workspace.external_files.iter().map(|grant| grant.source.as_raw_fd()).collect()
+        workspace
+            .external_files
+            .iter()
+            .map(|grant| grant.source.as_raw_fd())
+            .chain(workspace.executable_files.iter().map(|grant| grant.source.as_raw_fd()))
+            .collect()
     };
     Ok(SandboxCommand {
         program: bwrap.0.clone(),
@@ -1413,7 +1519,11 @@ mod tests {
         let sibling = outside.join("sibling.txt");
         std::fs::write(&sibling, "not approved").expect("unapproved sibling");
 
-        let grant = WorkspaceGrant::from_admitted_path(
+        let executable = std::env::current_exe()
+            .expect("test executable path")
+            .canonicalize()
+            .expect("canonical test executable");
+        let grant = WorkspaceGrant::from_admitted_path_with_executables(
             &workspace,
             WorkspaceAccess::ReadOnly,
             &[ApprovedExternalPath {
@@ -1421,6 +1531,7 @@ mod tests {
                 tool_path: Path::new("/workspace/.external/approved.txt").to_path_buf(),
             }],
             &[],
+            std::slice::from_ref(&executable),
         )
         .expect("exact external file grant");
         let broker_dir = directory.path().join("broker");
@@ -1451,7 +1562,12 @@ mod tests {
             .expect("exact read-only fd bind");
 
         assert_eq!(bind, ["--ro-bind-fd", fd.as_str(), "/workspace/.external/approved.txt"]);
-        assert_eq!(plan.inherited_fds, [grant.external_files[0].source.as_raw_fd()]);
+        let executable_fd = grant.executable_files[0].source.as_raw_fd().to_string();
+        assert!(args.windows(3).any(|triple| {
+            triple == ["--ro-bind-fd", executable_fd.as_str(), "/run/picogent/executables/0"]
+        }));
+        assert!(plan.inherited_fds.contains(&grant.external_files[0].source.as_raw_fd()));
+        assert!(plan.inherited_fds.contains(&grant.executable_files[0].source.as_raw_fd()));
         assert!(!args.iter().any(|arg| arg == sibling.to_str().unwrap()));
         assert!(args.iter().any(|arg| arg == "--dir"));
         assert!(!args.windows(3).any(|triple| {
