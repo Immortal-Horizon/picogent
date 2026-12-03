@@ -708,6 +708,24 @@ impl GatedWorker {
         }
         Ok(())
     }
+
+    pub(crate) async fn wait_to_completion(mut self) -> Result<std::process::ExitStatus, String> {
+        let status = match self.child.wait().await {
+            Ok(status) => status,
+            Err(error) => {
+                let _ = self.child.start_kill();
+                let _ = self.child.wait().await;
+                if let Some(cgroup) = self.cgroup.take() {
+                    let _ = cgroup.kill_and_remove().await;
+                }
+                return Err(format!("cannot wait for sandbox worker: {error}"));
+            }
+        };
+        if let Some(cgroup) = self.cgroup.take() {
+            cgroup.kill_and_remove().await?;
+        }
+        Ok(status)
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -1049,6 +1067,26 @@ pub(crate) fn bubblewrap_arguments(
     workspace: &WorkspaceGrant,
     broker: &BrokerSocket,
 ) -> Result<SandboxCommand, String> {
+    bubblewrap_arguments_with_entrypoint(bwrap, worker, workspace, broker, "__worker")
+}
+
+/// Build the same fixed sandbox for a long-lived shell-job runner.
+pub(crate) fn bubblewrap_shell_job_arguments(
+    bwrap: &VerifiedBubblewrap,
+    worker: &VerifiedWorker,
+    workspace: &WorkspaceGrant,
+    broker: &BrokerSocket,
+) -> Result<SandboxCommand, String> {
+    bubblewrap_arguments_with_entrypoint(bwrap, worker, workspace, broker, "__shell_job")
+}
+
+fn bubblewrap_arguments_with_entrypoint(
+    bwrap: &VerifiedBubblewrap,
+    worker: &VerifiedWorker,
+    workspace: &WorkspaceGrant,
+    broker: &BrokerSocket,
+    entrypoint: &str,
+) -> Result<SandboxCommand, String> {
     let broker = BrokerSocket::verify(&broker.0)?;
 
     let mut args: Vec<std::ffi::OsString> = [
@@ -1150,7 +1188,7 @@ pub(crate) fn bubblewrap_arguments(
         if workspace.access == WorkspaceAccess::None { "/tmp" } else { "/workspace" }.into(),
         "--".into(),
         "/run/picogent/worker".into(),
-        "__worker".into(),
+        entrypoint.into(),
     ]);
     #[cfg(target_os = "linux")]
     let inherited_fds = {
@@ -1501,6 +1539,17 @@ mod tests {
             "a read-only capability must never create a writable workspace bind"
         );
         assert!(args.ends_with(&["/run/picogent/worker".to_owned(), "__worker".to_owned()]));
+
+        let job_plan = bubblewrap_shell_job_arguments(
+            &VerifiedBubblewrap(directory.path().join("bwrap")),
+            &worker,
+            &grant,
+            &BrokerSocket(socket),
+        )
+        .expect("fixed shell-job command plan");
+        let job_args =
+            job_plan.args.iter().map(|arg| arg.to_string_lossy().into_owned()).collect::<Vec<_>>();
+        assert!(job_args.ends_with(&["/run/picogent/worker".to_owned(), "__shell_job".to_owned()]));
     }
 
     #[cfg(target_os = "linux")]

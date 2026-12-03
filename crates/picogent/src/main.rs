@@ -29,6 +29,26 @@ fn main() {
         return;
     }
 
+    #[cfg(target_os = "linux")]
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("__shell_job")) {
+        let runtime = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+            Ok(runtime) => runtime,
+            Err(error) => {
+                eprintln!("picogent shell worker: cannot start async runtime: {error}");
+                std::process::exit(1);
+            }
+        };
+        match runtime.block_on(neurust_tools::worker_runtime::run_shell_job_stdio()) {
+            Ok(code) if code == 0 => {}
+            Ok(code) => std::process::exit(code),
+            Err(error) => {
+                eprintln!("picogent shell worker: {error}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+
     match picogent::dispatch(Cli::parse()) {
         Ok(()) => {}
         Err(message) => {

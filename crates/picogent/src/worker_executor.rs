@@ -9,7 +9,7 @@ use crate::worker_sandbox::ToolExecutionRoute;
 use crate::worker_sandbox::execution_route;
 use crate::worker_sandbox::{
     BrokerSocket, CgroupLease, GatedWorker, VerifiedBubblewrap, VerifiedWorker, WorkerLimits,
-    WorkspaceGrant, bubblewrap_arguments, spawn_gated,
+    WorkspaceGrant, bubblewrap_arguments, bubblewrap_shell_job_arguments, spawn_gated,
 };
 use futures_util::future::BoxFuture;
 use neurust::error::Error;
@@ -60,6 +60,11 @@ impl LinuxSandboxExecutor {
         input: Value,
         capabilities: ToolExecutionCapabilities,
     ) -> Result<ToolOutput, String> {
+        if matches!(tool.worker_spec(), Some(neurust::tool::worker::WorkerTool::Shell { .. }))
+            && input.get("background").and_then(Value::as_bool).unwrap_or(false)
+        {
+            return self.start_background_shell(tool, context, input, capabilities).await;
+        }
         if matches!(tool.worker_spec(), Some(neurust::tool::worker::WorkerTool::Browser { .. }))
             && capabilities.task_policy.is_none()
         {
@@ -166,6 +171,123 @@ impl LinuxSandboxExecutor {
             WorkerOutcome::Failed { kind, message } => Err(format!("{kind:?}: {message}")),
         }
         .and_then(|output| broker_result.map(|()| output))
+    }
+
+    async fn start_background_shell(
+        &self,
+        tool: Arc<dyn Tool>,
+        context: &ToolContext,
+        input: Value,
+        capabilities: ToolExecutionCapabilities,
+    ) -> Result<ToolOutput, String> {
+        let shell = context
+            .shell
+            .clone()
+            .ok_or_else(|| "background execution needs a daemon shell registry".to_owned())?;
+        let execution_id = format!("job_{}", neurust::id::ascending());
+        let mut request = capabilities.worker_request(
+            tool.as_ref(),
+            input.clone(),
+            execution_id.clone(),
+            1,
+            context.session_id.clone(),
+            capabilities.policy_generation,
+            context.call_id.clone(),
+        )?;
+        let workspace_root = context
+            .workspace_root
+            .canonicalize()
+            .map_err(|error| format!("cannot resolve shell workspace: {error}"))?;
+        let workdir = tool
+            .boundary_path(context, &input)
+            .ok_or_else(|| "background shell has no admitted working directory".to_owned())?
+            .canonicalize()
+            .map_err(|error| format!("cannot resolve background shell cwd: {error}"))?;
+        let relative_workdir = workdir
+            .strip_prefix(&workspace_root)
+            .map_err(|_| "background shell cwd is outside the granted workspace".to_owned())?;
+        request.input["cwd"] = Value::String(if relative_workdir.as_os_str().is_empty() {
+            ".".into()
+        } else {
+            relative_workdir.to_string_lossy().into_owned()
+        });
+        let pinned_executables = pin_shell_executables(&mut request)?;
+        let limits = WorkerLimits {
+            memory_bytes: request.capabilities.memory_bytes,
+            process_count: request.capabilities.process_count,
+            timeout: Duration::from_millis(request.capabilities.timeout_ms),
+            output_bytes: request.capabilities.output_bytes as usize,
+        }
+        .validate()?;
+        let policy = capabilities.egress_policy(tool.name());
+        let mut endpoint = create_broker_listener(&execution_id)?;
+        let broker = BrokerSocket::verify(&endpoint.socket_path)?;
+        let workspace = WorkspaceGrant::from_admitted_path_with_executables(
+            &workspace_root,
+            request.capabilities.workspace,
+            &capabilities.approved_external_paths,
+            &request.capabilities.sensitive_read_paths,
+            &pinned_executables,
+        )?;
+        let worker = VerifiedWorker::current_executable()?;
+        let bwrap = self.bubblewrap().await?;
+        let plan = bubblewrap_shell_job_arguments(bwrap, &worker, &workspace, &broker)?;
+        let cgroup = CgroupLease::create(limits)?;
+        let mut process = spawn_gated(&plan, cgroup).await?;
+        let mut stdin = process
+            .take_stdin()
+            .ok_or_else(|| "sandbox shell-job stdin was not created".to_owned())?;
+        write_request(&mut stdin, &request).await?;
+        drop(stdin);
+
+        let (stop_broker, broker_stop) = tokio::sync::oneshot::channel();
+        let broker_task = tokio::spawn(serve_broker(
+            endpoint.listener.take().expect("broker listener is present"),
+            policy,
+            tool.name().to_owned(),
+            execution_id,
+            request.fence_generation,
+            broker_stop,
+        ));
+        let process = SandboxedShellJob {
+            process: Some(process),
+            stop_broker: Some(stop_broker),
+            broker_task: Some(broker_task),
+            _broker_endpoint: Some(endpoint),
+        };
+        let command =
+            input.get("command").and_then(Value::as_str).map(str::to_owned).unwrap_or_else(|| {
+                serde_json::json!({
+                    "executable": input.get("executable"),
+                    "args": input.get("args"),
+                })
+                .to_string()
+            });
+        let wait = input
+            .get("timeout")
+            .and_then(Value::as_u64)
+            .filter(|timeout| *timeout > 0)
+            .map(Duration::from_millis);
+        let job = shell
+            .start_with_process(
+                neurust::shell::Start {
+                    session_id: context.session_id.clone(),
+                    command: command.clone(),
+                    workdir,
+                    shell_program: String::new(),
+                    shell_args: Vec::new(),
+                    wait,
+                },
+                Box::new(process),
+            )
+            .await?;
+        Ok(ToolOutput {
+            text: format!(
+                "Started in the background as `{}`.\n\n`{command}` has NOT finished. Its output is being written as it happens. Read it with `shell` using id `{}`.",
+                job.id, job.id
+            ),
+            ..ToolOutput::default()
+        })
     }
 
     async fn execute_persistent_browser(
@@ -575,6 +697,73 @@ impl Drop for BrokerEndpoint {
         if let Some(directory) = self.socket_path.parent() {
             let _ = std::fs::remove_dir_all(directory);
         }
+    }
+}
+
+struct SandboxedShellJob {
+    process: Option<GatedWorker>,
+    stop_broker: Option<tokio::sync::oneshot::Sender<()>>,
+    broker_task: Option<tokio::task::JoinHandle<Result<(), String>>>,
+    _broker_endpoint: Option<BrokerEndpoint>,
+}
+
+impl SandboxedShellJob {
+    async fn stop_broker(&mut self) -> Result<(), String> {
+        if let Some(stop) = self.stop_broker.take() {
+            let _ = stop.send(());
+        }
+        if let Some(task) = self.broker_task.take() {
+            task.await.map_err(|error| error.to_string())??;
+        }
+        self._broker_endpoint.take();
+        Ok(())
+    }
+}
+
+impl Drop for SandboxedShellJob {
+    fn drop(&mut self) {
+        if let Some(stop) = self.stop_broker.take() {
+            let _ = stop.send(());
+        }
+        if let Some(task) = self.broker_task.take() {
+            task.abort();
+        }
+        self._broker_endpoint.take();
+    }
+}
+
+impl neurust::shell::BackgroundProcess for SandboxedShellJob {
+    fn take_stdout(&mut self) -> Option<Box<dyn AsyncRead + Send + Unpin>> {
+        self.process.as_mut().and_then(GatedWorker::take_stdout).map(|pipe| Box::new(pipe) as _)
+    }
+
+    fn take_stderr(&mut self) -> Option<Box<dyn AsyncRead + Send + Unpin>> {
+        self.process.as_mut().and_then(GatedWorker::take_stderr).map(|pipe| Box::new(pipe) as _)
+    }
+
+    fn wait(&mut self) -> BoxFuture<'_, Result<Option<i32>, String>> {
+        Box::pin(async move {
+            let status = match self.process.take() {
+                Some(process) => Some(process.wait_to_completion().await),
+                None => None,
+            };
+            let broker = self.stop_broker().await;
+            let Some(status) = status else { return Ok(None) };
+            let status = status?;
+            broker?;
+            Ok(status.code())
+        })
+    }
+
+    fn terminate(&mut self) -> BoxFuture<'_, Result<(), String>> {
+        Box::pin(async move {
+            let process = match self.process.take() {
+                Some(process) => process.terminate_and_reap().await,
+                None => Ok(()),
+            };
+            let broker = self.stop_broker().await;
+            process.and(broker)
+        })
     }
 }
 
