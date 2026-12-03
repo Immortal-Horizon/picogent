@@ -1946,6 +1946,11 @@ pub async fn schedule_status() -> Result<(), String> {
         response.data["generation"].as_u64().unwrap_or_default(),
         response.data["enabled_tasks"].as_u64().unwrap_or_default()
     );
+    if response.data["reload_required"].as_bool().unwrap_or(false) {
+        println!(
+            "tasks.toml has unapplied changes; run `picogent schedule reload` to activate them"
+        );
+    }
     if let Some(tasks) = response.data["tasks"].as_array() {
         for task in tasks {
             let id = task["id"].as_str().unwrap_or("<invalid task>");
@@ -1962,6 +1967,9 @@ pub async fn schedule_status() -> Result<(), String> {
         }
     }
     print_hardlink_override_warning(&response.data["hardlink_override_tasks"]);
+    if let Some(error) = response.data["candidate_error"].as_str() {
+        return Err(format!("task configuration candidate: {error}"));
+    }
     if let Some(error) = response.data["last_error"].as_str() {
         return Err(format!("task configuration error: {error}"));
     }
