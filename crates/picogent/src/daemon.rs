@@ -1792,6 +1792,11 @@ async fn mutate_session_in_daemon(
             Ok(serde_json::json!({"compacted": true}))
         }
         "delete" => {
+            runtime
+                .manager
+                .close_session_resources(session_id)
+                .await
+                .map_err(|err| err.to_string())?;
             runtime.store.delete_session(session_id).map_err(|err| err.to_string())?;
             Ok(serde_json::json!({"deleted": true}))
         }
