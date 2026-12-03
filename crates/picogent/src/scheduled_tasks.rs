@@ -230,6 +230,12 @@ pub fn validate(file: &TaskFile) -> Result<(), String> {
         }
         let mut tool_names = HashSet::with_capacity(task.policy.tools.len());
         for grant in &task.policy.tools {
+            if grant.name == "shell" && grant.commands.is_empty() {
+                return Err(format!(
+                    "task {:?} shell tool grant must name command patterns",
+                    task.id
+                ));
+            }
             if !grant.commands.is_empty() && grant.name != "shell" {
                 return Err(format!(
                     "task {:?} can set commands only on the shell tool grant",
@@ -763,7 +769,16 @@ overdue = "within_grace"
         let directory = tempfile::tempdir().expect("temporary workspace");
         let source =
             valid_in_workspace(directory.path()).replace("name = \"webfetch\"", "name = \"shell\"");
-        let file = parse(&source).expect("unsupported worker grant parses");
+        let mut file = parse(&source).expect("unsupported worker grant parses");
+        file.tasks[0].policy.tools[1].commands.push(CommandGrant {
+            executable: std::env::current_exe()
+                .expect("test executable exists")
+                .canonicalize()
+                .expect("test executable is canonical")
+                .to_string_lossy()
+                .into_owned(),
+            args: vec!["--version".into()],
+        });
         let error = validate(&file).expect_err("unverified tools cannot run unattended");
         assert!(error.contains("no verified scheduled worker backend"));
 
