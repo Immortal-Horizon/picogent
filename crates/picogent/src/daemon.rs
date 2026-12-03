@@ -111,6 +111,22 @@ fn task_status_rows(
         .collect()
 }
 
+fn task_run_status_rows(runs: Vec<neurust_store::scheduled_tasks::Run>) -> Vec<serde_json::Value> {
+    runs.into_iter()
+        .map(|run| {
+            serde_json::json!({
+                "id": run.id,
+                "task_id": run.task_id,
+                "generation": run.generation,
+                "occurrence_utc_ms": run.occurrence_utc,
+                "state": run.state.as_str(),
+                "created_at_ms": run.created_at,
+                "error": run.error,
+            })
+        })
+        .collect()
+}
+
 fn same_task_configuration(
     active: &[neurust_store::scheduled_tasks::Definition],
     candidate: &[neurust_store::scheduled_tasks::Definition],
@@ -604,18 +620,23 @@ impl DaemonState {
             Ok(tasks) => (tasks, None),
             Err(error) => (Vec::new(), Some(error)),
         };
+        let (runs, run_error) = match self.store.recent_task_runs(20) {
+            Ok(runs) => (task_run_status_rows(runs), None),
+            Err(error) => (Vec::new(), Some(error.to_string())),
+        };
         serde_json::json!({
             "generation": stored_generation,
             "enabled_tasks": definitions.iter().filter(|task| task.enabled).count(),
             "verified_worker_backend_available": cfg!(target_os = "linux"),
             "tasks": tasks,
+            "recent_runs": runs,
             "reload_required": reload_required,
             "candidate_error": candidate_error,
             "hardlink_override_tasks": active.config.tasks.iter()
                 .filter(|task| task.enabled && task.policy.allow_hardlink_writes)
                 .map(|task| task.id.clone())
                 .collect::<Vec<_>>(),
-            "last_error": active.last_error.as_ref().or(stored_error.as_ref()),
+            "last_error": active.last_error.as_ref().or(stored_error.as_ref()).or(run_error.as_ref()),
         })
     }
 
@@ -1862,6 +1883,26 @@ mod tests {
     }
 
     #[test]
+    fn task_run_status_rows_omit_session_and_policy_details() {
+        let rows = task_run_status_rows(vec![neurust_store::scheduled_tasks::Run {
+            id: "task_daily_g1_100".into(),
+            task_id: "daily".into(),
+            generation: 1,
+            occurrence_utc: 100,
+            state: neurust_store::scheduled_tasks::RunState::Failed,
+            created_at: 101,
+            session_id: Some("ses_private".into()),
+            effective_policy_json: Some("secret grants".into()),
+            error: Some("worker failed".into()),
+        }]);
+
+        assert_eq!(rows[0]["state"], "failed");
+        assert_eq!(rows[0]["error"], "worker failed");
+        assert!(rows[0].get("session_id").is_none());
+        assert!(rows[0].get("effective_policy_json").is_none());
+    }
+
+    #[test]
     fn hardlink_override_warning_names_enabled_tasks() {
         let warning = hardlink_override_warning(&serde_json::json!(["nightly-review"]));
 
@@ -2459,6 +2500,21 @@ pub async fn schedule_status() -> Result<(), String> {
                 .map(|time| time.to_rfc3339())
                 .unwrap_or_else(|| "none".to_owned());
             println!("  {id}: {enabled}; {cron} ({timezone}); next {next}");
+        }
+    }
+    if let Some(runs) = response.data["recent_runs"].as_array() {
+        for run in runs {
+            let task = run["task_id"].as_str().unwrap_or("<unknown>");
+            let state = run["state"].as_str().unwrap_or("unknown");
+            let occurrence = run["occurrence_utc_ms"]
+                .as_i64()
+                .and_then(chrono::DateTime::<chrono::Utc>::from_timestamp_millis)
+                .map(|time| time.to_rfc3339())
+                .unwrap_or_else(|| "unknown time".to_owned());
+            println!("  run {task}: {state} at {occurrence}");
+            if let Some(error) = run["error"].as_str() {
+                println!("    {error}");
+            }
         }
     }
     print_hardlink_override_warning(&response.data["hardlink_override_tasks"]);
