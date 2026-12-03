@@ -477,7 +477,6 @@ impl Runtime {
     /// test can drive it without a config on disk.
     async fn apply_reload(&self, config: &Config, skills: Vec<Skill>) -> ReloadReport {
         let providers = Arc::new(Registry::build(config, Catalog::bundled(), &self.identity));
-        self.manager.reload_configuration(Arc::new(config.clone()), providers);
         let before = neurust::registry::tool_names(&self.tools.scope());
 
         // Remove first, or a reload is a union of everything ever configured and
@@ -517,6 +516,7 @@ impl Runtime {
         let after = neurust::registry::tool_names(&self.tools.scope());
         report.removed = before.iter().filter(|name| !after.contains(name)).cloned().collect();
         report.tools = after;
+        self.manager.reload_configuration(Arc::new(config.clone()), providers);
         report
     }
 
