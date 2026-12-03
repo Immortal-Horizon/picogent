@@ -2117,7 +2117,7 @@ impl App {
             "/model" => self.model(runtime, tokio, argument),
             "/compact" => self.compact(runtime, tokio),
             "/delete" => self.delete(runtime, argument),
-            "/queue" => self.queue(runtime),
+            "/queue" => self.queue(runtime, tokio),
             "/mcp" => tokio.block_on(self.mcp(runtime)),
             "/context" => self.context(),
             "/theme" => {
@@ -3574,7 +3574,7 @@ impl App {
     /// Shown rather than editable: cancelling an inbox item is `cancel_inbox_item`,
     /// and a list where pressing a key does nothing would be worse than a list
     /// that says what it is.
-    fn queue(&mut self, runtime: &Runtime) {
+    fn queue(&mut self, runtime: &Runtime, tokio: &tokio::runtime::Handle) {
         let session = match self.current() {
             Ok(session) => session,
             Err(err) => {
@@ -3582,17 +3582,24 @@ impl App {
                 return;
             }
         };
-        match runtime.manager.inbox(&session) {
+        match tokio.block_on(crate::daemon::session_inbox(&runtime.cwd, &session)) {
             Ok(items) => {
-                let pending: Vec<_> = items.iter().filter(|item| item.is_pending()).collect();
-                if pending.is_empty() {
+                let Some(items) = items.as_array() else {
+                    self.push_row(Row::Notice { text: "daemon returned an invalid queue".into() });
+                    return;
+                };
+                if items.is_empty() {
                     self.push_row(Row::Notice { text: "nothing queued".into() });
                     return;
                 }
-                let mut text = format!("{} queued", plural(pending.len(), "message"));
-                for item in pending {
-                    let head: String = item.payload.chars().take(60).collect();
-                    write!(text, "\n  {}", item.payload.lines().next().unwrap_or(&head)).ok();
+                let mut text = format!("{} queued", plural(items.len(), "message"));
+                for item in items {
+                    let Some(payload) = item.get("payload").and_then(serde_json::Value::as_str)
+                    else {
+                        continue;
+                    };
+                    let head: String = payload.chars().take(60).collect();
+                    write!(text, "\n  {}", payload.lines().next().unwrap_or(&head)).ok();
                 }
                 self.push_row(Row::Notice { text });
             }
