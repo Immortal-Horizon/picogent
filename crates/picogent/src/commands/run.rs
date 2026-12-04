@@ -58,16 +58,36 @@ pub async fn start(runtime: &Runtime, options: RunOptions) -> Result<StartedRun,
                 .map_err(|err| err.to_string())?;
             manager.get(&session.id).await.map_err(|err| err.to_string())?
         }
-        None => manager
-            .create(CreateOptions {
-                title: None,
-                agent: options.agent.clone(),
-                model: options.model.clone(),
-                permission_mode: Some(options.permission_mode),
-                ..Default::default()
-            })
-            .await
-            .map_err(|err| err.to_string())?,
+        None => {
+            if let Some(id) = options.session_id.as_deref() {
+                if runtime.store.session(id).map_err(|err| err.to_string())?.is_some() {
+                    manager.get(id).await.map_err(|err| err.to_string())?
+                } else {
+                    manager
+                        .create(CreateOptions {
+                            id: Some(id.to_string()),
+                            title: None,
+                            agent: options.agent.clone(),
+                            model: options.model.clone(),
+                            permission_mode: Some(options.permission_mode),
+                            ..Default::default()
+                        })
+                        .await
+                        .map_err(|err| err.to_string())?
+                }
+            } else {
+                manager
+                    .create(CreateOptions {
+                        title: None,
+                        agent: options.agent.clone(),
+                        model: options.model.clone(),
+                        permission_mode: Some(options.permission_mode),
+                        ..Default::default()
+                    })
+                    .await
+                    .map_err(|err| err.to_string())?
+            }
+        }
     };
     let model = runtime.describe_model(options.model.as_deref());
     let agent = options.agent.clone().unwrap_or_else(|| "build".to_string());
@@ -101,20 +121,16 @@ pub async fn start(runtime: &Runtime, options: RunOptions) -> Result<StartedRun,
                 .map_err(|err| format!("/{} wants model `{model}`: {err}", expansion.command))?;
         }
     }
-    manager
-        .prompt(&session.id, PromptInput { text, agent: options.agent, ..Default::default() })
-        .await
-        .map_err(|err| err.to_string())?;
+    let input =
+        PromptInput { id: options.submission_id, text, agent: options.agent, ..Default::default() };
+    let admitted =
+        manager.admit(&session.id, &input, input.delivery).map_err(|err| err.to_string())?;
+    if admitted.is_some() {
+        manager.resume(&session.id).await.map_err(|err| err.to_string())?;
+    }
+    let has_turn = admitted.is_some() || manager.is_running(&session.id);
 
-    Ok(StartedRun {
-        session,
-        events,
-        format: options.format,
-        model,
-        agent,
-        deny_note,
-        has_turn: true,
-    })
+    Ok(StartedRun { session, events, format: options.format, model, agent, deny_note, has_turn })
 }
 
 fn render_start(started: &StartedRun) {
@@ -141,6 +157,8 @@ pub struct RunOptions {
     pub agent: Option<String>,
     pub format: Format,
     pub permission_mode: neurust::permission::Mode,
+    pub session_id: Option<String>,
+    pub submission_id: Option<String>,
 }
 
 /// Resolves an explicit `--session` or the most recent session for `--continue`.

@@ -2366,7 +2366,7 @@ async fn interaction_answer(
     Ok(runtime.manager.interaction.answer(id, outcome).await)
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct RunRequest {
     pub text: String,
     #[serde(default)]
@@ -2377,6 +2377,10 @@ pub struct RunRequest {
     pub model: Option<String>,
     #[serde(default)]
     pub agent: Option<String>,
+    #[serde(default)]
+    pub new_session_id: Option<String>,
+    #[serde(default)]
+    pub submission_id: Option<String>,
 }
 
 async fn handle_run_connection<S>(
@@ -2401,6 +2405,8 @@ where
                 continue_last: input.continue_last,
                 model: input.model,
                 agent: input.agent,
+                session_id: input.new_session_id,
+                submission_id: input.submission_id,
                 format: crate::cli::Format::Silent,
                 permission_mode: permission_mode(mode)?,
             },
@@ -4865,10 +4871,27 @@ pub async fn run(
 ) -> Result<(), String> {
     use tokio::net::UnixStream;
     let path = socket_path();
-    let stream = UnixStream::connect(&path)
-        .await
-        .map_err(|err| format!("picogent daemon is not available at {}: {err}", path.display()))?;
-    run_on_stream(stream, workspace, mode, input, format).await
+    let input = prepare_run_request(workspace, input).await?;
+    let mut last_error = None;
+    for attempt in 0..3 {
+        match UnixStream::connect(&path).await {
+            Ok(stream) => match run_on_stream(stream, workspace, mode, input.clone(), format).await
+            {
+                Ok(()) => return Ok(()),
+                Err(error) => last_error = Some(error),
+            },
+            Err(error) => {
+                last_error = Some(format!(
+                    "picogent daemon is not available at {}: {error}",
+                    path.display()
+                ));
+            }
+        }
+        if attempt < 2 {
+            tokio::time::sleep(std::time::Duration::from_millis(100 * (attempt + 1))).await;
+        }
+    }
+    Err(last_error.unwrap_or_else(|| "picogent daemon run failed".to_string()))
 }
 
 #[cfg(windows)]
@@ -4880,10 +4903,42 @@ pub async fn run(
 ) -> Result<(), String> {
     use tokio::net::windows::named_pipe::ClientOptions;
     let name = pipe_name();
-    let stream = ClientOptions::new()
-        .open(&name)
-        .map_err(|err| format!("picogent daemon is not available at {name}: {err}"))?;
-    run_on_stream(stream, workspace, mode, input, format).await
+    let input = prepare_run_request(workspace, input).await?;
+    let mut last_error = None;
+    for attempt in 0..3 {
+        match ClientOptions::new().open(&name) {
+            Ok(stream) => match run_on_stream(stream, workspace, mode, input.clone(), format).await
+            {
+                Ok(()) => return Ok(()),
+                Err(error) => last_error = Some(error),
+            },
+            Err(error) => {
+                last_error = Some(format!("picogent daemon is not available at {name}: {error}"))
+            }
+        }
+        if attempt < 2 {
+            tokio::time::sleep(std::time::Duration::from_millis(100 * (attempt + 1))).await;
+        }
+    }
+    Err(last_error.unwrap_or_else(|| "picogent daemon run failed".to_string()))
+}
+
+async fn prepare_run_request(
+    workspace: &std::path::Path,
+    mut input: RunRequest,
+) -> Result<RunRequest, String> {
+    if !input.text.trim().is_empty() {
+        if input.session.is_none() && input.continue_last {
+            input.session =
+                sessions(workspace, 1).await?.into_iter().next().map(|session| session.id);
+            input.continue_last = false;
+        }
+        if input.session.is_none() {
+            input.new_session_id.get_or_insert_with(neurust::id::session);
+        }
+        input.submission_id.get_or_insert_with(neurust::id::inbox);
+    }
+    Ok(input)
 }
 
 #[cfg(not(any(unix, windows)))]

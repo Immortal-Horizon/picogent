@@ -176,6 +176,8 @@ pub fn dispatch(args: Cli) -> Result<(), String> {
                 continue_last: *r#continue,
                 model: model.clone(),
                 agent: agent.clone(),
+                new_session_id: None,
+                submission_id: None,
             },
             *format,
         ));
