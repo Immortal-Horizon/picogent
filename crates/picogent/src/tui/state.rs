@@ -1,7 +1,7 @@
 //! Live application state. Every field is derived from the store or the event
 //! bus — nothing here invents content the model did not produce.
 
-use crate::runtime::Runtime;
+use crate::runtime::UiRuntime;
 use neurust::bus::{Event, kind};
 use neurust::session::{Attachment, AttachmentKind, PromptInput};
 use neurust_store::{PartKind, Role};
@@ -830,7 +830,7 @@ fn floor_char_boundary(text: &str, mut index: usize) -> usize {
 
 impl App {
     #[must_use]
-    pub fn new(runtime: &Runtime, tokio: tokio::runtime::Handle) -> Self {
+    pub fn new(runtime: &UiRuntime, tokio: tokio::runtime::Handle) -> Self {
         let settings = runtime.settings.clone();
         let (sessions, session_error) =
             match tokio.block_on(crate::daemon::sessions(&runtime.cwd, settings.sessions)) {
@@ -922,7 +922,7 @@ impl App {
         }
     }
 
-    fn load_sessions(&mut self, runtime: &Runtime, limit: usize) {
+    fn load_sessions(&mut self, runtime: &UiRuntime, limit: usize) {
         match self.tokio.block_on(crate::daemon::sessions(&runtime.cwd, limit)) {
             Ok(sessions) => self.sessions = sessions,
             Err(error) => {
@@ -1074,7 +1074,7 @@ impl App {
     }
 
     /// Rebuilds the transcript from the store. Called on open and on switch.
-    pub fn load_current(&mut self, runtime: &Runtime) {
+    pub fn load_current(&mut self, runtime: &UiRuntime) {
         self.clear_rows();
         self.streaming.clear();
         self.streaming_id = None;
@@ -1229,13 +1229,13 @@ impl App {
     ///
     /// Rebuilding discards the scroll position and the live streaming state, so
     /// it is worth doing only when something was actually missed.
-    pub fn reload_transcript(&mut self, runtime: &Runtime) {
+    pub fn reload_transcript(&mut self, runtime: &UiRuntime) {
         self.load_current(runtime);
         self.set_status("some updates were dropped; transcript reloaded".to_string());
     }
 
     /// Folds one bus event into the view.
-    pub fn on_event(&mut self, runtime: &Runtime, event: &Event) {
+    pub fn on_event(&mut self, runtime: &UiRuntime, event: &Event) {
         // Before the filter below, not after. Everything else in this function is
         // about the session on screen, but whether a turn is in flight is the one
         // fact that must survive switching away — a turn you left running is
@@ -1701,7 +1701,7 @@ impl App {
 
     /// Commits the current question's answer and moves to the next, or sends them
     /// all when this was the last one.
-    pub fn submit_question(&mut self, runtime: &Runtime, tokio: &tokio::runtime::Handle) {
+    pub fn submit_question(&mut self, runtime: &UiRuntime, tokio: &tokio::runtime::Handle) {
         let Some(form) = self.question.as_ref() else { return };
         let Some(field) = form.questions.get(form.current) else { return };
         let answered = field.answer(&form.typed, form.choice).is_some();
@@ -1767,7 +1767,7 @@ impl App {
     ///
     /// Reported as a cancellation rather than a refusal, because the user did not
     /// decline anything — they closed the form.
-    pub fn cancel_question(&mut self, runtime: &Runtime, tokio: &tokio::runtime::Handle) {
+    pub fn cancel_question(&mut self, runtime: &UiRuntime, tokio: &tokio::runtime::Handle) {
         let Some(form) = self.question.take() else { return };
         let id = form.id.clone();
         match tokio.block_on(crate::daemon::answer_interaction(
@@ -1833,7 +1833,7 @@ impl App {
         self.scroll_to_end();
     }
 
-    pub fn submit(&mut self, runtime: &Runtime, tokio: &tokio::runtime::Handle) {
+    pub fn submit(&mut self, runtime: &UiRuntime, tokio: &tokio::runtime::Handle) {
         let typed = self.composer.trim().to_string();
         if typed.is_empty() && self.attachments.is_empty() {
             return;
@@ -2024,7 +2024,7 @@ impl App {
         self.scroll_to_end();
     }
 
-    pub fn interrupt(&mut self, runtime: &Runtime, tokio: &tokio::runtime::Handle) {
+    pub fn interrupt(&mut self, runtime: &UiRuntime, tokio: &tokio::runtime::Handle) {
         let Some(session_id) = self.session_id.clone() else { return };
         match tokio.block_on(crate::daemon::interrupt_session(
             &runtime.cwd,
@@ -2038,7 +2038,7 @@ impl App {
 
     pub fn reply_permission(
         &mut self,
-        runtime: &Runtime,
+        runtime: &UiRuntime,
         tokio: &tokio::runtime::Handle,
         reply: &str,
     ) {
@@ -2050,7 +2050,7 @@ impl App {
         }
     }
 
-    pub fn new_session(&mut self, runtime: &Runtime, tokio: &tokio::runtime::Handle) {
+    pub fn new_session(&mut self, runtime: &UiRuntime, tokio: &tokio::runtime::Handle) {
         match tokio.block_on(crate::daemon::create_session(
             &runtime.cwd,
             "terminal",
@@ -2067,7 +2067,7 @@ impl App {
         }
     }
 
-    pub fn open(&mut self, runtime: &Runtime, index: usize) {
+    pub fn open(&mut self, runtime: &UiRuntime, index: usize) {
         let Some(session) = self.sessions.get(index) else { return };
         self.session_id = Some(session.id.clone());
         self.session_index = index;
@@ -2123,7 +2123,7 @@ impl App {
     /// On `App` rather than free-standing so every command reaches the same
     /// session, the same status line and the same row list — and so the palette's
     /// honesty test can compare the palette against this one match.
-    pub fn command(&mut self, runtime: &Runtime, tokio: &tokio::runtime::Handle, line: &str) {
+    pub fn command(&mut self, runtime: &UiRuntime, tokio: &tokio::runtime::Handle, line: &str) {
         let mut parts = line.splitn(2, char::is_whitespace);
         let command = parts.next().unwrap_or_default().to_lowercase();
         // `/rename <title>` is one command with an argument, so the rest of the
@@ -2265,7 +2265,7 @@ impl App {
     /// Scoped to the open session. Another conversation's build is not this
     /// screen's business, and listing it would invite the user to stop someone
     /// else's work by pressing `k`.
-    pub fn begin_jobs(&mut self, runtime: &Runtime, tokio: &tokio::runtime::Handle) {
+    pub fn begin_jobs(&mut self, runtime: &UiRuntime, tokio: &tokio::runtime::Handle) {
         let Some(session) = self.session_id.clone() else {
             self.jobs.clear();
             self.jobs_index = 0;
@@ -2323,7 +2323,7 @@ impl App {
     /// The viewport is set by the renderer rather than here, because the screen
     /// is the only thing that knows how many lines fit and it changes when the
     /// terminal is resized.
-    pub fn open_job(&mut self, runtime: &Runtime, tokio: &tokio::runtime::Handle) {
+    pub fn open_job(&mut self, runtime: &UiRuntime, tokio: &tokio::runtime::Handle) {
         let Some(job) = self.jobs.get(self.jobs_index).cloned() else { return };
         let mut view = crate::tui::jobs::OutputView::open(&job);
         let chunk = tokio.block_on(crate::daemon::session_shell_output(
@@ -2424,7 +2424,7 @@ impl App {
 
     /// Reads anything new. Called on a timer while the view is open, which is
     /// what makes it live rather than a snapshot taken when it opened.
-    pub fn refresh_output(&mut self, runtime: &Runtime, tokio: &tokio::runtime::Handle) {
+    pub fn refresh_output(&mut self, runtime: &UiRuntime, tokio: &tokio::runtime::Handle) {
         let Some((session_id, job_id, cursor)) = self.output().map(|view| {
             (self.session_id.clone().unwrap_or_default(), view.id.clone(), view.cursor())
         }) else {
@@ -2447,7 +2447,7 @@ impl App {
     /// Reports what happened rather than assuming: a job that finished between
     /// the keypress and the kill is not stopped, and saying so would be a lie
     /// about the one thing the user just asked for.
-    pub fn stop_job(&mut self, runtime: &Runtime, tokio: &tokio::runtime::Handle) {
+    pub fn stop_job(&mut self, runtime: &UiRuntime, tokio: &tokio::runtime::Handle) {
         let Some(id) = self.output().map(|view| view.id.clone()) else { return };
         let session_id = self.session_id.clone().unwrap_or_default();
         self.status =
@@ -2481,7 +2481,7 @@ impl App {
     /// Rows rather than a mode, for the same reason `/agents` and `/mcp` are rows:
     /// they report, and a mode showing only text is a mode you have to dismiss
     /// before reading the transcript again.
-    pub fn list_commands(&mut self, runtime: &Runtime) {
+    pub fn list_commands(&mut self, runtime: &UiRuntime) {
         let commands = runtime.commands();
         if commands.is_empty() {
             self.push_row(Row::Notice {
@@ -2501,7 +2501,7 @@ impl App {
     /// there, so an empty workspace reports instead of opening. The status bar
     /// says the same thing, and this is the path a user takes when they did not
     /// believe it.
-    pub fn begin_skills(&mut self, runtime: &Runtime) {
+    pub fn begin_skills(&mut self, runtime: &UiRuntime) {
         self.skills = runtime.skills();
         self.skill_index = 0;
         if self.skills.is_empty() {
@@ -2514,7 +2514,7 @@ impl App {
     }
 
     /// Opens a workspace-aware picker for attaching files to the next prompt.
-    pub fn begin_files(&mut self, runtime: &Runtime) {
+    pub fn begin_files(&mut self, runtime: &UiRuntime) {
         self.file_candidates = crate::tui::context::workspace_files(&runtime.cwd);
         self.file_filter.clear();
         self.file_index = 0;
@@ -2560,7 +2560,7 @@ impl App {
         self.close_mode();
     }
 
-    pub fn add_attachment(&mut self, runtime: &Runtime, attachment: Attachment) {
+    pub fn add_attachment(&mut self, runtime: &UiRuntime, attachment: Attachment) {
         if self.attachments.len() >= crate::tui::context::MAX_ATTACHMENTS {
             self.set_status(format!(
                 "a prompt can include at most {} attachments",
@@ -2610,7 +2610,7 @@ impl App {
         }
     }
 
-    fn create_checkpoint(&mut self, runtime: &Runtime, name: &str) {
+    fn create_checkpoint(&mut self, runtime: &UiRuntime, name: &str) {
         match crate::tui::checkpoints::create(&runtime.cwd, name) {
             Ok(checkpoint) => self.push_row(Row::Notice {
                 text: format!(
@@ -2625,7 +2625,7 @@ impl App {
         }
     }
 
-    fn begin_checkpoints(&mut self, runtime: &Runtime) {
+    fn begin_checkpoints(&mut self, runtime: &UiRuntime) {
         match crate::tui::checkpoints::list(&runtime.cwd) {
             Ok(checkpoints) if checkpoints.is_empty() => {
                 self.push_row(Row::Notice {
@@ -2669,7 +2669,7 @@ impl App {
         })));
     }
 
-    fn start_plan(&mut self, runtime: &Runtime, tokio: &tokio::runtime::Handle, task: &str) {
+    fn start_plan(&mut self, runtime: &UiRuntime, tokio: &tokio::runtime::Handle, task: &str) {
         if task.trim().is_empty() {
             if self.plan_steps.is_empty() {
                 self.push_row(Row::Notice {
@@ -2705,7 +2705,7 @@ impl App {
         self.submit(runtime, tokio);
     }
 
-    fn resume_implementation(&mut self, runtime: &Runtime, tokio: &tokio::runtime::Handle) {
+    fn resume_implementation(&mut self, runtime: &UiRuntime, tokio: &tokio::runtime::Handle) {
         let agent = self.previous_agent.clone().unwrap_or_else(|| "general".into());
         match self.switch_agent(runtime, tokio, &agent) {
             Ok(()) => {
@@ -2718,7 +2718,7 @@ impl App {
         }
     }
 
-    pub fn model_supports_images(&self, runtime: &Runtime) -> bool {
+    pub fn model_supports_images(&self, runtime: &UiRuntime) -> bool {
         let model = self
             .open_session()
             .and_then(|session| session.model_ref.clone())
@@ -2880,7 +2880,7 @@ impl App {
     /// they aimed at in the dialog that asks about it.
     pub fn apply_menu(
         &mut self,
-        runtime: &Runtime,
+        runtime: &UiRuntime,
         tokio: &tokio::runtime::Handle,
         action: MessageAction,
     ) {
@@ -2950,7 +2950,7 @@ impl App {
     /// Answers the confirm dialog. `None` means the dialog is not open.
     pub fn answer_confirm(
         &mut self,
-        runtime: &Runtime,
+        runtime: &UiRuntime,
         tokio: &tokio::runtime::Handle,
         confirmed: bool,
     ) {
@@ -3074,7 +3074,7 @@ impl App {
 
     fn fork_at(
         &mut self,
-        runtime: &Runtime,
+        runtime: &UiRuntime,
         tokio: &tokio::runtime::Handle,
         message: &str,
     ) -> Result<(), String> {
@@ -3107,7 +3107,7 @@ impl App {
 
     fn revert_from(
         &mut self,
-        runtime: &Runtime,
+        runtime: &UiRuntime,
         tokio: &tokio::runtime::Handle,
         session: &str,
         message: &str,
@@ -3142,7 +3142,7 @@ impl App {
     }
 
     /// Takes back the last revert, if the window is still open.
-    fn undo(&mut self, runtime: &Runtime, tokio: &tokio::runtime::Handle) {
+    fn undo(&mut self, runtime: &UiRuntime, tokio: &tokio::runtime::Handle) {
         let session = match self.current() {
             Ok(session) => session,
             Err(err) => {
@@ -3195,11 +3195,11 @@ impl App {
 
     /// Whether `/undo` would do anything, read fresh from the log.
     #[must_use]
-    pub fn can_undo(&self, _runtime: &Runtime) -> bool {
+    pub fn can_undo(&self, _runtime: &UiRuntime) -> bool {
         self.can_undo
     }
 
-    fn rename(&mut self, runtime: &Runtime, tokio: &tokio::runtime::Handle, title: &str) {
+    fn rename(&mut self, runtime: &UiRuntime, tokio: &tokio::runtime::Handle, title: &str) {
         let title = title.trim();
         if title.is_empty() {
             self.push_row(Row::Notice { text: "usage: /rename <title>".into() });
@@ -3236,7 +3236,7 @@ impl App {
     /// Switching rather than staying put: a fork exists to be worked in, and
     /// leaving the user in the session they were already in would make `/fork`
     /// look like it did nothing.
-    fn fork(&mut self, runtime: &Runtime, tokio: &tokio::runtime::Handle) {
+    fn fork(&mut self, runtime: &UiRuntime, tokio: &tokio::runtime::Handle) {
         let session = match self.current() {
             Ok(session) => session,
             Err(err) => {
@@ -3275,7 +3275,7 @@ impl App {
     /// does not surface message ids, so a "revert to message N" command here
     /// would be a command the user cannot use. `/revert` therefore does the one
     /// thing it can name exactly, and `picogent revert --at` is the precise one.
-    fn revert(&mut self, runtime: &Runtime, tokio: &tokio::runtime::Handle) {
+    fn revert(&mut self, runtime: &UiRuntime, tokio: &tokio::runtime::Handle) {
         let session = match self.current() {
             Ok(session) => session,
             Err(err) => {
@@ -3321,7 +3321,7 @@ impl App {
     }
 
     /// Spend for this project, pushed as a notice rather than a new screen.
-    fn stats(&mut self, runtime: &Runtime, tokio: &tokio::runtime::Handle) {
+    fn stats(&mut self, runtime: &UiRuntime, tokio: &tokio::runtime::Handle) {
         let report = match tokio.block_on(crate::daemon::usage_report(&runtime.cwd, 30, false)) {
             Ok(report) => report,
             Err(err) => {
@@ -3378,7 +3378,7 @@ impl App {
     /// UI, so `/agents` cannot disagree with what is actually running: a session
     /// created before this command existed, or switched by something else, still
     /// reports correctly.
-    fn agents(&mut self, runtime: &Runtime, tokio: &tokio::runtime::Handle, argument: &str) {
+    fn agents(&mut self, runtime: &UiRuntime, tokio: &tokio::runtime::Handle, argument: &str) {
         let agents = match tokio.block_on(crate::daemon::workspace_agents(&runtime.cwd)) {
             Ok(agents) => agents,
             Err(error) => {
@@ -3533,7 +3533,7 @@ impl App {
     }
 
     /// `/model` — lists the models in the catalog, or switches to the named one.
-    fn model(&mut self, runtime: &Runtime, tokio: &tokio::runtime::Handle, argument: &str) {
+    fn model(&mut self, runtime: &UiRuntime, tokio: &tokio::runtime::Handle, argument: &str) {
         let catalog = neurust::catalog::Catalog::bundled();
         let all = catalog.all_models();
         if !argument.is_empty() {
@@ -3570,7 +3570,7 @@ impl App {
 
     fn switch_agent(
         &mut self,
-        runtime: &Runtime,
+        runtime: &UiRuntime,
         tokio: &tokio::runtime::Handle,
         agent: &str,
     ) -> Result<(), String> {
@@ -3587,7 +3587,7 @@ impl App {
 
     fn switch_model(
         &mut self,
-        runtime: &Runtime,
+        runtime: &UiRuntime,
         tokio: &tokio::runtime::Handle,
         model: &str,
     ) -> Result<(), String> {
@@ -3606,7 +3606,7 @@ impl App {
     ///
     /// Refuses while a turn is in flight, rather than compacting a transcript
     /// the model is partway through writing.
-    fn compact(&mut self, runtime: &Runtime, tokio: &tokio::runtime::Handle) {
+    fn compact(&mut self, runtime: &UiRuntime, tokio: &tokio::runtime::Handle) {
         let session = match self.current() {
             Ok(session) => session,
             Err(err) => {
@@ -3638,7 +3638,7 @@ impl App {
     /// Only the open session. `/delete <id>` would mean the dialog has to name
     /// something the user did not open, and a confirm dialog about a session
     /// that is not on screen is a good way to delete the wrong one.
-    fn delete(&mut self, runtime: &Runtime, argument: &str) {
+    fn delete(&mut self, runtime: &UiRuntime, argument: &str) {
         let session = match self.current() {
             Ok(session) => session,
             Err(err) => {
@@ -3700,7 +3700,7 @@ impl App {
     /// Shown rather than editable: cancelling an inbox item is `cancel_inbox_item`,
     /// and a list where pressing a key does nothing would be worse than a list
     /// that says what it is.
-    fn queue(&mut self, runtime: &Runtime, tokio: &tokio::runtime::Handle) {
+    fn queue(&mut self, runtime: &UiRuntime, tokio: &tokio::runtime::Handle) {
         let session = match self.current() {
             Ok(session) => session,
             Err(err) => {
@@ -3736,7 +3736,7 @@ impl App {
     }
 
     /// `/mcp` — which configured servers are connected and which are not.
-    async fn mcp(&mut self, runtime: &Runtime) {
+    async fn mcp(&mut self, runtime: &UiRuntime) {
         match crate::daemon::workspace_mcp_status(&runtime.cwd).await {
             Ok(status) => {
                 let names = status["servers"].as_array().cloned().unwrap_or_default();
@@ -3802,7 +3802,7 @@ impl App {
         neurust::catalog::Catalog::bundled().context_limit(provider, model)
     }
 
-    fn reload(&mut self, runtime: &Runtime, tokio: &tokio::runtime::Handle) {
+    fn reload(&mut self, runtime: &UiRuntime, tokio: &tokio::runtime::Handle) {
         // Workspace settings belong to the daemon runtime shared by every UI.
         match tokio.block_on(crate::daemon::workspace_reload(&runtime.cwd)) {
             Ok(report) => {

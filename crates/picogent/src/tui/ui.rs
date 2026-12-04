@@ -22,7 +22,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
 /// The runtime is optional so the view can be rendered in a test with no store
 /// behind it; without it the undo hint is simply absent, which is a less
 /// informative status line rather than a wrong one.
-pub fn draw_with(frame: &mut Frame, app: &mut App, runtime: Option<&crate::runtime::Runtime>) {
+pub fn draw_with(frame: &mut Frame, app: &mut App, runtime: Option<&crate::runtime::UiRuntime>) {
     let area = frame.size();
     let palette = Palette::of(app.theme);
     frame.render_widget(Block::default().style(palette.base()), area);
@@ -1413,7 +1413,7 @@ fn draw_composer(
     frame: &mut Frame,
     area: Rect,
     app: &App,
-    runtime: Option<&crate::runtime::Runtime>,
+    runtime: Option<&crate::runtime::UiRuntime>,
     palette: &Palette,
 ) {
     let hint = if app.running() {
@@ -1704,7 +1704,7 @@ fn draw_status(
     frame: &mut Frame,
     area: Rect,
     app: &App,
-    runtime: Option<&crate::runtime::Runtime>,
+    runtime: Option<&crate::runtime::UiRuntime>,
     palette: &Palette,
 ) {
     let now = std::time::Instant::now();
@@ -1971,7 +1971,7 @@ fn draw_settings(
     frame: &mut Frame,
     area: Rect,
     app: &App,
-    runtime: Option<&crate::runtime::Runtime>,
+    runtime: Option<&crate::runtime::UiRuntime>,
     palette: &Palette,
 ) {
     let popup = sized_popup(area, 26, 10, 76);
@@ -2149,7 +2149,7 @@ fn draw_provider_setup(
     frame: &mut Frame,
     area: Rect,
     app: &App,
-    runtime: Option<&crate::runtime::Runtime>,
+    runtime: Option<&crate::runtime::UiRuntime>,
     palette: &Palette,
 ) {
     use crate::tui::providers::FIELDS;

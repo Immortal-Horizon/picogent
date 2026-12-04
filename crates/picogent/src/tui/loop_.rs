@@ -3,7 +3,7 @@
 //! The loop polls for input and drains the event bus on a tick, so streaming
 //! output appears while the turn is still running.
 
-use crate::runtime::Runtime;
+use crate::runtime::UiRuntime;
 use crate::tui::state::{App, Confirm, MessageMenu, ModeKind, Row};
 use crate::tui::ui;
 use crossterm::event::{
@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 /// How often the loop wakes when nothing is happening.
 const TICK: Duration = Duration::from_millis(40);
 
-pub fn run(runtime: &Runtime, tokio: &tokio::runtime::Handle) -> std::io::Result<()> {
+pub fn run(runtime: &UiRuntime, tokio: &tokio::runtime::Handle) -> std::io::Result<()> {
     enable_raw_mode().map_err(|err| {
         std::io::Error::other(format!(
             "cannot put the terminal into raw mode: {err}. The terminal interface needs a \
@@ -59,7 +59,7 @@ pub fn run(runtime: &Runtime, tokio: &tokio::runtime::Handle) -> std::io::Result
 
 fn event_loop(
     terminal: &mut Terminal<CrosstermBackend<Stdout>>,
-    runtime: &Runtime,
+    runtime: &UiRuntime,
     tokio: &tokio::runtime::Handle,
 ) -> std::io::Result<()> {
     let mut app = App::new(runtime, tokio.clone());
@@ -247,37 +247,6 @@ pub fn should_draw(app: &App, dirty: bool, since_last_redraw: Duration) -> bool 
     dirty || app.needs_redraw_for_motion()
 }
 
-/// Reopens interrupted sessions and says so.
-///
-/// Separate from the event loop so a test can drive it — recovery is the one
-/// startup step with real behaviour, and it is exactly the kind that gets
-/// deleted as "unused" when nothing calls it. The text is what makes recovery
-/// visible: a session that comes back after an interruption has a different
-/// history than the one the user remembers, and silently losing the interrupted
-/// step is the kind of thing that is only noticed much later.
-///
-/// Failure is a notice rather than a fatal error: the app is perfectly usable
-/// without recovery, and refusing to start would turn a partial outage into a
-/// total one.
-pub fn recover(tokio: &tokio::runtime::Handle, app: &mut App, runtime: &Runtime) {
-    match tokio.block_on(runtime.recover()) {
-        Ok(recoveries) => {
-            for recovery in recoveries {
-                let outcome = if recovery.resumed { "reopened" } else { "could not be reopened" };
-                app.rows.push(Row::Notice {
-                    text: format!(
-                        "{} {}: {}",
-                        outcome,
-                        crate::tui::state::short_id(&recovery.session),
-                        recovery.reason
-                    ),
-                });
-            }
-        }
-        Err(err) => app.rows.push(Row::Notice { text: format!("recovery failed: {err}") }),
-    }
-}
-
 /// Routes one terminal event. Returns whether the screen now needs redrawing.
 ///
 /// Public, and separate from the event loop, so a test can hand it an
@@ -298,7 +267,7 @@ pub fn recover(tokio: &tokio::runtime::Handle, app: &mut App, runtime: &Runtime)
 #[must_use]
 pub fn handle_event(
     app: &mut App,
-    runtime: &Runtime,
+    runtime: &UiRuntime,
     tokio: &tokio::runtime::Handle,
     event: Event,
 ) -> bool {
@@ -352,7 +321,12 @@ pub fn handle_event(
 /// chain whose order *was* the precedence rule, checked against a renderer whose
 /// order was the same list reversed. Adding a mode meant editing two lists in
 /// opposite directions and hoping; this is a match the compiler finishes.
-pub fn handle_key(app: &mut App, runtime: &Runtime, tokio: &tokio::runtime::Handle, key: KeyEvent) {
+pub fn handle_key(
+    app: &mut App,
+    runtime: &UiRuntime,
+    tokio: &tokio::runtime::Handle,
+    key: KeyEvent,
+) {
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
 
     if ctrl && matches!(key.code, KeyCode::Char('c')) {
@@ -454,7 +428,7 @@ fn handle_pick_key(app: &mut App, key: KeyEvent) {
     }
 }
 
-fn handle_sessions_key(app: &mut App, runtime: &Runtime, key: KeyEvent) {
+fn handle_sessions_key(app: &mut App, runtime: &UiRuntime, key: KeyEvent) {
     match key.code {
         KeyCode::Up | KeyCode::Char('k') => {
             app.session_index = app.session_index.saturating_sub(1);
@@ -521,7 +495,7 @@ fn handle_checkpoints_key(app: &mut App, key: KeyEvent) {
     }
 }
 
-fn paste_clipboard(app: &mut App, runtime: &Runtime) {
+fn paste_clipboard(app: &mut App, runtime: &UiRuntime) {
     let Ok(mut clipboard) = arboard::Clipboard::new() else {
         app.set_status("could not open the system clipboard");
         return;
@@ -545,7 +519,7 @@ fn paste_clipboard(app: &mut App, runtime: &Runtime) {
 
 fn handle_jobs_key(
     app: &mut App,
-    runtime: &Runtime,
+    runtime: &UiRuntime,
     tokio: &tokio::runtime::Handle,
     key: KeyEvent,
 ) {
@@ -583,7 +557,7 @@ fn handle_diff_key(app: &mut App, key: KeyEvent) {
 /// meant and which were accidents.
 fn handle_transcript_key(
     app: &mut App,
-    runtime: &Runtime,
+    runtime: &UiRuntime,
     tokio: &tokio::runtime::Handle,
     key: KeyEvent,
     ctrl: bool,
@@ -678,7 +652,7 @@ fn handle_transcript_key(
 
 fn handle_settings_key(
     app: &mut App,
-    runtime: &Runtime,
+    runtime: &UiRuntime,
     tokio: &tokio::runtime::Handle,
     key: KeyEvent,
 ) {
@@ -855,7 +829,7 @@ fn handle_settings_key(
 
 fn handle_provider_setup_key(
     app: &mut App,
-    runtime: &Runtime,
+    runtime: &UiRuntime,
     tokio: &tokio::runtime::Handle,
     key: KeyEvent,
 ) {
@@ -1102,7 +1076,7 @@ fn handle_provider_setup_key(
 
 fn persist_config_setting(
     app: &mut App,
-    runtime: &Runtime,
+    runtime: &UiRuntime,
     tokio: &tokio::runtime::Handle,
     key: &str,
     value: serde_json::Value,
@@ -1128,7 +1102,7 @@ fn persist_config_setting(
 
 fn persist_provider_secrets(
     app: &mut App,
-    runtime: &Runtime,
+    runtime: &UiRuntime,
     tokio: &tokio::runtime::Handle,
     provider: &str,
     secrets: &[(String, String)],
@@ -1152,7 +1126,7 @@ fn persist_provider_secrets(
     Ok(())
 }
 
-fn handle_config_recovery_key(app: &mut App, runtime: &Runtime, key: KeyEvent) {
+fn handle_config_recovery_key(app: &mut App, runtime: &UiRuntime, key: KeyEvent) {
     match key.code {
         KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N') => {
             app.pending_config_edit = None;
@@ -1193,7 +1167,7 @@ fn handle_config_recovery_key(app: &mut App, runtime: &Runtime, key: KeyEvent) {
 /// the one place the user is trying to watch something work.
 fn handle_output_key(
     app: &mut App,
-    runtime: &Runtime,
+    runtime: &UiRuntime,
     tokio: &tokio::runtime::Handle,
     key: KeyEvent,
 ) {
@@ -1231,7 +1205,7 @@ fn handle_output_key(
 /// as a character would be indefensible.
 fn handle_question_key(
     app: &mut App,
-    runtime: &Runtime,
+    runtime: &UiRuntime,
     tokio: &tokio::runtime::Handle,
     key: KeyEvent,
 ) {
@@ -1289,7 +1263,7 @@ fn ctrl(key: KeyEvent) -> bool {
 /// answer wrong.
 fn handle_confirm_key(
     app: &mut App,
-    runtime: &Runtime,
+    runtime: &UiRuntime,
     tokio: &tokio::runtime::Handle,
     key: KeyEvent,
 ) {
@@ -1321,7 +1295,7 @@ fn handle_confirm_key(
 /// Keys for the fork/revert menu.
 fn handle_menu_key(
     app: &mut App,
-    runtime: &Runtime,
+    runtime: &UiRuntime,
     tokio: &tokio::runtime::Handle,
     key: KeyEvent,
 ) {
@@ -1349,7 +1323,7 @@ fn handle_menu_key(
 
 fn handle_palette_key(
     app: &mut App,
-    runtime: &Runtime,
+    runtime: &UiRuntime,
     tokio: &tokio::runtime::Handle,
     key: KeyEvent,
 ) {

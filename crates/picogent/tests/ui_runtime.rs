@@ -1,7 +1,7 @@
 //! The terminal client keeps presentation state local while the daemon owns
 //! durable agent state and MCP connections.
 
-use picogent::runtime::Runtime;
+use picogent::runtime::UiRuntime;
 
 struct DaemonChild(std::process::Child);
 
@@ -79,11 +79,7 @@ async fn ui_runtime_uses_only_the_redacted_daemon_config_snapshot() {
     .expect("replace source config");
     let database_before_ui = std::fs::read(&database).expect("daemon database should exist");
 
-    let runtime = Runtime::new_ui_client(workspace.clone()).await.expect("UI client runtime");
-    let mcp = runtime.mcp.lock().await.clone();
-
-    assert_eq!(mcp.server_count(), 0, "the UI attempted to own MCP connections");
-    assert!(mcp.failures().is_empty(), "the UI attempted to connect to the configured MCP server");
+    let runtime = UiRuntime::new(workspace.clone()).await.expect("UI client runtime");
     assert_eq!(
         std::fs::read(&database).expect("daemon database remains available"),
         database_before_ui,

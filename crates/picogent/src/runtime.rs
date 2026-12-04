@@ -179,6 +179,60 @@ pub struct Runtime {
     pub settings_problems: Vec<String>,
 }
 
+/// Configuration and workspace metadata used by the terminal client.
+///
+/// This deliberately has no session manager, store, permission service, tool
+/// registry, provider registry, or MCP connection. Those belong to the daemon;
+/// the UI talks to it through [`crate::daemon`] RPCs.
+pub struct UiRuntime {
+    pub cwd: PathBuf,
+    pub identity: Arc<neurust::Identity>,
+    pub config: Config,
+    pub config_walk: std::sync::Mutex<ConfigWalk>,
+    pub settings: Settings,
+    pub settings_problems: Vec<String>,
+    skills: Vec<Skill>,
+    commands: Vec<Command>,
+}
+
+impl UiRuntime {
+    /// Builds a UI-only workspace view from the daemon's redacted config.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the daemon cannot provide configuration or local
+    /// workspace metadata cannot be read.
+    pub async fn new(cwd: PathBuf) -> Result<Self, String> {
+        let identity = Arc::new(crate::identity::identity());
+        let snapshot = crate::daemon::workspace_config_snapshot(&cwd).await?;
+        let config_walk = ConfigWalk::from_snapshot(snapshot, &identity, &cwd)?;
+        let config = config_walk.structured.clone();
+        let (settings, settings_problems) = Settings::from_config(&config);
+        let skills = discover_skills(&cwd, &cwd, &identity);
+        let commands = discover_commands(&cwd, &cwd, &identity);
+        Ok(Self {
+            cwd,
+            identity,
+            config,
+            config_walk: std::sync::Mutex::new(config_walk),
+            settings,
+            settings_problems,
+            skills,
+            commands,
+        })
+    }
+
+    #[must_use]
+    pub fn skills(&self) -> Vec<Skill> {
+        self.skills.clone()
+    }
+
+    #[must_use]
+    pub fn commands(&self) -> Vec<Command> {
+        self.commands.clone()
+    }
+}
+
 impl Runtime {
     /// Loads configuration, opens the on-disk database, and connects to any
     /// configured MCP servers.
@@ -199,28 +253,6 @@ impl Runtime {
         let store =
             Arc::new(Store::open(&identity.paths().database).map_err(|err| err.to_string())?);
         Self::with_config(cwd, config, store, front_end, identity, None, None, true).await
-    }
-
-    /// Builds the terminal client's view without opening config files, the user
-    /// database, or MCP servers. The daemon provides a redacted config snapshot.
-    pub async fn new_ui_client(cwd: PathBuf) -> Result<Self, String> {
-        let identity = Arc::new(crate::identity::identity());
-        let snapshot = crate::daemon::workspace_config_snapshot(&cwd).await?;
-        let config_walk = ConfigWalk::from_snapshot(snapshot, &identity, &cwd)?;
-        let config = config_walk.structured.clone();
-        let store = Arc::new(Store::memory().map_err(|err| err.to_string())?);
-        Self::with_config_and_walk(
-            cwd,
-            config,
-            config_walk,
-            store,
-            FrontEnd::Terminal,
-            identity,
-            None,
-            None,
-            false,
-        )
-        .await
     }
 
     /// Builds a runtime over an existing store, so tests can inject one.

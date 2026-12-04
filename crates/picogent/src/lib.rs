@@ -30,7 +30,7 @@ mod worker_executor;
 mod worker_sandbox;
 
 use cli::Cli;
-use runtime::{FrontEnd, Runtime};
+use runtime::FrontEnd;
 
 /// Routes CLI requests to the per-user daemon or starts a UI client.
 ///
@@ -185,7 +185,7 @@ pub fn dispatch(args: Cli) -> Result<(), String> {
     match front_end {
         FrontEnd::Terminal => {
             let runtime =
-                tokio.block_on(Runtime::new_ui_client(cwd)).map_err(|err| err.to_string())?;
+                tokio.block_on(runtime::UiRuntime::new(cwd)).map_err(|err| err.to_string())?;
             tui::run(&runtime, tokio.handle()).map_err(|err| err.to_string())
         }
         FrontEnd::Headless(_) => Err("headless command was not routed through the daemon".into()),
