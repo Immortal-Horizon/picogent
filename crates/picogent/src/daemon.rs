@@ -4212,7 +4212,17 @@ pub async fn ensure_running() -> Result<(), String> {
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
-        command.process_group(0);
+        // A new process group does not detach the daemon from the launching
+        // terminal's session. `setsid` gives the long-lived daemon its own
+        // session so a shell logout or terminal hangup cannot stop it.
+        unsafe {
+            command.pre_exec(|| {
+                if libc::setsid() == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
     }
     #[cfg(windows)]
     {
