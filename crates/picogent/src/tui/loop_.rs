@@ -38,7 +38,7 @@ pub fn run(runtime: &UiRuntime, tokio: &tokio::runtime::Handle) -> std::io::Resu
     //
     // No view consumes clicks yet, so today this only affects whether the
     // terminal's own mouse handling is disabled.
-    if runtime.settings.mouse {
+    if runtime.settings().mouse {
         execute!(stdout, EnableMouseCapture)?;
     }
     let backend = CrosstermBackend::new(stdout);
@@ -49,7 +49,7 @@ pub fn run(runtime: &UiRuntime, tokio: &tokio::runtime::Handle) -> std::io::Resu
     disable_raw_mode()?;
     // Unconditional: a crash between the two would otherwise leave the user's
     // terminal in a state where clicking does nothing they recognise.
-    if runtime.settings.mouse {
+    if runtime.settings().mouse {
         execute!(terminal.backend_mut(), DisableMouseCapture)?;
     }
     execute!(terminal.backend_mut(), LeaveAlternateScreen)?;

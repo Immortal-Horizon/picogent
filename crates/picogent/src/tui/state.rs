@@ -831,7 +831,7 @@ fn floor_char_boundary(text: &str, mut index: usize) -> usize {
 impl App {
     #[must_use]
     pub fn new(runtime: &UiRuntime, tokio: tokio::runtime::Handle) -> Self {
-        let settings = runtime.settings.clone();
+        let settings = runtime.settings();
         let (sessions, session_error) =
             match tokio.block_on(crate::daemon::sessions(&runtime.cwd, settings.sessions)) {
                 Ok(sessions) => (sessions, None),
@@ -3806,6 +3806,18 @@ impl App {
         // Workspace settings belong to the daemon runtime shared by every UI.
         match tokio.block_on(crate::daemon::workspace_reload(&runtime.cwd)) {
             Ok(report) => {
+                match tokio.block_on(runtime.refresh()) {
+                    Ok(settings) => {
+                        self.settings = settings;
+                        self.theme = self.settings.theme;
+                        self.skills = runtime.skills();
+                    }
+                    Err(error) => self.push_row(Row::Notice {
+                        text: format!(
+                            "daemon reloaded, but the UI snapshot could not refresh: {error}"
+                        ),
+                    }),
+                }
                 let mut lines = Vec::new();
                 let reconnected = report["reconnected"]
                     .as_array()

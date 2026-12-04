@@ -188,10 +188,10 @@ pub struct UiRuntime {
     pub cwd: PathBuf,
     pub identity: Arc<neurust::Identity>,
     pub config_walk: std::sync::Mutex<ConfigWalk>,
-    pub settings: Settings,
+    settings: std::sync::RwLock<Settings>,
     pub settings_problems: Vec<String>,
-    skills: Vec<Skill>,
-    commands: Vec<Command>,
+    skills: std::sync::RwLock<Vec<Skill>>,
+    commands: std::sync::RwLock<Vec<Command>>,
 }
 
 impl UiRuntime {
@@ -213,21 +213,26 @@ impl UiRuntime {
             cwd,
             identity,
             config_walk: std::sync::Mutex::new(config_walk),
-            settings,
+            settings: std::sync::RwLock::new(settings),
             settings_problems,
-            skills,
-            commands,
+            skills: std::sync::RwLock::new(skills),
+            commands: std::sync::RwLock::new(commands),
         })
     }
 
     #[must_use]
     pub fn skills(&self) -> Vec<Skill> {
-        self.skills.clone()
+        self.skills.read().unwrap_or_else(|error| error.into_inner()).clone()
     }
 
     #[must_use]
     pub fn commands(&self) -> Vec<Command> {
-        self.commands.clone()
+        self.commands.read().unwrap_or_else(|error| error.into_inner()).clone()
+    }
+
+    #[must_use]
+    pub fn settings(&self) -> Settings {
+        self.settings.read().unwrap_or_else(|error| error.into_inner()).clone()
     }
 
     /// Returns the latest configuration snapshot received from the daemon.
@@ -240,6 +245,27 @@ impl UiRuntime {
             .lock()
             .map(|walk| walk.structured.clone())
             .map_err(|_| "workspace config is unavailable".to_string())
+    }
+
+    /// Refreshes the client view after the daemon reloads workspace state.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the daemon snapshot or local metadata cannot be read.
+    pub async fn refresh(&self) -> Result<Settings, String> {
+        let snapshot = crate::daemon::workspace_config_snapshot(&self.cwd).await?;
+        let walk = ConfigWalk::from_snapshot(snapshot, &self.identity, &self.cwd)?;
+        let config = walk.structured.clone();
+        let settings = Settings::from_config(&config).0;
+        let skills = discover_skills(&self.cwd, &self.cwd, &self.identity);
+        let commands = discover_commands(&self.cwd, &self.cwd, &self.identity);
+        *self.config_walk.lock().map_err(|_| "workspace config is unavailable".to_string())? = walk;
+        *self.skills.write().map_err(|_| "workspace skills are unavailable".to_string())? = skills;
+        *self.commands.write().map_err(|_| "workspace commands are unavailable".to_string())? =
+            commands;
+        *self.settings.write().map_err(|_| "UI settings are unavailable".to_string())? =
+            settings.clone();
+        Ok(settings)
     }
 }
 
