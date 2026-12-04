@@ -23,6 +23,7 @@ async fn ui_runtime_uses_only_the_redacted_daemon_config_snapshot() {
 
     // This integration binary has one test, so process environment overrides
     // are isolated from concurrent tests and cannot affect another process.
+    // SAFETY: these process-local overrides are set before the daemon is spawned.
     unsafe {
         std::env::set_var("PICOGENT_CONFIG", &config);
         std::env::set_var("PICOGENT_DATA", root.path().join("data"));
