@@ -386,7 +386,7 @@ pub fn handle_key(
         ModeKind::Palette => handle_palette_key(app, runtime, tokio, key),
         ModeKind::Settings => handle_settings_key(app, runtime, tokio, key),
         ModeKind::ProviderSetup => handle_provider_setup_key(app, runtime, tokio, key),
-        ModeKind::ConfigRecovery => handle_config_recovery_key(app, runtime, key),
+        ModeKind::ConfigRecovery => handle_config_recovery_key(app, runtime, tokio, key),
         ModeKind::Menu => handle_menu_key(app, runtime, tokio, key),
         ModeKind::Picking => handle_pick_key(app, key),
         ModeKind::Sessions => handle_sessions_key(app, runtime, key),
@@ -1126,7 +1126,12 @@ fn persist_provider_secrets(
     Ok(())
 }
 
-fn handle_config_recovery_key(app: &mut App, runtime: &UiRuntime, key: KeyEvent) {
+fn handle_config_recovery_key(
+    app: &mut App,
+    runtime: &UiRuntime,
+    tokio: &tokio::runtime::Handle,
+    key: KeyEvent,
+) {
     match key.code {
         KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N') => {
             app.pending_config_edit = None;
@@ -1135,21 +1140,40 @@ fn handle_config_recovery_key(app: &mut App, runtime: &UiRuntime, key: KeyEvent)
         }
         KeyCode::Char('y') | KeyCode::Char('Y') => {
             let Some(edit) = app.pending_config_edit.clone() else { return };
-            let result = runtime
-                .config_walk
-                .lock()
-                .map_err(|_| "config lock is unavailable".to_string())
-                .and_then(|mut walk| walk.restore_and_set(&edit));
+            let result = tokio.block_on(crate::daemon::workspace_config_restore(
+                &runtime.cwd,
+                edit.area,
+                &edit.key,
+                edit.value.clone(),
+            ));
             match result {
-                Ok(()) => {
-                    if let Ok(walk) = runtime.config_walk.lock() {
+                Ok(response) => {
+                    let refreshed = (|| {
+                        let snapshot: crate::config_model::ConfigSnapshot =
+                            serde_json::from_value(response.get("snapshot")?.clone()).ok()?;
+                        let walk = crate::config_model::ConfigWalk::from_snapshot(
+                            snapshot,
+                            &runtime.identity,
+                            &runtime.cwd,
+                        )
+                        .ok()?;
+                        Some(walk)
+                    })();
+                    if let Some(walk) = refreshed {
                         app.settings = crate::settings::Settings::from_config(&walk.structured).0;
                         app.theme = app.settings.theme;
+                        if let Ok(mut current) = runtime.config_walk.lock() {
+                            *current = walk;
+                        }
+                        app.pending_config_edit = None;
+                        app.settings_notice =
+                            "Restored the startup copy and applied the requested config change"
+                                .into();
+                        app.enter(crate::tui::state::Mode::Settings);
+                    } else {
+                        app.settings_notice =
+                            "Config was updated, but its snapshot could not be refreshed".into();
                     }
-                    app.pending_config_edit = None;
-                    app.settings_notice =
-                        "Restored the startup copy and applied the requested config change".into();
-                    app.enter(crate::tui::state::Mode::Settings);
                 }
                 Err(error) => {
                     app.settings_notice = format!("Restore failed: {error} · y retries, n cancels")

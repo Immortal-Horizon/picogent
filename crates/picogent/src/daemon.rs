@@ -1024,6 +1024,18 @@ where
                     Err(error) => ("error", serde_json::json!({"error": error})),
                 }
             }
+            "workspace.config.restore" => {
+                let result = match (request.workspace.as_deref(), request.mode.as_deref()) {
+                    (Some(workspace), Some(mode)) => {
+                        apply_workspace_config_restore(&state, workspace, mode, request.data).await
+                    }
+                    _ => Err("workspace.config.restore requires workspace and mode".to_string()),
+                };
+                match result {
+                    Ok(data) => ("ok", data),
+                    Err(error) => ("error", serde_json::json!({"error": error})),
+                }
+            }
             "workspace.config.set_many" => {
                 let result = match (request.workspace.as_deref(), request.mode.as_deref()) {
                     (Some(workspace), Some(mode)) => {
@@ -1564,6 +1576,55 @@ async fn apply_workspace_config_set(
         }
     }
 
+    let reload = runtime.reload().await?;
+    let snapshot = runtime_config_snapshot(&runtime)?;
+    Ok(serde_json::json!({
+        "snapshot": snapshot,
+        "reconnected": reload.reconnected,
+        "removed": reload.removed,
+        "failed": reload.failed,
+        "tools": reload.tools,
+    }))
+}
+
+async fn apply_workspace_config_restore(
+    state: &DaemonState,
+    workspace: &str,
+    mode: &str,
+    data: serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    let area: crate::config_model::ConfigArea =
+        serde_json::from_value(data.get("area").cloned().ok_or("config restore requires an area")?)
+            .map_err(|error| format!("invalid config area: {error}"))?;
+    let key = data
+        .get("key")
+        .and_then(serde_json::Value::as_str)
+        .filter(|key| !key.is_empty())
+        .ok_or("config restore requires a key")?;
+    if key.split('.').any(|part| part.is_empty() || part == "..") {
+        return Err("config key contains an invalid path component".into());
+    }
+    let remove = data.get("remove").and_then(serde_json::Value::as_bool).unwrap_or(false);
+    let value = data.get("value").cloned();
+    let runtime = state.runtime(workspace, mode).await?;
+    {
+        let mut walk = runtime
+            .config_walk
+            .lock()
+            .map_err(|_| "workspace config is unavailable".to_string())?;
+        let edit = if remove {
+            walk.remove(area, key)
+        } else {
+            walk.set(area, key, value.ok_or("config restore requires a value")?)
+        };
+        match edit {
+            Ok(()) => {}
+            Err(crate::config_model::ConfigEditError::MissingFile(edit)) => {
+                walk.restore_and_set(&edit)?;
+            }
+            Err(crate::config_model::ConfigEditError::Other(error)) => return Err(error),
+        }
+    }
     let reload = runtime.reload().await?;
     let snapshot = runtime_config_snapshot(&runtime)?;
     Ok(serde_json::json!({
@@ -3739,6 +3800,37 @@ pub async fn workspace_config_set(
             .map(str::to_string)
             .unwrap_or_else(|| {
                 format!("daemon rejected workspace.config.set: {}", response.status)
+            }));
+    }
+    Ok(response.data)
+}
+
+#[cfg(any(unix, windows))]
+pub async fn workspace_config_restore(
+    workspace: &std::path::Path,
+    area: crate::config_model::ConfigArea,
+    key: &str,
+    value: Option<serde_json::Value>,
+) -> Result<serde_json::Value, String> {
+    let remove = value.is_none();
+    let response = request(
+        "workspace.config.restore",
+        Some(&workspace.to_string_lossy()),
+        Some("terminal"),
+        None,
+        None,
+        None,
+        serde_json::json!({ "area": area, "key": key, "value": value, "remove": remove }),
+    )
+    .await?;
+    if response.status != "ok" {
+        return Err(response
+            .data
+            .get("error")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                format!("daemon rejected workspace.config.restore: {}", response.status)
             }));
     }
     Ok(response.data)
