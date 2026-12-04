@@ -330,7 +330,14 @@ fn launch_claimable_task_runs(
             let run_id = claim.run.id.clone();
             let outcome = execute_claimed_task(&state, &claim, shutdown).await;
             let Some((terminal, error)) = outcome else {
-                tracing::warn!(target: "picogent::scheduler", run = %run_id, "task run lost its lease; terminal state left to the current owner");
+                match state.store.release_task_run_for_recovery(
+                    &claim,
+                    "daemon stopped the worker before a terminal result was committed",
+                ) {
+                    Ok(true) => tracing::info!(target: "picogent::scheduler", run = %run_id, "stopped task run queued for recovery"),
+                    Ok(false) => tracing::warn!(target: "picogent::scheduler", run = %run_id, "task run lost its lease; recovery left to the current owner"),
+                    Err(error) => tracing::error!(target: "picogent::scheduler", run = %run_id, %error, "cannot release stopped task run for recovery"),
+                }
                 return;
             };
             match state.store.finish_task_run(
@@ -399,6 +406,12 @@ async fn execute_claimed_task(
     tokio::pin!(runtime_future);
     let runtime = loop {
         tokio::select! {
+            biased;
+            changed = shutdown.changed() => {
+                if changed.is_err() || *shutdown.borrow() {
+                    return None;
+                }
+            }
             result = &mut runtime_future => break match result {
                 Ok(runtime) => runtime,
                 Err(error) => return fail(error),
@@ -410,11 +423,6 @@ async fn execute_claimed_task(
             },
             _ = tokio::time::sleep_until(deadline) => {
                 return Some((RunState::TimedOut, Some(format!("task exceeded its {} second timeout during workspace setup", task.timeout_seconds))));
-            }
-            changed = shutdown.changed() => {
-                if changed.is_err() || *shutdown.borrow() {
-                    return Some((RunState::Cancelled, Some("daemon shutdown interrupted workspace setup".to_owned())));
-                }
             }
         }
     };
@@ -505,6 +513,14 @@ async fn execute_claimed_task(
 
     loop {
         tokio::select! {
+            biased;
+            changed = shutdown.changed() => {
+                if changed.is_err() || *shutdown.borrow() {
+                    let _ = runtime.manager.interrupt(&session.id).await;
+                    let _ = runtime.manager.await_idle_timeout(&session.id, std::time::Duration::from_secs(5)).await;
+                    return None;
+                }
+            }
             event = events.recv() => match event {
                 Ok(event) if event.session_id.as_deref() == Some(&session.id) && is_terminal_execution_event(&event.kind) => {
                     let outcome = match event.kind.as_str() {
@@ -543,13 +559,6 @@ async fn execute_claimed_task(
                         let _ = runtime.manager.await_idle_timeout(&session.id, std::time::Duration::from_secs(5)).await;
                         return Some((RunState::OutcomeUnknown, Some(format!("task lease renewal failed: {error}"))));
                     }
-                }
-            }
-            changed = shutdown.changed() => {
-                if changed.is_err() || *shutdown.borrow() {
-                    let _ = runtime.manager.interrupt(&session.id).await;
-                    let _ = runtime.manager.await_idle_timeout(&session.id, std::time::Duration::from_secs(5)).await;
-                    return Some((RunState::Cancelled, Some("daemon shutdown interrupted the scheduled run".to_owned())));
                 }
             }
         }
