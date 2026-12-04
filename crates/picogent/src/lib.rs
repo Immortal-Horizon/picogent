@@ -65,6 +65,10 @@ pub fn dispatch(args: Cli) -> Result<(), String> {
         .map_err(|err| format!("cannot start the async runtime: {err}"))?;
 
     match &args.command {
+        Some(cli::Commands::Version {}) => {
+            println!("picogent {} (rust, edition 2024)", env!("CARGO_PKG_VERSION"));
+            return Ok(());
+        }
         Some(cli::Commands::Serve {}) => return tokio.block_on(daemon::serve()),
         Some(cli::Commands::DaemonStart {}) => return tokio.block_on(daemon::start()),
         Some(cli::Commands::DaemonStop {}) => return tokio.block_on(daemon::stop()),
