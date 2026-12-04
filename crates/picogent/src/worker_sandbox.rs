@@ -1168,14 +1168,15 @@ pub(crate) fn bubblewrap_git_status_arguments(
     if workspace.executable_files.len() != 1 {
         return Err("Git status requires exactly one pinned executable".to_owned());
     }
-    if working_directory.is_absolute() == false
-        || working_directory
-            .components()
-            .next()
-            .is_none_or(|component| component.as_os_str() != "/workspace")
-        || working_directory.components().any(|component| {
-            !matches!(component, std::path::Component::RootDir | std::path::Component::Normal(_))
-        })
+    let mut components = working_directory.components();
+    let rooted_at_workspace = matches!(components.next(), Some(std::path::Component::RootDir))
+        && matches!(
+            components.next(),
+            Some(std::path::Component::Normal(name)) if name == "workspace"
+        );
+    if !working_directory.is_absolute()
+        || !rooted_at_workspace
+        || components.any(|component| !matches!(component, std::path::Component::Normal(_)))
     {
         return Err("Git status working directory must be below /workspace".to_owned());
     }
