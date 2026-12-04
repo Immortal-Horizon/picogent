@@ -425,7 +425,12 @@ impl Runtime {
             Arc::new(neurust_tools::from_config_with_consent(&config, Some(consent), &identity));
 
         let mcp_registry = if connect_mcp {
-            McpRegistry::connect_all(&config.mcp, &identity).await
+            McpRegistry::connect_all_with_transport_factory(
+                &config.mcp,
+                &identity,
+                mcp_transport_factory,
+            )
+            .await
         } else {
             McpRegistry::new()
         };
@@ -579,7 +584,12 @@ impl Runtime {
         let skills = self.skills.lock().unwrap_or_else(|err| err.into_inner()).clone();
         register_skill_tool(&self.tools, &skills);
 
-        let reconnected = McpRegistry::connect_all(&config.mcp, &self.identity).await;
+        let reconnected = McpRegistry::connect_all_with_transport_factory(
+            &config.mcp,
+            &self.identity,
+            mcp_transport_factory,
+        )
+        .await;
         let mut report = ReloadReport {
             reconnected: reconnected.server_names(),
             failed: reconnected
@@ -637,6 +647,19 @@ impl Runtime {
                 "none configured (set `model` or export a provider API key)".to_string()
             })
     }
+}
+
+fn mcp_transport_factory(
+    config: neurust::config::McpServerConfig,
+    timeout: std::time::Duration,
+) -> Result<neurust::mcp::transport::TransportFuture, String> {
+    if config.server_url.is_none() && config.command.is_some() {
+        return Err(
+            "stdio MCP servers require a verified sandbox transport, which is not available yet"
+                .to_owned(),
+        );
+    }
+    neurust::mcp::transport::transport_for(&config, timeout)
 }
 
 #[cfg(not(target_os = "linux"))]
