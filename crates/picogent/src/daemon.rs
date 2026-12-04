@@ -1165,6 +1165,48 @@ where
                     Err(error) => ("error", serde_json::json!({"error": error})),
                 }
             }
+            "session.shell_egress.get" => {
+                let result = match (
+                    request.workspace.as_deref(),
+                    request.mode.as_deref(),
+                    request.session.as_deref(),
+                ) {
+                    (Some(workspace), Some(mode), Some(session_id)) => {
+                        session_shell_egress_in_daemon(&state, workspace, mode, session_id, None)
+                            .await
+                    }
+                    _ => Err("session.shell_egress.get requires workspace, mode, and session"
+                        .to_string()),
+                };
+                match result {
+                    Ok(data) => ("ok", data),
+                    Err(error) => ("error", serde_json::json!({"error": error})),
+                }
+            }
+            "session.shell_egress.set" => {
+                let result = match (
+                    request.workspace.as_deref(),
+                    request.mode.as_deref(),
+                    request.session.as_deref(),
+                ) {
+                    (Some(workspace), Some(mode), Some(session_id)) => {
+                        session_shell_egress_in_daemon(
+                            &state,
+                            workspace,
+                            mode,
+                            session_id,
+                            Some(request.data),
+                        )
+                        .await
+                    }
+                    _ => Err("session.shell_egress.set requires workspace, mode, and session"
+                        .to_string()),
+                };
+                match result {
+                    Ok(data) => ("ok", data),
+                    Err(error) => ("error", serde_json::json!({"error": error})),
+                }
+            }
             "session.prompt" => {
                 let result = match (
                     request.workspace.as_deref(),
@@ -2068,6 +2110,63 @@ async fn create_session_in_daemon(
     serde_json::to_value(session).map_err(|err| err.to_string())
 }
 
+async fn session_shell_egress_in_daemon(
+    state: &DaemonState,
+    workspace: &str,
+    mode: &str,
+    session_id: &str,
+    update: Option<serde_json::Value>,
+) -> Result<serde_json::Value, String> {
+    let runtime = state.runtime(workspace, mode).await?;
+    session_in_workspace(&runtime, session_id)?;
+    if let Some(data) = update {
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Update {
+            destinations: Vec<neurust::tool::NetworkDestination>,
+        }
+        let Update { mut destinations } = serde_json::from_value(data)
+            .map_err(|error| format!("invalid session shell egress list: {error}"))?;
+        for destination in &mut destinations {
+            destination.host = destination.host.trim().trim_end_matches('.').to_ascii_lowercase();
+            let is_ip = destination.host.parse::<std::net::IpAddr>().is_ok();
+            let valid_hostname = destination.host.chars().all(|character| {
+                character.is_ascii_alphanumeric() || matches!(character, '.' | '-')
+            });
+            if destination.host.is_empty()
+                || (!is_ip && !valid_hostname)
+                || destination.host.starts_with('.')
+                || destination.host.starts_with('-')
+            {
+                return Err(format!("invalid shell egress host {:?}", destination.host));
+            }
+            if destination.port == 0 {
+                return Err("shell egress ports must be between 1 and 65535".into());
+            }
+        }
+        destinations
+            .sort_by(|left, right| left.host.cmp(&right.host).then(left.port.cmp(&right.port)));
+        destinations.dedup();
+        runtime
+            .store
+            .set_session_shell_egress(session_id, destinations.clone())
+            .map_err(|error| error.to_string())?;
+        runtime
+            .manager
+            .set_session_shell_egress(session_id, destinations.clone())
+            .await
+            .map_err(|error| error.to_string())?;
+    }
+    let destinations =
+        runtime.store.session_shell_egress(session_id).map_err(|error| error.to_string())?;
+    runtime
+        .manager
+        .set_session_shell_egress(session_id, destinations.clone())
+        .await
+        .map_err(|error| error.to_string())?;
+    serde_json::to_value(destinations).map_err(|error| error.to_string())
+}
+
 async fn session_transcript_in_daemon(
     state: &DaemonState,
     workspace: &str,
@@ -2360,6 +2459,13 @@ async fn prompt_session_in_daemon(
         .map_err(|err| format!("invalid session.prompt data: {err}"))?;
     let runtime = state.runtime(workspace, mode).await?;
     let session = session_in_workspace(&runtime, session_id)?;
+    let shell_egress =
+        runtime.store.session_shell_egress(session_id).map_err(|error| error.to_string())?;
+    runtime
+        .manager
+        .set_session_shell_egress(session_id, shell_egress)
+        .await
+        .map_err(|error| error.to_string())?;
     runtime
         .manager
         .set_mode(&session.id, permission_mode(mode)?)
@@ -2387,6 +2493,13 @@ async fn expand_command_in_daemon(
         .ok_or_else(|| "command.expand requires text".to_string())?;
     let runtime = state.runtime(workspace, mode).await?;
     let session = session_in_workspace(&runtime, session_id)?;
+    let shell_egress =
+        runtime.store.session_shell_egress(session_id).map_err(|error| error.to_string())?;
+    runtime
+        .manager
+        .set_session_shell_egress(session_id, shell_egress)
+        .await
+        .map_err(|error| error.to_string())?;
     let commands = runtime.commands.lock().unwrap_or_else(|error| error.into_inner()).clone();
     let Some(plan) = neurust::command::plan(text, &commands) else {
         return Ok(serde_json::Value::Null);
@@ -4837,6 +4950,46 @@ pub async fn prompt_session(
     )
     .await?;
     successful_data(response, "session.prompt").map(|_| ())
+}
+
+/// Read the session's interactive shell destination list.
+pub async fn session_shell_egress(
+    workspace: &std::path::Path,
+    mode: &str,
+    session_id: &str,
+) -> Result<Vec<neurust::tool::NetworkDestination>, String> {
+    let response = request(
+        "session.shell_egress.get",
+        Some(&workspace.to_string_lossy()),
+        Some(mode),
+        None,
+        Some(session_id),
+        None,
+        serde_json::Value::Null,
+    )
+    .await?;
+    serde_json::from_value(successful_data(response, "session.shell_egress.get")?)
+        .map_err(|error| format!("invalid shell egress response: {error}"))
+}
+
+/// Replace the session's interactive shell destination list.
+pub async fn set_session_shell_egress(
+    workspace: &std::path::Path,
+    mode: &str,
+    session_id: &str,
+    destinations: Vec<neurust::tool::NetworkDestination>,
+) -> Result<(), String> {
+    let response = request(
+        "session.shell_egress.set",
+        Some(&workspace.to_string_lossy()),
+        Some(mode),
+        None,
+        Some(session_id),
+        None,
+        serde_json::json!({"destinations": destinations}),
+    )
+    .await?;
+    successful_data(response, "session.shell_egress.set").map(|_| ())
 }
 
 /// Expand a user command in the daemon, admitting each shell segment through

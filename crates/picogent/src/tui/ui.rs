@@ -1945,6 +1945,7 @@ pub fn palette_entries() -> Vec<(&'static str, &'static str)> {
         ("/implement", "switch back to the agent you used before planning"),
         ("/commands", "list the commands you have defined"),
         ("/sessions", "switch session"),
+        ("/shell-egress", "view or set this session's interactive shell host:port allowlist"),
         ("/rename", "rename this session"),
         ("/fork", "copy this session and switch to the copy"),
         ("/checkpoint", "save tracked edits and untracked files as a workspace snapshot"),

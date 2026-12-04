@@ -2222,6 +2222,58 @@ impl App {
                 }
             }
             "/sessions" => self.show_sessions(),
+            "/shell-egress" => {
+                let Some(session_id) = self.session_id.clone() else {
+                    self.push_row(Row::Notice { text: "open a session first".into() });
+                    return;
+                };
+                if argument.is_empty() {
+                    match tokio.block_on(crate::daemon::session_shell_egress(
+                        &runtime.cwd,
+                        "terminal",
+                        &session_id,
+                    )) {
+                        Ok(destinations) => {
+                            let rendered = destinations
+                                .iter()
+                                .map(|destination| {
+                                    if destination.host.contains(':') {
+                                        format!("[{}]:{}", destination.host, destination.port)
+                                    } else {
+                                        format!("{}:{}", destination.host, destination.port)
+                                    }
+                                })
+                                .collect::<Vec<_>>()
+                                .join(", ");
+                            self.push_row(Row::Notice { text: format!(
+                                "interactive shell egress for this session: {} · use /shell-egress host:port, ... to replace, or /shell-egress clear",
+                                if rendered.is_empty() { "none" } else { &rendered },
+                            )});
+                        }
+                        Err(error) => self.push_row(Row::Notice { text: error }),
+                    }
+                } else {
+                    match parse_shell_egress(argument) {
+                        Ok(destinations) => {
+                            match tokio.block_on(crate::daemon::set_session_shell_egress(
+                                &runtime.cwd,
+                                "terminal",
+                                &session_id,
+                                destinations.clone(),
+                            )) {
+                                Ok(()) => self.push_row(Row::Notice {
+                                    text: format!(
+                                        "saved {} shell egress destination(s) for this session",
+                                        destinations.len(),
+                                    ),
+                                }),
+                                Err(error) => self.push_row(Row::Notice { text: error }),
+                            }
+                        }
+                        Err(error) => self.push_row(Row::Notice { text: error }),
+                    }
+                }
+            }
             "/settings" => {
                 self.settings_index = 0;
                 self.settings_notice.clear();
@@ -3968,6 +4020,64 @@ impl App {
                 self.push_row(Row::Notice { text: format!("reload failed: {err}") });
             }
         }
+    }
+}
+
+fn parse_shell_egress(value: &str) -> Result<Vec<neurust::tool::NetworkDestination>, String> {
+    if value.trim().eq_ignore_ascii_case("clear") {
+        return Ok(Vec::new());
+    }
+    let mut destinations = Vec::new();
+    for item in value.split(',').map(str::trim).filter(|item| !item.is_empty()) {
+        let (host, port) = if let Some(bracketed) = item.strip_prefix('[') {
+            let (host, rest) = bracketed
+                .split_once("]:")
+                .ok_or_else(|| format!("expected [IPv6]:port, got {item:?}"))?;
+            (host, rest)
+        } else {
+            item.rsplit_once(':').ok_or_else(|| format!("expected host:port, got {item:?}"))?
+        };
+        let port = port
+            .trim()
+            .parse::<u16>()
+            .ok()
+            .filter(|port| *port > 0)
+            .ok_or_else(|| format!("invalid TCP port in {item:?}"))?;
+        if host.trim().is_empty() {
+            return Err(format!("missing host in {item:?}"));
+        }
+        destinations.push(neurust::tool::NetworkDestination {
+            host: host.trim().to_ascii_lowercase(),
+            port,
+        });
+    }
+    if destinations.is_empty() {
+        return Err("provide at least one host:port destination".into());
+    }
+    destinations.sort_by(|left, right| left.host.cmp(&right.host).then(left.port.cmp(&right.port)));
+    destinations.dedup();
+    Ok(destinations)
+}
+
+#[cfg(test)]
+mod shell_egress_tests {
+    use super::parse_shell_egress;
+
+    #[test]
+    fn parses_and_deduplicates_host_port_entries() {
+        let destinations =
+            parse_shell_egress("Example.test:443, example.test:443, [2001:db8::1]:8443")
+                .expect("valid destinations");
+        assert_eq!(destinations.len(), 2);
+        assert!(destinations.iter().any(|entry| entry.host == "example.test" && entry.port == 443));
+        assert!(destinations.iter().any(|entry| entry.host == "2001:db8::1" && entry.port == 8443));
+    }
+
+    #[test]
+    fn rejects_unscoped_or_invalid_ports() {
+        assert!(parse_shell_egress("example.test").is_err());
+        assert!(parse_shell_egress("example.test:0").is_err());
+        assert!(parse_shell_egress("clear").unwrap().is_empty());
     }
 }
 
