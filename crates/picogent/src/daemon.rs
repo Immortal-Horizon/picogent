@@ -513,19 +513,11 @@ async fn execute_claimed_task(
             changed = shutdown.changed() => {
                 if changed.is_err() || *shutdown.borrow() {
                     let _ = runtime.manager.interrupt(&session.id).await;
-                    let idle = runtime.manager.await_idle_timeout(
+                    let stopped = runtime.manager.await_idle_timeout(
                         &session.id,
                         std::time::Duration::from_secs(5),
                     ).await.is_ok();
-                    let delivered = runtime.store.inbox_item(&inbox_id, &session.id)
-                        .map(|item| item.is_some_and(|item| item.delivered_at.is_some()));
-                    if idle && matches!(delivered, Ok(false)) {
-                        return None;
-                    }
-                    return Some((
-                        RunState::OutcomeUnknown,
-                        Some("daemon shutdown interrupted the admitted task; external side effects may have occurred".to_owned()),
-                    ));
+                    return Some(shutdown_task_outcome(stopped));
                 }
             }
             event = events.recv() => match event {
@@ -591,6 +583,19 @@ fn recovered_task_outcome(kind: &str) -> neurust_store::scheduled_tasks::RunStat
         // Replaying its prompt would turn an uncertain outcome into a duplicate.
         _ => RunState::OutcomeUnknown,
     }
+}
+
+fn shutdown_task_outcome(
+    worker_stopped: bool,
+) -> (neurust_store::scheduled_tasks::RunState, Option<String>) {
+    use neurust_store::scheduled_tasks::RunState;
+
+    let error = if worker_stopped {
+        "daemon shutdown stopped this scheduled occurrence; retry it manually if needed"
+    } else {
+        "daemon shutdown could not confirm the worker stopped; this occurrence remains cancelled and requires inspection before manual retry"
+    };
+    (RunState::Cancelled, Some(error.to_owned()))
 }
 
 impl DaemonState {
@@ -3164,6 +3169,19 @@ mod tests {
             recovered_task_outcome(neurust::bus::kind::SESSION_EXECUTION_INTERRUPTED),
             RunState::OutcomeUnknown,
         );
+    }
+
+    #[test]
+    fn clean_shutdown_cancels_scheduled_occurrence_for_manual_retry() {
+        use neurust_store::scheduled_tasks::RunState;
+
+        let (stopped_state, stopped_reason) = shutdown_task_outcome(true);
+        assert_eq!(stopped_state, RunState::Cancelled);
+        assert!(stopped_reason.unwrap().contains("retry it manually"));
+
+        let (uncertain_state, uncertain_reason) = shutdown_task_outcome(false);
+        assert_eq!(uncertain_state, RunState::Cancelled);
+        assert!(uncertain_reason.unwrap().contains("requires inspection"));
     }
 
     fn scheduler_store(workspace: &std::path::Path) -> neurust_store::Store {
