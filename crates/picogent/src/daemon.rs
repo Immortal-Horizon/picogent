@@ -1303,6 +1303,45 @@ where
                     Err(error) => ("error", serde_json::json!({"error": error})),
                 }
             }
+            "checkpoint.list" | "checkpoint.create" | "checkpoint.apply" => {
+                let operation = match request.operation.as_str() {
+                    "checkpoint.list" => Ok(crate::checkpoints::Operation::List),
+                    "checkpoint.create" => request
+                        .data
+                        .get("name")
+                        .and_then(serde_json::Value::as_str)
+                        .map(|name| crate::checkpoints::Operation::Create { name: name.to_owned() })
+                        .ok_or_else(|| "checkpoint.create requires a name".to_owned()),
+                    "checkpoint.apply" => request
+                        .data
+                        .get("checkpoint")
+                        .cloned()
+                        .ok_or_else(|| "checkpoint.apply requires a checkpoint".to_owned())
+                        .and_then(|checkpoint| {
+                            serde_json::from_value::<crate::checkpoints::Checkpoint>(checkpoint)
+                                .map(|checkpoint| crate::checkpoints::Operation::Apply {
+                                    checkpoint,
+                                })
+                                .map_err(|error| format!("invalid checkpoint: {error}"))
+                        }),
+                    _ => unreachable!("checkpoint operation is selected by the match arm"),
+                };
+                let result =
+                    match (request.workspace.as_deref(), request.mode.as_deref(), operation) {
+                        (Some(workspace), Some(mode), Ok(operation)) => {
+                            match state.runtime(workspace, mode).await {
+                                Ok(runtime) => runtime.checkpoint(operation).await,
+                                Err(error) => Err(error),
+                            }
+                        }
+                        (_, _, Err(error)) => Err(error),
+                        _ => Err("checkpoint operation requires workspace and mode".to_owned()),
+                    };
+                match result {
+                    Ok(data) => ("ok", data),
+                    Err(error) => ("error", serde_json::json!({"error": error})),
+                }
+            }
             "session.prompt" => {
                 let result = match (
                     request.workspace.as_deref(),
@@ -5141,6 +5180,61 @@ pub async fn set_session_shell_egress(
     )
     .await?;
     successful_data(response, "session.shell_egress.set").map(|_| ())
+}
+
+/// List workspace checkpoints through the daemon's isolated Git worker.
+pub async fn checkpoint_list(
+    workspace: &std::path::Path,
+) -> Result<Vec<crate::checkpoints::Checkpoint>, String> {
+    let response = request(
+        "checkpoint.list",
+        Some(&workspace.to_string_lossy()),
+        Some("terminal"),
+        None,
+        None,
+        None,
+        serde_json::Value::Null,
+    )
+    .await?;
+    serde_json::from_value(successful_data(response, "checkpoint.list")?)
+        .map_err(|error| format!("invalid checkpoint list response: {error}"))
+}
+
+/// Save a workspace checkpoint through the daemon's isolated Git worker.
+pub async fn checkpoint_create(
+    workspace: &std::path::Path,
+    name: &str,
+) -> Result<crate::checkpoints::Checkpoint, String> {
+    let response = request(
+        "checkpoint.create",
+        Some(&workspace.to_string_lossy()),
+        Some("terminal"),
+        None,
+        None,
+        None,
+        serde_json::json!({"name": name}),
+    )
+    .await?;
+    serde_json::from_value(successful_data(response, "checkpoint.create")?)
+        .map_err(|error| format!("invalid checkpoint create response: {error}"))
+}
+
+/// Reapply a checkpoint after the TUI has confirmed the operation.
+pub async fn checkpoint_apply(
+    workspace: &std::path::Path,
+    checkpoint: &crate::checkpoints::Checkpoint,
+) -> Result<(), String> {
+    let response = request(
+        "checkpoint.apply",
+        Some(&workspace.to_string_lossy()),
+        Some("terminal"),
+        None,
+        None,
+        None,
+        serde_json::json!({"checkpoint": checkpoint}),
+    )
+    .await?;
+    successful_data(response, "checkpoint.apply").map(|_| ())
 }
 
 /// Expand a user command in the daemon, admitting each shell segment through

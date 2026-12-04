@@ -477,7 +477,7 @@ pub struct App {
     pub file_index: usize,
     pub plan_steps: Vec<PlanStep>,
     pub plan_index: usize,
-    pub checkpoints: Vec<crate::tui::checkpoints::Checkpoint>,
+    pub checkpoints: Vec<crate::checkpoints::Checkpoint>,
     pub checkpoint_index: usize,
     plan_active: bool,
     previous_agent: Option<String>,
@@ -710,7 +710,7 @@ pub enum ConfirmKind {
     /// Remove a user-configured provider entry from one config scope.
     DeleteProviderProfile { id: String, name: String, area: crate::config_model::ConfigArea },
     /// Reapply a saved workspace checkpoint.
-    ApplyCheckpoint { checkpoint: crate::tui::checkpoints::Checkpoint },
+    ApplyCheckpoint { checkpoint: crate::checkpoints::Checkpoint },
 }
 
 /// A yes/no that defaults to **no**.
@@ -2751,7 +2751,7 @@ impl App {
     }
 
     fn create_checkpoint(&mut self, runtime: &UiRuntime, name: &str) {
-        match crate::tui::checkpoints::create(&runtime.cwd, name) {
+        match self.tokio.block_on(crate::daemon::checkpoint_create(&runtime.cwd, name)) {
             Ok(checkpoint) => self.push_row(Row::Notice {
                 text: format!(
                     "checkpoint `{}` saved · {} untracked file(s) included · /checkpoints to apply",
@@ -2766,7 +2766,7 @@ impl App {
     }
 
     fn begin_checkpoints(&mut self, runtime: &UiRuntime) {
-        match crate::tui::checkpoints::list(&runtime.cwd) {
+        match self.tokio.block_on(crate::daemon::checkpoint_list(&runtime.cwd)) {
             Ok(checkpoints) if checkpoints.is_empty() => {
                 self.push_row(Row::Notice {
                     text: "no checkpoints yet · use /checkpoint [name]".into(),
@@ -3183,7 +3183,7 @@ impl App {
                 }
             }
             ConfirmKind::ApplyCheckpoint { checkpoint } => {
-                match crate::tui::checkpoints::apply(&runtime.cwd, checkpoint) {
+                match tokio.block_on(crate::daemon::checkpoint_apply(&runtime.cwd, checkpoint)) {
                     Ok(()) => self.push_row(Row::Notice {
                         text: format!("checkpoint `{}` applied", checkpoint.name),
                     }),

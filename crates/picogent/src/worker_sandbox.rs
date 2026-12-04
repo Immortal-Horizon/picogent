@@ -1172,7 +1172,7 @@ pub(crate) fn bubblewrap_arguments(
     workspace: &WorkspaceGrant,
     broker: &BrokerSocket,
 ) -> Result<SandboxCommand, String> {
-    bubblewrap_arguments_with_entrypoint(bwrap, worker, workspace, broker, "__worker")
+    bubblewrap_arguments_with_entrypoint(bwrap, worker, workspace, Some(broker), "__worker")
 }
 
 /// Build the same fixed sandbox for a long-lived shell-job runner.
@@ -1182,7 +1182,7 @@ pub(crate) fn bubblewrap_shell_job_arguments(
     workspace: &WorkspaceGrant,
     broker: &BrokerSocket,
 ) -> Result<SandboxCommand, String> {
-    bubblewrap_arguments_with_entrypoint(bwrap, worker, workspace, broker, "__shell_job")
+    bubblewrap_arguments_with_entrypoint(bwrap, worker, workspace, Some(broker), "__shell_job")
 }
 
 /// Build the fixed launcher for one persistent MCP server. The configured
@@ -1200,7 +1200,25 @@ pub(crate) fn bubblewrap_mcp_arguments(
     if workspace.access != WorkspaceAccess::ReadWrite || workspace.root.is_none() {
         return Err("MCP worker requires a read-write workspace grant".to_owned());
     }
-    bubblewrap_arguments_with_entrypoint(bwrap, worker, workspace, broker, "__mcp_worker")
+    bubblewrap_arguments_with_entrypoint(bwrap, worker, workspace, Some(broker), "__mcp_worker")
+}
+
+/// Build the fixed, network-isolated launcher for a single Git checkpoint
+/// operation. Checkpoint workers receive the minimum workspace access needed
+/// by their closed operation and never receive an egress broker.
+#[cfg(target_os = "linux")]
+pub(crate) fn bubblewrap_checkpoint_arguments(
+    bwrap: &VerifiedBubblewrap,
+    worker: &VerifiedWorker,
+    workspace: &WorkspaceGrant,
+) -> Result<SandboxCommand, String> {
+    if workspace.access == WorkspaceAccess::None || workspace.root.is_none() {
+        return Err("checkpoint worker requires workspace access".to_owned());
+    }
+    if workspace.executable_files.len() != 1 {
+        return Err("checkpoint worker requires exactly one pinned Git executable".to_owned());
+    }
+    bubblewrap_arguments_with_entrypoint(bwrap, worker, workspace, None, "__checkpoint_worker")
 }
 
 /// Build the closed, read-only Git status query used to add repository context
@@ -1318,10 +1336,10 @@ fn bubblewrap_arguments_with_entrypoint(
     bwrap: &VerifiedBubblewrap,
     worker: &VerifiedWorker,
     workspace: &WorkspaceGrant,
-    broker: &BrokerSocket,
+    broker: Option<&BrokerSocket>,
     entrypoint: &str,
 ) -> Result<SandboxCommand, String> {
-    let broker = BrokerSocket::verify(&broker.0)?;
+    let broker = broker.map(|broker| BrokerSocket::verify(&broker.0)).transpose()?;
 
     let mut args: Vec<std::ffi::OsString> = [
         "--die-with-parent",
@@ -1407,10 +1425,14 @@ fn bubblewrap_arguments_with_entrypoint(
         }
         args.extend(["--ro-bind".into(), "/dev/null".into(), secret.path.as_os_str().into()]);
     }
+    if let Some(broker) = broker {
+        args.extend([
+            "--bind".into(),
+            broker.0.as_os_str().into(),
+            "/run/picogent/broker.sock".into(),
+        ]);
+    }
     args.extend([
-        "--bind".into(),
-        broker.0.as_os_str().into(),
-        "/run/picogent/broker.sock".into(),
         "--setenv".into(),
         "HOME".into(),
         "/tmp".into(),
@@ -1844,6 +1866,48 @@ mod tests {
         let job_args =
             job_plan.args.iter().map(|arg| arg.to_string_lossy().into_owned()).collect::<Vec<_>>();
         assert!(job_args.ends_with(&["/run/picogent/worker".to_owned(), "__shell_job".to_owned()]));
+
+        #[cfg(target_os = "linux")]
+        {
+            let git_path = directory.path().join("git");
+            std::fs::write(&git_path, b"git").expect("Git executable");
+            std::fs::set_permissions(&git_path, std::fs::Permissions::from_mode(0o700))
+                .expect("Git executable mode");
+            let git_path = git_path.canonicalize().expect("canonical Git executable");
+            let checkpoint_grant = WorkspaceGrant::from_admitted_path_with_executables(
+                &workspace,
+                WorkspaceAccess::ReadWrite,
+                &[],
+                &[],
+                &[git_path],
+            )
+            .expect("checkpoint workspace grant");
+            let checkpoint_plan = bubblewrap_checkpoint_arguments(
+                &VerifiedBubblewrap(directory.path().join("bwrap")),
+                &worker,
+                &checkpoint_grant,
+            )
+            .expect("network-isolated checkpoint command plan");
+            let checkpoint_args = checkpoint_plan
+                .args
+                .iter()
+                .map(|arg| arg.to_string_lossy().into_owned())
+                .collect::<Vec<_>>();
+
+            assert!(checkpoint_args.iter().any(|arg| arg == "--unshare-all"));
+            assert!(
+                checkpoint_args.windows(3).any(|triple| {
+                    triple == ["--bind", workspace.to_str().unwrap(), "/workspace"]
+                })
+            );
+            assert!(!checkpoint_args.iter().any(|arg| arg == "/run/picogent/broker.sock"));
+            assert!(
+                checkpoint_args.ends_with(&[
+                    "/run/picogent/worker".to_owned(),
+                    "__checkpoint_worker".to_owned(),
+                ])
+            );
+        }
     }
 
     #[cfg(target_os = "linux")]

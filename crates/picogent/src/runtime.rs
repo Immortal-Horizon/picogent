@@ -573,6 +573,22 @@ impl Runtime {
         self.manager.recover_project(&self.project).await.map_err(|err| err.to_string())
     }
 
+    /// Execute one checkpoint operation in the verified worker sandbox.
+    pub async fn checkpoint(
+        &self,
+        operation: crate::checkpoints::Operation,
+    ) -> Result<serde_json::Value, String> {
+        #[cfg(target_os = "linux")]
+        {
+            self.mcp_executor.run_checkpoint(&self.cwd, operation).await
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = operation;
+            Err("checkpoint operations require the verified Linux worker sandbox".to_owned())
+        }
+    }
+
     /// Re-reads config and reconnects MCP servers, applying the result as
     /// registry edits.
     ///

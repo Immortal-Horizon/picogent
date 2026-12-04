@@ -10,8 +10,8 @@ use crate::worker_sandbox::admitted_worker_cwd;
 use crate::worker_sandbox::execution_route;
 use crate::worker_sandbox::{
     BrokerSocket, CgroupLease, GatedWorker, VerifiedBubblewrap, VerifiedWorker, WorkerLimits,
-    WorkspaceGrant, bubblewrap_arguments, bubblewrap_git_status_arguments,
-    bubblewrap_shell_job_arguments, spawn_gated,
+    WorkspaceGrant, bubblewrap_arguments, bubblewrap_checkpoint_arguments,
+    bubblewrap_git_status_arguments, bubblewrap_shell_job_arguments, spawn_gated,
 };
 use futures_util::future::BoxFuture;
 use neurust::error::Error;
@@ -41,6 +41,114 @@ impl LinuxSandboxExecutor {
 
     async fn bubblewrap(&self) -> Result<&VerifiedBubblewrap, String> {
         self.bubblewrap.get_or_try_init(VerifiedBubblewrap::discover_and_verify).await
+    }
+
+    pub(crate) async fn run_checkpoint(
+        &self,
+        workspace_root: &Path,
+        operation: crate::checkpoints::Operation,
+    ) -> Result<serde_json::Value, String> {
+        const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+        let workspace_root = workspace_root
+            .canonicalize()
+            .map_err(|error| format!("cannot resolve checkpoint workspace: {error}"))?;
+        if !matches!(&operation, crate::checkpoints::Operation::List) {
+            if let Some(path) = crate::worker_sandbox::first_workspace_hardlink(&workspace_root)? {
+                return Err(format!(
+                    "checkpoint writes are disabled because `{}` has a hard link; remove the hard link before retrying",
+                    path.display()
+                ));
+            }
+        }
+        let git = crate::worker_sandbox::find_executable("git")?
+            .canonicalize()
+            .map_err(|error| format!("cannot resolve Git executable: {error}"))?;
+        let access = if matches!(&operation, crate::checkpoints::Operation::List) {
+            neurust::tool::worker::WorkspaceAccess::ReadOnly
+        } else {
+            neurust::tool::worker::WorkspaceAccess::ReadWrite
+        };
+        let workspace = WorkspaceGrant::from_admitted_path_with_executables(
+            &workspace_root,
+            access,
+            &[],
+            &[],
+            &[git],
+        )?;
+        let request = serde_json::to_vec(&operation)
+            .map_err(|error| format!("cannot encode checkpoint request: {error}"))?;
+        if request.len() > 1024 * 1024 {
+            return Err("checkpoint request exceeds the size limit".to_owned());
+        }
+        let limits = WorkerLimits {
+            memory_bytes: 256 * 1024 * 1024,
+            process_count: 16,
+            timeout: Duration::from_secs(30),
+            output_bytes: MAX_RESPONSE_BYTES,
+        }
+        .validate()?;
+        let deadline = tokio::time::Instant::now() + limits.timeout;
+        let bwrap = tokio::time::timeout_at(deadline, self.bubblewrap())
+            .await
+            .map_err(|_| "checkpoint timed out during sandbox verification".to_owned())??;
+        let worker = VerifiedWorker::current_executable()?;
+        let plan = bubblewrap_checkpoint_arguments(bwrap, &worker, &workspace)?;
+        let cgroup = CgroupLease::create(limits)?;
+        let mut process = tokio::time::timeout_at(deadline, spawn_gated(&plan, cgroup))
+            .await
+            .map_err(|_| "checkpoint timed out during sandbox startup".to_owned())??;
+        let mut stdin = process
+            .take_stdin()
+            .ok_or_else(|| "checkpoint worker stdin was not created".to_owned())?;
+        let mut stdout = process
+            .take_stdout()
+            .ok_or_else(|| "checkpoint worker stdout was not created".to_owned())?;
+        let stderr_task =
+            process.take_stderr().map(|stream| tokio::spawn(drain_capped(stream, 64 * 1024)));
+        let exchange = async {
+            use tokio::io::AsyncWriteExt;
+            stdin
+                .write_all(&request)
+                .await
+                .map_err(|error| format!("cannot send checkpoint request: {error}"))?;
+            drop(stdin);
+            let mut response = Vec::with_capacity(16 * 1024);
+            stdout
+                .take((MAX_RESPONSE_BYTES + 1) as u64)
+                .read_to_end(&mut response)
+                .await
+                .map_err(|error| format!("cannot read checkpoint response: {error}"))?;
+            if response.len() > MAX_RESPONSE_BYTES {
+                return Err("checkpoint response exceeds the size limit".to_owned());
+            }
+            Ok::<_, String>(response)
+        };
+        tokio::pin!(exchange);
+        let response = tokio::select! {
+            response = &mut exchange => response,
+            () = tokio::time::sleep_until(deadline) => Err("checkpoint worker timed out".to_owned()),
+        };
+        let response = match response {
+            Ok(response) => response,
+            Err(error) => {
+                let _ = process.terminate_and_reap().await;
+                if let Some(task) = stderr_task {
+                    let _ = task.await;
+                }
+                return Err(error);
+            }
+        };
+        let status = process
+            .wait_and_reap(deadline.saturating_duration_since(tokio::time::Instant::now()))
+            .await?;
+        if let Some(task) = stderr_task {
+            let _ = task.await;
+        }
+        if !status.success() {
+            return Err(format!("checkpoint worker exited with {status}"));
+        }
+        serde_json::from_slice::<Result<serde_json::Value, String>>(&response)
+            .map_err(|error| format!("invalid checkpoint worker response: {error}"))?
     }
 
     #[cfg(target_os = "linux")]

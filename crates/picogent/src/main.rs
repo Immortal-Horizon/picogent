@@ -14,6 +14,15 @@ fn main() {
     init_tracing();
 
     #[cfg(target_os = "linux")]
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("__checkpoint_worker")) {
+        if let Err(error) = picogent::checkpoint_worker::run_stdio() {
+            eprintln!("picogent checkpoint worker: {error}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
+    #[cfg(target_os = "linux")]
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("__worker")) {
         let runtime = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
             Ok(runtime) => runtime,

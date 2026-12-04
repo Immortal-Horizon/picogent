@@ -12,6 +12,9 @@
 //! - [`settings`] — interface preferences, resolved from the config file once.
 //! - [`theme`] — the product's theme, which the interface renders.
 
+#[doc(hidden)]
+pub mod checkpoint_worker;
+pub mod checkpoints;
 pub mod cli;
 pub mod commands;
 // Windows atomic config replacement uses the documented OS ABI.
