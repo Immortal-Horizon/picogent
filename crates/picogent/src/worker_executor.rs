@@ -533,8 +533,8 @@ async fn start_mcp_transport(
         cwd: Some(Path::new("/workspace").join(relative_cwd).to_string_lossy().into_owned()),
         environment: config.environment,
         workspace: WorkspaceAccess::ReadWrite,
-        memory_bytes: 512 * 1024 * 1024,
-        process_count: 16,
+        memory_bytes: config.memory_bytes.unwrap_or(neurust::config::DEFAULT_MCP_MEMORY_BYTES),
+        process_count: config.process_count.unwrap_or(neurust::config::DEFAULT_MCP_PROCESS_COUNT),
         timeout_ms,
     };
     let limits = WorkerLimits {
