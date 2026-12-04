@@ -2788,6 +2788,75 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn session_mutations_run_on_the_daemon_workspace_manager() {
+        let workspace = tempfile::tempdir().expect("temporary workspace");
+        let state = Arc::new(DaemonState {
+            store: Arc::new(neurust_store::Store::memory().expect("shared store")),
+            buses: tokio::sync::Mutex::default(),
+            runtimes: tokio::sync::Mutex::default(),
+            tasks: tokio::sync::RwLock::new(TaskSnapshot {
+                generation: 0,
+                config: crate::scheduled_tasks::TaskFile::default(),
+                last_error: None,
+            }),
+        });
+        let runtime = state
+            .runtime(&workspace.path().to_string_lossy(), "terminal")
+            .await
+            .expect("workspace runtime");
+        let session = runtime
+            .manager
+            .create(neurust::session::CreateOptions::default())
+            .await
+            .expect("session");
+
+        let renamed = mutate_session_in_daemon(
+            &state,
+            &workspace.path().to_string_lossy(),
+            "terminal",
+            &session.id,
+            serde_json::json!({"action": "rename", "value": {"title": "Review"}}),
+        )
+        .await
+        .expect("rename through daemon");
+        assert_eq!(renamed["title"], "Review");
+
+        let fork = mutate_session_in_daemon(
+            &state,
+            &workspace.path().to_string_lossy(),
+            "terminal",
+            &session.id,
+            serde_json::json!({"action": "fork", "value": {}}),
+        )
+        .await
+        .expect("fork through daemon");
+        assert_eq!(fork["forked_from"], session.id);
+
+        let reverted = mutate_session_in_daemon(
+            &state,
+            &workspace.path().to_string_lossy(),
+            "terminal",
+            &session.id,
+            serde_json::json!({"action": "revert", "value": {}}),
+        )
+        .await
+        .expect("revert through daemon");
+        assert_eq!(reverted["session"], session.id);
+        assert_eq!(reverted["undoable"], true);
+
+        let undone = mutate_session_in_daemon(
+            &state,
+            &workspace.path().to_string_lossy(),
+            "terminal",
+            &session.id,
+            serde_json::json!({"action": "undo_revert", "value": null}),
+        )
+        .await
+        .expect("undo through daemon");
+        assert_eq!(undone["session"], session.id);
+    }
+
+    #[tokio::test]
     async fn session_cursor_is_workspace_scoped() {
         let workspace = tempfile::tempdir().expect("temporary workspace");
         let other_workspace = tempfile::tempdir().expect("other workspace");

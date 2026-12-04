@@ -6,19 +6,46 @@
 
 use crate::cli::Format;
 use crate::runtime::Runtime;
+use std::path::Path;
 
 pub async fn fork(runtime: &Runtime, id: &str, at: Option<&str>) -> Result<(), String> {
-    let manager = &runtime.manager;
-    // Nothing is prompted for and nothing is executed, so denying every
-    // permission is the honest mode: this command cannot touch a tool.
-    let fork = manager.fork(id, at).await.map_err(|err| err.to_string())?;
+    fork_through_daemon(&runtime.cwd, id, at).await
+}
+
+/// Forks a session through the per-user daemon.
+pub async fn fork_through_daemon(
+    workspace: &Path,
+    id: &str,
+    at: Option<&str>,
+) -> Result<(), String> {
+    let value =
+        crate::daemon::mutate_session(workspace, id, "fork", serde_json::json!({"at": at})).await?;
+    let fork: neurust_store::Session =
+        serde_json::from_value(value).map_err(|error| format!("invalid fork response: {error}"))?;
     println!("{}", fork.id);
     Ok(())
 }
 
 pub async fn revert(runtime: &Runtime, id: &str, from: Option<&str>) -> Result<(), String> {
-    let manager = &runtime.manager;
-    let report = manager.revert(id, from).await.map_err(|err| err.to_string())?;
+    revert_through_daemon(&runtime.cwd, id, from).await
+}
+
+/// Reverts a session through the per-user daemon.
+pub async fn revert_through_daemon(
+    workspace: &Path,
+    id: &str,
+    from: Option<&str>,
+) -> Result<(), String> {
+    let value =
+        crate::daemon::mutate_session(workspace, id, "revert", serde_json::json!({"from": from}))
+            .await?;
+    let report: neurust::session::RevertReport = serde_json::from_value(value)
+        .map_err(|error| format!("invalid revert response: {error}"))?;
+    print_revert_report(&report);
+    Ok(())
+}
+
+fn print_revert_report(report: &neurust::session::RevertReport) {
     match &report.at {
         Some(from) => println!(
             "reverted {} from {from}: {} message(s) and {} part(s) removed",
@@ -29,9 +56,6 @@ pub async fn revert(runtime: &Runtime, id: &str, from: Option<&str>) -> Result<(
             report.session, report.removed_messages, report.removed_parts
         ),
     }
-    // Queued prompts were written against the transcript that just went away.
-    // They are kept, and saying so beats silently running them later against a
-    // conversation they were not composed for.
     if report.pending_prompts > 0 {
         println!(
             "{} prompt(s) still waiting were composed for the removed transcript; \
@@ -39,23 +63,18 @@ pub async fn revert(runtime: &Runtime, id: &str, from: Option<&str>) -> Result<(
             report.pending_prompts
         );
     }
-    // Tell the user where they stand. A headless command cannot ask permission,
-    // so the honest move is to state what just became irreversible.
     if report.undoable {
         println!(
             "this can be taken back with `picogent undo {}` until something else is sent",
             report.session
         );
     } else {
-        // Not "this cannot be undone": right now it can. What is true is that the
-        // *next* message closes the window, and a headless run cannot ask first.
         println!(
             "warning: once you send anything else, this cannot be taken back — \
              right now you can still run `picogent undo {}`",
             report.session
         );
     }
-    Ok(())
 }
 
 /// Takes back the last revert.
@@ -63,30 +82,34 @@ pub async fn revert(runtime: &Runtime, id: &str, from: Option<&str>) -> Result<(
 /// The refusal message names *why* it cannot, because "nothing to undo" after a
 /// revert you just did looks like a broken command rather than a closed window.
 pub async fn undo(runtime: &Runtime, id: &str) -> Result<(), String> {
-    let manager = &runtime.manager;
-    match manager.undoable_revert(id) {
-        None => {
-            return Err(format!(
-                "nothing to undo in `{id}`: there is no revert to take back, or something has been \
-                 sent since the last one"
-            ));
-        }
-        Some(undoable) => println!(
-            "about to restore {} message(s) and {} part(s) to {id}",
-            undoable.removed_messages, undoable.removed_parts
-        ),
-    }
-    let report = manager.undo_revert(id).await.map_err(|err| err.to_string())?;
+    undo_through_daemon(&runtime.cwd, id).await
+}
+
+/// Undoes a session revert through the per-user daemon.
+pub async fn undo_through_daemon(workspace: &Path, id: &str) -> Result<(), String> {
+    let value =
+        crate::daemon::mutate_session(workspace, id, "undo_revert", serde_json::Value::Null)
+            .await?;
+    let report: neurust::session::UndoReport =
+        serde_json::from_value(value).map_err(|error| format!("invalid undo response: {error}"))?;
     println!(
-        "restored {id}: {} message(s) and {} part(s) back in the transcript",
-        report.restored_messages, report.restored_parts
+        "restored {} message(s) and {} part(s) back in {}",
+        report.restored_messages, report.restored_parts, report.session
     );
     Ok(())
 }
 
 pub async fn rename(runtime: &Runtime, id: &str, title: &str) -> Result<(), String> {
-    let manager = &runtime.manager;
-    let session = manager.rename(id, title).await.map_err(|err| err.to_string())?;
+    rename_through_daemon(&runtime.cwd, id, title).await
+}
+
+/// Renames a session through the per-user daemon.
+pub async fn rename_through_daemon(workspace: &Path, id: &str, title: &str) -> Result<(), String> {
+    let value =
+        crate::daemon::mutate_session(workspace, id, "rename", serde_json::json!({"title": title}))
+            .await?;
+    let session: neurust_store::Session = serde_json::from_value(value)
+        .map_err(|error| format!("invalid rename response: {error}"))?;
     println!("{} · {}", session.id, session.title.as_deref().unwrap_or("(untitled)"));
     Ok(())
 }

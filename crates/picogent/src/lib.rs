@@ -95,6 +95,18 @@ pub fn dispatch(args: Cli) -> Result<(), String> {
         let page = tokio.block_on(daemon::replay(&cwd, id, *after))?;
         return commands::sessions::replay_data(id, *after, &page, *format);
     }
+    if let Some(cli::Commands::Fork { id, at }) = &args.command {
+        return tokio.block_on(commands::ops::fork_through_daemon(&cwd, id, at.as_deref()));
+    }
+    if let Some(cli::Commands::Revert { id, from }) = &args.command {
+        return tokio.block_on(commands::ops::revert_through_daemon(&cwd, id, from.as_deref()));
+    }
+    if let Some(cli::Commands::Undo { id }) = &args.command {
+        return tokio.block_on(commands::ops::undo_through_daemon(&cwd, id));
+    }
+    if let Some(cli::Commands::Rename { id, title }) = &args.command {
+        return tokio.block_on(commands::ops::rename_through_daemon(&cwd, id, title));
+    }
     if let Some(cli::Commands::Credentials { command }) = &args.command {
         return match command {
             cli::CredentialCommands::Status {} => {
