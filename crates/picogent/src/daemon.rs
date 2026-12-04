@@ -4464,6 +4464,7 @@ pub async fn workspace_config_remove(
 
 #[cfg(any(unix, windows))]
 pub async fn schedule_reload() -> Result<(), String> {
+    ensure_running().await?;
     let response =
         request("schedule.reload", None, None, None, None, None, serde_json::Value::Null).await?;
     if response.status != "ok" {
@@ -4485,6 +4486,7 @@ pub async fn schedule_reload() -> Result<(), String> {
 
 #[cfg(any(unix, windows))]
 pub async fn schedule_status() -> Result<(), String> {
+    ensure_running().await?;
     let response =
         request("schedule.status", None, None, None, None, None, serde_json::Value::Null).await?;
     if response.status != "ok" {
