@@ -2036,57 +2036,55 @@ fn runtime_config_snapshot(
     let walk =
         runtime.config_walk.lock().map_err(|_| "workspace config is unavailable".to_string())?;
     let mut snapshot = walk.redacted_snapshot();
-    if backend == crate::credential_store::Backend::Keyring {
-        if let Some(providers) = walk.tree.get("provider").and_then(serde_json::Value::as_object) {
-            for (provider_id, provider) in providers {
-                let fallback =
-                    walk.source_for(&format!("provider.{provider_id}")).unwrap_or(&runtime.cwd);
-                let api_scope =
-                    walk.provider_secret_source(provider_id, "api_key").unwrap_or(fallback);
-                let api_key = crate::credential_store::Keyring::get(
-                    provider_id,
-                    api_scope,
-                    &crate::credential_store::SecretField::ApiKey,
-                )?
-                .is_some();
-                let mut authorization = false;
-                let mut other_headers = false;
-                if let Some(headers) =
-                    provider.get("headers").and_then(serde_json::Value::as_object)
-                {
-                    for name in headers.keys().filter(|name| {
-                        crate::config_model::validate_provider_secret_header(name).is_ok()
-                    }) {
-                        let scope = walk
-                            .provider_secret_source(provider_id, &format!("header:{name}"))
-                            .unwrap_or(api_scope);
-                        if crate::credential_store::Keyring::get(
-                            provider_id,
-                            scope,
-                            &crate::credential_store::SecretField::Header(name.clone()),
-                        )?
-                        .is_some()
-                        {
-                            if name.eq_ignore_ascii_case("authorization") {
-                                authorization = true;
-                            } else {
-                                other_headers = true;
-                            }
+    if backend == crate::credential_store::Backend::Keyring
+        && let Some(providers) = walk.tree.get("provider").and_then(serde_json::Value::as_object)
+    {
+        for (provider_id, provider) in providers {
+            let fallback =
+                walk.source_for(&format!("provider.{provider_id}")).unwrap_or(&runtime.cwd);
+            let api_scope = walk.provider_secret_source(provider_id, "api_key").unwrap_or(fallback);
+            let api_key = crate::credential_store::Keyring::get(
+                provider_id,
+                api_scope,
+                &crate::credential_store::SecretField::ApiKey,
+            )?
+            .is_some();
+            let mut authorization = false;
+            let mut other_headers = false;
+            if let Some(headers) = provider.get("headers").and_then(serde_json::Value::as_object) {
+                for name in headers.keys().filter(|name| {
+                    crate::config_model::validate_provider_secret_header(name).is_ok()
+                }) {
+                    let scope = walk
+                        .provider_secret_source(provider_id, &format!("header:{name}"))
+                        .unwrap_or(api_scope);
+                    if crate::credential_store::Keyring::get(
+                        provider_id,
+                        scope,
+                        &crate::credential_store::SecretField::Header(name.clone()),
+                    )?
+                    .is_some()
+                    {
+                        if name.eq_ignore_ascii_case("authorization") {
+                            authorization = true;
+                        } else {
+                            other_headers = true;
                         }
                     }
                 }
-                if let Some(entry) = snapshot
-                    .tree
-                    .get_mut("provider")
-                    .and_then(serde_json::Value::as_object_mut)
-                    .and_then(|providers| providers.get_mut(provider_id))
-                    .and_then(serde_json::Value::as_object_mut)
-                {
-                    let previous = entry
-                        .get("_picogentSecretPresence")
-                        .cloned()
-                        .unwrap_or(serde_json::Value::Null);
-                    entry.insert(
+            }
+            if let Some(entry) = snapshot
+                .tree
+                .get_mut("provider")
+                .and_then(serde_json::Value::as_object_mut)
+                .and_then(|providers| providers.get_mut(provider_id))
+                .and_then(serde_json::Value::as_object_mut)
+            {
+                let previous = entry
+                    .get("_picogentSecretPresence")
+                    .cloned()
+                    .unwrap_or(serde_json::Value::Null);
+                entry.insert(
                         "_picogentSecretPresence".into(),
                         serde_json::json!({
                             "apiKey": api_key || previous["apiKey"].as_bool().unwrap_or(false),
@@ -2094,7 +2092,6 @@ fn runtime_config_snapshot(
                             "otherHeaders": other_headers || previous["otherHeaders"].as_bool().unwrap_or(false),
                         }),
                     );
-                }
             }
         }
     }
@@ -4483,9 +4480,7 @@ pub async fn schedule_status() -> Result<(), String> {
 }
 
 fn hardlink_override_warning(task_ids: &serde_json::Value) -> Option<String> {
-    let Some(task_ids) = task_ids.as_array().filter(|ids| !ids.is_empty()) else {
-        return None;
-    };
+    let task_ids = task_ids.as_array().filter(|ids| !ids.is_empty())?;
     let task_ids = task_ids.iter().filter_map(serde_json::Value::as_str).collect::<Vec<_>>();
     if !task_ids.is_empty() {
         Some(format!(
@@ -5641,17 +5636,16 @@ fn render_remote_transcript(
                 .map_err(|err| err.to_string())?
             );
         }
-        crate::cli::Format::Default => {
-            if !session.is_null() {
-                eprintln!(
-                    "\nsession {} · {} in · {} out · ${:.4}",
-                    session["id"].as_str().unwrap_or("?"),
-                    session["tokens"]["input"].as_u64().unwrap_or(0),
-                    session["tokens"]["output"].as_u64().unwrap_or(0),
-                    session["cost"].as_f64().unwrap_or(0.0)
-                );
-            }
+        crate::cli::Format::Default if !session.is_null() => {
+            eprintln!(
+                "\nsession {} · {} in · {} out · ${:.4}",
+                session["id"].as_str().unwrap_or("?"),
+                session["tokens"]["input"].as_u64().unwrap_or(0),
+                session["tokens"]["output"].as_u64().unwrap_or(0),
+                session["cost"].as_f64().unwrap_or(0.0)
+            );
         }
+        crate::cli::Format::Default => {}
         _ => {}
     }
     Ok(())

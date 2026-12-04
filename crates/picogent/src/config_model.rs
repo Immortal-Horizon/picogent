@@ -317,15 +317,15 @@ impl ConfigWalk {
                 }
                 if let Some(headers) = provider.get("headers").and_then(Value::as_object) {
                     for (name, value) in headers {
-                        if is_secret_header(name) {
-                            if let Some(value) = value.as_str().filter(|v| !v.is_empty()) {
-                                secrets.push((
-                                    layer.path.clone(),
-                                    provider_id.clone(),
-                                    format!("header:{name}"),
-                                    value.into(),
-                                ));
-                            }
+                        if is_secret_header(name)
+                            && let Some(value) = value.as_str().filter(|v| !v.is_empty())
+                        {
+                            secrets.push((
+                                layer.path.clone(),
+                                provider_id.clone(),
+                                format!("header:{name}"),
+                                value.into(),
+                            ));
                         }
                     }
                 }
@@ -618,18 +618,18 @@ fn merge_provider_update(
 ) -> Map<String, Value> {
     let options = provider.get("options").and_then(Value::as_object).cloned();
 
-    if !["apiKey", "api_key", "key", "token"].iter().any(|key| provider.contains_key(*key)) {
-        if let Some(secret) = options.as_ref().and_then(|options| {
+    if !["apiKey", "api_key", "key", "token"].iter().any(|key| provider.contains_key(*key))
+        && let Some(secret) = options.as_ref().and_then(|options| {
             ["apiKey", "api_key", "key", "token"].iter().find_map(|key| options.get(*key).cloned())
-        }) {
-            provider.insert("apiKey".into(), secret);
-        }
+        })
+    {
+        provider.insert("apiKey".into(), secret);
     }
     for alias in ["api_key", "key", "token"] {
-        if !provider.contains_key("apiKey") {
-            if let Some(secret) = provider.get(alias).cloned() {
-                provider.insert("apiKey".into(), secret);
-            }
+        if !provider.contains_key("apiKey")
+            && let Some(secret) = provider.get(alias).cloned()
+        {
+            provider.insert("apiKey".into(), secret);
         }
     }
 
@@ -773,10 +773,10 @@ fn redact_provider_value(value: &mut Value) {
         Value::Object(object) => {
             object.retain(|name, _| !is_secret_field(name));
             for (name, value) in object.iter_mut() {
-                if name.eq_ignore_ascii_case("headers") {
-                    if let Some(headers) = value.as_object_mut() {
-                        headers.retain(|key, _| !is_secret_header(key));
-                    }
+                if name.eq_ignore_ascii_case("headers")
+                    && let Some(headers) = value.as_object_mut()
+                {
+                    headers.retain(|key, _| !is_secret_header(key));
                 }
                 redact_provider_value(value);
             }

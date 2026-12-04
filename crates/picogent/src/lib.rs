@@ -18,8 +18,8 @@ pub mod commands;
 #[allow(unsafe_code)]
 pub mod config_model;
 pub mod credential_store;
-// Credentialed OS IPC and daemon process setup use narrowly scoped native APIs.
-#[allow(unsafe_code)]
+// Native IPC/process setup is audited here; tests also follow the daemon wire layout.
+#[allow(unsafe_code, clippy::items_after_test_module)]
 pub mod daemon;
 pub mod egress_broker;
 pub mod identity;

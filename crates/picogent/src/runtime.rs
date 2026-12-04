@@ -360,6 +360,9 @@ impl Runtime {
     }
 
     /// The wiring, given everything it needs.
+    // Keep the construction dependencies explicit at this internal seam; a
+    // builder object would only move these same workspace choices elsewhere.
+    #[allow(clippy::too_many_arguments)]
     async fn with_config(
         cwd: PathBuf,
         config: Config,
@@ -385,6 +388,8 @@ impl Runtime {
         .await
     }
 
+    // `config_walk` is split out because reload already has a validated walk.
+    #[allow(clippy::too_many_arguments)]
     async fn with_config_and_walk(
         cwd: PathBuf,
         mut config: Config,

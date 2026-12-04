@@ -162,10 +162,12 @@ pub fn show_data(data: &serde_json::Value, format: Format) -> Result<(), String>
         for part in parts {
             match part.get("kind").and_then(serde_json::Value::as_str).unwrap_or("") {
                 "text" => {
-                    if let Some(text) = part.get("text").and_then(serde_json::Value::as_str) {
-                        if !text.trim().is_empty() {
-                            println!("{role}: {}", text.trim());
-                        }
+                    if let Some(text) = part
+                        .get("text")
+                        .and_then(serde_json::Value::as_str)
+                        .filter(|text| !text.trim().is_empty())
+                    {
+                        println!("{role}: {}", text.trim());
                     }
                 }
                 "reasoning" => {}

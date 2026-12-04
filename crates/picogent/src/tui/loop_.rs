@@ -128,56 +128,52 @@ fn event_loop(
 
         // Drain events from the daemon-owned durable follow stream.
         let mut changed = false;
-        loop {
-            match follow_rx.try_recv() {
-                Ok((status, data)) => match status.as_str() {
-                    "replay_event" | "live_event" => {
-                        if let Some(event) = followed_event(&data) {
-                            app.on_event(runtime, &event);
-                            changed = true;
-                        }
-                    }
-                    "attached" => {
-                        let session_id = app.session_id.clone();
-                        if let Some(session_id) = session_id.as_deref() {
-                            app.set_session_running(
-                                session_id,
-                                data["running"].as_bool().unwrap_or(false),
-                            );
-                        }
-                        for permission in data["permissions"].as_array().into_iter().flatten() {
-                            let event = followed_prompt_event(
-                                permission,
-                                neurust::bus::kind::PERMISSION_ASKED,
-                                session_id.as_deref(),
-                            );
-                            app.on_event(runtime, &event);
-                        }
-                        for question in data["questions"].as_array().into_iter().flatten() {
-                            let event = followed_prompt_event(
-                                question,
-                                neurust::bus::kind::QUESTION_ASKED,
-                                session_id.as_deref(),
-                            );
-                            app.on_event(runtime, &event);
-                        }
+        while let Ok((status, data)) = follow_rx.try_recv() {
+            match status.as_str() {
+                "replay_event" | "live_event" => {
+                    if let Some(event) = followed_event(&data) {
+                        app.on_event(runtime, &event);
                         changed = true;
                     }
-                    "gap" => {
-                        app.reload_transcript(runtime);
-                        changed = true;
+                }
+                "attached" => {
+                    let session_id = app.session_id.clone();
+                    if let Some(session_id) = session_id.as_deref() {
+                        app.set_session_running(
+                            session_id,
+                            data["running"].as_bool().unwrap_or(false),
+                        );
                     }
-                    "follow_ended" => {
-                        app.set_status(format!(
-                            "daemon event stream disconnected: {}",
-                            data["error"].as_str().unwrap_or("connection closed")
-                        ));
-                        changed = true;
+                    for permission in data["permissions"].as_array().into_iter().flatten() {
+                        let event = followed_prompt_event(
+                            permission,
+                            neurust::bus::kind::PERMISSION_ASKED,
+                            session_id.as_deref(),
+                        );
+                        app.on_event(runtime, &event);
                     }
-                    _ => {}
-                },
-                Err(tokio::sync::mpsc::error::TryRecvError::Empty)
-                | Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => break,
+                    for question in data["questions"].as_array().into_iter().flatten() {
+                        let event = followed_prompt_event(
+                            question,
+                            neurust::bus::kind::QUESTION_ASKED,
+                            session_id.as_deref(),
+                        );
+                        app.on_event(runtime, &event);
+                    }
+                    changed = true;
+                }
+                "gap" => {
+                    app.reload_transcript(runtime);
+                    changed = true;
+                }
+                "follow_ended" => {
+                    app.set_status(format!(
+                        "daemon event stream disconnected: {}",
+                        data["error"].as_str().unwrap_or("connection closed")
+                    ));
+                    changed = true;
+                }
+                _ => {}
             }
         }
         if changed {
