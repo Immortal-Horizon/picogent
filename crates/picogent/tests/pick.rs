@@ -29,7 +29,7 @@ fn seeded_with(harness: &support::Harness, app: &mut App, prior_revert: bool) {
         ))
         .expect("create test session through daemon");
     let session_id = session.id;
-    let store = &harness.runtime.store;
+    let store = &harness.engine.store;
 
     if prior_revert {
         store
@@ -383,7 +383,7 @@ fn render_with(
     app: &mut App,
     width: u16,
     height: u16,
-    runtime: Option<&picogent::runtime::Runtime>,
+    runtime: Option<&picogent::runtime::UiRuntime>,
 ) -> String {
     let mut terminal = Terminal::new(TestBackend::new(width, height)).expect("terminal");
     terminal.draw(|frame| picogent::tui::ui::draw_with(frame, app, runtime)).expect("draw");
@@ -401,7 +401,7 @@ fn render_with(
 fn stored(harness: &support::Harness, app: &App) -> Vec<String> {
     let session = app.session_id.as_deref().expect("seeded session");
     harness
-        .runtime
+        .engine
         .store
         .transcript(session, None, 50)
         .unwrap()

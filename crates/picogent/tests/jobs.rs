@@ -35,7 +35,7 @@ fn local_chunk(
     harness
         .tokio
         .handle()
-        .block_on(harness.runtime.manager.shell.output(&job.id, cursor, 256 * 1024))
+        .block_on(harness.engine.manager.shell.output(&job.id, cursor, 256 * 1024))
         .map(|chunk| picogent::daemon::ShellChunk {
             text: chunk.text,
             cursor: chunk.cursor,
@@ -62,7 +62,7 @@ fn refresh_local_view(app: &mut App, harness: &support::Harness) {
     let Some(job) = harness
         .tokio
         .handle()
-        .block_on(harness.runtime.manager.shell.list(Some(&session)))
+        .block_on(harness.engine.manager.shell.list(Some(&session)))
         .into_iter()
         .find(|job| job.id == id)
     else {
@@ -256,7 +256,7 @@ fn an_empty_command_list_says_there_is_nothing() {
 fn viewing(harness: &support::Harness, command: &str) -> (App, String) {
     let handle = harness.tokio.handle();
     let job = handle
-        .block_on(harness.runtime.manager.shell.start(neurust::shell::Start {
+        .block_on(harness.engine.manager.shell.start(neurust::shell::Start {
             session_id: "ses_test".into(),
             command: command.into(),
             workdir: std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")),
@@ -272,7 +272,7 @@ fn viewing(harness: &support::Harness, command: &str) -> (App, String) {
 
     let mut app = harness.app();
     app.session_id = Some("ses_test".to_string());
-    app.jobs = handle.block_on(harness.runtime.manager.shell.list(Some("ses_test")));
+    app.jobs = handle.block_on(harness.engine.manager.shell.list(Some("ses_test")));
     app.jobs_index = 0;
     open_local_view(&mut app, &job, harness, true);
 

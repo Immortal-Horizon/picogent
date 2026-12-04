@@ -1,4 +1,4 @@
-use picogent::runtime::{FrontEnd, Runtime};
+use picogent::runtime::{FrontEnd, Runtime, UiRuntime};
 use picogent::tui::state::App;
 use std::sync::{Mutex, OnceLock};
 
@@ -105,7 +105,11 @@ fn acquire_daemon() -> DaemonLease {
 pub struct Harness {
     _daemon: DaemonLease,
     pub _dir: tempfile::TempDir,
-    pub runtime: Runtime,
+    /// UI-facing workspace view. App tests must not receive the engine runtime.
+    pub runtime: UiRuntime,
+    /// Daemon-owned runtime retained only for tests that seed or inspect engine state.
+    #[allow(dead_code, reason = "only tests that inspect daemon state access the engine")]
+    pub engine: Runtime,
     /// Kept, not built-and-dropped.
     ///
     /// Building the runtime used to be a temporary inside `harness()`, which
@@ -161,14 +165,15 @@ pub fn harness_configured<F: FnOnce(&std::path::Path)>(config: &str, seed: F) ->
         .enable_all()
         .build()
         .expect("tokio");
-    let runtime = tokio.block_on(Runtime::with_store(root, store, FrontEnd::Terminal)).expect("runtime");
+    let engine = tokio.block_on(Runtime::with_store(root, store, FrontEnd::Terminal)).expect("runtime");
     let daemon_workspace = tokio
-        .block_on(picogent::daemon::workspace_open(&runtime.cwd))
+        .block_on(picogent::daemon::workspace_open(&engine.cwd))
         .expect("open test workspace through daemon");
     assert_eq!(
         daemon_workspace["project"].as_str(),
-        Some(runtime.project.as_str()),
+        Some(engine.project.as_str()),
         "local and daemon runtimes must agree on workspace identity"
     );
-    Harness { _daemon: daemon, _dir: dir, runtime, tokio }
+    let runtime = tokio.block_on(UiRuntime::new(engine.cwd.clone())).expect("UI runtime");
+    Harness { _daemon: daemon, _dir: dir, runtime, engine, tokio }
 }

@@ -253,7 +253,7 @@ fn cancelling_a_delete_keeps_the_session() {
     assert!(!app.in_mode(ModeKind::Confirm), "the dialog should close");
     assert_eq!(app.status, "delete cancelled");
     let still_there = harness
-        .runtime
+        .engine
         .store
         .session(&session.id)
         .expect("the session lookup failed")
@@ -272,19 +272,19 @@ fn confirming_a_delete_removes_the_session_and_rehomes_the_app() {
     let mut app = harness.app();
     let doomed = open_session(&harness, &mut app);
     let other = make_session(&harness, "a bystander");
-    app.sessions = harness.runtime.sessions(20);
+    app.sessions = harness.engine.sessions(20);
     app.session_id = Some(doomed.id.clone());
 
     run(&harness, &mut app, "/delete");
     app.answer_confirm(&harness.runtime, harness.tokio.handle(), true);
 
     assert!(
-        harness.runtime.store.session(&doomed.id).unwrap().is_none(),
+        harness.engine.store.session(&doomed.id).unwrap().is_none(),
         "the session is still in the store"
     );
     assert_ne!(app.session_id.as_deref(), Some(doomed.id.as_str()), "the app is still on it");
     assert!(
-        harness.runtime.store.session(&other.id).unwrap().is_some(),
+        harness.engine.store.session(&other.id).unwrap().is_some(),
         "the other session was collaterally deleted"
     );
     assert!(notice(&app).contains("deleted"), "and the user is told: {}", last_notice(&app));
@@ -323,7 +323,7 @@ fn queue_lists_only_what_is_still_pending() {
     let mut app = harness.app();
     let session = open_session(&harness, &mut app);
     harness
-        .runtime
+        .engine
         .manager
         .admit(
             &session.id,
@@ -473,8 +473,8 @@ fn an_empty_toast_leaves_the_status_alone() {
 /// the command rather than the absence of a session.
 fn open_session(harness: &support::Harness, app: &mut App) -> neurust_store::Session {
     let session =
-        harness.tokio.block_on(harness.runtime.manager.create(Default::default())).expect("create");
-    app.sessions = harness.runtime.sessions(20);
+        harness.tokio.block_on(harness.engine.manager.create(Default::default())).expect("create");
+    app.sessions = harness.engine.sessions(20);
     app.session_id = Some(session.id.clone());
     session
 }
@@ -487,5 +487,5 @@ fn open_session(harness: &support::Harness, app: &mut App) -> neurust_store::Ses
 fn make_session(harness: &support::Harness, title: &str) -> neurust_store::Session {
     let options =
         neurust::session::CreateOptions { title: Some(title.to_string()), ..Default::default() };
-    harness.tokio.block_on(harness.runtime.manager.create(options)).expect("create a session")
+    harness.tokio.block_on(harness.engine.manager.create(options)).expect("create a session")
 }

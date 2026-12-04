@@ -205,7 +205,11 @@ fn a_skill_written_while_running_appears_after_reload() {
     assert!(!app.in_mode(ModeKind::Skills), "nothing to pick yet");
 
     write_skill(&harness.runtime.cwd, "release", "Cut a release", "Tag it.");
-    harness.tokio.block_on(harness.runtime.reload()).expect("reload");
+    harness
+        .tokio
+        .block_on(picogent::daemon::workspace_reload(&harness.runtime.cwd))
+        .expect("reload workspace through daemon");
+    harness.tokio.block_on(harness.runtime.refresh()).expect("refresh UI workspace view");
 
     app.command(&harness.runtime, harness.tokio.handle(), "/skills");
     assert!(app.in_mode(ModeKind::Skills), "the new skill should be listed");
@@ -221,13 +225,13 @@ fn a_skill_written_while_running_appears_after_reload() {
 fn the_skill_tool_follows_the_discovered_set() {
     let harness = seeded();
     assert!(
-        harness.runtime.tools.scope().get("skill").is_some(),
+        harness.engine.tools.scope().get("skill").is_some(),
         "a workspace with skills must offer the tool"
     );
 
     let empty = support::harness();
     assert!(
-        empty.runtime.tools.scope().get("skill").is_none(),
+        empty.engine.tools.scope().get("skill").is_none(),
         "a workspace with no skills must not advertise the tool"
     );
 }
@@ -240,13 +244,13 @@ fn the_skill_tool_follows_the_discovered_set() {
 #[test]
 fn a_deleted_skill_stops_being_offered() {
     let harness = seeded();
-    assert!(harness.runtime.tools.scope().get("skill").is_some());
+    assert!(harness.engine.tools.scope().get("skill").is_some());
 
     std::fs::remove_dir_all(harness.runtime.cwd.join("skills")).expect("remove");
-    harness.tokio.block_on(harness.runtime.reload()).expect("reload");
+    harness.tokio.block_on(harness.engine.reload()).expect("reload");
 
     assert!(
-        harness.runtime.tools.scope().get("skill").is_none(),
+        harness.engine.tools.scope().get("skill").is_none(),
         "a tool whose whole catalog was deleted is a tool that only fails"
     );
 }

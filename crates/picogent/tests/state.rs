@@ -232,7 +232,7 @@ fn rename_from_the_palette_actually_renames() {
 
     app.command(&harness.runtime, &handle, "/rename the name I typed");
 
-    let stored = harness.runtime.store.session(&session).expect("read").expect("a session");
+    let stored = harness.engine.store.session(&session).expect("read").expect("a session");
     assert_eq!(
         stored.title.as_deref(),
         Some("the name I typed"),
@@ -364,7 +364,7 @@ fn a_step_with_no_usage_prints_nothing() {
 #[test]
 fn the_view_total_matches_the_session_row() {
     let harness = harness();
-    let store = &harness.runtime.store;
+    let store = &harness.engine.store;
     let session = harness
         .tokio
         .block_on(picogent::daemon::create_session(
@@ -440,7 +440,7 @@ fn the_view_total_matches_the_session_row() {
 #[test]
 fn reopening_a_session_restores_its_totals() {
     let harness = harness();
-    let store = &harness.runtime.store;
+    let store = &harness.engine.store;
     let sessions = ["session a", "session b"]
         .into_iter()
         .map(|title| {

@@ -41,8 +41,8 @@ fn three_sessions(harness: &support::Harness, app: &mut App) -> SessionIds {
     }
     let user_message = format!("{}_user", ids[1]);
     let assistant_message = format!("{}_assistant", ids[1]);
-    publish_message(&harness.runtime.store, &ids[1], &user_message, 0);
-    publish_message(&harness.runtime.store, &ids[1], &assistant_message, 1);
+    publish_message(&harness.engine.store, &ids[1], &user_message, 0);
+    publish_message(&harness.engine.store, &ids[1], &assistant_message, 1);
     app.sessions = harness
         .tokio
         .block_on(picogent::daemon::sessions(&harness.runtime.cwd, 20))

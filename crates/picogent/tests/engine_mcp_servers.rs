@@ -233,10 +233,10 @@ async fn a_missing_server_binary_names_the_command() {
     assert!(err.contains("could not start"), "unhelpful error: {err}");
 }
 
-/// An end-to-end pass through the registry: a real subprocess server's tool
-/// appears in the tool registry and reaches the server when invoked.
+/// A tool discovered through the legacy stdio factory stays unusable because
+/// that transport cannot bind a per-call broker fence.
 #[tokio::test]
-async fn an_mcp_tool_joins_the_registry_and_works() {
+async fn an_mcp_tool_rejects_a_legacy_unfenced_transport() {
     let dir = tempfile::tempdir().unwrap();
     let transcript = dir.path().join("transcript.jsonl");
     let environment = HashMap::from([(
@@ -270,10 +270,15 @@ async fn an_mcp_tool_joins_the_registry_and_works() {
         discovered.description()
     );
 
-    let output = discovered
+    let error = discovered
         .execute(&context(), json!({"text": "hello from the model"}))
         .await
-        .expect("the call should succeed");
-    assert_eq!(output.text, "hello from the model");
-    assert_eq!(output.metadata["server"], "fixture");
+        .expect_err("a legacy transport must not receive an unfenced tool call");
+    match error {
+        neurust::Error::Tool { tool, message } => {
+            assert_eq!(tool, "mcp");
+            assert!(message.contains("does not support fenced call capabilities"), "{message}");
+        }
+        error => panic!("unexpected error from an unfenced MCP transport: {error:?}"),
+    }
 }
