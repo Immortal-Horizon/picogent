@@ -5,7 +5,7 @@ use crate::runtime::Runtime;
 use neurust::bus::{Event, kind};
 use neurust::session::{Attachment, AttachmentKind, PromptInput};
 use neurust_store::{PartKind, Role};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 
 #[derive(serde::Deserialize)]
@@ -396,6 +396,9 @@ pub struct App {
     pub prompt_history: Vec<String>,
     pub prompt_history_index: Option<usize>,
     pub attachments: Vec<Attachment>,
+    /// Durable inbox IDs retained for prompt submissions whose acknowledgement
+    /// was lost, keyed by session and the exact serialized input.
+    pending_prompt_ids: HashMap<(String, String), String>,
     /// Whether the activity inspector should share the transcript on wide terminals.
     pub inspector_open: bool,
     /// Sessions with a turn in flight.
@@ -865,6 +868,7 @@ impl App {
             prompt_history: Vec::new(),
             prompt_history_index: None,
             attachments: Vec::new(),
+            pending_prompt_ids: HashMap::new(),
             inspector_open,
             running: HashSet::new(),
             running_since: None,
@@ -1951,6 +1955,21 @@ impl App {
         }
         let mut input = PromptInput::new(text);
         input.attachments = attachments;
+        let fingerprint = serde_json::to_string(&input).map_err(|error| error.to_string());
+        let fingerprint = match fingerprint {
+            Ok(fingerprint) => fingerprint,
+            Err(error) => {
+                self.set_status(format!("could not prepare prompt: {error}"));
+                return;
+            }
+        };
+        let pending_key = (session_id.clone(), fingerprint);
+        let inbox_id = self
+            .pending_prompt_ids
+            .entry(pending_key.clone())
+            .or_insert_with(neurust::id::inbox)
+            .clone();
+        input.id = Some(inbox_id);
         let queued = self.running();
         let mode =
             self.open_session().map_or("terminal", |session| match session.permission_mode {
@@ -1967,9 +1986,12 @@ impl App {
             queued,
         ));
         if let Err(err) = result {
-            self.set_status(format!("could not send the prompt: {err}"));
+            self.set_status(format!(
+                "prompt acceptance was not confirmed; retrying unchanged text is safe: {err}"
+            ));
             return;
         }
+        self.pending_prompt_ids.remove(&pending_key);
         self.push_row(Row::User { id: String::new(), text: display_text });
         if self.prompt_history.last() != Some(&typed) {
             self.prompt_history.push(typed);
