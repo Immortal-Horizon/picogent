@@ -451,6 +451,43 @@ impl ConfigWalk {
         self.apply_edit(area, &path, key, value, &original).map_err(ConfigEditError::Other)
     }
 
+    /// Applies several keys to one config document with one disk replacement.
+    pub fn set_many(
+        &mut self,
+        area: ConfigArea,
+        updates: &[(String, Value)],
+    ) -> Result<(), ConfigEditError> {
+        if updates.is_empty() {
+            return Ok(());
+        }
+        let path = self.target_for(area);
+        let cached = self.layers.iter().find(|layer| layer.path == path);
+        let original = match fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound && cached.is_some() => {
+                let (key, value) = &updates[0];
+                return Err(ConfigEditError::MissingFile(PendingConfigEdit {
+                    area,
+                    path,
+                    key: key.clone(),
+                    value: Some(value.clone()),
+                }));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => "{}\n".to_string(),
+            Err(error) => {
+                return Err(ConfigEditError::Other(format!(
+                    "cannot read {}: {error}",
+                    path.display()
+                )));
+            }
+        };
+        let updated = updates
+            .iter()
+            .try_fold(original, |contents, (key, value)| patch_jsonc(&contents, key, value))
+            .map_err(ConfigEditError::Other)?;
+        self.apply_document(area, &path, updated).map_err(ConfigEditError::Other)
+    }
+
     /// Remove one key from the selected JSONC layer without serializing the
     /// rest of the document.
     pub fn remove(&mut self, area: ConfigArea, key: &str) -> Result<(), ConfigEditError> {

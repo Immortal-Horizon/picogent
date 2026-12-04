@@ -121,6 +121,29 @@ pub fn dispatch(args: Cli) -> Result<(), String> {
         let agents = tokio.block_on(daemon::configured_agents(&cwd))?;
         return commands::print_agents(&agents, id.clone(), *list);
     }
+    if let Some(cli::Commands::Config { agent, model, show }) = &args.command {
+        let mut updates = Vec::new();
+        if let Some(agent) = agent {
+            updates.push(("defaultAgent".to_string(), serde_json::json!(agent)));
+        }
+        if let Some(model) = model {
+            updates.push(("model".to_string(), serde_json::json!(model)));
+        }
+        let tree = if updates.is_empty() {
+            tokio.block_on(daemon::workspace_config_snapshot(&cwd))?.tree
+        } else {
+            let response = tokio.block_on(daemon::workspace_config_set_many(
+                &cwd,
+                config_model::ConfigArea::Global,
+                updates,
+            ))?;
+            response["snapshot"]["tree"].clone()
+        };
+        if *show {
+            println!("{}", serde_json::to_string_pretty(&tree).map_err(|error| error.to_string())?);
+        }
+        return Ok(());
+    }
     if let Some(cli::Commands::Credentials { command }) = &args.command {
         return match command {
             cli::CredentialCommands::Status {} => {

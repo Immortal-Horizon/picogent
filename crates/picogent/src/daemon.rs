@@ -1024,6 +1024,18 @@ where
                     Err(error) => ("error", serde_json::json!({"error": error})),
                 }
             }
+            "workspace.config.set_many" => {
+                let result = match (request.workspace.as_deref(), request.mode.as_deref()) {
+                    (Some(workspace), Some(mode)) => {
+                        apply_workspace_config_set_many(&state, workspace, mode, request.data).await
+                    }
+                    _ => Err("workspace.config.set_many requires workspace and mode".to_string()),
+                };
+                match result {
+                    Ok(data) => ("ok", data),
+                    Err(error) => ("error", serde_json::json!({"error": error})),
+                }
+            }
             "provider.secrets.set" => {
                 let result = match (request.workspace.as_deref(), request.mode.as_deref()) {
                     (Some(workspace), Some(mode)) => {
@@ -1552,6 +1564,54 @@ async fn apply_workspace_config_set(
         }
     }
 
+    let reload = runtime.reload().await?;
+    let snapshot = runtime_config_snapshot(&runtime)?;
+    Ok(serde_json::json!({
+        "snapshot": snapshot,
+        "reconnected": reload.reconnected,
+        "removed": reload.removed,
+        "failed": reload.failed,
+        "tools": reload.tools,
+    }))
+}
+
+async fn apply_workspace_config_set_many(
+    state: &DaemonState,
+    workspace: &str,
+    mode: &str,
+    data: serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    let area: crate::config_model::ConfigArea =
+        serde_json::from_value(data.get("area").cloned().ok_or("config update requires an area")?)
+            .map_err(|error| format!("invalid config area: {error}"))?;
+    let raw_updates = data
+        .get("updates")
+        .and_then(serde_json::Value::as_array)
+        .filter(|updates| !updates.is_empty())
+        .ok_or("config update requires at least one update")?;
+    let updates = raw_updates
+        .iter()
+        .map(|update| {
+            let key = update
+                .get("key")
+                .and_then(serde_json::Value::as_str)
+                .filter(|key| !key.is_empty())
+                .ok_or("config update requires a key")?;
+            if key.split('.').any(|part| part.is_empty() || part == "..") {
+                return Err("config key contains an invalid path component".to_string());
+            }
+            let value = update.get("value").cloned().ok_or("config update requires a value")?;
+            Ok((key.to_string(), value))
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    let runtime = state.runtime(workspace, mode).await?;
+    {
+        let mut walk = runtime
+            .config_walk
+            .lock()
+            .map_err(|_| "workspace config is unavailable".to_string())?;
+        walk.set_many(area, &updates).map_err(|error| error.to_string())?;
+    }
     let reload = runtime.reload().await?;
     let snapshot = runtime_config_snapshot(&runtime)?;
     Ok(serde_json::json!({
@@ -3676,6 +3736,30 @@ pub async fn workspace_config_set(
             }));
     }
     Ok(response.data)
+}
+
+#[cfg(any(unix, windows))]
+pub async fn workspace_config_set_many(
+    workspace: &std::path::Path,
+    area: crate::config_model::ConfigArea,
+    updates: Vec<(String, serde_json::Value)>,
+) -> Result<serde_json::Value, String> {
+    let workspace = workspace.to_string_lossy();
+    let updates = updates
+        .into_iter()
+        .map(|(key, value)| serde_json::json!({"key": key, "value": value}))
+        .collect::<Vec<_>>();
+    let response = request(
+        "workspace.config.set_many",
+        Some(&workspace),
+        Some("terminal"),
+        None,
+        None,
+        None,
+        serde_json::json!({"area": area, "updates": updates}),
+    )
+    .await?;
+    successful_data(response, "workspace.config.set_many")
 }
 
 #[cfg(any(unix, windows))]
