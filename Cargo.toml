@@ -21,6 +21,7 @@ neurust-store = "1.0.0"
 neurust-tools = "1.0.0"
 
 anyhow = "1"
+fs2 = "0.4"
 clap = { version = "4", features = ["derive", "wrap_help"] }
 chrono = "0.4"
 chrono-tz = "0.10"

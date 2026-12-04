@@ -829,22 +829,79 @@ fn socket_path() -> PathBuf {
     crate::paths::state_dir().join("runtime").join("daemon.sock")
 }
 
+#[cfg(any(unix, test))]
+fn try_exclusive_file_lock(file: &std::fs::File, path: &std::path::Path) -> Result<(), String> {
+    use fs2::FileExt;
+
+    file.try_lock_exclusive().map_err(|error| {
+        if error.kind() == std::io::ErrorKind::WouldBlock {
+            "another Picogent daemon owns the startup lock".to_owned()
+        } else {
+            format!("cannot acquire daemon lock {}: {error}", path.display())
+        }
+    })
+}
+
+#[cfg(unix)]
+fn acquire_daemon_lock(directory: &std::path::Path) -> Result<std::fs::File, String> {
+    use std::fs::OpenOptions;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+
+    let path = directory.join("daemon.lock");
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .mode(0o600)
+        .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW)
+        .open(&path)
+        .map_err(|error| format!("cannot open daemon lock {}: {error}", path.display()))?;
+    let metadata = file
+        .metadata()
+        .map_err(|error| format!("cannot inspect daemon lock {}: {error}", path.display()))?;
+    // SAFETY: `geteuid` takes no pointers and returns the effective UID of this process.
+    let effective_uid = unsafe { libc::geteuid() };
+    if !metadata.file_type().is_file() || metadata.uid() != effective_uid || metadata.nlink() != 1 {
+        return Err(format!("refusing unsafe daemon lock file {}", path.display()));
+    }
+    file.set_permissions(std::fs::Permissions::from_mode(0o600))
+        .map_err(|error| format!("cannot protect daemon lock {}: {error}", path.display()))?;
+    try_exclusive_file_lock(&file, &path)?;
+    Ok(file)
+}
+
 #[cfg(unix)]
 pub async fn serve() -> Result<(), String> {
     use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
     use tokio::net::UnixListener;
 
     let path = socket_path();
-    let state = Arc::new(DaemonState::new()?);
     let parent =
         path.parent().ok_or_else(|| "daemon socket has no parent directory".to_string())?;
     std::fs::create_dir_all(parent)
         .map_err(|err| format!("cannot create daemon directory {}: {err}", parent.display()))?;
+    let parent_metadata = std::fs::symlink_metadata(parent).map_err(|error| {
+        format!("cannot inspect daemon directory {}: {error}", parent.display())
+    })?;
+    // SAFETY: `geteuid` takes no pointers and returns the effective UID of this process.
+    let effective_uid = unsafe { libc::geteuid() };
+    if !parent_metadata.file_type().is_dir() || parent_metadata.uid() != effective_uid {
+        return Err(format!("refusing unsafe daemon directory {}", parent.display()));
+    }
     std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))
         .map_err(|err| format!("cannot protect daemon directory {}: {err}", parent.display()))?;
+    let _daemon_lock = acquire_daemon_lock(parent)?;
+    let state = Arc::new(DaemonState::new()?);
 
     match std::fs::symlink_metadata(&path) {
         Ok(metadata) if metadata.file_type().is_socket() => {
+            if metadata.uid() != effective_uid {
+                return Err(format!(
+                    "refusing daemon socket owned by another uid: {}",
+                    path.display()
+                ));
+            }
             match tokio::net::UnixStream::connect(&path).await {
                 Ok(_) => return Err("picogent daemon is already accepting connections".to_string()),
                 Err(err)
@@ -873,9 +930,13 @@ pub async fn serve() -> Result<(), String> {
         .map_err(|err| format!("cannot bind daemon socket {}: {err}", path.display()))?;
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
         .map_err(|err| format!("cannot protect daemon socket {}: {err}", path.display()))?;
-    let socket_owner = std::fs::symlink_metadata(&path)
-        .map_err(|err| format!("cannot inspect daemon socket owner: {err}"))?
-        .uid();
+    let socket_metadata = std::fs::symlink_metadata(&path)
+        .map_err(|err| format!("cannot inspect daemon socket owner: {err}"))?;
+    if !socket_metadata.file_type().is_socket() || socket_metadata.uid() != effective_uid {
+        return Err(format!("daemon socket identity changed during startup: {}", path.display()));
+    }
+    let socket_owner = socket_metadata.uid();
+    let socket_identity = (socket_metadata.dev(), socket_metadata.ino());
     tracing::info!(socket = %path.display(), "daemon listening");
 
     let (shutdown, mut stopped) = tokio::sync::watch::channel(false);
@@ -904,6 +965,13 @@ pub async fn serve() -> Result<(), String> {
     }
     state.shutdown_workspaces().await;
     drop(listener);
+    let current_socket = std::fs::symlink_metadata(&path)
+        .map_err(|err| format!("cannot inspect daemon socket during shutdown: {err}"))?;
+    if !current_socket.file_type().is_socket()
+        || (current_socket.dev(), current_socket.ino()) != socket_identity
+    {
+        return Err(format!("refusing to remove replaced daemon socket {}", path.display()));
+    }
     std::fs::remove_file(&path)
         .map_err(|err| format!("cannot remove daemon socket {}: {err}", path.display()))?;
     Ok(())
@@ -3007,6 +3075,42 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn daemon_file_lock_is_exclusive_and_released_with_its_handle() {
+        let directory = tempfile::tempdir().expect("temporary lock directory");
+        let path = directory.path().join("daemon.lock");
+        let first = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&path)
+            .expect("first lock handle");
+        try_exclusive_file_lock(&first, &path).expect("first owner acquires lock");
+
+        let second = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .expect("second lock handle");
+        assert!(try_exclusive_file_lock(&second, &path).is_err());
+
+        drop(first);
+        try_exclusive_file_lock(&second, &path).expect("lock releases when owner exits");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn daemon_lock_file_is_private_and_refuses_a_second_owner() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = tempfile::tempdir().expect("temporary lock directory");
+        let first = acquire_daemon_lock(directory.path()).expect("first daemon owns lock");
+        let metadata = first.metadata().expect("lock metadata");
+        assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
+        assert!(acquire_daemon_lock(directory.path()).is_err());
+    }
 
     #[test]
     fn interrupted_scheduled_execution_recovers_as_outcome_unknown() {

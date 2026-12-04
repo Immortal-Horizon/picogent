@@ -46,10 +46,12 @@ unicode-segmentation = "1"
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_Threading"] }
 
-[target.'cfg(target_os = "linux")'.dependencies]
+[target.'cfg(unix)'.dependencies]
+fs2.workspace = true
 libc = "0.2"
 
 [dev-dependencies]
+fs2.workspace = true
 tempfile = "3"
 
 [lints]
