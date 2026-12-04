@@ -2722,7 +2722,7 @@ impl App {
         let model = self
             .open_session()
             .and_then(|session| session.model_ref.clone())
-            .or_else(|| runtime.config.model.clone());
+            .or_else(|| runtime.config().ok().and_then(|config| config.model));
         let Some((provider, name)) = model.as_deref().and_then(|value| value.split_once('/'))
         else {
             return false;

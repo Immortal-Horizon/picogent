@@ -85,10 +85,11 @@ async fn ui_runtime_uses_only_the_redacted_daemon_config_snapshot() {
         database_before_ui,
         "the UI changed the daemon's durable database"
     );
-    assert_eq!(runtime.config.model.as_deref(), Some("original/model"));
-    assert!(!runtime.config.document.to_string().contains("client-secret"));
+    let ui_config = runtime.config().expect("latest daemon UI config");
+    assert_eq!(ui_config.model.as_deref(), Some("original/model"));
+    assert!(!ui_config.document.to_string().contains("client-secret"));
     let provider =
-        picogent::tui::providers::ProviderDraft::from_config("original", &runtime.config.document);
+        picogent::tui::providers::ProviderDraft::from_config("original", &ui_config.document);
     assert!(provider.api_key_configured, "redacted UI should know a key exists");
     assert!(provider.api_key.is_empty(), "redacted UI config must not contain the key");
 

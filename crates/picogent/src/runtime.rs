@@ -187,7 +187,6 @@ pub struct Runtime {
 pub struct UiRuntime {
     pub cwd: PathBuf,
     pub identity: Arc<neurust::Identity>,
-    pub config: Config,
     pub config_walk: std::sync::Mutex<ConfigWalk>,
     pub settings: Settings,
     pub settings_problems: Vec<String>,
@@ -213,7 +212,6 @@ impl UiRuntime {
         Ok(Self {
             cwd,
             identity,
-            config,
             config_walk: std::sync::Mutex::new(config_walk),
             settings,
             settings_problems,
@@ -230,6 +228,18 @@ impl UiRuntime {
     #[must_use]
     pub fn commands(&self) -> Vec<Command> {
         self.commands.clone()
+    }
+
+    /// Returns the latest configuration snapshot received from the daemon.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the UI config snapshot lock is unavailable.
+    pub fn config(&self) -> Result<Config, String> {
+        self.config_walk
+            .lock()
+            .map(|walk| walk.structured.clone())
+            .map_err(|_| "workspace config is unavailable".to_string())
     }
 }
 
