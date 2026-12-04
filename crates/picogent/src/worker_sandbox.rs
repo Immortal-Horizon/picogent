@@ -1660,7 +1660,7 @@ mod tests {
     }
 
     struct RouteFixture {
-        worker: bool,
+        worker: Option<neurust::tool::worker::WorkerTool>,
         daemon_service: bool,
         daemon_for_flagged_input: bool,
     }
@@ -1675,7 +1675,7 @@ mod tests {
         }
 
         fn worker_spec(&self) -> Option<neurust::tool::worker::WorkerTool> {
-            self.worker.then_some(neurust::tool::worker::WorkerTool::Read)
+            self.worker.clone()
         }
 
         fn runs_in_daemon(&self) -> bool {
@@ -1705,18 +1705,36 @@ mod tests {
     #[test]
     fn only_explicit_daemon_services_can_bypass_the_worker() {
         let ordinary =
-            RouteFixture { worker: false, daemon_service: false, daemon_for_flagged_input: false };
+            RouteFixture { worker: None, daemon_service: false, daemon_for_flagged_input: false };
         let question =
-            RouteFixture { worker: false, daemon_service: true, daemon_for_flagged_input: false };
-        let worker =
-            RouteFixture { worker: true, daemon_service: false, daemon_for_flagged_input: false };
-        let dynamic =
-            RouteFixture { worker: true, daemon_service: false, daemon_for_flagged_input: true };
+            RouteFixture { worker: None, daemon_service: true, daemon_for_flagged_input: false };
+        let worker = RouteFixture {
+            worker: Some(neurust::tool::worker::WorkerTool::Read),
+            daemon_service: false,
+            daemon_for_flagged_input: false,
+        };
+        let dynamic = RouteFixture {
+            worker: Some(neurust::tool::worker::WorkerTool::Read),
+            daemon_service: false,
+            daemon_for_flagged_input: true,
+        };
+        let websearch = RouteFixture {
+            worker: Some(neurust::tool::worker::WorkerTool::WebSearch {
+                config: neurust::tool::worker::WebSearchWorkerConfig {
+                    provider: None,
+                    providers: std::collections::HashMap::new(),
+                    user_agent: "agent-test/1".into(),
+                },
+            }),
+            daemon_service: false,
+            daemon_for_flagged_input: false,
+        };
 
         let input = serde_json::Value::Null;
         assert_eq!(execution_route(&ordinary, &input), ToolExecutionRoute::Reject);
         assert_eq!(execution_route(&question, &input), ToolExecutionRoute::DaemonService);
         assert_eq!(execution_route(&worker, &input), ToolExecutionRoute::Worker);
+        assert_eq!(execution_route(&websearch, &input), ToolExecutionRoute::Worker);
         assert_eq!(
             execution_route(&dynamic, &serde_json::json!({"daemonRead": true})),
             ToolExecutionRoute::DaemonService
