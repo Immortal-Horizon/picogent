@@ -653,6 +653,24 @@ impl SandboxedMcpTransport {
             (_, Some(_)) => return Err("only MCP tools/call may receive egress authority".into()),
             _ => {}
         }
+        if let Some(context) = context
+            && !context.egress_policy.tools.is_empty()
+        {
+            let grant = context
+                .egress_policy
+                .tools
+                .iter()
+                .find(|grant| grant.name == context.tool)
+                .ok_or_else(|| "scheduled MCP call has no exact tool resource grant".to_owned())?;
+            if self.spec.memory_bytes > grant.memory_bytes
+                || self.spec.process_count > grant.process_count
+            {
+                return Err(format!(
+                    "scheduled MCP grant for `{}` is below its persistent server ceiling; lower that server's memoryBytes/processCount or raise the task grant",
+                    context.tool
+                ));
+            }
+        }
         let mut session_guard = self.state.lock().await;
         let session = session_guard.as_mut().ok_or_else(|| "MCP worker is closed".to_owned())?;
         let (scope, grant) = if let Some(context) = context {

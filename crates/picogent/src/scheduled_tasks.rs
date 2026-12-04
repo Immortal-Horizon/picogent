@@ -12,7 +12,13 @@ const VERIFIED_SCHEDULED_WORKER_TOOLS: &[&str] =
 /// Whether a task grant names a tool that the verified worker executor accepts.
 #[must_use]
 pub fn has_verified_worker_backend(name: &str) -> bool {
-    VERIFIED_SCHEDULED_WORKER_TOOLS.contains(&name)
+    VERIFIED_SCHEDULED_WORKER_TOOLS.contains(&name) || is_mcp_tool_name(name)
+}
+
+fn is_mcp_tool_name(name: &str) -> bool {
+    let Some(namespaced) = name.strip_prefix("mcp__") else { return false };
+    let Some((server, tool)) = namespaced.split_once("__") else { return false };
+    !server.is_empty() && !tool.is_empty() && !name.chars().any(char::is_control)
 }
 
 #[derive(Clone, Debug)]
@@ -591,6 +597,14 @@ overdue = "within_grace"
         assert_eq!(parsed.tasks[0].id, "review-project");
         assert_eq!(parsed.tasks[0].policy.tools[0].resources, ["src/**"]);
         assert!(!parsed.tasks[0].policy.allow_hardlink_writes);
+    }
+
+    #[test]
+    fn scheduled_mcp_grants_require_a_namespaced_server_and_tool() {
+        assert!(has_verified_worker_backend("mcp__docs__search"));
+        assert!(!has_verified_worker_backend("mcp__"));
+        assert!(!has_verified_worker_backend("mcp__docs"));
+        assert!(!has_verified_worker_backend("mcp__docs__"));
     }
 
     #[test]
