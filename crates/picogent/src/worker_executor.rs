@@ -326,11 +326,13 @@ impl LinuxSandboxExecutor {
         let mut request = capabilities.worker_request(
             tool.as_ref(),
             input,
-            execution_id.clone(),
-            1,
-            context.session_id.clone(),
-            capabilities.policy_generation,
-            context.call_id.clone(),
+            neurust::tool::WorkerCallIdentity {
+                execution_id: execution_id.clone(),
+                fence_generation: 1,
+                session_id: context.session_id.clone(),
+                policy_generation: capabilities.policy_generation,
+                call_id: context.call_id.clone(),
+            },
         )?;
         let pinned_executables = pin_shell_executables(&mut request)?;
         let limits = WorkerLimits {
@@ -439,11 +441,13 @@ impl LinuxSandboxExecutor {
         let mut request = capabilities.worker_request(
             tool.as_ref(),
             input.clone(),
-            execution_id.clone(),
-            1,
-            context.session_id.clone(),
-            capabilities.policy_generation,
-            context.call_id.clone(),
+            neurust::tool::WorkerCallIdentity {
+                execution_id: execution_id.clone(),
+                fence_generation: 1,
+                session_id: context.session_id.clone(),
+                policy_generation: capabilities.policy_generation,
+                call_id: context.call_id.clone(),
+            },
         )?;
         let workspace_root = context
             .workspace_root
@@ -547,11 +551,13 @@ impl LinuxSandboxExecutor {
         let request = capabilities.worker_request(
             tool.as_ref(),
             input,
-            execution_id,
-            1,
-            context.session_id.clone(),
-            capabilities.policy_generation,
-            context.call_id.clone(),
+            neurust::tool::WorkerCallIdentity {
+                execution_id,
+                fence_generation: 1,
+                session_id: context.session_id.clone(),
+                policy_generation: capabilities.policy_generation,
+                call_id: context.call_id.clone(),
+            },
         )?;
         let limits = WorkerLimits {
             memory_bytes: request.capabilities.memory_bytes,
