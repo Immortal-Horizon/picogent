@@ -682,7 +682,9 @@ impl ToolExecutor for UnsupportedSandboxExecutor {
     ) -> BoxFuture<'a, neurust::Result<ToolOutput>> {
         Box::pin(async move {
             match execution_route(tool.as_ref(), &input) {
-                ToolExecutionRoute::DaemonService => return tool.execute(context, input).await,
+                ToolExecutionRoute::DaemonService => {
+                    return tool.execute_with_capabilities(context, input, _capabilities).await;
+                }
                 ToolExecutionRoute::Worker | ToolExecutionRoute::Reject => {}
             }
             Err(Error::tool(tool.name(), "verified worker sandbox is unavailable on this platform"))
