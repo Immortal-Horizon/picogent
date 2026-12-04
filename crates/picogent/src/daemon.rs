@@ -1311,21 +1311,48 @@ where
             "checkpoint.list" | "checkpoint.create" | "checkpoint.apply" => {
                 let operation = match request.operation.as_str() {
                     "checkpoint.list" => Ok(crate::checkpoints::Operation::List),
-                    "checkpoint.create" => request
-                        .data
-                        .get("name")
-                        .and_then(serde_json::Value::as_str)
-                        .map(|name| crate::checkpoints::Operation::Create { name: name.to_owned() })
-                        .ok_or_else(|| "checkpoint.create requires a name".to_owned()),
+                    "checkpoint.create" => {
+                        match request.data.get("name").and_then(serde_json::Value::as_str) {
+                            Some(name) => {
+                                let grants = request
+                                    .data
+                                    .get("approved_hardlink_paths")
+                                    .cloned()
+                                    .unwrap_or_else(|| serde_json::json!([]));
+                                serde_json::from_value::<Vec<String>>(grants)
+                                    .map(|approved_hardlink_paths| {
+                                        crate::checkpoints::Operation::Create {
+                                            name: name.to_owned(),
+                                            approved_hardlink_paths,
+                                        }
+                                    })
+                                    .map_err(|error| {
+                                        format!("invalid hard-link override list: {error}")
+                                    })
+                            }
+                            None => Err("checkpoint.create requires a name".to_owned()),
+                        }
+                    }
                     "checkpoint.apply" => request
                         .data
                         .get("checkpoint")
                         .cloned()
                         .ok_or_else(|| "checkpoint.apply requires a checkpoint".to_owned())
                         .and_then(|checkpoint| {
+                            let approved_hardlink_paths = request
+                                .data
+                                .get("approved_hardlink_paths")
+                                .cloned()
+                                .unwrap_or_else(|| serde_json::json!([]));
+                            let approved_hardlink_paths =
+                                serde_json::from_value::<Vec<String>>(approved_hardlink_paths)
+                                    .map_err(|error| {
+                                        format!("invalid hard-link override list: {error}")
+                                    })?;
                             serde_json::from_value::<crate::checkpoints::Checkpoint>(checkpoint)
                                 .map(|checkpoint| crate::checkpoints::Operation::Apply {
                                     checkpoint,
+                                    approved_hardlink_paths,
                                 })
                                 .map_err(|error| format!("invalid checkpoint: {error}"))
                         }),
@@ -5222,6 +5249,7 @@ pub async fn checkpoint_list(
 pub async fn checkpoint_create(
     workspace: &std::path::Path,
     name: &str,
+    approved_hardlink_paths: &[String],
 ) -> Result<crate::checkpoints::Checkpoint, String> {
     let response = request(
         "checkpoint.create",
@@ -5230,7 +5258,7 @@ pub async fn checkpoint_create(
         None,
         None,
         None,
-        serde_json::json!({"name": name}),
+        serde_json::json!({"name": name, "approved_hardlink_paths": approved_hardlink_paths}),
     )
     .await?;
     serde_json::from_value(successful_data(response, "checkpoint.create")?)
@@ -5241,6 +5269,7 @@ pub async fn checkpoint_create(
 pub async fn checkpoint_apply(
     workspace: &std::path::Path,
     checkpoint: &crate::checkpoints::Checkpoint,
+    approved_hardlink_paths: &[String],
 ) -> Result<(), String> {
     let response = request(
         "checkpoint.apply",
@@ -5249,7 +5278,10 @@ pub async fn checkpoint_apply(
         None,
         None,
         None,
-        serde_json::json!({"checkpoint": checkpoint}),
+        serde_json::json!({
+            "checkpoint": checkpoint,
+            "approved_hardlink_paths": approved_hardlink_paths,
+        }),
     )
     .await?;
     successful_data(response, "checkpoint.apply").map(|_| ())

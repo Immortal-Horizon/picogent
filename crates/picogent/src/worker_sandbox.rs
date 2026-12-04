@@ -104,6 +104,47 @@ pub(crate) fn first_workspace_hardlink(root: &Path) -> Result<Option<PathBuf>, S
     Ok(None)
 }
 
+/// Find every workspace file whose inode has another hard link. A finite cap
+/// keeps warning requests bounded; exceeding it fails closed for writes.
+#[cfg(target_os = "linux")]
+pub(crate) fn workspace_hardlinks(root: &Path) -> Result<Vec<PathBuf>, String> {
+    use std::os::unix::fs::MetadataExt;
+
+    const MAX_WARNINGS: usize = 64;
+    let root = root
+        .canonicalize()
+        .map_err(|error| format!("cannot resolve workspace for hard-link scan: {error}"))?;
+    let mut pending = vec![root.clone()];
+    let mut found = Vec::new();
+    while let Some(directory) = pending.pop() {
+        let entries = std::fs::read_dir(&directory).map_err(|error| {
+            format!("cannot inspect workspace directory {}: {error}", directory.display())
+        })?;
+        for entry in entries {
+            let entry = entry.map_err(|error| format!("cannot read workspace entry: {error}"))?;
+            let path = entry.path();
+            let metadata = std::fs::symlink_metadata(&path).map_err(|error| {
+                format!("cannot inspect workspace entry {}: {error}", path.display())
+            })?;
+            if metadata.file_type().is_symlink() {
+                continue;
+            }
+            if metadata.is_dir() {
+                pending.push(path);
+            } else if metadata.is_file() && metadata.nlink() > 1 {
+                found.push(path.strip_prefix(&root).unwrap_or(&path).to_path_buf());
+                if found.len() > MAX_WARNINGS {
+                    return Err(format!(
+                        "workspace contains more than {MAX_WARNINGS} hard-linked files; remove hard links before writing"
+                    ));
+                }
+            }
+        }
+    }
+    found.sort();
+    Ok(found)
+}
+
 struct SensitiveWorkspaceMount {
     path: PathBuf,
 }
@@ -1522,6 +1563,25 @@ pub(crate) fn find_executable(name: &str) -> Result<PathBuf, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn workspace_hardlink_scan_returns_sorted_relative_paths() {
+        let directory = tempfile::tempdir().expect("temporary root");
+        let workspace = directory.path().join("workspace");
+        std::fs::create_dir(&workspace).expect("workspace directory");
+        std::fs::write(workspace.join("z.txt"), "linked z").expect("first file");
+        std::fs::write(workspace.join("a.txt"), "linked a").expect("second file");
+        std::fs::hard_link(workspace.join("z.txt"), directory.path().join("outside-z"))
+            .expect("first external hard link");
+        std::fs::hard_link(workspace.join("a.txt"), directory.path().join("outside-a"))
+            .expect("second external hard link");
+
+        assert_eq!(
+            workspace_hardlinks(&workspace).expect("hard-link scan"),
+            vec![PathBuf::from("a.txt"), PathBuf::from("z.txt")]
+        );
+    }
 
     #[test]
     fn external_working_directories_require_an_explicit_workspace_mount() {

@@ -31,6 +31,26 @@ pub(crate) struct LinuxSandboxExecutor {
     browser_workers: tokio::sync::Mutex<HashMap<String, Arc<BrowserWorkerSlot>>>,
 }
 
+fn require_checkpoint_hardlink_approval(
+    workspace_root: &Path,
+    approved_paths: &[String],
+) -> Result<(), String> {
+    let hardlinks = crate::worker_sandbox::workspace_hardlinks(workspace_root)?
+        .into_iter()
+        .map(|path| {
+            path.into_os_string().into_string().map_err(|_| {
+                "workspace has a non-UTF-8 hard-linked path; remove it before writing".to_owned()
+            })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    if !hardlinks.is_empty() && hardlinks.as_slice() != approved_paths {
+        let paths = serde_json::to_string(&hardlinks)
+            .map_err(|error| format!("cannot encode hard-link warning: {error}"))?;
+        return Err(format!("{}{paths}", crate::checkpoints::HARDLINK_OVERRIDE_REQUIRED_PREFIX));
+    }
+    Ok(())
+}
+
 impl LinuxSandboxExecutor {
     pub(crate) fn new() -> Self {
         Self {
@@ -52,13 +72,15 @@ impl LinuxSandboxExecutor {
         let workspace_root = workspace_root
             .canonicalize()
             .map_err(|error| format!("cannot resolve checkpoint workspace: {error}"))?;
-        if !matches!(&operation, crate::checkpoints::Operation::List) {
-            if let Some(path) = crate::worker_sandbox::first_workspace_hardlink(&workspace_root)? {
-                return Err(format!(
-                    "checkpoint writes are disabled because `{}` has a hard link; remove the hard link before retrying",
-                    path.display()
-                ));
+        let approved_hardlinks: &[String] = match &operation {
+            crate::checkpoints::Operation::Create { approved_hardlink_paths, .. }
+            | crate::checkpoints::Operation::Apply { approved_hardlink_paths, .. } => {
+                approved_hardlink_paths.as_slice()
             }
+            crate::checkpoints::Operation::List => &[],
+        };
+        if !matches!(&operation, crate::checkpoints::Operation::List) {
+            require_checkpoint_hardlink_approval(&workspace_root, approved_hardlinks)?;
         }
         let git = crate::worker_sandbox::find_executable("git")?
             .canonicalize()
@@ -94,6 +116,9 @@ impl LinuxSandboxExecutor {
         let worker = VerifiedWorker::current_executable()?;
         let plan = bubblewrap_checkpoint_arguments(bwrap, &worker, &workspace)?;
         let cgroup = CgroupLease::create(limits)?;
+        if !matches!(&operation, crate::checkpoints::Operation::List) {
+            require_checkpoint_hardlink_approval(&workspace_root, approved_hardlinks)?;
+        }
         let mut process = tokio::time::timeout_at(deadline, spawn_gated(&plan, cgroup))
             .await
             .map_err(|_| "checkpoint timed out during sandbox startup".to_owned())??;

@@ -711,6 +711,10 @@ pub enum ConfirmKind {
     DeleteProviderProfile { id: String, name: String, area: crate::config_model::ConfigArea },
     /// Reapply a saved workspace checkpoint.
     ApplyCheckpoint { checkpoint: crate::checkpoints::Checkpoint },
+    /// Explicitly permit a checkpoint write when the workspace contains hard links.
+    CheckpointHardlinkCreate { name: String, paths: Vec<String> },
+    /// Explicitly permit applying a checkpoint when the workspace contains hard links.
+    CheckpointHardlinkApply { checkpoint: crate::checkpoints::Checkpoint, paths: Vec<String> },
 }
 
 /// A yes/no that defaults to **no**.
@@ -758,6 +762,12 @@ impl Confirm {
             ConfirmKind::ApplyCheckpoint { checkpoint } => {
                 format!("Apply checkpoint `{}`?", checkpoint.name)
             }
+            ConfirmKind::CheckpointHardlinkCreate { .. } => {
+                "Save a checkpoint with hard-linked files?".to_owned()
+            }
+            ConfirmKind::CheckpointHardlinkApply { checkpoint, .. } => {
+                format!("Apply `{}` with hard-linked files?", checkpoint.name)
+            }
         }
     }
 
@@ -784,6 +794,17 @@ impl Confirm {
             ConfirmKind::ApplyCheckpoint { .. } => {
                 "Changes will be merged into the worktree. Existing saved files may be overwritten; Git may report conflicts. The checkpoint stays saved.".to_string()
             }
+            ConfirmKind::CheckpointHardlinkCreate { paths, .. }
+            | ConfirmKind::CheckpointHardlinkApply { paths, .. } => format!(
+                "{} {} hard-linked path(s) detected: {}. Writing can change data reachable outside this workspace.",
+                if paths.len() == 1 { "There is" } else { "There are" },
+                paths.len(),
+                paths
+                    .iter()
+                    .map(|path| format!("`{}`", path.escape_debug()))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
         }
     }
 
@@ -803,6 +824,10 @@ impl Confirm {
             }
             ConfirmKind::ApplyCheckpoint { .. } => {
                 "Use /checkpoints to apply it again.".to_string()
+            }
+            ConfirmKind::CheckpointHardlinkCreate { .. }
+            | ConfirmKind::CheckpointHardlinkApply { .. } => {
+                "This approval applies only to this checkpoint operation.".to_owned()
             }
         }
     }
@@ -2751,7 +2776,20 @@ impl App {
     }
 
     fn create_checkpoint(&mut self, runtime: &UiRuntime, name: &str) {
-        match self.tokio.block_on(crate::daemon::checkpoint_create(&runtime.cwd, name)) {
+        self.create_checkpoint_with_hardlink_approval(runtime, name, &[]);
+    }
+
+    fn create_checkpoint_with_hardlink_approval(
+        &mut self,
+        runtime: &UiRuntime,
+        name: &str,
+        approved_paths: &[String],
+    ) {
+        match self.tokio.block_on(crate::daemon::checkpoint_create(
+            &runtime.cwd,
+            name,
+            approved_paths,
+        )) {
             Ok(checkpoint) => self.push_row(Row::Notice {
                 text: format!(
                     "checkpoint `{}` saved · {} untracked file(s) included · /checkpoints to apply",
@@ -2759,9 +2797,55 @@ impl App {
                     checkpoint.files.len()
                 ),
             }),
-            Err(error) => {
-                self.push_row(Row::Notice { text: format!("checkpoint failed: {error}") })
-            }
+            Err(error) => match checkpoint_hardlink_warning_paths(&error) {
+                Some(paths) => {
+                    self.enter(Mode::Confirm(Box::new(Confirm {
+                        kind: ConfirmKind::CheckpointHardlinkCreate {
+                            name: name.to_owned(),
+                            paths,
+                        },
+                        preview: String::new(),
+                        removed_messages: 0,
+                        removed_parts: 0,
+                        choice: 0,
+                    })));
+                }
+                None => self.push_row(Row::Notice { text: format!("checkpoint failed: {error}") }),
+            },
+        }
+    }
+
+    fn apply_checkpoint_with_hardlink_approval(
+        &mut self,
+        runtime: &UiRuntime,
+        checkpoint: &crate::checkpoints::Checkpoint,
+        approved_paths: &[String],
+    ) {
+        match self.tokio.block_on(crate::daemon::checkpoint_apply(
+            &runtime.cwd,
+            checkpoint,
+            approved_paths,
+        )) {
+            Ok(()) => self.push_row(Row::Notice {
+                text: format!("checkpoint `{}` applied", checkpoint.name),
+            }),
+            Err(error) => match checkpoint_hardlink_warning_paths(&error) {
+                Some(paths) => {
+                    self.enter(Mode::Confirm(Box::new(Confirm {
+                        kind: ConfirmKind::CheckpointHardlinkApply {
+                            checkpoint: checkpoint.clone(),
+                            paths,
+                        },
+                        preview: String::new(),
+                        removed_messages: 0,
+                        removed_parts: 0,
+                        choice: 0,
+                    })));
+                }
+                None => {
+                    self.push_row(Row::Notice { text: format!("checkpoint apply failed: {error}") })
+                }
+            },
         }
     }
 
@@ -3109,6 +3193,11 @@ impl App {
                 ConfirmKind::DeleteSession { .. } => "delete cancelled".to_string(),
                 ConfirmKind::DeleteProviderProfile { .. } => unreachable!(),
                 ConfirmKind::ApplyCheckpoint { .. } => "checkpoint apply cancelled".to_string(),
+                ConfirmKind::CheckpointHardlinkCreate { .. }
+                | ConfirmKind::CheckpointHardlinkApply { .. } => {
+                    "checkpoint write cancelled; workspace hard links were left unchanged"
+                        .to_string()
+                }
             });
             return;
         }
@@ -3183,14 +3272,13 @@ impl App {
                 }
             }
             ConfirmKind::ApplyCheckpoint { checkpoint } => {
-                match tokio.block_on(crate::daemon::checkpoint_apply(&runtime.cwd, checkpoint)) {
-                    Ok(()) => self.push_row(Row::Notice {
-                        text: format!("checkpoint `{}` applied", checkpoint.name),
-                    }),
-                    Err(error) => self.push_row(Row::Notice {
-                        text: format!("checkpoint apply failed: {error}"),
-                    }),
-                }
+                self.apply_checkpoint_with_hardlink_approval(runtime, checkpoint, &[]);
+            }
+            ConfirmKind::CheckpointHardlinkCreate { name, paths } => {
+                self.create_checkpoint_with_hardlink_approval(runtime, name, paths);
+            }
+            ConfirmKind::CheckpointHardlinkApply { checkpoint, paths } => {
+                self.apply_checkpoint_with_hardlink_approval(runtime, checkpoint, paths);
             }
         }
     }
@@ -4059,6 +4147,12 @@ fn parse_shell_egress(value: &str) -> Result<Vec<neurust::tool::NetworkDestinati
     Ok(destinations)
 }
 
+fn checkpoint_hardlink_warning_paths(error: &str) -> Option<Vec<String>> {
+    let payload = error.strip_prefix(crate::checkpoints::HARDLINK_OVERRIDE_REQUIRED_PREFIX)?;
+    let paths = serde_json::from_str::<Vec<String>>(payload).ok()?;
+    (!paths.is_empty()).then_some(paths)
+}
+
 #[cfg(test)]
 mod shell_egress_tests {
     use super::parse_shell_egress;
@@ -4078,6 +4172,42 @@ mod shell_egress_tests {
         assert!(parse_shell_egress("example.test").is_err());
         assert!(parse_shell_egress("example.test:0").is_err());
         assert!(parse_shell_egress("clear").unwrap().is_empty());
+    }
+}
+
+#[cfg(test)]
+mod checkpoint_hardlink_tests {
+    use super::checkpoint_hardlink_warning_paths;
+
+    #[test]
+    fn parses_checkpoint_hardlink_warning_paths() {
+        let error = format!(
+            "{}[\"src/file.rs\",\"notes.txt\"]",
+            crate::checkpoints::HARDLINK_OVERRIDE_REQUIRED_PREFIX
+        );
+        assert_eq!(
+            checkpoint_hardlink_warning_paths(&error),
+            Some(vec!["src/file.rs".to_owned(), "notes.txt".to_owned()])
+        );
+    }
+
+    #[test]
+    fn rejects_malformed_or_empty_checkpoint_hardlink_warnings() {
+        assert!(checkpoint_hardlink_warning_paths("ordinary error").is_none());
+        assert!(
+            checkpoint_hardlink_warning_paths(&format!(
+                "{}not-json",
+                crate::checkpoints::HARDLINK_OVERRIDE_REQUIRED_PREFIX
+            ))
+            .is_none()
+        );
+        assert!(
+            checkpoint_hardlink_warning_paths(&format!(
+                "{}[]",
+                crate::checkpoints::HARDLINK_OVERRIDE_REQUIRED_PREFIX
+            ))
+            .is_none()
+        );
     }
 }
 

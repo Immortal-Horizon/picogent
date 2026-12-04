@@ -17,10 +17,20 @@ pub struct Checkpoint {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "operation", rename_all = "snake_case")]
 pub enum Operation {
-    Create { name: String },
+    Create {
+        name: String,
+        #[serde(default)]
+        approved_hardlink_paths: Vec<String>,
+    },
     List,
-    Apply { checkpoint: Checkpoint },
+    Apply {
+        checkpoint: Checkpoint,
+        #[serde(default)]
+        approved_hardlink_paths: Vec<String>,
+    },
 }
+
+pub const HARDLINK_OVERRIDE_REQUIRED_PREFIX: &str = "checkpoint-hardlink-override-required:";
 
 pub(crate) fn execute(
     root: &Path,
@@ -28,7 +38,7 @@ pub(crate) fn execute(
     operation: Operation,
 ) -> Result<serde_json::Value, String> {
     match operation {
-        Operation::Create { name } => {
+        Operation::Create { name, .. } => {
             if name.len() > 256 || name.chars().any(char::is_control) {
                 return Err(
                     "checkpoint name must be at most 256 bytes and contain no control characters"
@@ -41,7 +51,7 @@ pub(crate) fn execute(
         Operation::List => {
             serde_json::to_value(list(root, git_executable)?).map_err(|error| error.to_string())
         }
-        Operation::Apply { checkpoint } => {
+        Operation::Apply { checkpoint, .. } => {
             apply(root, &checkpoint, git_executable)?;
             Ok(serde_json::Value::Null)
         }
@@ -315,6 +325,7 @@ mod tests {
                 commit: Some("a".repeat(40)),
                 files: vec!["notes.txt".to_owned()],
             },
+            approved_hardlink_paths: Vec::new(),
         };
         let encoded = serde_json::to_vec(&operation).expect("encode operation");
         let decoded: Operation = serde_json::from_slice(&encoded).expect("decode operation");
@@ -322,6 +333,17 @@ mod tests {
         assert!(
             serde_json::from_str::<Operation>(r#"{"operation":"run_git","args":["status"]}"#)
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn old_checkpoint_requests_default_to_no_hardlink_override() {
+        let operation: Operation =
+            serde_json::from_str(r#"{"operation":"create","name":"before edit"}"#)
+                .expect("decode old create request");
+        assert_eq!(
+            operation,
+            Operation::Create { name: "before edit".to_owned(), approved_hardlink_paths: vec![] }
         );
     }
 
