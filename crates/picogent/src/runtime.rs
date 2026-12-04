@@ -653,7 +653,13 @@ fn mcp_transport_factory(
     config: neurust::config::McpServerConfig,
     timeout: std::time::Duration,
 ) -> Result<neurust::mcp::transport::TransportFuture, String> {
-    if config.server_url.is_none() && config.command.is_some() {
+    if config.server_url.is_some() {
+        return Err(
+            "HTTP MCP servers require per-tool brokered egress, which is not available yet"
+                .to_owned(),
+        );
+    }
+    if config.command.is_some() {
         return Err(
             "stdio MCP servers require a verified sandbox transport, which is not available yet"
                 .to_owned(),
