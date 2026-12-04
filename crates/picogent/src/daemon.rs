@@ -485,11 +485,7 @@ async fn execute_claimed_task(
         && let Some(event) =
             page.events.iter().rev().find(|event| is_terminal_execution_event(&event.kind))
     {
-        let outcome = match event.kind.as_str() {
-            neurust::bus::kind::SESSION_EXECUTION_SUCCEEDED => RunState::Succeeded,
-            neurust::bus::kind::SESSION_EXECUTION_FAILED => RunState::Failed,
-            _ => RunState::OutcomeUnknown,
-        };
+        let outcome = recovered_task_outcome(&event.kind);
         let error =
             serde_json::from_str::<serde_json::Value>(&event.payload).ok().and_then(|data| {
                 data.get("error").and_then(serde_json::Value::as_str).map(str::to_owned)
@@ -499,7 +495,7 @@ async fn execute_claimed_task(
 
     let mut events = runtime.bus.subscribe();
     let prompt = neurust::session::PromptInput {
-        id: Some(inbox_id),
+        id: Some(inbox_id.clone()),
         text: task.prompt.clone(),
         agent: task.agent.clone(),
         delivery: neurust::log::Delivery::Queue,
@@ -517,8 +513,19 @@ async fn execute_claimed_task(
             changed = shutdown.changed() => {
                 if changed.is_err() || *shutdown.borrow() {
                     let _ = runtime.manager.interrupt(&session.id).await;
-                    let _ = runtime.manager.await_idle_timeout(&session.id, std::time::Duration::from_secs(5)).await;
-                    return None;
+                    let idle = runtime.manager.await_idle_timeout(
+                        &session.id,
+                        std::time::Duration::from_secs(5),
+                    ).await.is_ok();
+                    let delivered = runtime.store.inbox_item(&inbox_id, &session.id)
+                        .map(|item| item.is_some_and(|item| item.delivered_at.is_some()));
+                    if idle && matches!(delivered, Ok(false)) {
+                        return None;
+                    }
+                    return Some((
+                        RunState::OutcomeUnknown,
+                        Some("daemon shutdown interrupted the admitted task; external side effects may have occurred".to_owned()),
+                    ));
                 }
             }
             event = events.recv() => match event {
@@ -572,6 +579,18 @@ fn is_terminal_execution_event(kind: &str) -> bool {
             | neurust::bus::kind::SESSION_EXECUTION_FAILED
             | neurust::bus::kind::SESSION_EXECUTION_INTERRUPTED
     )
+}
+
+fn recovered_task_outcome(kind: &str) -> neurust_store::scheduled_tasks::RunState {
+    use neurust_store::scheduled_tasks::RunState;
+
+    match kind {
+        neurust::bus::kind::SESSION_EXECUTION_SUCCEEDED => RunState::Succeeded,
+        neurust::bus::kind::SESSION_EXECUTION_FAILED => RunState::Failed,
+        // An interrupted execution may already have produced external effects.
+        // Replaying its prompt would turn an uncertain outcome into a duplicate.
+        _ => RunState::OutcomeUnknown,
+    }
 }
 
 impl DaemonState {
@@ -2988,6 +3007,24 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn interrupted_scheduled_execution_recovers_as_outcome_unknown() {
+        use neurust_store::scheduled_tasks::RunState;
+
+        assert_eq!(
+            recovered_task_outcome(neurust::bus::kind::SESSION_EXECUTION_SUCCEEDED),
+            RunState::Succeeded,
+        );
+        assert_eq!(
+            recovered_task_outcome(neurust::bus::kind::SESSION_EXECUTION_FAILED),
+            RunState::Failed,
+        );
+        assert_eq!(
+            recovered_task_outcome(neurust::bus::kind::SESSION_EXECUTION_INTERRUPTED),
+            RunState::OutcomeUnknown,
+        );
+    }
 
     fn scheduler_store(workspace: &std::path::Path) -> neurust_store::Store {
         let task = serde_json::json!({
