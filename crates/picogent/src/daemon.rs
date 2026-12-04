@@ -2244,6 +2244,26 @@ async fn workspace_mcp_status_in_daemon(
 ) -> Result<serde_json::Value, String> {
     let runtime = state.runtime(workspace, mode).await?;
     let registry = runtime.mcp.lock().await.clone();
+    let server_names = registry.server_names();
+    #[cfg(target_os = "linux")]
+    let resource_limits = server_names
+        .iter()
+        .filter_map(|name| {
+            let config = runtime.config.mcp.get(name)?;
+            config.command.as_ref()?;
+            Some(serde_json::json!({
+                "server": name,
+                "memory_bytes": config
+                    .memory_bytes
+                    .unwrap_or(neurust::config::DEFAULT_MCP_MEMORY_BYTES),
+                "process_count": config
+                    .process_count
+                    .unwrap_or(neurust::config::DEFAULT_MCP_PROCESS_COUNT),
+            }))
+        })
+        .collect::<Vec<_>>();
+    #[cfg(not(target_os = "linux"))]
+    let resource_limits: Vec<serde_json::Value> = Vec::new();
     #[cfg(target_os = "linux")]
     let hardlink_status = crate::worker_sandbox::first_workspace_hardlink(&runtime.cwd);
     #[cfg(target_os = "linux")]
@@ -2272,7 +2292,8 @@ async fn workspace_mcp_status_in_daemon(
     #[cfg(not(target_os = "linux"))]
     let warnings: Vec<serde_json::Value> = Vec::new();
     Ok(serde_json::json!({
-        "servers": registry.server_names(),
+        "servers": server_names,
+        "resource_limits": resource_limits,
         "failures": registry.failures().iter().map(|failure| {
             serde_json::json!({ "server": failure.server, "reason": failure.reason })
         }).collect::<Vec<_>>(),

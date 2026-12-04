@@ -3830,6 +3830,8 @@ impl App {
                 let names = status["servers"].as_array().cloned().unwrap_or_default();
                 let failures = status["failures"].as_array().cloned().unwrap_or_default();
                 let warnings = status["warnings"].as_array().cloned().unwrap_or_default();
+                let resource_limits =
+                    status["resource_limits"].as_array().cloned().unwrap_or_default();
                 let mut text = if names.is_empty() {
                     "no MCP servers are connected".to_string()
                 } else {
@@ -3847,6 +3849,16 @@ impl App {
                     let server = warning["server"].as_str().unwrap_or("unknown server");
                     let reason = warning["reason"].as_str().unwrap_or("workspace risk");
                     write!(text, "\n  warning: {server} — {reason}").ok();
+                }
+                for limits in resource_limits {
+                    let server = limits["server"].as_str().unwrap_or("unknown server");
+                    let memory_bytes = limits["memory_bytes"].as_u64().unwrap_or_default();
+                    let process_count = limits["process_count"].as_u64().unwrap_or_default();
+                    write!(
+                        text,
+                        "\n  {server} sandbox: {memory_bytes} bytes, {process_count} processes"
+                    )
+                    .ok();
                 }
                 if !names.is_empty() {
                     let count = status["tool_count"].as_u64().unwrap_or_default();
