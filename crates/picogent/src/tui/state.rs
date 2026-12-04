@@ -399,6 +399,9 @@ pub struct App {
     /// Durable inbox IDs retained for prompt submissions whose acknowledgement
     /// was lost, keyed by session and the exact serialized input.
     pending_prompt_ids: HashMap<(String, String), String>,
+    command_expansion_tx: Option<tokio::sync::mpsc::UnboundedSender<CommandExpansionResult>>,
+    pending_command_expansion: bool,
+    ready_command_expansion: Option<(String, String, Option<neurust::command::Expansion>)>,
     /// Whether the activity inspector should share the transcript on wide terminals.
     pub inspector_open: bool,
     /// Sessions with a turn in flight.
@@ -502,6 +505,12 @@ pub struct App {
     /// window, so what is on screen is what the user has watched happen. The
     /// session row holds the lifetime figure.
     pub spent: Spent,
+}
+
+pub struct CommandExpansionResult {
+    pub typed: String,
+    pub session_id: String,
+    pub result: Result<Option<neurust::command::Expansion>, String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -869,6 +878,9 @@ impl App {
             prompt_history_index: None,
             attachments: Vec::new(),
             pending_prompt_ids: HashMap::new(),
+            command_expansion_tx: None,
+            pending_command_expansion: false,
+            ready_command_expansion: None,
             inspector_open,
             running: HashSet::new(),
             running_since: None,
@@ -902,6 +914,46 @@ impl App {
         };
         app.load_current(runtime);
         app
+    }
+
+    pub fn set_command_expansion_sender(
+        &mut self,
+        sender: tokio::sync::mpsc::UnboundedSender<CommandExpansionResult>,
+    ) {
+        self.command_expansion_tx = Some(sender);
+    }
+
+    #[must_use]
+    pub fn command_expansion_pending(&self) -> bool {
+        self.pending_command_expansion
+    }
+
+    pub fn finish_command_expansion(
+        &mut self,
+        runtime: &UiRuntime,
+        tokio: &tokio::runtime::Handle,
+        result: CommandExpansionResult,
+    ) {
+        if !self.pending_command_expansion {
+            return;
+        }
+        self.pending_command_expansion = false;
+        if self.session_id.as_deref() != Some(result.session_id.as_str()) {
+            self.push_row(Row::Notice {
+                text:
+                    "session changed while command permissions were being checked; prompt not sent"
+                        .into(),
+            });
+            return;
+        }
+        match result.result {
+            Ok(expansion) => {
+                self.ready_command_expansion =
+                    Some((result.typed.clone(), result.session_id, expansion));
+                self.submit(runtime, tokio);
+            }
+            Err(error) => self.push_row(Row::Notice { text: error }),
+        }
     }
 
     /// Whether the open session has a turn in flight.
@@ -1838,24 +1890,6 @@ impl App {
         if typed.is_empty() && self.attachments.is_empty() {
             return;
         }
-        // A leading `/name` is expanded here rather than in the engine, because
-        // the engine has the commands but not the user's intent, and `/review`
-        // only means the review command because someone typed it that way.
-        //
-        // A failure to expand is reported and nothing is sent. Falling back to
-        // sending the raw `/name` would put a line the model cannot act on into
-        // the conversation as though the command had run.
-        let expansion = neurust::command::resolve(&typed, &runtime.commands());
-        let expanded = match &expansion {
-            Some(expansion) => expansion.text.clone(),
-            None => {
-                if let Err(err) = neurust::command::check_expansion(&typed, &runtime.commands()) {
-                    self.push_row(Row::Notice { text: err });
-                    return;
-                }
-                typed.clone()
-            }
-        };
         if self.session_id.is_none() {
             match tokio.block_on(crate::daemon::create_session(
                 &runtime.cwd,
@@ -1873,6 +1907,51 @@ impl App {
             }
         }
         let Some(session_id) = self.session_id.clone() else { return };
+        if self.pending_command_expansion {
+            return;
+        }
+        let expansion = match self.ready_command_expansion.take() {
+            Some((ready_text, ready_session, expansion))
+                if ready_text == typed && ready_session == session_id =>
+            {
+                expansion
+            }
+            _ => {
+                let Some(sender) = self.command_expansion_tx.clone() else {
+                    self.set_status("command expansion channel is unavailable".to_string());
+                    return;
+                };
+                self.pending_command_expansion = true;
+                self.set_status("checking command permissions…".to_string());
+                let workspace = runtime.cwd.clone();
+                let request_session = session_id.clone();
+                tokio.spawn(async move {
+                    let result = crate::daemon::expand_command(
+                        &workspace,
+                        "terminal",
+                        &request_session,
+                        &typed,
+                    )
+                    .await;
+                    let _ = sender.send(CommandExpansionResult {
+                        typed,
+                        session_id: request_session,
+                        result,
+                    });
+                });
+                return;
+            }
+        };
+        let expanded = match &expansion {
+            Some(expansion) => expansion.text.clone(),
+            None => {
+                if let Err(err) = neurust::command::check_expansion(&typed, &runtime.commands()) {
+                    self.push_row(Row::Notice { text: err });
+                    return;
+                }
+                typed.clone()
+            }
+        };
         // A command's `agent:` and `model:` are honoured rather than parsed and
         // ignored, as frontmatter that did nothing. The switches are ordered
         // agent-then-model so the model's resolution sees the agent it belongs to.
@@ -2124,6 +2203,9 @@ impl App {
     /// session, the same status line and the same row list — and so the palette's
     /// honesty test can compare the palette against this one match.
     pub fn command(&mut self, runtime: &UiRuntime, tokio: &tokio::runtime::Handle, line: &str) {
+        if self.pending_command_expansion {
+            return;
+        }
         let mut parts = line.splitn(2, char::is_whitespace);
         let command = parts.next().unwrap_or_default().to_lowercase();
         // `/rename <title>` is one command with an argument, so the rest of the
@@ -2176,7 +2258,13 @@ impl App {
             "/quit" | "/exit" => self.should_quit = true,
             "" => {}
             other => {
-                self.push_row(Row::Notice { text: format!("unknown command `{other}`") });
+                if neurust::command::plan(line, &runtime.commands()).is_some() {
+                    self.composer = line.to_string();
+                    self.composer_cursor = self.composer.len();
+                    self.submit(runtime, tokio);
+                } else {
+                    self.push_row(Row::Notice { text: format!("unknown command `{other}`") });
+                }
             }
         }
     }

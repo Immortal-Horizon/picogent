@@ -1182,6 +1182,23 @@ where
                     Err(error) => ("error", serde_json::json!({"error": error})),
                 }
             }
+            "command.expand" => {
+                let result = match (
+                    request.workspace.as_deref(),
+                    request.mode.as_deref(),
+                    request.session.as_deref(),
+                ) {
+                    (Some(workspace), Some(mode), Some(session_id)) => {
+                        expand_command_in_daemon(&state, workspace, mode, session_id, request.data)
+                            .await
+                    }
+                    _ => Err("command.expand requires workspace, mode, and session".to_string()),
+                };
+                match result {
+                    Ok(data) => ("ok", data),
+                    Err(error) => ("error", serde_json::json!({"error": error})),
+                }
+            }
             "session.interrupt" => {
                 let result = match (
                     request.workspace.as_deref(),
@@ -2306,6 +2323,54 @@ async fn prompt_session_in_daemon(
     }
     .map_err(|err| err.to_string())?;
     Ok(serde_json::json!({"accepted": true}))
+}
+
+async fn expand_command_in_daemon(
+    state: &DaemonState,
+    workspace: &str,
+    mode: &str,
+    session_id: &str,
+    data: serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    let text = data
+        .get("text")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| "command.expand requires text".to_string())?;
+    let runtime = state.runtime(workspace, mode).await?;
+    let session = session_in_workspace(&runtime, session_id)?;
+    let commands = runtime.commands.lock().unwrap_or_else(|error| error.into_inner()).clone();
+    let Some(plan) = neurust::command::plan(text, &commands) else {
+        return Ok(serde_json::Value::Null);
+    };
+    let shell_steps = plan
+        .segments
+        .iter()
+        .filter_map(|segment| match segment {
+            neurust::command::CommandSegment::Shell(command) => Some(command.clone()),
+            neurust::command::CommandSegment::Text(_) => None,
+        })
+        .collect::<Vec<_>>();
+    if !shell_steps.is_empty() {
+        runtime
+            .manager
+            .set_mode(&session.id, permission_mode(mode)?)
+            .await
+            .map_err(|error| error.to_string())?;
+    }
+    let mut outputs = Vec::with_capacity(shell_steps.len());
+    for command in shell_steps {
+        outputs.push(
+            runtime
+                .manager
+                .preflight_shell(&session.id, &command)
+                .await
+                .map_err(|error| error.to_string())?,
+        );
+    }
+    let expansion = plan
+        .finish(&outputs)
+        .ok_or_else(|| "command expansion did not receive every shell result".to_string())?;
+    serde_json::to_value(expansion).map_err(|error| error.to_string())
 }
 
 async fn interrupt_session_in_daemon(
@@ -4713,6 +4778,28 @@ pub async fn prompt_session(
     )
     .await?;
     successful_data(response, "session.prompt").map(|_| ())
+}
+
+/// Expand a user command in the daemon, admitting each shell segment through
+/// the durable session's interactive tool policy before returning its prompt.
+pub async fn expand_command(
+    workspace: &std::path::Path,
+    mode: &str,
+    session_id: &str,
+    text: &str,
+) -> Result<Option<neurust::command::Expansion>, String> {
+    let response = request(
+        "command.expand",
+        Some(&workspace.to_string_lossy()),
+        Some(mode),
+        None,
+        Some(session_id),
+        None,
+        serde_json::json!({"text": text}),
+    )
+    .await?;
+    let data = successful_data(response, "command.expand")?;
+    serde_json::from_value(data).map_err(|error| format!("invalid command expansion: {error}"))
 }
 
 /// Interrupt a daemon-owned workspace session.

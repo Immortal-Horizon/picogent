@@ -105,7 +105,31 @@ pub async fn start(runtime: &Runtime, options: RunOptions) -> Result<StartedRun,
     }
 
     let commands = runtime.commands();
-    let expansion = neurust::command::resolve(&options.text, &commands);
+    let expansion =
+        if let Some(plan) = neurust::command::plan(&options.text, &commands) {
+            let shell_steps = plan
+                .segments
+                .iter()
+                .filter_map(|segment| match segment {
+                    neurust::command::CommandSegment::Shell(command) => Some(command.clone()),
+                    neurust::command::CommandSegment::Text(_) => None,
+                })
+                .collect::<Vec<_>>();
+            let mut outputs = Vec::with_capacity(shell_steps.len());
+            for command in shell_steps {
+                outputs.push(
+                    manager
+                        .preflight_shell(&session.id, &command)
+                        .await
+                        .map_err(|error| error.to_string())?,
+                );
+            }
+            Some(plan.finish(&outputs).ok_or_else(|| {
+                "command expansion did not receive every shell result".to_string()
+            })?)
+        } else {
+            None
+        };
     let text = expansion.as_ref().map_or_else(|| options.text.clone(), |e| e.text.clone());
     if let Some(expansion) = &expansion {
         if let Some(agent) = &expansion.agent {

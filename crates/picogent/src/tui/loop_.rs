@@ -63,6 +63,8 @@ fn event_loop(
     tokio: &tokio::runtime::Handle,
 ) -> std::io::Result<()> {
     let mut app = App::new(runtime, tokio.clone());
+    let (command_expansion_tx, mut command_expansion_rx) = tokio::sync::mpsc::unbounded_channel();
+    app.set_command_expansion_sender(command_expansion_tx);
     let (follow_tx, mut follow_rx) = tokio::sync::mpsc::unbounded_channel();
     let mut followed_session: Option<String> = None;
     let mut follow_task: Option<tokio::task::JoinHandle<()>> = None;
@@ -182,6 +184,11 @@ fn event_loop(
             dirty = true;
         }
 
+        while let Ok(result) = command_expansion_rx.try_recv() {
+            app.finish_command_expansion(runtime, tokio, result);
+            dirty = true;
+        }
+
         // While a command's output is on screen, read what it has written since
         // last time. Polled rather than pushed, because the spool file is the
         // only source and a file does not publish events. Kept off the frame
@@ -276,6 +283,7 @@ pub fn handle_event(
             handle_key(app, runtime, tokio, key);
             true
         }
+        Event::Paste(_) if app.command_expansion_pending() => false,
         Event::Paste(text) if app.mode() == ModeKind::Transcript => {
             app.insert_composer(&text);
             true
@@ -562,6 +570,9 @@ fn handle_transcript_key(
     key: KeyEvent,
     ctrl: bool,
 ) {
+    if app.command_expansion_pending() {
+        return;
+    }
     if ctrl && matches!(key.code, KeyCode::Char(',')) {
         app.settings_index = 0;
         app.settings_notice.clear();
