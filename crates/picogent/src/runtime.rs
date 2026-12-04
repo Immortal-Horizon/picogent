@@ -449,6 +449,7 @@ impl Runtime {
                             timeout,
                             Arc::clone(&executor),
                             workspace.clone(),
+                            false,
                         )
                     },
                 )
@@ -645,7 +646,13 @@ impl Runtime {
                 &config.mcp,
                 &self.identity,
                 move |config, timeout| {
-                    mcp_transport_factory(config, timeout, Arc::clone(&executor), workspace.clone())
+                    mcp_transport_factory(
+                        config,
+                        timeout,
+                        Arc::clone(&executor),
+                        workspace.clone(),
+                        true,
+                    )
                 },
             )
             .await
@@ -722,12 +729,34 @@ fn mcp_transport_factory(
     timeout: std::time::Duration,
     executor: Arc<crate::worker_executor::LinuxSandboxExecutor>,
     workspace: PathBuf,
+    bootstrap_allowed: bool,
 ) -> Result<neurust::mcp::transport::TransportFuture, String> {
-    if config.server_url.is_some() {
-        return Err(
-            "HTTP MCP servers require per-tool brokered egress, which is not available yet"
-                .to_owned(),
-        );
+    if let Some(url) = config.server_url.as_deref() {
+        if !bootstrap_allowed {
+            return Err(
+                "remote MCP bootstrap waits for an explicit workspace config reload".to_owned()
+            );
+        }
+        let destination = neurust::mcp::transport::http_destination(url)?;
+        return Ok(Box::pin(async move {
+            let policy = neurust::permission::ToolAccessPolicy {
+                egress: vec![neurust::permission::EgressGrant {
+                    tool: "mcp-bootstrap".to_owned(),
+                    host: destination.host.clone(),
+                    ports: vec![destination.port],
+                }],
+                ..Default::default()
+            };
+            let bootstrap =
+                crate::egress_broker::admit(&policy, "mcp-bootstrap", &destination).await?;
+            neurust::mcp::transport::transport_for_http_with_egress(
+                &config,
+                timeout,
+                bootstrap.addresses,
+                Arc::new(PicogentMcpEgressAuthorizer),
+            )?
+            .await
+        }));
     }
     if config.command.is_some() {
         return Ok(Box::pin(async move {
@@ -735,6 +764,36 @@ fn mcp_transport_factory(
         }));
     }
     neurust::mcp::transport::transport_for(&config, timeout)
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod remote_mcp_bootstrap_tests {
+    use super::*;
+
+    #[test]
+    fn remote_mcp_bootstrap_requires_explicit_workspace_reload() {
+        let config = neurust::config::McpServerConfig {
+            server_url: Some("https://mcp.example.test/mcp".into()),
+            ..Default::default()
+        };
+        let denied = mcp_transport_factory(
+            config.clone(),
+            std::time::Duration::from_secs(5),
+            Arc::new(crate::worker_executor::LinuxSandboxExecutor::new()),
+            PathBuf::from("/workspace"),
+            false,
+        );
+        assert!(denied.err().unwrap().contains("explicit workspace config reload"));
+
+        let admitted = mcp_transport_factory(
+            config,
+            std::time::Duration::from_secs(5),
+            Arc::new(crate::worker_executor::LinuxSandboxExecutor::new()),
+            PathBuf::from("/workspace"),
+            true,
+        );
+        assert!(admitted.is_ok(), "reload-authorized bootstrap must create a transport future");
+    }
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -749,6 +808,25 @@ fn mcp_transport_factory(
         return Err("stdio MCP requires a verified sandbox transport".to_owned());
     }
     neurust::mcp::transport::transport_for(&config, timeout)
+}
+
+#[cfg(target_os = "linux")]
+struct PicogentMcpEgressAuthorizer;
+
+#[cfg(target_os = "linux")]
+impl neurust::mcp::transport::HttpEgressAuthorizer for PicogentMcpEgressAuthorizer {
+    fn authorize<'a>(
+        &'a self,
+        context: &'a neurust::mcp::transport::CallContext,
+        destination: &'a neurust::tool::NetworkDestination,
+    ) -> futures_util::future::BoxFuture<'a, Result<Vec<std::net::SocketAddr>, String>> {
+        Box::pin(async move {
+            let admitted =
+                crate::egress_broker::admit(&context.egress_policy, &context.tool, destination)
+                    .await?;
+            Ok(admitted.addresses)
+        })
+    }
 }
 
 #[cfg(not(target_os = "linux"))]
