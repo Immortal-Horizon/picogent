@@ -1348,6 +1348,27 @@ where
                     ("error", serde_json::json!({"error": "workspace.agents requires workspace"}))
                 }
             },
+            "workspace.agent.configured" => match request.workspace.as_deref() {
+                Some(workspace) => {
+                    let result = state
+                        .runtime(workspace, "terminal")
+                        .await
+                        .map(|runtime| neurust::agent::load(&runtime.config, &runtime.identity));
+                    match result {
+                        Ok(agents) => match serde_json::to_value(agents) {
+                            Ok(data) => ("ok", data),
+                            Err(error) => {
+                                ("error", serde_json::json!({"error": error.to_string()}))
+                            }
+                        },
+                        Err(error) => ("error", serde_json::json!({"error": error})),
+                    }
+                }
+                None => (
+                    "error",
+                    serde_json::json!({"error": "workspace.agent.configured requires workspace"}),
+                ),
+            },
             "session.shell_jobs" => {
                 let result = match (
                     request.workspace.as_deref(),
@@ -4292,6 +4313,24 @@ pub async fn workspace_agents(workspace: &std::path::Path) -> Result<Vec<AgentSu
             .ok_or_else(|| "daemon returned invalid workspace.agents response".to_string())?,
     )
     .map_err(|error| format!("daemon returned invalid workspace.agents response: {error}"))
+}
+
+pub async fn configured_agents(
+    workspace: &std::path::Path,
+) -> Result<Vec<serde_json::Value>, String> {
+    let workspace = workspace.to_string_lossy();
+    let response = request(
+        "workspace.agent.configured",
+        Some(&workspace),
+        Some("terminal"),
+        None,
+        None,
+        None,
+        serde_json::Value::Null,
+    )
+    .await?;
+    successful_data(response, "workspace.agent.configured")
+        .and_then(|data| serde_json::from_value(data).map_err(|error| error.to_string()))
 }
 
 /// Reports the MCP connections owned by the daemon's workspace runtime.

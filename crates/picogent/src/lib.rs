@@ -117,6 +117,10 @@ pub fn dispatch(args: Cli) -> Result<(), String> {
         let children = tokio.block_on(daemon::session_children(&cwd, id))?;
         return commands::ops::print_tasks(id, &children);
     }
+    if let Some(cli::Commands::Agent { id, list }) = &args.command {
+        let agents = tokio.block_on(daemon::configured_agents(&cwd))?;
+        return commands::print_agents(&agents, id.clone(), *list);
+    }
     if let Some(cli::Commands::Credentials { command }) = &args.command {
         return match command {
             cli::CredentialCommands::Status {} => {

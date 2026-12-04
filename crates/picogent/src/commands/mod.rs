@@ -74,6 +74,19 @@ pub async fn run(runtime: &Runtime, args: Cli) -> Result<(), String> {
 
 fn agents(runtime: &Runtime, id: Option<String>, list: bool) -> Result<(), String> {
     let agents = neurust::agent::load(&runtime.config, &runtime.identity);
+    let agents = agents
+        .iter()
+        .map(serde_json::to_value)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| error.to_string())?;
+    print_agents(&agents, id, list)
+}
+
+pub fn print_agents(
+    agents: &[serde_json::Value],
+    id: Option<String>,
+    list: bool,
+) -> Result<(), String> {
     if agents.is_empty() {
         return Err("no agents are defined".to_string());
     }
@@ -81,21 +94,27 @@ fn agents(runtime: &Runtime, id: Option<String>, list: bool) -> Result<(), Strin
         Some(id) if !list => {
             let agent = agents
                 .iter()
-                .find(|agent| agent.id == id)
+                .find(|agent| agent.get("id").and_then(serde_json::Value::as_str) == Some(&id))
                 .ok_or_else(|| format!("agent `{id}` not found"))?;
             println!("{}", serde_json::to_string_pretty(agent).map_err(|err| err.to_string())?);
         }
         _ => {
-            for agent in &agents {
-                if agent.hidden && !list {
+            for agent in agents {
+                if agent.get("hidden").and_then(serde_json::Value::as_bool).unwrap_or(false)
+                    && !list
+                {
                     continue;
                 }
                 println!(
                     "{:<12} {:<10} steps={:<5} model={}",
-                    agent.id,
-                    format!("{:?}", agent.mode).to_lowercase(),
-                    agent.steps.map(|n| n.to_string()).unwrap_or_else(|| "∞".to_string()),
-                    agent.model.as_deref().unwrap_or("-")
+                    agent.get("id").and_then(serde_json::Value::as_str).unwrap_or("?"),
+                    agent.get("mode").and_then(serde_json::Value::as_str).unwrap_or("unknown"),
+                    agent
+                        .get("steps")
+                        .and_then(serde_json::Value::as_u64)
+                        .map(|n| n.to_string())
+                        .unwrap_or_else(|| "∞".to_string()),
+                    agent.get("model").and_then(serde_json::Value::as_str).unwrap_or("-")
                 );
             }
         }
