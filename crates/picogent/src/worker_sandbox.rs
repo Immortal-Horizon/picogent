@@ -1151,6 +1151,24 @@ pub(crate) fn bubblewrap_shell_job_arguments(
     bubblewrap_arguments_with_entrypoint(bwrap, worker, workspace, broker, "__shell_job")
 }
 
+/// Build the fixed launcher for one persistent MCP server. The configured
+/// executable is pinned as the only executable grant and appears at the
+/// protocol's numeric host-owned mount path.
+pub(crate) fn bubblewrap_mcp_arguments(
+    bwrap: &VerifiedBubblewrap,
+    worker: &VerifiedWorker,
+    workspace: &WorkspaceGrant,
+    broker: &BrokerSocket,
+) -> Result<SandboxCommand, String> {
+    if workspace.executable_files.len() != 1 {
+        return Err("MCP worker requires exactly one pinned server executable".to_owned());
+    }
+    if workspace.access != WorkspaceAccess::ReadWrite || workspace.root.is_none() {
+        return Err("MCP worker requires a read-write workspace grant".to_owned());
+    }
+    bubblewrap_arguments_with_entrypoint(bwrap, worker, workspace, broker, "__mcp_worker")
+}
+
 /// Build the closed, read-only Git status query used to add repository context
 /// to an agent turn. Git and its repository config run inside the same network-
 /// isolated workspace view and cgroup controls as other workers.
