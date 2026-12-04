@@ -6,7 +6,40 @@
 
 use crate::cli::Format;
 use crate::runtime::Runtime;
+use serde::{Deserialize, Serialize};
 use std::path::Path;
+
+#[derive(Deserialize, Serialize)]
+pub struct UsageReport {
+    pub scope: String,
+    pub from: i64,
+    pub to: i64,
+    pub sessions: u64,
+    pub input: u64,
+    pub output: u64,
+    pub reasoning: u64,
+    pub cache_read: u64,
+    pub cost: f64,
+    pub by_model: Vec<UsageRow>,
+    pub by_day: Vec<UsageRow>,
+}
+
+#[derive(Deserialize, Serialize)]
+pub struct UsageRow {
+    pub key: String,
+    pub messages: u64,
+    pub input: u64,
+    pub output: u64,
+    pub reasoning: u64,
+    pub cache_read: u64,
+    pub cost: f64,
+}
+
+impl UsageReport {
+    fn is_empty(&self) -> bool {
+        self.input == 0 && self.output == 0 && self.reasoning == 0 && self.cost == 0.0
+    }
+}
 
 pub async fn fork(runtime: &Runtime, id: &str, at: Option<&str>) -> Result<(), String> {
     fork_through_daemon(&runtime.cwd, id, at).await
@@ -124,6 +157,13 @@ pub fn stats(runtime: &Runtime, days: u32, all: bool, format: Format) -> Result<
     let report =
         runtime.store.usage_report(project.as_deref(), days).map_err(|err| err.to_string())?;
 
+    let report: UsageReport =
+        serde_json::from_value(serde_json::to_value(report).map_err(|error| error.to_string())?)
+            .map_err(|error| error.to_string())?;
+    print_stats_report(&report, days, format)
+}
+
+pub fn print_stats_report(report: &UsageReport, days: u32, format: Format) -> Result<(), String> {
     if format == Format::Json {
         println!("{}", serde_json::to_string_pretty(&report).map_err(|err| err.to_string())?);
         return Ok(());
@@ -177,12 +217,16 @@ pub fn stats(runtime: &Runtime, days: u32, all: bool, format: Format) -> Result<
 /// gave is a claim rather than a fact.
 pub fn tasks(runtime: &Runtime, id: &str) -> Result<(), String> {
     let children = runtime.store.children_of(id).map_err(|err| err.to_string())?;
+    print_tasks(id, &children)
+}
+
+pub fn print_tasks(id: &str, children: &[neurust_store::Session]) -> Result<(), String> {
     if children.is_empty() {
         println!("{id} has not delegated to any subagent");
         return Ok(());
     }
     println!("{:<28} {:<10} {:>7} {:>7} {:>9}  TASK", "ID", "AGENT", "IN", "OUT", "COST");
-    for child in &children {
+    for child in children {
         println!(
             "{:<28} {:<10} {:>7} {:>7} {:>9.4}  {}",
             child.id,

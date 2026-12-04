@@ -3285,7 +3285,7 @@ impl App {
 
     /// Spend for this project, pushed as a notice rather than a new screen.
     fn stats(&mut self, runtime: &Runtime, tokio: &tokio::runtime::Handle) {
-        let report = match tokio.block_on(crate::daemon::usage_report(&runtime.cwd, 30)) {
+        let report = match tokio.block_on(crate::daemon::usage_report(&runtime.cwd, 30, false)) {
             Ok(report) => report,
             Err(err) => {
                 self.push_row(Row::Notice { text: format!("stats failed: {err}") });

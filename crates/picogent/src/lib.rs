@@ -107,6 +107,16 @@ pub fn dispatch(args: Cli) -> Result<(), String> {
     if let Some(cli::Commands::Rename { id, title }) = &args.command {
         return tokio.block_on(commands::ops::rename_through_daemon(&cwd, id, title));
     }
+    if let Some(cli::Commands::Stats { days, all, format }) = &args.command {
+        let report = tokio.block_on(daemon::usage_report(&cwd, *days as usize, *all))?;
+        let report: commands::ops::UsageReport = serde_json::from_value(report)
+            .map_err(|error| format!("invalid usage report from daemon: {error}"))?;
+        return commands::ops::print_stats_report(&report, *days, *format);
+    }
+    if let Some(cli::Commands::Tasks { id }) = &args.command {
+        let children = tokio.block_on(daemon::session_children(&cwd, id))?;
+        return commands::ops::print_tasks(id, &children);
+    }
     if let Some(cli::Commands::Credentials { command }) = &args.command {
         return match command {
             cli::CredentialCommands::Status {} => {

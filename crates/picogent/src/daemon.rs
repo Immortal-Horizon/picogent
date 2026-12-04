@@ -1108,14 +1108,21 @@ where
             }
             "usage.report" => {
                 let days = request.limit.unwrap_or(30);
-                let result = match (request.workspace.as_deref(), request.mode.as_deref()) {
-                    (Some(workspace), Some(mode)) if (1..=3650).contains(&days) => {
-                        usage_report_in_daemon(&state, workspace, mode, days as u32).await
-                    }
-                    (Some(_), Some(_)) => {
-                        Err("usage.report days must be between 1 and 3650".to_string())
-                    }
-                    _ => Err("usage.report requires workspace and mode".to_string()),
+                let result = if days <= 3650 {
+                    usage_report_in_daemon(
+                        &state,
+                        request.workspace.as_deref(),
+                        request.mode.as_deref().unwrap_or("terminal"),
+                        days as u32,
+                        request
+                            .data
+                            .get("all")
+                            .and_then(serde_json::Value::as_bool)
+                            .unwrap_or(false),
+                    )
+                    .await
+                } else {
+                    Err("usage.report days must be between 0 and 3650".to_string())
                 };
                 match result {
                     Ok(data) => ("ok", data),
@@ -1180,6 +1187,24 @@ where
                         .await
                     }
                     _ => Err("session.mutate requires workspace and mode".to_string()),
+                };
+                match result {
+                    Ok(data) => ("ok", data),
+                    Err(error) => ("error", serde_json::json!({"error": error})),
+                }
+            }
+            "session.children" => {
+                let result = match (request.workspace.as_deref(), request.mode.as_deref()) {
+                    (Some(workspace), Some(mode)) => {
+                        children_in_daemon(
+                            &state,
+                            workspace,
+                            mode,
+                            request.session.as_deref().unwrap_or_default(),
+                        )
+                        .await
+                    }
+                    _ => Err("session.children requires workspace, mode, and session".to_string()),
                 };
                 match result {
                     Ok(data) => ("ok", data),
@@ -2088,14 +2113,32 @@ async fn workspace_agents_in_daemon(
 
 async fn usage_report_in_daemon(
     state: &DaemonState,
-    workspace: &str,
+    workspace: Option<&str>,
     mode: &str,
     days: u32,
+    all: bool,
+) -> Result<serde_json::Value, String> {
+    let report = if all {
+        state.store.usage_report(None, days).map_err(|err| err.to_string())?
+    } else {
+        let workspace = workspace.ok_or_else(|| "usage.report requires workspace".to_string())?;
+        let runtime = state.runtime(workspace, mode).await?;
+        runtime.store.usage_report(Some(&runtime.project), days).map_err(|err| err.to_string())?
+    };
+    serde_json::to_value(report).map_err(|err| err.to_string())
+}
+
+async fn children_in_daemon(
+    state: &DaemonState,
+    workspace: &str,
+    mode: &str,
+    session_id: &str,
 ) -> Result<serde_json::Value, String> {
     let runtime = state.runtime(workspace, mode).await?;
-    let report =
-        runtime.store.usage_report(Some(&runtime.project), days).map_err(|err| err.to_string())?;
-    serde_json::to_value(report).map_err(|err| err.to_string())
+    let session = session_in_workspace(&runtime, session_id)?;
+    let children = runtime.store.children_of(&session.id).map_err(|error| error.to_string())?;
+    let children = children.into_iter().filter(|child| child.project_id == runtime.project);
+    serde_json::to_value(children.collect::<Vec<_>>()).map_err(|error| error.to_string())
 }
 
 async fn prompt_session_in_daemon(
@@ -2677,10 +2720,15 @@ mod tests {
             }),
         });
 
-        let report =
-            usage_report_in_daemon(&state, &workspace.path().to_string_lossy(), "terminal", 30)
-                .await
-                .expect("workspace usage report");
+        let report = usage_report_in_daemon(
+            &state,
+            Some(&workspace.path().to_string_lossy()),
+            "terminal",
+            30,
+            false,
+        )
+        .await
+        .expect("workspace usage report");
         let runtime = state
             .runtime(&workspace.path().to_string_lossy(), "terminal")
             .await
@@ -4040,15 +4088,17 @@ pub async fn workspace_open(workspace: &std::path::Path) -> Result<serde_json::V
 pub async fn usage_report(
     workspace: &std::path::Path,
     days: usize,
+    all: bool,
 ) -> Result<serde_json::Value, String> {
+    let workspace = workspace.to_string_lossy();
     let response = request(
         "usage.report",
-        Some(&workspace.to_string_lossy()),
+        if all { None } else { Some(&workspace) },
         Some("terminal"),
         Some(days),
         None,
         None,
-        serde_json::Value::Null,
+        serde_json::json!({"all": all}),
     )
     .await?;
     if response.protocol != PROTOCOL_VERSION || response.status != "ok" {
@@ -4060,6 +4110,25 @@ pub async fn usage_report(
             .unwrap_or_else(|| format!("daemon rejected usage.report: {}", response.status)));
     }
     Ok(response.data)
+}
+
+pub async fn session_children(
+    workspace: &std::path::Path,
+    session_id: &str,
+) -> Result<Vec<neurust_store::Session>, String> {
+    let workspace = workspace.to_string_lossy();
+    let response = request(
+        "session.children",
+        Some(&workspace),
+        Some("terminal"),
+        None,
+        Some(session_id),
+        None,
+        serde_json::Value::Null,
+    )
+    .await?;
+    successful_data(response, "session.children")
+        .and_then(|data| serde_json::from_value(data).map_err(|error| error.to_string()))
 }
 
 pub async fn session(workspace: &std::path::Path, id: &str) -> Result<serde_json::Value, String> {
