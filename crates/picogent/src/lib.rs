@@ -1,8 +1,7 @@
 //! Picogent: the product.
 //!
-//! One binary, two front ends. The terminal interface and the headless
-//! commands are two views of one runtime, not two programs with two wirings:
-//! they differ in what they do with the runtime, never in how it was built.
+//! The daemon owns agent sessions and workspace runtimes. The terminal
+//! interface and headless commands connect to it through the local IPC API.
 //!
 //! The pieces are:
 //!
@@ -33,11 +32,7 @@ mod worker_sandbox;
 use cli::Cli;
 use runtime::{FrontEnd, Runtime};
 
-/// Builds the runtime, then hands it to the front end the arguments select.
-///
-/// The one place the two front ends are told apart. Everything else — the
-/// configuration, the store, the tools, the skills — is shared, so a setting
-/// that reaches one reaches both.
+/// Routes CLI requests to the per-user daemon or starts a UI client.
 ///
 /// # Examples
 ///
@@ -56,9 +51,8 @@ use runtime::{FrontEnd, Runtime};
 /// # }
 /// ```
 pub fn dispatch(args: Cli) -> Result<(), String> {
-    // One async runtime and one product runtime for the whole process. The
-    // terminal interface used to build its own and the headless commands built
-    // another, which is how the two ended up disagreeing about the tool set.
+    // The UI has a local Tokio runtime for IPC and rendering. Agent execution
+    // and workspace state remain owned by the per-user daemon.
     let tokio = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -192,10 +186,6 @@ pub fn dispatch(args: Cli) -> Result<(), String> {
                 tokio.block_on(Runtime::new_ui_client(cwd)).map_err(|err| err.to_string())?;
             tui::run(&runtime, tokio.handle()).map_err(|err| err.to_string())
         }
-        FrontEnd::Headless(_) => {
-            let runtime =
-                tokio.block_on(Runtime::new(cwd, front_end)).map_err(|err| err.to_string())?;
-            tokio.block_on(commands::run(&runtime, args))
-        }
+        FrontEnd::Headless(_) => Err("headless command was not routed through the daemon".into()),
     }
 }
