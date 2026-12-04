@@ -409,7 +409,7 @@ async fn execute_claimed_task(
             biased;
             changed = shutdown.changed() => {
                 if changed.is_err() || *shutdown.borrow() {
-                    return None;
+                    return Some(shutdown_task_outcome(true));
                 }
             }
             result = &mut runtime_future => break match result {
@@ -3192,6 +3192,50 @@ mod tests {
         let (uncertain_state, uncertain_reason) = shutdown_task_outcome(false);
         assert_eq!(uncertain_state, RunState::Cancelled);
         assert!(uncertain_reason.unwrap().contains("requires inspection"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn shutdown_before_workspace_runtime_cancels_the_claimed_occurrence() {
+        use neurust_store::scheduled_tasks::RunState;
+
+        let workspace = tempfile::tempdir().expect("temporary workspace");
+        let store = Arc::new(scheduler_store(workspace.path()));
+        assert_eq!(record_due_task_occurrences(&store, 60_000).expect("due occurrence"), 1);
+        let claim = store
+            .claim_task_run(
+                "task_nightly_g1_60000",
+                "shutdown-test",
+                60_000,
+                TASK_RUN_LEASE_SECONDS,
+            )
+            .expect("claim occurrence")
+            .expect("occurrence is claimable");
+        let state = Arc::new(DaemonState {
+            store: Arc::clone(&store),
+            buses: tokio::sync::Mutex::default(),
+            runtimes: tokio::sync::Mutex::default(),
+            tasks: tokio::sync::RwLock::new(TaskSnapshot {
+                generation: 1,
+                config: crate::scheduled_tasks::TaskFile::default(),
+                last_error: None,
+            }),
+        });
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        shutdown_tx.send(true).expect("shutdown receiver is attached");
+
+        let (terminal, error) = execute_claimed_task(&state, &claim, shutdown_rx)
+            .await
+            .expect("clean shutdown returns a terminal outcome");
+        assert_eq!(terminal, RunState::Cancelled);
+        assert!(error.expect("cancellation reason").contains("retry it manually"));
+        assert!(
+            store
+                .finish_task_run(&claim, terminal, 60_001, Some("clean shutdown"))
+                .expect("persist cancellation")
+        );
+        assert_eq!(store.task_run(&claim.run.id).unwrap().unwrap().state, RunState::Cancelled);
+        assert!(store.claimable_task_runs(60_001, TASK_RUN_LEASE_SECONDS, 10).unwrap().is_empty());
     }
 
     fn scheduler_store(workspace: &std::path::Path) -> neurust_store::Store {
