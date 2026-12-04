@@ -6,8 +6,18 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
-const VERIFIED_SCHEDULED_WORKER_TOOLS: &[&str] =
-    &["read", "glob", "grep", "write", "edit", "patch", "shell", "webfetch", "browser"];
+const VERIFIED_SCHEDULED_WORKER_TOOLS: &[&str] = &[
+    "read",
+    "glob",
+    "grep",
+    "write",
+    "edit",
+    "patch",
+    "shell",
+    "webfetch",
+    "websearch",
+    "browser",
+];
 
 /// Whether a task grant names a tool that the verified worker executor accepts.
 #[must_use]
@@ -601,6 +611,7 @@ overdue = "within_grace"
 
     #[test]
     fn scheduled_mcp_grants_require_a_namespaced_server_and_tool() {
+        assert!(has_verified_worker_backend("websearch"));
         assert!(has_verified_worker_backend("mcp__docs__search"));
         assert!(!has_verified_worker_backend("mcp__"));
         assert!(!has_verified_worker_backend("mcp__docs"));

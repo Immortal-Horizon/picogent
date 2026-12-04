@@ -358,6 +358,9 @@ impl LinuxSandboxExecutor {
             .await
             .map_err(|_| "sandbox worker timed out during sandbox verification".to_owned())??;
         let plan = bubblewrap_arguments(bwrap, &worker, &workspace, &broker)?;
+        if let Some(output) = tool.prepare_worker(context, &request.input).await? {
+            return Ok(output);
+        }
         let cgroup = CgroupLease::create(limits)?;
         let mut process = tokio::time::timeout_at(deadline, spawn_gated(&plan, cgroup))
             .await
