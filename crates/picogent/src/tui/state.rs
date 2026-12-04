@@ -1964,11 +1964,20 @@ impl App {
             }
         };
         let pending_key = (session_id.clone(), fingerprint);
-        let inbox_id = self
-            .pending_prompt_ids
-            .entry(pending_key.clone())
-            .or_insert_with(neurust::id::inbox)
-            .clone();
+        let inbox_id = if let Some(id) = self.pending_prompt_ids.get(&pending_key) {
+            id.clone()
+        } else {
+            match super::pending_prompts::id(&pending_key.0, &pending_key.1) {
+                Ok(id) => {
+                    self.pending_prompt_ids.insert(pending_key.clone(), id.clone());
+                    id
+                }
+                Err(error) => {
+                    self.set_status(format!("could not persist prompt retry identity: {error}"));
+                    return;
+                }
+            }
+        };
         input.id = Some(inbox_id);
         let queued = self.running();
         let mode =
@@ -1992,6 +2001,7 @@ impl App {
             return;
         }
         self.pending_prompt_ids.remove(&pending_key);
+        let marker_error = super::pending_prompts::clear(&pending_key.0, &pending_key.1).err();
         self.push_row(Row::User { id: String::new(), text: display_text });
         if self.prompt_history.last() != Some(&typed) {
             self.prompt_history.push(typed);
@@ -2005,6 +2015,11 @@ impl App {
         } else {
             self.running.insert(session_id);
             self.set_status("working".to_string());
+        }
+        if let Some(error) = marker_error {
+            self.set_status(format!(
+                "prompt was accepted, but retry marker cleanup failed: {error}"
+            ));
         }
         self.scroll_to_end();
     }
