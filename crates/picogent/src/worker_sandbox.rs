@@ -1151,6 +1151,114 @@ pub(crate) fn bubblewrap_shell_job_arguments(
     bubblewrap_arguments_with_entrypoint(bwrap, worker, workspace, broker, "__shell_job")
 }
 
+/// Build the closed, read-only Git status query used to add repository context
+/// to an agent turn. Git and its repository config run inside the same network-
+/// isolated workspace view and cgroup controls as other workers.
+#[cfg(target_os = "linux")]
+pub(crate) fn bubblewrap_git_status_arguments(
+    bwrap: &VerifiedBubblewrap,
+    workspace: &WorkspaceGrant,
+    working_directory: &Path,
+) -> Result<SandboxCommand, String> {
+    use std::os::fd::AsRawFd;
+
+    if workspace.access != WorkspaceAccess::ReadOnly || workspace.root.is_none() {
+        return Err("Git status requires a read-only workspace grant".to_owned());
+    }
+    if workspace.executable_files.len() != 1 {
+        return Err("Git status requires exactly one pinned executable".to_owned());
+    }
+    if working_directory.is_absolute() == false
+        || working_directory
+            .components()
+            .next()
+            .is_none_or(|component| component.as_os_str() != "/workspace")
+        || working_directory.components().any(|component| {
+            !matches!(component, std::path::Component::RootDir | std::path::Component::Normal(_))
+        })
+    {
+        return Err("Git status working directory must be below /workspace".to_owned());
+    }
+
+    let mut args: Vec<std::ffi::OsString> = [
+        "--die-with-parent",
+        "--new-session",
+        "--unshare-all",
+        "--clearenv",
+        "--proc",
+        "/proc",
+        "--dev",
+        "/dev",
+        "--tmpfs",
+        "/tmp",
+        "--dir",
+        "/run",
+        "--dir",
+        "/run/picogent",
+    ]
+    .into_iter()
+    .map(Into::into)
+    .collect();
+    append_runtime_mounts(&mut args);
+    let root = workspace.root.as_ref().expect("validated workspace root");
+    args.extend([
+        "--ro-bind".into(),
+        root.as_os_str().to_owned(),
+        "/workspace".into(),
+        "--dir".into(),
+        "/run/picogent/executables".into(),
+        "--ro-bind-fd".into(),
+        workspace.executable_files[0].source.as_raw_fd().to_string().into(),
+        workspace.executable_files[0].mount_path.as_os_str().to_owned(),
+    ]);
+    for secret in &workspace.sensitive_files {
+        args.extend(["--ro-bind".into(), "/dev/null".into(), secret.path.as_os_str().to_owned()]);
+    }
+    args.extend([
+        "--setenv".into(),
+        "HOME".into(),
+        "/tmp".into(),
+        "--setenv".into(),
+        "TMPDIR".into(),
+        "/tmp".into(),
+        "--setenv".into(),
+        "PATH".into(),
+        "/usr/bin".into(),
+        "--setenv".into(),
+        "GIT_CONFIG_NOSYSTEM".into(),
+        "1".into(),
+        "--setenv".into(),
+        "GIT_CONFIG_GLOBAL".into(),
+        "/dev/null".into(),
+        "--setenv".into(),
+        "GIT_OPTIONAL_LOCKS".into(),
+        "0".into(),
+        "--chdir".into(),
+        "/workspace".into(),
+        "--".into(),
+    ]);
+    args.extend([
+        workspace.executable_files[0].mount_path.as_os_str().to_owned(),
+        "-C".into(),
+        working_directory.as_os_str().to_owned(),
+        "-c".into(),
+        "core.fsmonitor=false".into(),
+        "status".into(),
+        "--porcelain".into(),
+        "-z".into(),
+        "--untracked-files=normal".into(),
+    ]);
+    Ok(SandboxCommand {
+        program: bwrap.0.clone(),
+        args,
+        inherited_fds: workspace
+            .executable_files
+            .iter()
+            .map(|grant| grant.source.as_raw_fd())
+            .collect(),
+    })
+}
+
 fn bubblewrap_arguments_with_entrypoint(
     bwrap: &VerifiedBubblewrap,
     worker: &VerifiedWorker,
@@ -1324,12 +1432,12 @@ fn append_runtime_mounts(args: &mut Vec<std::ffi::OsString>) {
 }
 
 #[cfg(target_os = "linux")]
-fn find_executable(name: &str) -> Result<PathBuf, String> {
+pub(crate) fn find_executable(name: &str) -> Result<PathBuf, String> {
     let path = std::env::var_os("PATH").ok_or_else(|| "PATH is not set".to_owned())?;
     std::env::split_paths(&path)
         .map(|dir| dir.join(name))
         .find(|candidate| candidate.is_file())
-        .ok_or_else(|| "Bubblewrap executable `bwrap` was not found on PATH".to_owned())
+        .ok_or_else(|| format!("executable `{name}` was not found on PATH"))
 }
 
 #[cfg(test)]

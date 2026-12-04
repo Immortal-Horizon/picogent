@@ -10,7 +10,8 @@ use crate::worker_sandbox::admitted_worker_cwd;
 use crate::worker_sandbox::execution_route;
 use crate::worker_sandbox::{
     BrokerSocket, CgroupLease, GatedWorker, VerifiedBubblewrap, VerifiedWorker, WorkerLimits,
-    WorkspaceGrant, bubblewrap_arguments, bubblewrap_shell_job_arguments, spawn_gated,
+    WorkspaceGrant, bubblewrap_arguments, bubblewrap_git_status_arguments,
+    bubblewrap_shell_job_arguments, spawn_gated,
 };
 use futures_util::future::BoxFuture;
 use neurust::error::Error;
@@ -52,6 +53,69 @@ impl LinuxSandboxExecutor {
         })?
         .kill_and_remove()
         .await
+    }
+
+    async fn git_status_output(
+        &self,
+        workspace_root: &Path,
+        working_directory: &Path,
+    ) -> Option<String> {
+        const OUTPUT_LIMIT: usize = 1024 * 1024;
+        let git = crate::worker_sandbox::find_executable("git").ok()?.canonicalize().ok()?;
+        let workspace_root = workspace_root.canonicalize().ok()?;
+        let working_directory = working_directory.canonicalize().ok()?;
+        let relative = working_directory.strip_prefix(&workspace_root).ok()?;
+        let worker_cwd = Path::new("/workspace").join(relative);
+        let workspace = WorkspaceGrant::from_admitted_path_with_executables(
+            &workspace_root,
+            neurust::tool::worker::WorkspaceAccess::ReadOnly,
+            &[],
+            &[],
+            &[git],
+        )
+        .ok()?;
+        let limits = WorkerLimits {
+            memory_bytes: 256 * 1024 * 1024,
+            process_count: 1,
+            timeout: Duration::from_secs(10),
+            output_bytes: OUTPUT_LIMIT,
+        }
+        .validate()
+        .ok()?;
+        let bwrap = self.bubblewrap().await.ok()?;
+        let plan = bubblewrap_git_status_arguments(bwrap, &workspace, &worker_cwd).ok()?;
+        let cgroup = CgroupLease::create(limits).ok()?;
+        let mut process = spawn_gated(&plan, cgroup).await.ok()?;
+        let stdin = process.take_stdin()?;
+        drop(stdin);
+        let mut stdout = process.take_stdout()?;
+        let stderr_task =
+            process.take_stderr().map(|stream| tokio::spawn(drain_capped(stream, 64 * 1024)));
+        let mut output = Vec::with_capacity(16 * 1024);
+        let read = tokio::time::timeout(
+            limits.timeout,
+            stdout.take((OUTPUT_LIMIT + 1) as u64).read_to_end(&mut output),
+        )
+        .await;
+        let Ok(Ok(_)) = read else {
+            let _ = process.terminate_and_reap().await;
+            if let Some(task) = stderr_task {
+                let _ = task.await;
+            }
+            return None;
+        };
+        if output.len() > OUTPUT_LIMIT {
+            let _ = process.terminate_and_reap().await;
+            if let Some(task) = stderr_task {
+                let _ = task.await;
+            }
+            return None;
+        }
+        let status = process.wait_and_reap(limits.timeout).await.ok()?;
+        if let Some(task) = stderr_task {
+            let _ = task.await;
+        }
+        status.success().then(|| String::from_utf8_lossy(&output).into_owned())
     }
 
     async fn execute_worker(
@@ -382,6 +446,19 @@ impl LinuxSandboxExecutor {
             _broker_endpoint: Some(endpoint),
             stderr_task,
             next_fence: 1,
+        })
+    }
+}
+
+impl neurust::vcs::RepoStateProvider for LinuxSandboxExecutor {
+    fn snapshot<'a>(
+        &'a self,
+        start: &'a Path,
+        stop: &'a Path,
+    ) -> BoxFuture<'a, neurust::vcs::RepoState> {
+        Box::pin(async move {
+            let status = self.git_status_output(stop, start).await;
+            neurust::vcs::from_status_output(start, stop, status.as_deref())
         })
     }
 }

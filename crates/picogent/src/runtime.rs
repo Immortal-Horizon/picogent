@@ -465,10 +465,15 @@ impl Runtime {
             Arc::clone(&identity),
         );
         #[cfg(target_os = "linux")]
+        let sandbox_executor = Arc::new(crate::worker_executor::LinuxSandboxExecutor::new());
+        #[cfg(target_os = "linux")]
         let manager = manager
-            .with_tool_executor(Arc::new(crate::worker_executor::LinuxSandboxExecutor::new()));
+            .with_tool_executor(Arc::clone(&sandbox_executor))
+            .with_repo_state_provider(sandbox_executor);
         #[cfg(not(target_os = "linux"))]
-        let manager = manager.with_tool_executor(Arc::new(UnsupportedSandboxExecutor));
+        let manager = manager
+            .with_tool_executor(Arc::new(UnsupportedSandboxExecutor))
+            .with_repo_state_provider(Arc::new(neurust::vcs::UnavailableRepoStateProvider));
         // The channel starts unanswerable and every front end has to say it can
         // take questions, because the failure for forgetting is a headless run
         // parked on a prompt nobody will ever read.
