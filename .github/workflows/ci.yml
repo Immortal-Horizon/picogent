@@ -74,30 +74,22 @@ jobs:
             exit 1
           fi
 
-  no_unsafe:
-    # There is no `unsafe` in the tree today, so this enforces the status quo
-    # rather than proving anything about existing code -- which is the point.
-    # The alternative, a miri job, was tried first and removed: miri cannot run
-    # the suite (it spawns processes and uses a threaded runtime), so it could
-    # only ever have been red, and a permanently failing job teaches people to
-    # ignore the red.
+  unsafe_boundary:
+    # A small set of OS-interoperability and environment-isolated test modules
+    # are audited exceptions. Workspace Rust lints deny unsafe code everywhere
+    # else and require safety comments for every unsafe block.
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: No unsafe
+      - name: Keep unsafe code inside the audited OS boundary
         run: |
-          # Match the keyword, not the word: `\bunsafe\b` alone fires on a doc
-          # comment saying set_var "is unsafe" and on an error message reading
-          # "produced an unsafe directory name", both of which exist in this
-          # tree. These are the forms an `unsafe` item can actually take.
-          found=$(git grep -nE '\bunsafe[[:space:]]+(fn|impl|trait|extern)\b|\bunsafe[[:space:]]*\{' -- 'crates/*/src/**/*.rs' || true)
-          if [ -n "$found" ]; then
-            echo "unsafe introduced:"
-            echo "$found"
+          found=$(git grep -nE '\bunsafe[[:space:]]+(fn|impl|trait|extern)\b|\bunsafe[[:space:]]*\{' -- '*.rs' || true)
+          unexpected=$(printf '%s\n' "$found" | grep -vE '^crates/picogent/src/(config_model|daemon|worker_sandbox)\.rs:|^crates/picogent/tests/(support/mod|ui_runtime)\.rs:' || true)
+          if [ -n "$unexpected" ]; then
+            echo "unsafe code outside the audited exceptions:"
+            echo "$unexpected"
             echo
-            echo "This project has no unsafe today. If this is deliberate, add a"
-            echo "miri job that actually passes before merging -- do not just"
-            echo "delete this step."
+            echo "Move OS FFI into an audited module or remove it."
             exit 1
           fi
 

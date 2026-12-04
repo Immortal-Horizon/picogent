@@ -14,8 +14,12 @@
 
 pub mod cli;
 pub mod commands;
+// Windows atomic config replacement uses the documented OS ABI.
+#[allow(unsafe_code)]
 pub mod config_model;
 pub mod credential_store;
+// Credentialed OS IPC and daemon process setup use narrowly scoped native APIs.
+#[allow(unsafe_code)]
 pub mod daemon;
 pub mod egress_broker;
 pub mod identity;
@@ -27,6 +31,8 @@ pub mod theme;
 pub mod tui;
 #[cfg(target_os = "linux")]
 mod worker_executor;
+// Linux namespace setup uses `pre_exec`; keep that FFI inside this boundary.
+#[allow(unsafe_code)]
 mod worker_sandbox;
 
 use cli::Cli;

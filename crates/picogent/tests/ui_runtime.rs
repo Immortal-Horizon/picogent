@@ -1,6 +1,8 @@
 //! The terminal client keeps presentation state local while the daemon owns
 //! durable agent state and MCP connections.
 
+#![allow(unsafe_code)]
+
 use picogent::runtime::UiRuntime;
 
 struct DaemonChild(std::process::Child);

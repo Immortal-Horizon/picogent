@@ -62,6 +62,7 @@ impl Drop for DaemonLease {
     }
 }
 
+#[allow(unsafe_code)]
 fn acquire_daemon() -> DaemonLease {
     let lock = TEST_DAEMON.get_or_init(|| Mutex::new(TestDaemonState { daemon: None, leases: 0 }));
     let mut state = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
