@@ -3829,6 +3829,7 @@ impl App {
             Ok(status) => {
                 let names = status["servers"].as_array().cloned().unwrap_or_default();
                 let failures = status["failures"].as_array().cloned().unwrap_or_default();
+                let warnings = status["warnings"].as_array().cloned().unwrap_or_default();
                 let mut text = if names.is_empty() {
                     "no MCP servers are connected".to_string()
                 } else {
@@ -3841,6 +3842,11 @@ impl App {
                     let server = failure["server"].as_str().unwrap_or("unknown server");
                     let reason = failure["reason"].as_str().unwrap_or("connection failed");
                     write!(text, "\n  {server} — {reason}").ok();
+                }
+                for warning in warnings {
+                    let server = warning["server"].as_str().unwrap_or("unknown server");
+                    let reason = warning["reason"].as_str().unwrap_or("workspace risk");
+                    write!(text, "\n  warning: {server} — {reason}").ok();
                 }
                 if !names.is_empty() {
                     let count = status["tool_count"].as_u64().unwrap_or_default();

@@ -2244,11 +2244,39 @@ async fn workspace_mcp_status_in_daemon(
 ) -> Result<serde_json::Value, String> {
     let runtime = state.runtime(workspace, mode).await?;
     let registry = runtime.mcp.lock().await.clone();
+    #[cfg(target_os = "linux")]
+    let hardlink_status = crate::worker_sandbox::first_workspace_hardlink(&runtime.cwd);
+    #[cfg(target_os = "linux")]
+    let warnings = runtime
+        .config
+        .mcp
+        .iter()
+        .filter(|(_, server)| server.is_enabled() && server.allow_hardlink_writes)
+        .filter_map(|(name, _)| {
+            match &hardlink_status {
+                Ok(Some(path)) => Some(serde_json::json!({
+                    "server": name,
+                    "reason": format!(
+                        "writes can follow workspace hard links and may change data outside this workspace ({})",
+                        path.display()
+                    ),
+                })),
+                Ok(None) => None,
+                Err(error) => Some(serde_json::json!({
+                    "server": name,
+                    "reason": format!("workspace hard-link status could not be verified: {error}"),
+                })),
+            }
+        })
+        .collect::<Vec<_>>();
+    #[cfg(not(target_os = "linux"))]
+    let warnings: Vec<serde_json::Value> = Vec::new();
     Ok(serde_json::json!({
         "servers": registry.server_names(),
         "failures": registry.failures().iter().map(|failure| {
             serde_json::json!({ "server": failure.server, "reason": failure.reason })
         }).collect::<Vec<_>>(),
+        "warnings": warnings,
         "tool_count": registry.tools().len(),
     }))
 }
