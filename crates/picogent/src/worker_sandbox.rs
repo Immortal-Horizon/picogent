@@ -255,6 +255,55 @@ impl WorkspaceGrant {
             approved_sensitive_paths: canonical_approved_sensitive_paths,
         })
     }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn with_checkpoint_git_dir(
+        mut self,
+        git_dir: Option<&Path>,
+    ) -> Result<Self, String> {
+        let Some(git_dir) = git_dir else { return Ok(self) };
+        let root = self
+            .root
+            .as_deref()
+            .ok_or_else(|| "external Git metadata requires a workspace grant".to_owned())?;
+        let canonical = git_dir
+            .canonicalize()
+            .map_err(|error| format!("cannot resolve approved Git metadata directory: {error}"))?;
+        if !canonical.is_dir() || canonical.starts_with(root) {
+            return Err("approved Git metadata directory is not external to the workspace".into());
+        }
+        let mount_path = validated_external_mount_path(&canonical)?;
+        if protected_runtime_path(&canonical) {
+            return Err("approved Git metadata directory overlaps a protected runtime path".into());
+        }
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+        let source = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_PATH | libc::O_CLOEXEC | libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(&canonical)
+            .map_err(|error| format!("cannot pin approved Git metadata directory: {error}"))?;
+        let opened = source
+            .metadata()
+            .map_err(|error| format!("cannot verify pinned Git metadata directory: {error}"))?;
+        let resolved = std::fs::metadata(&canonical)
+            .map_err(|error| format!("cannot recheck approved Git metadata directory: {error}"))?;
+        if opened.dev() != resolved.dev() || opened.ino() != resolved.ino() {
+            return Err(
+                "Git metadata directory changed while its sandbox mount was prepared".into()
+            );
+        }
+        self.external_files.push(ExternalPathGrant { source_path: canonical, mount_path, source });
+        Ok(self)
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub(crate) fn with_checkpoint_git_dir(self, git_dir: Option<&Path>) -> Result<Self, String> {
+        if git_dir.is_some() {
+            Err("external Git metadata mounts require the verified Linux sandbox".to_owned())
+        } else {
+            Ok(self)
+        }
+    }
 }
 
 /// Map a resolved cwd into the worker's workspace view.
@@ -2041,5 +2090,47 @@ mod tests {
             matches!(triple[0].as_str(), "--bind" | "--ro-bind")
                 && triple[1] == outside.to_str().unwrap()
         }));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linked_worktree_approval_mounts_only_the_pinned_common_directory() {
+        use std::os::fd::AsRawFd;
+
+        let directory = tempfile::tempdir().expect("temporary root");
+        let workspace = directory.path().join("worktree");
+        let common = directory.path().join("main-repo").join(".git");
+        std::fs::create_dir_all(&workspace).expect("workspace directory");
+        std::fs::create_dir_all(&common).expect("Git common directory");
+        let git = directory.path().join("git");
+        std::fs::write(&git, b"git").expect("Git executable");
+        let git = git.canonicalize().expect("canonical Git executable");
+        let grant = WorkspaceGrant::from_admitted_path_with_executables(
+            &workspace,
+            WorkspaceAccess::ReadWrite,
+            &[],
+            &[],
+            &[git],
+        )
+        .expect("workspace grant")
+        .with_checkpoint_git_dir(Some(&common))
+        .expect("explicit external Git directory grant");
+        let worker_file = directory.path().join("worker");
+        std::fs::write(&worker_file, b"worker").expect("worker image");
+        let worker = VerifiedWorker::for_test(&worker_file).expect("verified worker");
+        let plan = bubblewrap_checkpoint_arguments(
+            &VerifiedBubblewrap(directory.path().join("bwrap")),
+            &worker,
+            &grant,
+        )
+        .expect("checkpoint sandbox plan");
+        let args =
+            plan.args.iter().map(|arg| arg.to_string_lossy().into_owned()).collect::<Vec<_>>();
+        let fd = grant.external_files[0].source.as_raw_fd().to_string();
+        assert!(
+            args.windows(3)
+                .any(|triple| { triple == ["--bind-fd", fd.as_str(), common.to_str().unwrap()] })
+        );
+        assert!(plan.inherited_fds.contains(&grant.external_files[0].source.as_raw_fd()));
     }
 }

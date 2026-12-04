@@ -51,6 +51,39 @@ fn require_checkpoint_hardlink_approval(
     Ok(())
 }
 
+fn require_checkpoint_git_dir_approval(
+    workspace_root: &Path,
+    approved_git_dir: Option<&str>,
+) -> Result<Option<PathBuf>, String> {
+    let external = crate::checkpoints::external_git_common_dir(workspace_root)?;
+    match (external, approved_git_dir) {
+        (Some(path), Some(approved)) if path.to_str() == Some(approved) => Ok(Some(path)),
+        (Some(path), _) => {
+            let Some(path) = path.to_str() else {
+                return Err("external Git directory is not valid UTF-8 and cannot be approved".to_owned());
+            };
+            let payload = serde_json::to_string(path)
+                .map_err(|error| format!("cannot encode Git metadata approval request: {error}"))?;
+            Err(format!("{}{payload}", crate::checkpoints::EXTERNAL_GIT_APPROVAL_REQUIRED_PREFIX))
+        }
+        (None, Some(_)) => Err(
+            "approved external Git directory changed or no longer exists; retry the checkpoint operation"
+                .to_owned(),
+        ),
+        (None, None) => Ok(None),
+    }
+}
+
+fn checkpoint_approvals(
+    operation: &crate::checkpoints::Operation,
+) -> &crate::checkpoints::WriteApprovals {
+    match operation {
+        crate::checkpoints::Operation::Create { approvals, .. }
+        | crate::checkpoints::Operation::List { approvals }
+        | crate::checkpoints::Operation::Apply { approvals, .. } => approvals,
+    }
+}
+
 impl LinuxSandboxExecutor {
     pub(crate) fn new() -> Self {
         Self {
@@ -72,20 +105,19 @@ impl LinuxSandboxExecutor {
         let workspace_root = workspace_root
             .canonicalize()
             .map_err(|error| format!("cannot resolve checkpoint workspace: {error}"))?;
-        let approved_hardlinks: &[String] = match &operation {
-            crate::checkpoints::Operation::Create { approved_hardlink_paths, .. }
-            | crate::checkpoints::Operation::Apply { approved_hardlink_paths, .. } => {
-                approved_hardlink_paths.as_slice()
-            }
-            crate::checkpoints::Operation::List => &[],
-        };
-        if !matches!(&operation, crate::checkpoints::Operation::List) {
-            require_checkpoint_hardlink_approval(&workspace_root, approved_hardlinks)?;
+        let approvals = checkpoint_approvals(&operation);
+        let external_git_dir = require_checkpoint_git_dir_approval(
+            &workspace_root,
+            approvals.external_git_dir.as_deref(),
+        )?;
+        let write_operation = !matches!(&operation, crate::checkpoints::Operation::List { .. });
+        if write_operation {
+            require_checkpoint_hardlink_approval(&workspace_root, &approvals.hardlink_paths)?;
         }
         let git = crate::worker_sandbox::find_executable("git")?
             .canonicalize()
             .map_err(|error| format!("cannot resolve Git executable: {error}"))?;
-        let access = if matches!(&operation, crate::checkpoints::Operation::List) {
+        let access = if matches!(&operation, crate::checkpoints::Operation::List { .. }) {
             neurust::tool::worker::WorkspaceAccess::ReadOnly
         } else {
             neurust::tool::worker::WorkspaceAccess::ReadWrite
@@ -96,7 +128,8 @@ impl LinuxSandboxExecutor {
             &[],
             &[],
             &[git],
-        )?;
+        )?
+        .with_checkpoint_git_dir(external_git_dir.as_deref())?;
         let request = serde_json::to_vec(&operation)
             .map_err(|error| format!("cannot encode checkpoint request: {error}"))?;
         if request.len() > 1024 * 1024 {
@@ -116,8 +149,18 @@ impl LinuxSandboxExecutor {
         let worker = VerifiedWorker::current_executable()?;
         let plan = bubblewrap_checkpoint_arguments(bwrap, &worker, &workspace)?;
         let cgroup = CgroupLease::create(limits)?;
-        if !matches!(&operation, crate::checkpoints::Operation::List) {
-            require_checkpoint_hardlink_approval(&workspace_root, approved_hardlinks)?;
+        let current_git_dir = require_checkpoint_git_dir_approval(
+            &workspace_root,
+            approvals.external_git_dir.as_deref(),
+        )?;
+        if current_git_dir != external_git_dir {
+            return Err(
+                "Git common directory changed after approval; retry the checkpoint operation"
+                    .to_owned(),
+            );
+        }
+        if write_operation {
+            require_checkpoint_hardlink_approval(&workspace_root, &approvals.hardlink_paths)?;
         }
         let mut process = tokio::time::timeout_at(deadline, spawn_gated(&plan, cgroup))
             .await

@@ -14,23 +14,90 @@ pub struct Checkpoint {
     pub files: Vec<String>,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WriteApprovals {
+    #[serde(default)]
+    pub hardlink_paths: Vec<String>,
+    #[serde(default)]
+    pub external_git_dir: Option<String>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "operation", rename_all = "snake_case")]
 pub enum Operation {
     Create {
         name: String,
         #[serde(default)]
-        approved_hardlink_paths: Vec<String>,
+        approvals: WriteApprovals,
     },
-    List,
+    List {
+        #[serde(default)]
+        approvals: WriteApprovals,
+    },
     Apply {
         checkpoint: Checkpoint,
         #[serde(default)]
-        approved_hardlink_paths: Vec<String>,
+        approvals: WriteApprovals,
     },
 }
 
 pub const HARDLINK_OVERRIDE_REQUIRED_PREFIX: &str = "checkpoint-hardlink-override-required:";
+pub const EXTERNAL_GIT_APPROVAL_REQUIRED_PREFIX: &str =
+    "checkpoint-external-git-approval-required:";
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn external_git_common_dir(root: &Path) -> Result<Option<PathBuf>, String> {
+    let root = root.canonicalize().map_err(|error| format!("cannot resolve workspace: {error}"))?;
+    let dot_git = root.join(".git");
+    let metadata = std::fs::symlink_metadata(&dot_git)
+        .map_err(|error| format!("cannot inspect workspace Git metadata: {error}"))?;
+    if metadata.file_type().is_symlink() {
+        return Err("checkpoint operations refuse a symbolic link at `.git`".to_owned());
+    }
+    let linked_worktree = metadata.is_file();
+    let git_dir = if metadata.is_dir() {
+        dot_git.canonicalize().map_err(|error| format!("cannot resolve Git directory: {error}"))?
+    } else if metadata.is_file() {
+        let pointer = std::fs::read_to_string(&dot_git)
+            .map_err(|error| format!("cannot read linked-worktree `.git` file: {error}"))?;
+        let pointer = pointer.trim_end_matches(['\r', '\n']);
+        let target = pointer
+            .strip_prefix("gitdir: ")
+            .filter(|target| {
+                !target.is_empty() && !target.chars().any(|ch| matches!(ch, '\r' | '\n' | '\0'))
+            })
+            .ok_or_else(|| "linked-worktree `.git` file has an invalid target".to_owned())?;
+        let target = PathBuf::from(target);
+        let target = if target.is_absolute() { target } else { root.join(target) };
+        target
+            .canonicalize()
+            .map_err(|error| format!("cannot resolve linked-worktree Git directory: {error}"))?
+    } else {
+        return Err("workspace `.git` entry is not a directory or linked-worktree file".to_owned());
+    };
+    let common_dir_file = git_dir.join("commondir");
+    let common_dir = match std::fs::read_to_string(&common_dir_file) {
+        Ok(value) => {
+            let value = value.trim_end_matches(['\r', '\n']);
+            if value.is_empty() || value.chars().any(|ch| matches!(ch, '\r' | '\n' | '\0')) {
+                return Err("Git common-directory file has an invalid path".to_owned());
+            }
+            let path = PathBuf::from(value);
+            let path = if path.is_absolute() { path } else { git_dir.join(path) };
+            path.canonicalize()
+                .map_err(|error| format!("cannot resolve Git common directory: {error}"))?
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound && !linked_worktree => git_dir,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Err("linked worktree is missing its Git common-directory file".to_owned());
+        }
+        Err(error) => return Err(format!("cannot read Git common-directory file: {error}")),
+    };
+    if !common_dir.is_dir() {
+        return Err("Git common directory is not a directory".to_owned());
+    }
+    Ok((!common_dir.starts_with(&root)).then_some(common_dir))
+}
 
 pub(crate) fn execute(
     root: &Path,
@@ -48,7 +115,7 @@ pub(crate) fn execute(
             serde_json::to_value(create(root, &name, git_executable)?)
                 .map_err(|error| error.to_string())
         }
-        Operation::List => {
+        Operation::List { .. } => {
             serde_json::to_value(list(root, git_executable)?).map_err(|error| error.to_string())
         }
         Operation::Apply { checkpoint, .. } => {
@@ -325,7 +392,7 @@ mod tests {
                 commit: Some("a".repeat(40)),
                 files: vec!["notes.txt".to_owned()],
             },
-            approved_hardlink_paths: Vec::new(),
+            approvals: WriteApprovals::default(),
         };
         let encoded = serde_json::to_vec(&operation).expect("encode operation");
         let decoded: Operation = serde_json::from_slice(&encoded).expect("decode operation");
@@ -343,7 +410,37 @@ mod tests {
                 .expect("decode old create request");
         assert_eq!(
             operation,
-            Operation::Create { name: "before edit".to_owned(), approved_hardlink_paths: vec![] }
+            Operation::Create {
+                name: "before edit".to_owned(),
+                approvals: WriteApprovals::default()
+            }
+        );
+    }
+
+    #[test]
+    fn ordinary_repository_keeps_git_metadata_inside_workspace() {
+        let directory = tempfile::tempdir().expect("temporary root");
+        let workspace = directory.path().join("workspace");
+        std::fs::create_dir_all(workspace.join(".git")).expect("ordinary Git directory");
+        assert_eq!(external_git_common_dir(&workspace).expect("inspect Git metadata"), None);
+    }
+
+    #[test]
+    fn linked_worktree_resolves_external_common_directory() {
+        let directory = tempfile::tempdir().expect("temporary root");
+        let workspace = directory.path().join("worktree");
+        let common = directory.path().join("main").join(".git");
+        let linked_git_dir = common.join("worktrees").join("linked");
+        std::fs::create_dir_all(&linked_git_dir).expect("linked Git directory");
+        std::fs::create_dir(&workspace).expect("worktree directory");
+        std::fs::write(workspace.join(".git"), format!("gitdir: {}\n", linked_git_dir.display()))
+            .expect("worktree pointer");
+        std::fs::write(linked_git_dir.join("commondir"), "../..\n")
+            .expect("common directory pointer");
+
+        assert_eq!(
+            external_git_common_dir(&workspace).expect("resolve common directory"),
+            Some(common.canonicalize().expect("canonical common directory"))
         );
     }
 

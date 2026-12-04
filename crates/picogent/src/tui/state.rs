@@ -700,21 +700,50 @@ impl MessageMenu {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ConfirmKind {
     /// Revert this session from this message, with no way back.
-    RevertFrom { session: String, message: String },
+    RevertFrom {
+        session: String,
+        message: String,
+    },
     /// Delete this session and everything in it.
     ///
     /// Carries the session's own title so the dialog names the thing rather than
     /// saying "this session" — `/delete` on a session called `fix the parser`
     /// should ask about the parser, not about an id.
-    DeleteSession { session: String, title: String },
+    DeleteSession {
+        session: String,
+        title: String,
+    },
     /// Remove a user-configured provider entry from one config scope.
-    DeleteProviderProfile { id: String, name: String, area: crate::config_model::ConfigArea },
+    DeleteProviderProfile {
+        id: String,
+        name: String,
+        area: crate::config_model::ConfigArea,
+    },
     /// Reapply a saved workspace checkpoint.
-    ApplyCheckpoint { checkpoint: crate::checkpoints::Checkpoint },
+    ApplyCheckpoint {
+        checkpoint: crate::checkpoints::Checkpoint,
+    },
     /// Explicitly permit a checkpoint write when the workspace contains hard links.
-    CheckpointHardlinkCreate { name: String, paths: Vec<String> },
+    CheckpointHardlinkCreate {
+        name: String,
+        approvals: crate::checkpoints::WriteApprovals,
+    },
     /// Explicitly permit applying a checkpoint when the workspace contains hard links.
-    CheckpointHardlinkApply { checkpoint: crate::checkpoints::Checkpoint, paths: Vec<String> },
+    CheckpointHardlinkApply {
+        checkpoint: crate::checkpoints::Checkpoint,
+        approvals: crate::checkpoints::WriteApprovals,
+    },
+    CheckpointExternalGitList {
+        approvals: crate::checkpoints::WriteApprovals,
+    },
+    CheckpointExternalGitCreate {
+        name: String,
+        approvals: crate::checkpoints::WriteApprovals,
+    },
+    CheckpointExternalGitApply {
+        checkpoint: crate::checkpoints::Checkpoint,
+        approvals: crate::checkpoints::WriteApprovals,
+    },
 }
 
 /// A yes/no that defaults to **no**.
@@ -768,6 +797,15 @@ impl Confirm {
             ConfirmKind::CheckpointHardlinkApply { checkpoint, .. } => {
                 format!("Apply `{}` with hard-linked files?", checkpoint.name)
             }
+            ConfirmKind::CheckpointExternalGitList { .. } => {
+                "Read checkpoint data from an external Git directory?".to_owned()
+            }
+            ConfirmKind::CheckpointExternalGitCreate { .. } => {
+                "Save a checkpoint using an external Git directory?".to_owned()
+            }
+            ConfirmKind::CheckpointExternalGitApply { checkpoint, .. } => {
+                format!("Apply `{}` using an external Git directory?", checkpoint.name)
+            }
         }
     }
 
@@ -794,17 +832,34 @@ impl Confirm {
             ConfirmKind::ApplyCheckpoint { .. } => {
                 "Changes will be merged into the worktree. Existing saved files may be overwritten; Git may report conflicts. The checkpoint stays saved.".to_string()
             }
-            ConfirmKind::CheckpointHardlinkCreate { paths, .. }
-            | ConfirmKind::CheckpointHardlinkApply { paths, .. } => format!(
+            ConfirmKind::CheckpointHardlinkCreate { approvals, .. }
+            | ConfirmKind::CheckpointHardlinkApply { approvals, .. } => format!(
                 "{} {} hard-linked path(s) detected: {}. Writing can change data reachable outside this workspace.",
-                if paths.len() == 1 { "There is" } else { "There are" },
-                paths.len(),
-                paths
+                if approvals.hardlink_paths.len() == 1 { "There is" } else { "There are" },
+                approvals.hardlink_paths.len(),
+                approvals.hardlink_paths
                     .iter()
                     .map(|path| format!("`{}`", path.escape_debug()))
                     .collect::<Vec<_>>()
                     .join(", ")
             ),
+            ConfirmKind::CheckpointExternalGitList { approvals }
+            | ConfirmKind::CheckpointExternalGitCreate { approvals, .. }
+            | ConfirmKind::CheckpointExternalGitApply { approvals, .. } => {
+                let path = approvals
+                    .external_git_dir
+                    .as_deref()
+                    .map(|path| path.escape_debug().to_string())
+                    .unwrap_or_else(|| "<unknown>".to_owned());
+                format!(
+                    "The linked worktree uses Git metadata at `{path}`. Picogent will expose that directory to one checkpoint operation with {} access.",
+                    if matches!(&self.kind, ConfirmKind::CheckpointExternalGitList { .. }) {
+                        "read-only"
+                    } else {
+                        "read-write"
+                    }
+                )
+            }
         }
     }
 
@@ -827,6 +882,11 @@ impl Confirm {
             }
             ConfirmKind::CheckpointHardlinkCreate { .. }
             | ConfirmKind::CheckpointHardlinkApply { .. } => {
+                "This approval applies only to this checkpoint operation.".to_owned()
+            }
+            ConfirmKind::CheckpointExternalGitList { .. }
+            | ConfirmKind::CheckpointExternalGitCreate { .. }
+            | ConfirmKind::CheckpointExternalGitApply { .. } => {
                 "This approval applies only to this checkpoint operation.".to_owned()
             }
         }
@@ -2776,20 +2836,21 @@ impl App {
     }
 
     fn create_checkpoint(&mut self, runtime: &UiRuntime, name: &str) {
-        self.create_checkpoint_with_hardlink_approval(runtime, name, &[]);
+        self.create_checkpoint_with_approvals(
+            runtime,
+            name,
+            crate::checkpoints::WriteApprovals::default(),
+        );
     }
 
-    fn create_checkpoint_with_hardlink_approval(
+    fn create_checkpoint_with_approvals(
         &mut self,
         runtime: &UiRuntime,
         name: &str,
-        approved_paths: &[String],
+        mut approvals: crate::checkpoints::WriteApprovals,
     ) {
-        match self.tokio.block_on(crate::daemon::checkpoint_create(
-            &runtime.cwd,
-            name,
-            approved_paths,
-        )) {
+        match self.tokio.block_on(crate::daemon::checkpoint_create(&runtime.cwd, name, &approvals))
+        {
             Ok(checkpoint) => self.push_row(Row::Notice {
                 text: format!(
                     "checkpoint `{}` saved · {} untracked file(s) included · /checkpoints to apply",
@@ -2797,74 +2858,117 @@ impl App {
                     checkpoint.files.len()
                 ),
             }),
-            Err(error) => match checkpoint_hardlink_warning_paths(&error) {
-                Some(paths) => {
+            Err(error) => {
+                let kind = if let Some(paths) = checkpoint_hardlink_warning_paths(&error) {
+                    approvals.hardlink_paths = paths;
+                    Some(ConfirmKind::CheckpointHardlinkCreate { name: name.to_owned(), approvals })
+                } else if let Some(path) = checkpoint_external_git_warning_path(&error) {
+                    approvals.external_git_dir = Some(path);
+                    Some(ConfirmKind::CheckpointExternalGitCreate {
+                        name: name.to_owned(),
+                        approvals,
+                    })
+                } else {
+                    None
+                };
+                if let Some(kind) = kind {
                     self.enter(Mode::Confirm(Box::new(Confirm {
-                        kind: ConfirmKind::CheckpointHardlinkCreate {
-                            name: name.to_owned(),
-                            paths,
-                        },
+                        kind,
                         preview: String::new(),
                         removed_messages: 0,
                         removed_parts: 0,
                         choice: 0,
                     })));
+                } else {
+                    self.push_row(Row::Notice { text: format!("checkpoint failed: {error}") });
                 }
-                None => self.push_row(Row::Notice { text: format!("checkpoint failed: {error}") }),
-            },
+            }
         }
     }
 
-    fn apply_checkpoint_with_hardlink_approval(
+    fn apply_checkpoint_with_approvals(
         &mut self,
         runtime: &UiRuntime,
         checkpoint: &crate::checkpoints::Checkpoint,
-        approved_paths: &[String],
+        mut approvals: crate::checkpoints::WriteApprovals,
     ) {
         match self.tokio.block_on(crate::daemon::checkpoint_apply(
             &runtime.cwd,
             checkpoint,
-            approved_paths,
+            &approvals,
         )) {
             Ok(()) => self.push_row(Row::Notice {
                 text: format!("checkpoint `{}` applied", checkpoint.name),
             }),
-            Err(error) => match checkpoint_hardlink_warning_paths(&error) {
-                Some(paths) => {
+            Err(error) => {
+                let kind = if let Some(paths) = checkpoint_hardlink_warning_paths(&error) {
+                    approvals.hardlink_paths = paths;
+                    Some(ConfirmKind::CheckpointHardlinkApply {
+                        checkpoint: checkpoint.clone(),
+                        approvals,
+                    })
+                } else if let Some(path) = checkpoint_external_git_warning_path(&error) {
+                    approvals.external_git_dir = Some(path);
+                    Some(ConfirmKind::CheckpointExternalGitApply {
+                        checkpoint: checkpoint.clone(),
+                        approvals,
+                    })
+                } else {
+                    None
+                };
+                if let Some(kind) = kind {
                     self.enter(Mode::Confirm(Box::new(Confirm {
-                        kind: ConfirmKind::CheckpointHardlinkApply {
-                            checkpoint: checkpoint.clone(),
-                            paths,
-                        },
+                        kind,
                         preview: String::new(),
                         removed_messages: 0,
                         removed_parts: 0,
                         choice: 0,
                     })));
-                }
-                None => {
+                } else {
                     self.push_row(Row::Notice { text: format!("checkpoint apply failed: {error}") })
                 }
-            },
+            }
         }
     }
 
-    fn begin_checkpoints(&mut self, runtime: &UiRuntime) {
-        match self.tokio.block_on(crate::daemon::checkpoint_list(&runtime.cwd)) {
-            Ok(checkpoints) if checkpoints.is_empty() => {
-                self.push_row(Row::Notice {
-                    text: "no checkpoints yet · use /checkpoint [name]".into(),
-                });
-            }
+    fn list_checkpoints_with_approvals(
+        &mut self,
+        runtime: &UiRuntime,
+        mut approvals: crate::checkpoints::WriteApprovals,
+    ) {
+        match self.tokio.block_on(crate::daemon::checkpoint_list(&runtime.cwd, &approvals)) {
+            Ok(checkpoints) if checkpoints.is_empty() => self.push_row(Row::Notice {
+                text: "no checkpoints yet · use /checkpoint [name]".into(),
+            }),
             Ok(checkpoints) => {
                 self.checkpoints = checkpoints;
                 self.checkpoint_index = 0;
                 self.enter(Mode::Checkpoints);
             }
             Err(error) => {
-                self.push_row(Row::Notice { text: format!("could not list checkpoints: {error}") })
+                if let Some(path) = checkpoint_external_git_warning_path(&error) {
+                    approvals.external_git_dir = Some(path);
+                    self.enter(Mode::Confirm(Box::new(Confirm {
+                        kind: ConfirmKind::CheckpointExternalGitList { approvals },
+                        preview: String::new(),
+                        removed_messages: 0,
+                        removed_parts: 0,
+                        choice: 0,
+                    })));
+                } else {
+                    self.push_row(Row::Notice {
+                        text: format!("could not list checkpoints: {error}"),
+                    });
+                }
             }
         }
+    }
+
+    fn begin_checkpoints(&mut self, runtime: &UiRuntime) {
+        self.list_checkpoints_with_approvals(
+            runtime,
+            crate::checkpoints::WriteApprovals::default(),
+        );
     }
 
     pub fn move_checkpoint(&mut self, delta: isize) {
@@ -3194,9 +3298,11 @@ impl App {
                 ConfirmKind::DeleteProviderProfile { .. } => unreachable!(),
                 ConfirmKind::ApplyCheckpoint { .. } => "checkpoint apply cancelled".to_string(),
                 ConfirmKind::CheckpointHardlinkCreate { .. }
-                | ConfirmKind::CheckpointHardlinkApply { .. } => {
-                    "checkpoint write cancelled; workspace hard links were left unchanged"
-                        .to_string()
+                | ConfirmKind::CheckpointHardlinkApply { .. }
+                | ConfirmKind::CheckpointExternalGitList { .. }
+                | ConfirmKind::CheckpointExternalGitCreate { .. }
+                | ConfirmKind::CheckpointExternalGitApply { .. } => {
+                    "checkpoint operation cancelled; no checkpoint changes were applied".to_string()
                 }
             });
             return;
@@ -3272,13 +3378,22 @@ impl App {
                 }
             }
             ConfirmKind::ApplyCheckpoint { checkpoint } => {
-                self.apply_checkpoint_with_hardlink_approval(runtime, checkpoint, &[]);
+                self.apply_checkpoint_with_approvals(
+                    runtime,
+                    checkpoint,
+                    crate::checkpoints::WriteApprovals::default(),
+                );
             }
-            ConfirmKind::CheckpointHardlinkCreate { name, paths } => {
-                self.create_checkpoint_with_hardlink_approval(runtime, name, paths);
+            ConfirmKind::CheckpointHardlinkCreate { name, approvals }
+            | ConfirmKind::CheckpointExternalGitCreate { name, approvals } => {
+                self.create_checkpoint_with_approvals(runtime, name, approvals.clone());
             }
-            ConfirmKind::CheckpointHardlinkApply { checkpoint, paths } => {
-                self.apply_checkpoint_with_hardlink_approval(runtime, checkpoint, paths);
+            ConfirmKind::CheckpointHardlinkApply { checkpoint, approvals }
+            | ConfirmKind::CheckpointExternalGitApply { checkpoint, approvals } => {
+                self.apply_checkpoint_with_approvals(runtime, checkpoint, approvals.clone());
+            }
+            ConfirmKind::CheckpointExternalGitList { approvals } => {
+                self.list_checkpoints_with_approvals(runtime, approvals.clone());
             }
         }
     }
@@ -4153,6 +4268,12 @@ fn checkpoint_hardlink_warning_paths(error: &str) -> Option<Vec<String>> {
     (!paths.is_empty()).then_some(paths)
 }
 
+fn checkpoint_external_git_warning_path(error: &str) -> Option<String> {
+    let payload = error.strip_prefix(crate::checkpoints::EXTERNAL_GIT_APPROVAL_REQUIRED_PREFIX)?;
+    let path = serde_json::from_str::<String>(payload).ok()?;
+    (!path.is_empty()).then_some(path)
+}
+
 #[cfg(test)]
 mod shell_egress_tests {
     use super::parse_shell_egress;
@@ -4177,7 +4298,7 @@ mod shell_egress_tests {
 
 #[cfg(test)]
 mod checkpoint_hardlink_tests {
-    use super::checkpoint_hardlink_warning_paths;
+    use super::{checkpoint_external_git_warning_path, checkpoint_hardlink_warning_paths};
 
     #[test]
     fn parses_checkpoint_hardlink_warning_paths() {
@@ -4208,6 +4329,19 @@ mod checkpoint_hardlink_tests {
             ))
             .is_none()
         );
+    }
+
+    #[test]
+    fn parses_external_git_directory_warning() {
+        let warning = format!(
+            "{}\"/home/user/repository/.git\"",
+            crate::checkpoints::EXTERNAL_GIT_APPROVAL_REQUIRED_PREFIX
+        );
+        assert_eq!(
+            checkpoint_external_git_warning_path(&warning).as_deref(),
+            Some("/home/user/repository/.git")
+        );
+        assert!(checkpoint_external_git_warning_path("ordinary error").is_none());
     }
 }
 
