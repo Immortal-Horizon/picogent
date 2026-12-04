@@ -519,7 +519,7 @@ fn pin_executables(paths: &[PathBuf]) -> Result<Vec<PinnedExecutableGrant>, Stri
             }
         }
         grants.push(PinnedExecutableGrant {
-            mount_path: Path::new("/run/picogent/executables").join(index.to_string()),
+            mount_path: Path::new("/run/agent/executables").join(index.to_string()),
             #[cfg(target_os = "linux")]
             source,
         });
@@ -1248,6 +1248,8 @@ pub(crate) fn bubblewrap_git_status_arguments(
         "/run",
         "--dir",
         "/run/picogent",
+        "--dir",
+        "/run/agent",
     ]
     .into_iter()
     .map(Into::into)
@@ -1259,7 +1261,7 @@ pub(crate) fn bubblewrap_git_status_arguments(
         root.as_os_str().to_owned(),
         "/workspace".into(),
         "--dir".into(),
-        "/run/picogent/executables".into(),
+        "/run/agent/executables".into(),
         "--ro-bind-fd".into(),
         workspace.executable_files[0].source.as_raw_fd().to_string().into(),
         workspace.executable_files[0].mount_path.as_os_str().to_owned(),
@@ -1336,6 +1338,8 @@ fn bubblewrap_arguments_with_entrypoint(
         "/run",
         "--dir",
         "/run/picogent",
+        "--dir",
+        "/run/agent",
     ]
     .into_iter()
     .map(Into::into)
@@ -1358,7 +1362,7 @@ fn bubblewrap_arguments_with_entrypoint(
         use std::os::fd::AsRawFd;
 
         if !workspace.executable_files.is_empty() {
-            args.extend(["--dir".into(), "/run/picogent/executables".into()]);
+            args.extend(["--dir".into(), "/run/agent/executables".into()]);
         }
         for grant in &workspace.executable_files {
             args.extend([
@@ -1903,7 +1907,7 @@ mod tests {
         assert_eq!(bind, ["--ro-bind-fd", fd.as_str(), "/workspace/.external/approved.txt"]);
         let executable_fd = grant.executable_files[0].source.as_raw_fd().to_string();
         assert!(args.windows(3).any(|triple| {
-            triple == ["--ro-bind-fd", executable_fd.as_str(), "/run/picogent/executables/0"]
+            triple == ["--ro-bind-fd", executable_fd.as_str(), "/run/agent/executables/0"]
         }));
         assert!(plan.inherited_fds.contains(&grant.external_files[0].source.as_raw_fd()));
         assert!(plan.inherited_fds.contains(&grant.executable_files[0].source.as_raw_fd()));

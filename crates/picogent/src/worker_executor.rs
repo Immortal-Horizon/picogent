@@ -527,7 +527,7 @@ async fn start_mcp_transport(
         .map_or(default_timeout.as_millis().min(u64::MAX as u128) as u64, |value| value);
     let spec = McpServerSpec {
         server_id: format!("mcp_{}", neurust::id::ascending()),
-        command: std::iter::once("/run/picogent/executables/0".to_owned())
+        command: std::iter::once("/run/agent/executables/0".to_owned())
             .chain(command.iter().skip(1).cloned())
             .collect(),
         cwd: Some(Path::new("/workspace").join(relative_cwd).to_string_lossy().into_owned()),
@@ -820,7 +820,7 @@ fn pin_shell_executables(
         if canonical != host_path {
             return Err("shell executable must use its canonical absolute path".to_owned());
         }
-        let mount = Path::new("/run/picogent/executables").join(pinned.len().to_string());
+        let mount = Path::new("/run/agent/executables").join(pinned.len().to_string());
         pinned.push(canonical);
         request.input["executable"] =
             serde_json::Value::String(mount.to_string_lossy().into_owned());
@@ -832,7 +832,7 @@ fn pin_shell_executables(
             let canonical = path.canonicalize().map_err(|error| {
                 format!("cannot resolve configured shell {}: {error}", path.display())
             })?;
-            let mount = Path::new("/run/picogent/executables").join(pinned.len().to_string());
+            let mount = Path::new("/run/agent/executables").join(pinned.len().to_string());
             pinned.push(canonical);
             config.path = Some(mount.to_string_lossy().into_owned());
         } else if path.components().count() != 1
@@ -1313,7 +1313,7 @@ mod tests {
 
         let pinned = pin_shell_executables(&mut request).expect("canonical executable is pinned");
         assert_eq!(pinned, [executable]);
-        assert_eq!(request.input["executable"], "/run/picogent/executables/0");
+        assert_eq!(request.input["executable"], "/run/agent/executables/0");
     }
 
     #[test]
