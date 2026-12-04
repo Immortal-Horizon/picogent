@@ -1724,6 +1724,15 @@ mod tests {
     }
 
     #[test]
+    fn preloaded_skill_lookup_uses_the_bounded_daemon_service_route() {
+        let skill = neurust_tools::tool::skill::SkillTool::new(Vec::new());
+        assert_eq!(
+            execution_route(&skill, &serde_json::json!({"id": "release"})),
+            ToolExecutionRoute::DaemonService
+        );
+    }
+
+    #[test]
     fn worker_limits_reject_unbounded_or_zero_values() {
         let valid = WorkerLimits {
             memory_bytes: 256 * 1024 * 1024,
