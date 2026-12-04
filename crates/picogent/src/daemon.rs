@@ -3609,6 +3609,12 @@ mod tests {
             .as_nanos();
         let name = format!(r"\\.\pipe\picogent-test-{}-{nonce}", std::process::id());
         let server = create_user_pipe(&name, true).expect("restricted pipe");
+        assert!(
+            create_user_pipe(&name, true).is_err(),
+            "a second daemon cannot claim first-instance ownership"
+        );
+        let _concurrent_instance = create_user_pipe(&name, false)
+            .expect("the owning daemon may create additional concurrent instances");
         let _client = ClientOptions::new().open(&name).expect("same-user pipe client");
         server.connect().await.expect("client connects");
     }
