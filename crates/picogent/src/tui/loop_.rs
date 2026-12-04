@@ -63,7 +63,6 @@ fn event_loop(
     tokio: &tokio::runtime::Handle,
 ) -> std::io::Result<()> {
     let mut app = App::new(runtime, tokio.clone());
-    let mut events = runtime.bus.subscribe();
     let (follow_tx, mut follow_rx) = tokio::sync::mpsc::unbounded_channel();
     let mut followed_session: Option<String> = None;
     let mut follow_task: Option<tokio::task::JoinHandle<()>> = None;
@@ -125,30 +124,8 @@ fn event_loop(
             dirty |= handle_event(&mut app, runtime, tokio, event);
         }
 
-        // Drain everything the engine published since the last tick.
-        //
-        // `Lagged` is a real outcome, not an error to discard: the ring overwrote
-        // events this subscriber never read, so the view has a hole in it. The
-        // durable log still has them, so the transcript is reloaded to close it.
+        // Drain events from the daemon-owned durable follow stream.
         let mut changed = false;
-        let mut lagged = 0u64;
-        loop {
-            match events.try_recv() {
-                Ok(event) => {
-                    app.on_event(runtime, &event);
-                    changed = true;
-                }
-                Err(tokio::sync::broadcast::error::TryRecvError::Lagged(missed)) => {
-                    lagged = lagged.saturating_add(missed);
-                }
-                Err(tokio::sync::broadcast::error::TryRecvError::Empty)
-                | Err(tokio::sync::broadcast::error::TryRecvError::Closed) => break,
-            }
-        }
-        if lagged > 0 {
-            app.reload_transcript(runtime);
-            changed = true;
-        }
         loop {
             match follow_rx.try_recv() {
                 Ok((status, data)) => match status.as_str() {
