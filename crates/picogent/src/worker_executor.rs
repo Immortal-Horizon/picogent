@@ -43,6 +43,16 @@ impl LinuxSandboxExecutor {
         self.bubblewrap.get_or_try_init(VerifiedBubblewrap::discover_and_verify).await
     }
 
+    #[cfg(target_os = "linux")]
+    pub(crate) async fn start_mcp_transport(
+        &self,
+        config: neurust::config::McpServerConfig,
+        workspace_root: &Path,
+        default_timeout: Duration,
+    ) -> Result<Box<dyn neurust::mcp::transport::Transport>, String> {
+        start_mcp_transport(self, config, workspace_root, default_timeout).await
+    }
+
     pub(crate) async fn verify_backend(&self) -> Result<(), String> {
         self.bubblewrap().await?;
         CgroupLease::create(WorkerLimits {
@@ -447,6 +457,314 @@ impl LinuxSandboxExecutor {
             stderr_task,
             next_fence: 1,
         })
+    }
+}
+
+#[cfg(target_os = "linux")]
+async fn start_mcp_transport(
+    executor: &LinuxSandboxExecutor,
+    config: neurust::config::McpServerConfig,
+    workspace_root: &Path,
+    default_timeout: Duration,
+) -> Result<Box<dyn neurust::mcp::transport::Transport>, String> {
+    use neurust::tool::worker::{McpServerSpec, WorkspaceAccess};
+
+    if config.server_url.is_some() {
+        return Err(
+            "remote HTTP MCP bootstrap is not enabled by the sandboxed stdio transport".into()
+        );
+    }
+    let allow_hardlink_writes = config.allow_hardlink_writes;
+    let command = config
+        .command
+        .as_ref()
+        .filter(|command| !command.is_empty())
+        .ok_or_else(|| "MCP server has no stdio command".to_owned())?;
+    let program = PathBuf::from(&command[0]);
+    if !program.is_absolute() {
+        return Err("MCP server executable must be an absolute canonical path".into());
+    }
+    let program = program
+        .canonicalize()
+        .map_err(|error| format!("cannot resolve MCP executable {}: {error}", program.display()))?;
+    if program != PathBuf::from(&command[0]) {
+        return Err("MCP server executable must use its canonical absolute path".into());
+    }
+
+    let workspace_root = workspace_root
+        .canonicalize()
+        .map_err(|error| format!("cannot resolve MCP workspace: {error}"))?;
+    if let Some(path) = crate::worker_sandbox::first_workspace_hardlink(&workspace_root)? {
+        if !allow_hardlink_writes {
+            return Err(format!(
+                "MCP server write access is blocked because `{}` has multiple hard links; set allowHardlinkWrites = true in this server's MCP config to accept the risk",
+                path.display()
+            ));
+        }
+        tracing::warn!(
+            target: "picogent::sandbox",
+            path = %path.display(),
+            "MCP server has explicit permission to write through workspace hard links"
+        );
+    }
+    let host_cwd = match config.cwd.as_deref() {
+        Some(cwd) => {
+            let path = Path::new(cwd);
+            let path =
+                if path.is_absolute() { path.to_path_buf() } else { workspace_root.join(path) };
+            path.canonicalize().map_err(|error| format!("cannot resolve MCP cwd: {error}"))?
+        }
+        None => workspace_root.clone(),
+    };
+    let relative_cwd = host_cwd
+        .strip_prefix(&workspace_root)
+        .map_err(|_| "MCP cwd resolves outside its workspace".to_owned())?;
+    if !host_cwd.is_dir() {
+        return Err("MCP cwd is not a workspace directory".into());
+    }
+    let timeout_ms = config
+        .timeout_ms
+        .map_or(default_timeout.as_millis().min(u64::MAX as u128) as u64, |value| value);
+    let spec = McpServerSpec {
+        server_id: format!("mcp_{}", neurust::id::ascending()),
+        command: std::iter::once("/run/picogent/executables/0".to_owned())
+            .chain(command.iter().skip(1).cloned())
+            .collect(),
+        cwd: Some(Path::new("/workspace").join(relative_cwd).to_string_lossy().into_owned()),
+        environment: config.environment,
+        workspace: WorkspaceAccess::ReadWrite,
+        memory_bytes: 512 * 1024 * 1024,
+        process_count: 16,
+        timeout_ms,
+    };
+    let limits = WorkerLimits {
+        memory_bytes: spec.memory_bytes,
+        process_count: spec.process_count,
+        timeout: Duration::from_secs(86_400),
+        output_bytes: 16 * 1024 * 1024,
+    }
+    .validate()?;
+    let execution_id = format!("mcp_host_{}", neurust::id::ascending());
+    let mut endpoint = create_broker_listener(&execution_id)?;
+    let broker_socket = BrokerSocket::verify(&endpoint.socket_path)?;
+    let workspace = WorkspaceGrant::from_admitted_path_with_executables(
+        &workspace_root,
+        WorkspaceAccess::ReadWrite,
+        &[],
+        &[],
+        &[program],
+    )?;
+    let worker = VerifiedWorker::current_executable()?;
+    let bwrap = executor.bubblewrap().await?;
+    let plan = crate::worker_sandbox::bubblewrap_mcp_arguments(
+        bwrap,
+        &worker,
+        &workspace,
+        &broker_socket,
+    )?;
+    let cgroup = CgroupLease::create(limits)?;
+    let mut process = spawn_gated(&plan, cgroup).await?;
+    let stdin = process.take_stdin().ok_or("MCP worker stdin is missing")?;
+    let stdout = process.take_stdout().ok_or("MCP worker stdout is missing")?;
+    let stderr_task =
+        process.take_stderr().map(|stream| tokio::spawn(drain_capped(stream, 64 * 1024)));
+    let (broker_control, broker_task) =
+        start_dynamic_broker(endpoint.listener.take().expect("broker listener is present"));
+    Ok(Box::new(SandboxedMcpTransport {
+        spec,
+        state: tokio::sync::Mutex::new(Some(McpWorkerSession {
+            process: Some(process),
+            stdin,
+            stdout,
+            broker_control,
+            broker_task: Some(broker_task),
+            endpoint: Some(endpoint),
+            stderr_task,
+        })),
+        next_fence: std::sync::atomic::AtomicU64::new(1),
+        next_notification_id: std::sync::atomic::AtomicU64::new(1),
+    }))
+}
+
+#[cfg(target_os = "linux")]
+struct McpWorkerSession {
+    process: Option<GatedWorker>,
+    stdin: tokio::process::ChildStdin,
+    stdout: tokio::process::ChildStdout,
+    broker_control: BrokerControl,
+    broker_task: Option<tokio::task::JoinHandle<Result<(), String>>>,
+    endpoint: Option<BrokerEndpoint>,
+    stderr_task: Option<tokio::task::JoinHandle<()>>,
+}
+
+#[cfg(target_os = "linux")]
+impl McpWorkerSession {
+    async fn shutdown(mut self) -> Result<(), String> {
+        let _ = self.broker_control.set_grant(None).await;
+        let broker_shutdown = self.broker_control.shutdown().await;
+        if let Some(task) = self.broker_task.take() {
+            task.await.map_err(|error| error.to_string())??;
+        }
+        self.endpoint.take();
+        let process_result = match self.process.take() {
+            Some(process) => {
+                self.stdin.shutdown().await.map_err(|error| error.to_string())?;
+                process.wait_and_reap(Duration::from_secs(3)).await.map(|_| ())
+            }
+            None => Ok(()),
+        };
+        if let Some(task) = self.stderr_task.take() {
+            let _ = task.await;
+        }
+        broker_shutdown?;
+        process_result
+    }
+}
+
+#[cfg(target_os = "linux")]
+struct SandboxedMcpTransport {
+    spec: neurust::tool::worker::McpServerSpec,
+    state: tokio::sync::Mutex<Option<McpWorkerSession>>,
+    next_fence: std::sync::atomic::AtomicU64,
+    next_notification_id: std::sync::atomic::AtomicU64,
+}
+
+#[cfg(target_os = "linux")]
+impl SandboxedMcpTransport {
+    async fn exchange(
+        &self,
+        id: u64,
+        method: &str,
+        params: Option<Value>,
+        context: Option<&neurust::mcp::transport::CallContext>,
+    ) -> Result<Value, String> {
+        use neurust::tool::worker::{
+            McpCallScope, McpWorkerOutcome, McpWorkerRequest, read_mcp_response, write_mcp_request,
+        };
+
+        if id == 0 {
+            return Err("MCP request id must be nonzero".into());
+        }
+        match (method, context) {
+            ("tools/call", None) => {
+                return Err("MCP tool calls require admitted call context".into());
+            }
+            ("tools/call", Some(_)) => {}
+            (_, Some(_)) => return Err("only MCP tools/call may receive egress authority".into()),
+            _ => {}
+        }
+        let mut session_guard = self.state.lock().await;
+        let session = session_guard.as_mut().ok_or_else(|| "MCP worker is closed".to_owned())?;
+        let (scope, grant) = if let Some(context) = context {
+            let fence_generation = self
+                .next_fence
+                .fetch_update(
+                    std::sync::atomic::Ordering::AcqRel,
+                    std::sync::atomic::Ordering::Acquire,
+                    |current| current.checked_add(1),
+                )
+                .map_err(|_| "MCP worker call fence exhausted".to_owned())?;
+            let execution_id = format!("mcp_call_{}", neurust::id::ascending());
+            (
+                Some(McpCallScope {
+                    execution_id: execution_id.clone(),
+                    fence_generation,
+                    timeout_ms: self.spec.timeout_ms,
+                }),
+                Some(OwnedExecutionGrant {
+                    policy: context.egress_policy.clone(),
+                    tool: context.tool.clone(),
+                    execution_id,
+                    fence_generation,
+                }),
+            )
+        } else {
+            (None, None)
+        };
+        if let Err(error) = session.broker_control.set_grant(grant).await {
+            if let Some(session) = session_guard.take() {
+                let _ = session.shutdown().await;
+            }
+            return Err(error);
+        }
+        let request = McpWorkerRequest {
+            protocol: neurust::tool::worker::PROTOCOL_VERSION,
+            request_id: id,
+            method: method.to_owned(),
+            params,
+            server: self.spec.clone(),
+            call: scope,
+        };
+        let exchange = async {
+            write_mcp_request(&mut session.stdin, &request).await?;
+            let response = read_mcp_response(&mut session.stdout, &request).await?;
+            match response.outcome {
+                McpWorkerOutcome::Completed { result } => Ok(result),
+                McpWorkerOutcome::Failed { message } => Err(message),
+            }
+        };
+        let result = tokio::time::timeout(Duration::from_millis(self.spec.timeout_ms), exchange)
+            .await
+            .map_err(|_| "sandboxed MCP request timed out".to_owned())
+            .and_then(|result| result);
+        let revoke = session.broker_control.set_grant(None).await;
+        let result = match (result, revoke) {
+            (Ok(value), Ok(())) => Ok(value),
+            (Err(error), _) => Err(error),
+            (_, Err(error)) => Err(error),
+        };
+        if result.is_err() {
+            if let Some(session) = session_guard.take() {
+                tokio::spawn(async move {
+                    let _ = session.shutdown().await;
+                });
+            }
+        }
+        result
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl neurust::mcp::transport::Transport for SandboxedMcpTransport {
+    fn request<'a>(
+        &'a self,
+        id: u64,
+        method: &'a str,
+        params: Option<Value>,
+    ) -> BoxFuture<'a, Result<Value, String>> {
+        Box::pin(async move { self.exchange(id, method, params, None).await })
+    }
+
+    fn request_with_context<'a>(
+        &'a self,
+        id: u64,
+        method: &'a str,
+        params: Option<Value>,
+        context: &'a neurust::mcp::transport::CallContext,
+    ) -> BoxFuture<'a, Result<Value, String>> {
+        Box::pin(async move { self.exchange(id, method, params, Some(context)).await })
+    }
+
+    fn notify<'a>(&'a self, method: &'a str, params: Option<Value>) -> BoxFuture<'a, ()> {
+        Box::pin(async move {
+            if method.starts_with("notifications/") {
+                let id =
+                    self.next_notification_id.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let _ = self.exchange(id, method, params, None).await;
+            }
+        })
+    }
+
+    fn close<'a>(&'a self) -> BoxFuture<'a, ()> {
+        Box::pin(async move {
+            if let Some(session) = self.state.lock().await.take() {
+                let _ = session.shutdown().await;
+            }
+        })
+    }
+
+    fn describe(&self) -> String {
+        format!("sandboxed MCP service {}", self.spec.server_id)
     }
 }
 

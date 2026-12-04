@@ -157,6 +157,9 @@ pub struct Runtime {
     /// the connections it drops must stay alive until then, because the tools
     /// they exposed still need them to run.
     pub mcp: Arc<Mutex<Arc<McpRegistry>>>,
+    /// The verified worker host also owns persistent sandboxed MCP services.
+    #[cfg(target_os = "linux")]
+    mcp_executor: Arc<crate::worker_executor::LinuxSandboxExecutor>,
     /// Skills discovered for this workspace.
     ///
     /// Behind a mutex for the same reason as `mcp`: `/reload` replaces the whole
@@ -424,13 +427,37 @@ impl Runtime {
         let tools =
             Arc::new(neurust_tools::from_config_with_consent(&config, Some(consent), &identity));
 
+        #[cfg(target_os = "linux")]
+        let sandbox_executor = Arc::new(crate::worker_executor::LinuxSandboxExecutor::new());
+
         let mcp_registry = if connect_mcp {
-            McpRegistry::connect_all_with_transport_factory(
-                &config.mcp,
-                &identity,
-                mcp_transport_factory,
-            )
-            .await
+            #[cfg(target_os = "linux")]
+            {
+                let executor = Arc::clone(&sandbox_executor);
+                let workspace = cwd.clone();
+                McpRegistry::connect_all_with_transport_factory(
+                    &config.mcp,
+                    &identity,
+                    move |config, timeout| {
+                        mcp_transport_factory(
+                            config,
+                            timeout,
+                            Arc::clone(&executor),
+                            workspace.clone(),
+                        )
+                    },
+                )
+                .await
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                McpRegistry::connect_all_with_transport_factory(
+                    &config.mcp,
+                    &identity,
+                    mcp_transport_factory,
+                )
+                .await
+            }
         } else {
             McpRegistry::new()
         };
@@ -465,8 +492,6 @@ impl Runtime {
             Arc::clone(&identity),
         );
         #[cfg(target_os = "linux")]
-        let sandbox_executor = Arc::new(crate::worker_executor::LinuxSandboxExecutor::new());
-        #[cfg(target_os = "linux")]
         let manager = manager
             .with_tool_executor(Arc::clone(&sandbox_executor))
             .with_repo_state_provider(sandbox_executor);
@@ -493,6 +518,8 @@ impl Runtime {
             manager,
             permissions,
             mcp,
+            #[cfg(target_os = "linux")]
+            mcp_executor: sandbox_executor,
             skills,
             commands,
             settings,
@@ -589,6 +616,20 @@ impl Runtime {
         let skills = self.skills.lock().unwrap_or_else(|err| err.into_inner()).clone();
         register_skill_tool(&self.tools, &skills);
 
+        #[cfg(target_os = "linux")]
+        let reconnected = {
+            let executor = Arc::clone(&self.mcp_executor);
+            let workspace = self.cwd.clone();
+            McpRegistry::connect_all_with_transport_factory(
+                &config.mcp,
+                &self.identity,
+                move |config, timeout| {
+                    mcp_transport_factory(config, timeout, Arc::clone(&executor), workspace.clone())
+                },
+            )
+            .await
+        };
+        #[cfg(not(target_os = "linux"))]
         let reconnected = McpRegistry::connect_all_with_transport_factory(
             &config.mcp,
             &self.identity,
@@ -654,9 +695,12 @@ impl Runtime {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn mcp_transport_factory(
     config: neurust::config::McpServerConfig,
     timeout: std::time::Duration,
+    executor: Arc<crate::worker_executor::LinuxSandboxExecutor>,
+    workspace: PathBuf,
 ) -> Result<neurust::mcp::transport::TransportFuture, String> {
     if config.server_url.is_some() {
         return Err(
@@ -665,10 +709,23 @@ fn mcp_transport_factory(
         );
     }
     if config.command.is_some() {
-        return Err(
-            "stdio MCP servers require a verified sandbox transport, which is not available yet"
-                .to_owned(),
-        );
+        return Ok(Box::pin(async move {
+            executor.start_mcp_transport(config, &workspace, timeout).await
+        }));
+    }
+    neurust::mcp::transport::transport_for(&config, timeout)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn mcp_transport_factory(
+    config: neurust::config::McpServerConfig,
+    timeout: std::time::Duration,
+) -> Result<neurust::mcp::transport::TransportFuture, String> {
+    if config.server_url.is_some() {
+        return Err("HTTP MCP requires the verified Linux egress broker".to_owned());
+    }
+    if config.command.is_some() {
+        return Err("stdio MCP requires a verified sandbox transport".to_owned());
     }
     neurust::mcp::transport::transport_for(&config, timeout)
 }

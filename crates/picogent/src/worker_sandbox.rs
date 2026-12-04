@@ -70,6 +70,40 @@ pub(crate) struct WorkspaceGrant {
     approved_sensitive_paths: Vec<PathBuf>,
 }
 
+/// Find one pre-existing regular file with another hard link. A writable bind
+/// mount preserves the inode, so an MCP server could otherwise modify data
+/// reachable outside this workspace.
+#[cfg(target_os = "linux")]
+pub(crate) fn first_workspace_hardlink(root: &Path) -> Result<Option<PathBuf>, String> {
+    use std::os::unix::fs::MetadataExt;
+
+    let root = root
+        .canonicalize()
+        .map_err(|error| format!("cannot resolve workspace for hard-link scan: {error}"))?;
+    let mut pending = vec![root.clone()];
+    while let Some(directory) = pending.pop() {
+        let entries = std::fs::read_dir(&directory).map_err(|error| {
+            format!("cannot inspect workspace directory {}: {error}", directory.display())
+        })?;
+        for entry in entries {
+            let entry = entry.map_err(|error| format!("cannot read workspace entry: {error}"))?;
+            let path = entry.path();
+            let metadata = std::fs::symlink_metadata(&path).map_err(|error| {
+                format!("cannot inspect workspace entry {}: {error}", path.display())
+            })?;
+            if metadata.file_type().is_symlink() {
+                continue;
+            }
+            if metadata.is_dir() {
+                pending.push(path);
+            } else if metadata.is_file() && metadata.nlink() > 1 {
+                return Ok(Some(path.strip_prefix(&root).unwrap_or(&path).to_path_buf()));
+            }
+        }
+    }
+    Ok(None)
+}
+
 struct SensitiveWorkspaceMount {
     path: PathBuf,
 }
