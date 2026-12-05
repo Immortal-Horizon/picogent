@@ -747,12 +747,43 @@ async fn wait_for_interrupt(interrupt: Option<&std::sync::atomic::AtomicBool>) {
 }
 
 #[cfg(target_os = "linux")]
+fn verify_hardlink_approval(
+    current: &[PathBuf],
+    approved: &[PathBuf],
+    allow_hardlink_writes: bool,
+) -> Result<(), String> {
+    if current != approved {
+        return Err(
+            "workspace hard links changed after permission admission; retry the sandbox call"
+                .into(),
+        );
+    }
+    if !current.is_empty() && !allow_hardlink_writes {
+        return Err(format!(
+            "sandbox workspace writes are blocked by hard-linked files: {}",
+            current.iter().map(|path| path.display().to_string()).collect::<Vec<_>>().join(", ")
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
 pub(crate) async fn execute(
+    tool: &dyn neurust::tool::Tool,
     context: &ToolContext,
+    input: &Value,
     request: ContainerRunRequest,
     capabilities: ToolExecutionCapabilities,
     registry: Arc<ContainerRegistry>,
 ) -> Result<ToolOutput, String> {
+    if request.read_write_workspace {
+        let hardlinks = neurust::tool::worker::hardlinked_write_targets(tool, context, input)?;
+        verify_hardlink_approval(
+            &hardlinks,
+            &capabilities.approved_hardlink_paths,
+            capabilities.allow_hardlink_writes,
+        )?;
+    }
     let limits = resource_limits(&capabilities, &request)?;
     let home = context.identity.paths().home.clone();
     let runtime = verified_runtime(&request, &home).await?;
@@ -944,6 +975,17 @@ mod tests {
         let mut writable = request();
         writable.read_write_workspace = true;
         assert!(resource_limits(&capabilities, &writable).unwrap_err().contains("write approvals"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn hardlink_approval_must_match_the_fresh_workspace_scan() {
+        let approved = vec![Path::new("/workspace/shared.txt").to_path_buf()];
+        assert!(verify_hardlink_approval(&approved, &approved, true).is_ok());
+        assert!(verify_hardlink_approval(&approved, &approved, false).is_err());
+        assert!(verify_hardlink_approval(&[], &approved, true).is_err());
+        assert!(verify_hardlink_approval(&approved, &[], true).is_err());
+        assert!(verify_hardlink_approval(&[], &[], false).is_ok());
     }
 
     #[test]

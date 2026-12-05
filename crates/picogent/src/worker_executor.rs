@@ -1244,7 +1244,9 @@ impl ToolExecutor for LinuxSandboxExecutor {
                         .ok_or_else(|| Error::tool(tool.name(), "container request disappeared"))?
                         .map_err(|error| Error::tool(tool.name(), error))?;
                     return crate::container_sandbox::execute(
+                        tool.as_ref(),
                         context,
+                        &input,
                         request,
                         capabilities,
                         Arc::clone(&self.containers),
