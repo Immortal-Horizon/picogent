@@ -1,0 +1,24 @@
+[Unit]
+Description=Picogent multi-user agent daemon
+After=local-fs.target
+RequiresMountsFor=/var/lib/picogent
+
+[Service]
+Type=simple
+User=picogent
+Group=picogent
+UMask=0077
+ExecStart=/usr/bin/picogent system-serve
+Restart=on-failure
+RestartSec=2s
+
+RuntimeDirectory=picogent
+RuntimeDirectoryMode=2710
+StateDirectory=picogent
+StateDirectoryMode=0750
+
+# Bubblewrap workers need a delegated cgroup v2 subtree for enforced limits.
+Delegate=yes
+
+[Install]
+WantedBy=multi-user.target
