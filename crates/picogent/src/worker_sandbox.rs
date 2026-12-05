@@ -898,6 +898,16 @@ pub(crate) struct GatedWorker {
     cgroup: Option<CgroupLease>,
 }
 
+#[cfg(any(target_os = "linux", test))]
+fn wait_cleanup_error(wait_error: &std::io::Error, cleanup: Result<(), String>) -> String {
+    match cleanup {
+        Ok(()) => format!("cannot wait for sandbox worker: {wait_error}"),
+        Err(cleanup_error) => format!(
+            "cannot wait for sandbox worker: {wait_error}; cannot confirm sandbox cleanup: {cleanup_error}"
+        ),
+    }
+}
+
 #[cfg(target_os = "linux")]
 impl GatedWorker {
     pub(crate) fn take_stdin(&mut self) -> Option<tokio::process::ChildStdin> {
@@ -921,10 +931,11 @@ impl GatedWorker {
             Ok(Err(error)) => {
                 let _ = self.child.start_kill();
                 let _ = self.child.wait().await;
-                if let Some(cgroup) = self.cgroup.take() {
-                    let _ = cgroup.kill_and_remove().await;
-                }
-                return Err(format!("cannot wait for sandbox worker: {error}"));
+                let cleanup = match self.cgroup.take() {
+                    Some(cgroup) => cgroup.kill_and_remove().await,
+                    None => Ok(()),
+                };
+                return Err(wait_cleanup_error(&error, cleanup));
             }
             Err(_) => {
                 let _ = self.child.start_kill();
@@ -956,10 +967,11 @@ impl GatedWorker {
             Err(error) => {
                 let _ = self.child.start_kill();
                 let _ = self.child.wait().await;
-                if let Some(cgroup) = self.cgroup.take() {
-                    let _ = cgroup.kill_and_remove().await;
-                }
-                return Err(format!("cannot wait for sandbox worker: {error}"));
+                let cleanup = match self.cgroup.take() {
+                    Some(cgroup) => cgroup.kill_and_remove().await,
+                    None => Ok(()),
+                };
+                return Err(wait_cleanup_error(&error, cleanup));
             }
         };
         if let Some(cgroup) = self.cgroup.take() {
@@ -1967,6 +1979,20 @@ pub(crate) fn find_executable(name: &str) -> Result<PathBuf, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn worker_wait_errors_report_unconfirmed_cgroup_cleanup() {
+        let wait_error = std::io::Error::other("wait failed");
+
+        assert_eq!(
+            wait_cleanup_error(&wait_error, Ok(())),
+            "cannot wait for sandbox worker: wait failed"
+        );
+        assert_eq!(
+            wait_cleanup_error(&wait_error, Err("cgroup is still populated".into())),
+            "cannot wait for sandbox worker: wait failed; cannot confirm sandbox cleanup: cgroup is still populated"
+        );
+    }
 
     #[cfg(target_os = "linux")]
     #[test]
