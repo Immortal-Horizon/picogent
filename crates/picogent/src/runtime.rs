@@ -489,17 +489,6 @@ impl Runtime {
                 server.process_count = Some(configured.min(maximum));
             }
         }
-        if connect_mcp {
-            config = resolve_credentials(
-                config,
-                config_walk.credential_backend,
-                &config_walk,
-                &cwd,
-                credential_broker.as_deref(),
-                credential_broker_required,
-            )
-            .await?;
-        }
         let (settings, settings_problems) = Settings::from_config(&config);
         for problem in &settings_problems {
             tracing::warn!(target: "picogent::settings", "{problem}");
@@ -597,11 +586,20 @@ impl Runtime {
             apply_system_tool_filter(set, allowed.as_deref());
         })));
 
+        let providers = provider_registry(
+            &config,
+            &config_walk,
+            &cwd,
+            &identity,
+            credential_broker.clone(),
+            credential_broker_required,
+        )
+        .await?;
         let manager = SessionManager::new(
             Arc::new(config.clone()),
             Arc::clone(&storage),
             bus.clone(),
-            Arc::new(Registry::build(&config, Catalog::bundled(), &identity)),
+            providers,
             Arc::clone(&tools),
             Arc::clone(&permissions),
             cwd.clone(),
@@ -810,16 +808,15 @@ impl Runtime {
             .read()
             .map_err(|_| "credential broker state is unavailable".to_string())?
             .clone();
-        let config = resolve_credentials(
-            config,
-            config_walk.credential_backend,
+        let providers = provider_registry(
+            &config,
             &config_walk,
             &self.cwd,
-            broker.as_deref(),
+            &self.identity,
+            broker.clone(),
             self.credential_broker_required,
         )
         .await?;
-        let providers = Arc::new(Registry::build(&config, Catalog::bundled(), &self.identity));
         let before = neurust::registry::tool_names(&self.tools.scope());
 
         // Remove first, or a reload is a union of everything ever configured and
@@ -916,8 +913,11 @@ impl Runtime {
             .map(str::to_string)
             .or_else(|| self.config.model.clone())
             .or_else(|| {
-                neurust::provider::registry::default_model(&self.config, Catalog::bundled())
-                    .map(|model| model.to_string_ref())
+                neurust::provider::registry::default_model_from_registry(
+                    &self.config,
+                    &self.manager.services_snapshot().providers_snapshot(),
+                )
+                .map(|model| model.to_string_ref())
             })
             .unwrap_or_else(|| {
                 "none configured (set `model` or export a provider API key)".to_string()
@@ -1148,6 +1148,76 @@ async fn resolve_credentials(
     } else {
         crate::credential_store::resolve_provider_secrets(config, backend, config_walk, workspace)
     }
+}
+
+async fn provider_registry(
+    config: &Config,
+    config_walk: &ConfigWalk,
+    workspace: &Path,
+    identity: &neurust::Identity,
+    broker: Option<Arc<crate::credential_broker::BrokerClient>>,
+    broker_required: bool,
+) -> Result<Arc<Registry>, String> {
+    let backend = config_walk.credential_backend;
+    let available_config = resolve_credentials(
+        config.clone(),
+        backend,
+        config_walk,
+        workspace,
+        broker.as_deref(),
+        broker_required,
+    )
+    .await?;
+
+    let resolver: Option<neurust::provider::CredentialResolver> =
+        (backend == crate::credential_store::Backend::Keyring).then(|| {
+            let source_config = config.clone();
+            let source_walk = config_walk.clone();
+            let source_workspace = workspace.to_path_buf();
+            let source_broker = broker.clone();
+            Arc::new(
+                move |provider_id: String| -> futures_util::future::BoxFuture<
+                    'static,
+                    neurust::error::Result<neurust::provider::ProviderCredentials>,
+                > {
+                    let config = source_config.clone();
+                    let config_walk = source_walk.clone();
+                    let workspace = source_workspace.clone();
+                    let broker = source_broker.clone();
+                    Box::pin(async move {
+                        let mut config = config;
+                        config.provider.retain(|id, _| id == &provider_id);
+                        let resolved = resolve_credentials(
+                            config,
+                            crate::credential_store::Backend::Keyring,
+                            &config_walk,
+                            &workspace,
+                            broker.as_deref(),
+                            broker_required,
+                        )
+                        .await
+                        .map_err(|error| neurust::Error::provider(provider_id.clone(), error))?;
+                        let provider = resolved.provider(&provider_id).ok_or_else(|| {
+                            neurust::Error::provider(
+                                provider_id.clone(),
+                                "provider credential configuration disappeared",
+                            )
+                        })?;
+                        Ok(neurust::provider::ProviderCredentials {
+                            api_key: provider.key(),
+                            headers: provider.headers(),
+                        })
+                    })
+                },
+            ) as neurust::provider::CredentialResolver
+        });
+
+    Ok(Arc::new(Registry::build_with_credential_resolver(
+        &available_config,
+        Catalog::bundled(),
+        identity,
+        resolver,
+    )))
 }
 
 #[cfg(test)]
