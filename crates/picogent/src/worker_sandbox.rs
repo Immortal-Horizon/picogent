@@ -70,6 +70,14 @@ pub(crate) struct WorkspaceGrant {
     approved_sensitive_paths: Vec<PathBuf>,
 }
 
+/// Validated paths for the container executor's direct workspace bind.
+pub(crate) struct ContainerWorkspacePlan {
+    pub root: PathBuf,
+    pub writable: bool,
+    pub external_mounts: Vec<(PathBuf, PathBuf)>,
+    pub secret_masks: Vec<PathBuf>,
+}
+
 /// Find one pre-existing regular file with another hard link. A writable bind
 /// mount preserves the inode, so an MCP server could otherwise modify data
 /// reachable outside this workspace.
@@ -253,6 +261,35 @@ impl WorkspaceGrant {
             executable_files,
             sensitive_files,
             approved_sensitive_paths: canonical_approved_sensitive_paths,
+        })
+    }
+
+    pub(crate) fn container_plan(&self) -> Result<ContainerWorkspacePlan, String> {
+        let root = self
+            .root
+            .clone()
+            .ok_or_else(|| "container execution requires a workspace mount".to_owned())?;
+        let external_mounts = self
+            .external_files
+            .iter()
+            .map(|grant| (grant.source_path.clone(), grant.mount_path.clone()))
+            .collect();
+        let secret_masks = self
+            .sensitive_files
+            .iter()
+            .filter(|secret| {
+                !self
+                    .approved_sensitive_paths
+                    .iter()
+                    .any(|approved| secret.path == Path::new("/workspace").join(approved))
+            })
+            .map(|secret| secret.path.clone())
+            .collect();
+        Ok(ContainerWorkspacePlan {
+            root,
+            writable: self.access == WorkspaceAccess::ReadWrite,
+            external_mounts,
+            secret_masks,
         })
     }
 
@@ -1858,6 +1895,21 @@ mod tests {
         assert!(masked.contains(Path::new("/workspace/.ssh/id_ed25519")));
         assert!(masked.contains(Path::new("/workspace/.env")));
         assert_eq!(grant.approved_sensitive_paths, [PathBuf::from(".env")]);
+        let container_plan = grant.container_plan().expect("container workspace plan");
+        assert!(!container_plan.writable);
+        assert!(container_plan.secret_masks.contains(&PathBuf::from("/workspace/.ssh/id_ed25519")));
+        assert!(!container_plan.secret_masks.contains(&PathBuf::from("/workspace/.env")));
+
+        let writable_plan = WorkspaceGrant::from_admitted_path(
+            directory.path(),
+            WorkspaceAccess::ReadWrite,
+            &[],
+            &[],
+        )
+        .expect("writable workspace grant")
+        .container_plan()
+        .expect("writable container workspace plan");
+        assert!(writable_plan.writable);
 
         assert!(
             WorkspaceGrant::from_admitted_path(

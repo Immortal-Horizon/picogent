@@ -3,7 +3,10 @@
 //! Runtime calls stay in the daemon. The model supplies code and a language,
 //! never container flags, mounts, images to pull, or runtime arguments.
 
-use neurust::tool::{ContainerRunRequest, ToolExecutionCapabilities};
+#[cfg(target_os = "linux")]
+use crate::worker_sandbox::{ContainerWorkspacePlan, WorkspaceGrant};
+use neurust::tool::worker::WorkspaceAccess;
+use neurust::tool::{ApprovedExternalPath, ContainerRunRequest, ToolExecutionCapabilities};
 #[cfg(target_os = "linux")]
 use neurust::tool::{ToolContext, ToolOutput};
 #[cfg(target_os = "linux")]
@@ -31,12 +34,6 @@ const MAX_OUTPUT_BYTES: usize = 64 * 1024;
 #[cfg(target_os = "linux")]
 const MAX_INSPECT_BYTES: usize = 1024 * 1024;
 #[cfg(target_os = "linux")]
-const MAX_RUN_ENTRIES: usize = 250_000;
-#[cfg(target_os = "linux")]
-const MAX_RUN_DEPTH: usize = 128;
-#[cfg(target_os = "linux")]
-const MAX_SNAPSHOT_BYTES: u64 = 8 * 1024 * 1024 * 1024;
-#[cfg(target_os = "linux")]
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(15);
 #[cfg(target_os = "linux")]
 const CLEANUP_TIMEOUT: Duration = Duration::from_secs(20);
@@ -55,10 +52,6 @@ fn resource_limits(
     if request.network {
         return Err("sandbox network access requires a destination-scoped broker grant".into());
     }
-    if request.read_write_workspace {
-        return Err("sandbox workspace writes are unavailable until the container route supports write approvals".into());
-    }
-
     let (memory_bytes, process_count) = match &capabilities.task_policy {
         Some(policy) => {
             let grant =
@@ -101,7 +94,7 @@ fn container_name() -> String {
 
 fn create_args(
     image_id: &str,
-    workspace: &Path,
+    workspace: &ContainerWorkspacePlan,
     name: &str,
     limits: ResourceLimits,
     language: &str,
@@ -110,12 +103,7 @@ fn create_args(
     if !valid_image_id(image_id) {
         return Err("container runtime did not return an immutable image ID".into());
     }
-    let workspace = workspace
-        .to_str()
-        .ok_or_else(|| "sandbox workspace snapshot path is not valid UTF-8".to_owned())?;
-    if workspace.contains(':') || workspace.contains(',') {
-        return Err("sandbox workspace snapshot path contains a container-mount separator".into());
-    }
+    let root_mount = mount_source(&workspace.root, "/workspace", workspace.writable)?;
     let expected_interpreter = match language {
         "sh" | "shell" | "bash" => ("/bin/sh", "-c"),
         "python" | "python3" | "py" => ("python3", "-c"),
@@ -157,22 +145,57 @@ fn create_args(
         "--user".into(),
         "65534:65534".into(),
         "--volume".into(),
-        format!("{workspace}:/workspace:ro"),
+        root_mount,
         "--workdir".into(),
         "/workspace".into(),
         "--entrypoint".into(),
         argv[0].clone(),
         image_id.into(),
     ];
+    for (source, destination) in &workspace.external_mounts {
+        args.push("--volume".into());
+        args.push(mount_source(
+            source,
+            destination
+                .to_str()
+                .ok_or_else(|| "approved external mount path is not valid UTF-8".to_owned())?,
+            workspace.writable,
+        )?);
+    }
+    for secret in &workspace.secret_masks {
+        let destination =
+            secret.to_str().ok_or_else(|| "secret mask path is not valid UTF-8".to_owned())?;
+        if !destination.starts_with("/workspace/") {
+            return Err("secret mask must be below the workspace mount".into());
+        }
+        args.push("--volume".into());
+        args.push(mount_source(Path::new("/dev/null"), destination, false)?);
+    }
     args.extend(argv.iter().skip(1).cloned());
     Ok(args)
+}
+
+#[cfg(target_os = "linux")]
+fn mount_source(source: &Path, destination: &str, writable: bool) -> Result<String, String> {
+    let source =
+        source.to_str().ok_or_else(|| "sandbox mount source path is not valid UTF-8".to_owned())?;
+    if source.contains(':')
+        || source.contains(',')
+        || !destination.starts_with('/')
+        || destination.contains(':')
+        || destination.contains(',')
+        || destination.split('/').any(|component| matches!(component, "." | ".."))
+    {
+        return Err("sandbox mount path contains an invalid container-mount component".into());
+    }
+    Ok(format!("{source}:{destination}:{}", if writable { "rw" } else { "ro" }))
 }
 
 #[cfg(target_os = "linux")]
 fn verify_inspect(
     value: &Value,
     name: &str,
-    workspace: &Path,
+    workspace: &ContainerWorkspacePlan,
     limits: ResourceLimits,
 ) -> Result<(), String> {
     let container = value
@@ -208,21 +231,45 @@ fn verify_inspect(
     if container.get("Name").and_then(Value::as_str) != Some(name) {
         return Err("Podman inspected a different container than Picogent created".into());
     }
-    let expected = workspace
-        .canonicalize()
-        .map_err(|error| format!("cannot resolve sandbox workspace snapshot: {error}"))?;
-    let mounted = container.get("Mounts").and_then(Value::as_array).is_some_and(|mounts| {
-        mounts.iter().any(|mount| {
-            mount.get("Destination").and_then(Value::as_str) == Some("/workspace")
-                && mount.get("RW").and_then(Value::as_bool) == Some(false)
+    let mounts = container
+        .get("Mounts")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "Podman inspect omitted container mounts".to_owned())?;
+    for (source, destination, writable) in
+        std::iter::once((workspace.root.as_path(), Path::new("/workspace"), workspace.writable))
+            .chain(workspace.external_mounts.iter().map(|(source, destination)| {
+                (source.as_path(), destination.as_path(), workspace.writable)
+            }))
+    {
+        let source = source
+            .canonicalize()
+            .map_err(|error| format!("cannot recheck sandbox mount source: {error}"))?;
+        let destination = destination
+            .to_str()
+            .ok_or_else(|| "sandbox mount destination is not valid UTF-8".to_owned())?;
+        if !mounts.iter().any(|mount| {
+            mount.get("Destination").and_then(Value::as_str) == Some(destination)
+                && mount.get("RW").and_then(Value::as_bool) == Some(writable)
                 && mount
                     .get("Source")
                     .and_then(Value::as_str)
-                    .is_some_and(|source| Path::new(source) == expected)
-        })
-    });
-    if !mounted {
-        return Err("Podman did not mount the private read-only workspace snapshot".into());
+                    .is_some_and(|value| Path::new(value) == source)
+        }) {
+            return Err(format!(
+                "Podman did not verify the admitted workspace mount at {destination}"
+            ));
+        }
+    }
+    for destination in &workspace.secret_masks {
+        let destination =
+            destination.to_str().ok_or_else(|| "secret mask path is not valid UTF-8".to_owned())?;
+        if !mounts.iter().any(|mount| {
+            mount.get("Destination").and_then(Value::as_str) == Some(destination)
+                && mount.get("RW").and_then(Value::as_bool) == Some(false)
+                && mount.get("Source").and_then(Value::as_str) == Some("/dev/null")
+        }) {
+            return Err(format!("Podman did not apply the secret-file mask at {destination}"));
+        }
     }
     if container.get("Config").and_then(|config| config.get("User")).and_then(Value::as_str)
         != Some("65534:65534")
@@ -304,251 +351,6 @@ impl Drop for ContainerLease {
             });
         }
     }
-}
-
-#[cfg(target_os = "linux")]
-struct WorkspaceSnapshot {
-    _directory: tempfile::TempDir,
-    root: PathBuf,
-}
-
-#[cfg(target_os = "linux")]
-#[derive(Clone)]
-enum SnapshotKind {
-    Directory,
-    File { device: u64, inode: u64, links: u64, size: u64, executable: bool },
-    Symlink { target: PathBuf, absolute_target: Option<PathBuf> },
-}
-
-#[cfg(target_os = "linux")]
-#[derive(Clone)]
-struct SnapshotEntry {
-    relative: PathBuf,
-    source: PathBuf,
-    kind: SnapshotKind,
-}
-
-#[cfg(target_os = "linux")]
-fn workspace_snapshot(workspace: &Path, cache: &Path) -> Result<WorkspaceSnapshot, String> {
-    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
-
-    let root = workspace
-        .canonicalize()
-        .map_err(|error| format!("cannot resolve sandbox workspace: {error}"))?;
-    std::fs::create_dir_all(cache)
-        .map_err(|error| format!("cannot prepare private sandbox cache: {error}"))?;
-    std::fs::set_permissions(cache, std::fs::Permissions::from_mode(0o700))
-        .map_err(|error| format!("cannot protect sandbox cache: {error}"))?;
-    let directory = tempfile::Builder::new()
-        .prefix("sandbox-view-")
-        .tempdir_in(cache)
-        .map_err(|error| format!("cannot create private sandbox workspace view: {error}"))?;
-    let target_root = directory.path().join("workspace");
-    std::fs::create_dir(&target_root)
-        .map_err(|error| format!("cannot create sandbox workspace view: {error}"))?;
-
-    let mut entries = Vec::new();
-    let mut stack = vec![(root.clone(), PathBuf::new(), 0usize)];
-    let mut sensitive_inodes = std::collections::HashSet::new();
-    let mut count = 0usize;
-    while let Some((source_dir, relative_dir, depth)) = stack.pop() {
-        if depth > MAX_RUN_DEPTH {
-            return Err(format!("sandbox workspace exceeds {MAX_RUN_DEPTH} directory levels"));
-        }
-        let actual_dir = source_dir.canonicalize().map_err(|error| {
-            format!("cannot resolve workspace directory {}: {error}", source_dir.display())
-        })?;
-        if !actual_dir.starts_with(&root) {
-            return Err(format!(
-                "workspace symlink escapes the session folder and needs explicit permission: {}",
-                source_dir.display()
-            ));
-        }
-        for entry in std::fs::read_dir(&actual_dir).map_err(|error| {
-            format!("cannot inspect workspace directory {}: {error}", actual_dir.display())
-        })? {
-            let entry =
-                entry.map_err(|error| format!("cannot read a sandbox workspace entry: {error}"))?;
-            count = count.saturating_add(1);
-            if count > MAX_RUN_ENTRIES {
-                return Err(format!("sandbox workspace exceeds {MAX_RUN_ENTRIES} entries"));
-            }
-            let source = entry.path();
-            let relative = relative_dir.join(entry.file_name());
-            let metadata = std::fs::symlink_metadata(&source).map_err(|error| {
-                format!("cannot inspect workspace entry {}: {error}", source.display())
-            })?;
-            if metadata.is_file() && neurust::tool::worker::sensitive_workspace_path(&relative) {
-                let metadata = std::fs::metadata(&source).map_err(|error| {
-                    format!("cannot inspect sensitive workspace file {}: {error}", source.display())
-                })?;
-                if metadata.nlink() > 1 {
-                    sensitive_inodes.insert((metadata.dev(), metadata.ino()));
-                }
-                continue;
-            }
-            if neurust::tool::worker::sensitive_workspace_path(&relative) {
-                continue;
-            }
-            let kind = if metadata.file_type().is_symlink() {
-                let resolved = source.canonicalize().map_err(|_| {
-                    format!(
-                        "cannot resolve workspace symlink {}; remove it or approve its target",
-                        source.display()
-                    )
-                })?;
-                if !resolved.starts_with(&root) {
-                    return Err(format!(
-                        "workspace symlink escapes the session folder and needs explicit permission: {}",
-                        source.display()
-                    ));
-                }
-                if neurust::tool::worker::is_sensitive_workspace_file(&root, &source) {
-                    continue;
-                }
-                let link_target = std::fs::read_link(&source).map_err(|error| {
-                    format!("cannot read workspace symlink {}: {error}", source.display())
-                })?;
-                let absolute_target = if link_target.is_absolute() {
-                    Some(
-                        resolved
-                            .strip_prefix(&root)
-                            .map_err(|_| "workspace symlink target escaped".to_owned())?
-                            .to_path_buf(),
-                    )
-                } else {
-                    None
-                };
-                SnapshotKind::Symlink { target: link_target, absolute_target }
-            } else if metadata.is_dir() {
-                entries.push(SnapshotEntry {
-                    relative: relative.clone(),
-                    source: source.clone(),
-                    kind: SnapshotKind::Directory,
-                });
-                stack.push((source, relative, depth + 1));
-                continue;
-            } else if metadata.is_file() {
-                let id = (metadata.dev(), metadata.ino());
-                let size = metadata.len();
-                entries.push(SnapshotEntry {
-                    relative,
-                    source,
-                    kind: SnapshotKind::File {
-                        device: id.0,
-                        inode: id.1,
-                        links: metadata.nlink(),
-                        size,
-                        executable: metadata.mode() & 0o111 != 0,
-                    },
-                });
-                continue;
-            } else {
-                // Sockets, FIFOs, and device nodes are not useful source files
-                // and must not enter a code execution image.
-                continue;
-            };
-            entries.push(SnapshotEntry { relative, source, kind });
-        }
-    }
-
-    let mut total_bytes = 0u64;
-    for entry in &entries {
-        if let SnapshotKind::File { device, inode, links, size, executable } = entry.kind {
-            if links > 1 && sensitive_inodes.contains(&(device, inode)) {
-                continue;
-            }
-            total_bytes = total_bytes
-                .checked_add(size)
-                .ok_or_else(|| "sandbox workspace size overflow".to_owned())?;
-            if total_bytes > MAX_SNAPSHOT_BYTES {
-                return Err(format!(
-                    "sandbox workspace exceeds the {} GiB snapshot limit",
-                    MAX_SNAPSHOT_BYTES / (1024 * 1024 * 1024)
-                ));
-            }
-            let target = target_root.join(&entry.relative);
-            if let Some(parent) = target.parent() {
-                std::fs::create_dir_all(parent)
-                    .map_err(|error| format!("cannot create workspace view directory: {error}"))?;
-            }
-            let mut source_file = std::fs::OpenOptions::new()
-                .read(true)
-                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-                .open(&entry.source)
-                .map_err(|error| {
-                    format!("cannot open workspace file {} safely: {error}", entry.source.display())
-                })?;
-            let opened = source_file.metadata().map_err(|error| {
-                format!("cannot inspect workspace file {}: {error}", entry.source.display())
-            })?;
-            if (opened.dev(), opened.ino(), opened.nlink()) != (device, inode, links) {
-                return Err(format!(
-                    "workspace file changed during sandbox snapshot: {}",
-                    entry.source.display()
-                ));
-            }
-            let pinned_path = PathBuf::from(format!(
-                "/proc/self/fd/{}",
-                std::os::fd::AsRawFd::as_raw_fd(&source_file)
-            ));
-            if !pinned_path
-                .canonicalize()
-                .map_err(|error| format!("cannot resolve pinned workspace file: {error}"))?
-                .starts_with(&root)
-            {
-                return Err(format!(
-                    "workspace file escaped during snapshot: {}",
-                    entry.source.display()
-                ));
-            }
-            let mut target_file =
-                std::fs::OpenOptions::new().write(true).create_new(true).open(&target).map_err(
-                    |error| {
-                        format!("cannot create workspace view file {}: {error}", target.display())
-                    },
-                )?;
-            std::io::copy(&mut source_file, &mut target_file).map_err(|error| {
-                format!("cannot copy workspace file {}: {error}", entry.source.display())
-            })?;
-            std::fs::set_permissions(
-                &target,
-                std::fs::Permissions::from_mode(if executable { 0o555 } else { 0o444 }),
-            )
-            .map_err(|error| format!("cannot protect workspace view file: {error}"))?;
-        }
-    }
-    for entry in &entries {
-        let target = target_root.join(&entry.relative);
-        match &entry.kind {
-            SnapshotKind::Directory => {
-                std::fs::create_dir_all(&target)
-                    .map_err(|error| format!("cannot create workspace view directory: {error}"))?;
-                std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o555))
-                    .map_err(|error| format!("cannot protect workspace view directory: {error}"))?;
-            }
-            SnapshotKind::Symlink { target: link, absolute_target } => {
-                if let Some(parent) = target.parent() {
-                    std::fs::create_dir_all(parent).map_err(|error| {
-                        format!("cannot create workspace view directory: {error}")
-                    })?;
-                }
-                let link = absolute_target
-                    .as_ref()
-                    .map(|relative| Path::new("/workspace").join(relative))
-                    .unwrap_or_else(|| link.clone());
-                std::os::unix::fs::symlink(link, &target).map_err(|error| {
-                    format!("cannot recreate workspace symlink {}: {error}", target.display())
-                })?;
-            }
-            SnapshotKind::File { device, inode, links, .. }
-                if *links > 1 && sensitive_inodes.contains(&(*device, *inode)) => {}
-            SnapshotKind::File { .. } => {}
-        }
-    }
-    std::fs::set_permissions(&target_root, std::fs::Permissions::from_mode(0o555))
-        .map_err(|error| format!("cannot protect workspace snapshot: {error}"))?;
-    Ok(WorkspaceSnapshot { _directory: directory, root: target_root })
 }
 
 #[cfg(target_os = "linux")]
@@ -715,7 +517,7 @@ async fn cleanup_container(active: &ActiveContainer) -> Result<(), String> {
 #[cfg(target_os = "linux")]
 async fn inspect_container(
     active: &ActiveContainer,
-    snapshot: &Path,
+    workspace: &ContainerWorkspacePlan,
     limits: ResourceLimits,
 ) -> Result<(), String> {
     let args = vec![
@@ -732,7 +534,7 @@ async fn inspect_container(
     }
     let value: Value = serde_json::from_slice(&output.stdout)
         .map_err(|_| "Podman returned invalid container inspection data".to_owned())?;
-    verify_inspect(&value, &active.name, snapshot, limits)
+    verify_inspect(&value, &active.name, workspace, limits)
 }
 
 #[cfg(target_os = "linux")]
@@ -772,6 +574,82 @@ fn verify_hardlink_approval(
 }
 
 #[cfg(target_os = "linux")]
+fn validate_external_symlink_grants(
+    workspace: &Path,
+    approved: &[ApprovedExternalPath],
+) -> Result<(), String> {
+    const MAX_ENTRIES: usize = 250_000;
+    const MAX_DEPTH: usize = 128;
+
+    let root = workspace
+        .canonicalize()
+        .map_err(|error| format!("cannot resolve sandbox workspace: {error}"))?;
+    let mut pending = vec![(root.clone(), PathBuf::new(), 0usize)];
+    let mut expected = Vec::new();
+    let mut visited = 0usize;
+    while let Some((directory, relative, depth)) = pending.pop() {
+        if depth > MAX_DEPTH {
+            return Err(format!("sandbox workspace exceeds {MAX_DEPTH} directory levels"));
+        }
+        for entry in std::fs::read_dir(&directory)
+            .map_err(|error| format!("cannot inspect workspace directory: {error}"))?
+        {
+            let entry = entry.map_err(|error| format!("cannot read workspace entry: {error}"))?;
+            visited = visited.saturating_add(1);
+            if visited > MAX_ENTRIES {
+                return Err(format!("sandbox workspace exceeds {MAX_ENTRIES} entries"));
+            }
+            let path = entry.path();
+            let child_relative = relative.join(entry.file_name());
+            let metadata = std::fs::symlink_metadata(&path)
+                .map_err(|error| format!("cannot inspect workspace entry: {error}"))?;
+            if metadata.is_dir() {
+                pending.push((path, child_relative, depth + 1));
+            } else if metadata.file_type().is_symlink() {
+                let target = path.canonicalize().map_err(|error| {
+                    format!("cannot resolve workspace symlink {}; remove it or approve its target: {error}", path.display())
+                })?;
+                let target_metadata = std::fs::metadata(&target).map_err(|error| {
+                    format!("cannot inspect workspace symlink target {}: {error}", path.display())
+                })?;
+                if !target_metadata.is_dir() && !target_metadata.is_file() {
+                    return Err(format!(
+                        "workspace symlink {} targets a special file that the container cannot mount",
+                        path.display()
+                    ));
+                }
+                if !target.starts_with(&root) {
+                    let tool_path = Path::new("/workspace").join(&child_relative);
+                    expected.push((target, tool_path));
+                }
+            } else if !metadata.is_file() {
+                return Err(format!(
+                    "workspace entry {} is a special file that the container cannot mount",
+                    path.display()
+                ));
+            }
+        }
+    }
+    expected.sort();
+    let mut granted = Vec::with_capacity(approved.len());
+    for grant in approved {
+        let host_path = grant.host_path.canonicalize().map_err(|error| {
+            format!(
+                "cannot resolve approved external target {}: {error}",
+                grant.host_path.display()
+            )
+        })?;
+        granted.push((host_path, grant.tool_path.clone()));
+    }
+    granted.sort();
+    if expected == granted {
+        Ok(())
+    } else {
+        Err("workspace symlink targets changed or lack exact session approval".into())
+    }
+}
+
+#[cfg(target_os = "linux")]
 pub(crate) async fn execute(
     tool: &dyn neurust::tool::Tool,
     context: &ToolContext,
@@ -780,21 +658,23 @@ pub(crate) async fn execute(
     capabilities: ToolExecutionCapabilities,
     registry: Arc<ContainerRegistry>,
 ) -> Result<ToolOutput, String> {
-    if request.read_write_workspace {
-        let hardlinks =
-            neurust::tool::worker::hardlinked_write_approval_snapshot(tool, context, input, &[])?;
-        verify_hardlink_approval(
-            &hardlinks,
-            &capabilities.approved_hardlink_paths,
-            capabilities.allow_hardlink_writes,
-        )?;
-    }
     let limits = resource_limits(&capabilities, &request)?;
     let home = context.identity.paths().home.clone();
     let runtime = verified_runtime(&request, &home).await?;
     let image_id = local_image_id(&runtime, &home, &request.image).await?;
-    let snapshot =
-        workspace_snapshot(&context.workspace_root, &context.identity.paths().cache_dir)?;
+    let workspace_access = if request.read_write_workspace {
+        WorkspaceAccess::ReadWrite
+    } else {
+        WorkspaceAccess::ReadOnly
+    };
+    let workspace_grant = WorkspaceGrant::from_admitted_path(
+        &context.workspace_root,
+        workspace_access,
+        &capabilities.approved_external_paths,
+        &capabilities.sensitive_read_paths,
+    )?;
+    let workspace = workspace_grant.container_plan()?;
+    validate_external_symlink_grants(&workspace.root, &capabilities.approved_external_paths)?;
     let name = container_name();
     let active =
         ActiveContainer { name: name.clone(), runtime: runtime.clone(), home: home.clone() };
@@ -802,7 +682,25 @@ pub(crate) async fn execute(
     let mut lease = ContainerLease { registry, active, armed: true };
 
     let create =
-        create_args(&image_id, &snapshot.root, &name, limits, &request.language, &request.argv)?;
+        create_args(&image_id, &workspace, &name, limits, &request.language, &request.argv)?;
+    if request.read_write_workspace {
+        let external_paths = capabilities
+            .approved_external_paths
+            .iter()
+            .map(|grant| grant.host_path.clone())
+            .collect::<Vec<_>>();
+        let hardlinks = neurust::tool::worker::hardlinked_write_approval_snapshot(
+            tool,
+            context,
+            input,
+            &external_paths,
+        )?;
+        verify_hardlink_approval(
+            &hardlinks,
+            &capabilities.approved_hardlink_paths,
+            capabilities.allow_hardlink_writes,
+        )?;
+    }
     let created = bounded_output(&runtime, &home, &create, COMMAND_TIMEOUT).await?;
     if !created.status.success() {
         let detail = String::from_utf8_lossy(&created.stderr).trim().to_owned();
@@ -814,7 +712,7 @@ pub(crate) async fn execute(
             None => format!("Podman could not create the sandbox container: {detail}"),
         });
     }
-    if let Err(error) = inspect_container(&lease.active, &snapshot.root, limits).await {
+    if let Err(error) = inspect_container(&lease.active, &workspace, limits).await {
         let cleanup = lease.cleanup().await.err();
         return Err(match cleanup {
             Some(cleanup) => format!("{error}; container cleanup also failed: {cleanup}"),
@@ -907,7 +805,7 @@ pub(crate) async fn execute(
             "containment": {
                 "runtime": "rootless-podman",
                 "network": "none",
-                "workspace": "private-read-only-snapshot",
+                "workspace": if workspace.writable { "admitted-live-read-write-mount" } else { "admitted-read-only-mount" },
                 "rootfs": "read-only",
                 "memoryBytes": limits.memory_bytes,
                 "processCount": limits.process_count,
@@ -970,7 +868,7 @@ mod tests {
     }
 
     #[test]
-    fn sandbox_admission_rejects_unbrokered_network_and_workspace_writes() {
+    fn sandbox_admission_rejects_unbrokered_network_but_allows_admitted_workspace_writes() {
         let capabilities = ToolExecutionCapabilities::default();
         let mut network = request();
         network.network = true;
@@ -979,7 +877,7 @@ mod tests {
         );
         let mut writable = request();
         writable.read_write_workspace = true;
-        assert!(resource_limits(&capabilities, &writable).unwrap_err().contains("write approvals"));
+        assert!(resource_limits(&capabilities, &writable).is_ok());
     }
 
     #[cfg(target_os = "linux")]
@@ -1010,9 +908,15 @@ mod tests {
             process_count: 16,
             timeout: Duration::from_secs(30),
         };
+        let plan = ContainerWorkspacePlan {
+            root: PathBuf::from("/tmp/private-workspace"),
+            writable: false,
+            external_mounts: Vec::new(),
+            secret_masks: Vec::new(),
+        };
         let args = create_args(
             &format!("sha256:{}", "a".repeat(64)),
-            Path::new("/tmp/private-workspace"),
+            &plan,
             "picogent-sandbox-test",
             limits,
             "sh",
@@ -1024,13 +928,14 @@ mod tests {
         assert!(args.contains(&"--pull=never".into()));
         assert!(args.contains(&"--cap-drop=ALL".into()));
         assert!(args.contains(&"--security-opt=no-new-privileges".into()));
+        assert!(args.contains(&"/tmp/private-workspace:/workspace:ro".into()));
         assert!(args.windows(2).any(|pair| pair == ["--entrypoint", "/bin/sh"]));
         assert!(args.windows(2).any(|pair| pair == ["--pids-limit", "16"]));
         assert!(args.iter().any(|argument| argument == "echo one; echo two"));
         assert!(
             create_args(
                 &format!("sha256:{}", "a".repeat(64)),
-                Path::new("/tmp/private-workspace"),
+                &plan,
                 "picogent-sandbox-test",
                 limits,
                 "sh",
@@ -1038,6 +943,18 @@ mod tests {
             )
             .is_err()
         );
+
+        let writable_plan = ContainerWorkspacePlan { writable: true, ..plan };
+        let writable_args = create_args(
+            &format!("sha256:{}", "a".repeat(64)),
+            &writable_plan,
+            "picogent-sandbox-test",
+            limits,
+            "sh",
+            &["/bin/sh".into(), "-c".into(), "printf ok".into()],
+        )
+        .expect("admitted writable mount");
+        assert!(writable_args.contains(&"/tmp/private-workspace:/workspace:rw".into()));
     }
 
     #[test]
@@ -1050,11 +967,8 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn private_snapshot_masks_secret_files_and_their_hardlink_aliases() {
-        use std::os::unix::fs::{MetadataExt, PermissionsExt};
-
+    fn container_workspace_plan_masks_secret_files_and_their_hardlink_aliases() {
         let workspace = tempfile::tempdir().expect("workspace");
-        let cache = tempfile::tempdir().expect("cache");
         let source = workspace.path().join(".env");
         std::fs::write(&source, "API_KEY=secret").expect("secret file");
         let alias = workspace.path().join("notes.txt");
@@ -1062,46 +976,95 @@ mod tests {
         let ordinary = workspace.path().join("README.md");
         std::fs::write(&ordinary, "visible").expect("ordinary file");
 
-        let snapshot = workspace_snapshot(workspace.path(), cache.path()).expect("snapshot");
+        let plan = WorkspaceGrant::from_admitted_path(
+            workspace.path(),
+            WorkspaceAccess::ReadOnly,
+            &[],
+            &[],
+        )
+        .expect("workspace grant")
+        .container_plan()
+        .expect("container plan");
 
-        assert!(!snapshot.root.join(".env").exists());
-        assert!(!snapshot.root.join("notes.txt").exists());
-        assert_eq!(
-            std::fs::read_to_string(snapshot.root.join("README.md")).expect("visible copy"),
-            "visible"
-        );
-        assert_eq!(
-            std::fs::metadata(&snapshot.root).expect("snapshot metadata").permissions().mode()
-                & 0o777,
-            0o555
-        );
-        assert_eq!(
-            std::fs::metadata(snapshot.root.join("README.md"))
-                .expect("file metadata")
-                .permissions()
-                .mode()
-                & 0o777,
-            0o444
-        );
-        assert!(std::fs::metadata(source).expect("source metadata").nlink() > 1);
+        assert!(plan.secret_masks.contains(&PathBuf::from("/workspace/.env")));
+        assert!(plan.secret_masks.contains(&PathBuf::from("/workspace/notes.txt")));
+        assert!(!plan.secret_masks.contains(&PathBuf::from("/workspace/README.md")));
     }
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn private_snapshot_rejects_symlinks_that_escape_the_workspace() {
+    fn container_mounts_require_an_exact_grant_for_every_external_symlink() {
         use std::os::unix::fs::symlink;
 
         let workspace = tempfile::tempdir().expect("workspace");
         let outside = tempfile::tempdir().expect("outside directory");
-        let cache = tempfile::tempdir().expect("cache");
         std::fs::write(outside.path().join("outside.txt"), "outside").expect("outside file");
         symlink(outside.path(), workspace.path().join("external"))
             .expect("external directory symlink");
 
-        let error = workspace_snapshot(workspace.path(), cache.path())
-            .err()
-            .expect("external symlink must be rejected");
+        assert!(validate_external_symlink_grants(workspace.path(), &[]).is_err());
+        let approved = vec![ApprovedExternalPath {
+            host_path: outside.path().to_path_buf(),
+            tool_path: PathBuf::from("/workspace/external"),
+        }];
+        validate_external_symlink_grants(workspace.path(), &approved)
+            .expect("exact symlink approval");
 
-        assert!(error.contains("symlink escapes the session folder"));
+        let plan = WorkspaceGrant::from_admitted_path(
+            workspace.path(),
+            WorkspaceAccess::ReadOnly,
+            &approved,
+            &[],
+        )
+        .expect("approved workspace grant")
+        .container_plan()
+        .expect("container plan");
+        assert!(plan.external_mounts.iter().any(|(source, destination)| {
+            source == &outside.path().canonicalize().expect("outside canonical path")
+                && destination == Path::new("/workspace/external")
+        }));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn podman_inspection_must_match_the_admitted_workspace_access() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        std::fs::write(workspace.path().join(".env"), "secret").expect("secret file");
+        let root = workspace.path().canonicalize().expect("canonical workspace");
+        let limits = ResourceLimits {
+            memory_bytes: 512 * 1024 * 1024,
+            process_count: 16,
+            timeout: Duration::from_secs(30),
+        };
+        let container = |writable| {
+            serde_json::json!({
+                "Name": "picogent-sandbox-test",
+                "HostConfig": {
+                    "Memory": limits.memory_bytes,
+                    "PidsLimit": limits.process_count,
+                    "NetworkMode": "none",
+                    "ReadonlyRootfs": true,
+                    "CapDrop": ["ALL"],
+                    "SecurityOpt": ["no-new-privileges"]
+                },
+                "Mounts": [
+                    {"Destination": "/workspace", "RW": writable, "Source": root.to_string_lossy()},
+                    {"Destination": "/workspace/.env", "RW": false, "Source": "/dev/null"}
+                ],
+                "Config": {"User": "65534:65534"}
+            })
+        };
+        let readonly = ContainerWorkspacePlan {
+            root: root.clone(),
+            writable: false,
+            external_mounts: Vec::new(),
+            secret_masks: vec![PathBuf::from("/workspace/.env")],
+        };
+        let writable = ContainerWorkspacePlan { writable: true, ..readonly };
+
+        verify_inspect(&container(false), "picogent-sandbox-test", &writable, limits)
+            .expect_err("a read-only mount cannot satisfy an admitted write grant");
+        verify_inspect(&container(true), "picogent-sandbox-test", &writable, limits)
+            .expect("an admitted writable mount is accepted");
     }
 }
