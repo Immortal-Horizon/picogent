@@ -990,4 +990,61 @@ mod tests {
         assert!(!valid_image_id(&format!("sha256:{}", "g".repeat(64))));
         assert!(valid_image_id(&format!("sha256:{}", "a".repeat(64))));
     }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn private_snapshot_masks_secret_files_and_their_hardlink_aliases() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        let workspace = tempfile::tempdir().expect("workspace");
+        let cache = tempfile::tempdir().expect("cache");
+        let source = workspace.path().join(".env");
+        std::fs::write(&source, "API_KEY=secret").expect("secret file");
+        let alias = workspace.path().join("notes.txt");
+        std::fs::hard_link(&source, &alias).expect("hard-link secret alias");
+        let ordinary = workspace.path().join("README.md");
+        std::fs::write(&ordinary, "visible").expect("ordinary file");
+
+        let snapshot = workspace_snapshot(workspace.path(), cache.path()).expect("snapshot");
+
+        assert!(!snapshot.root.join(".env").exists());
+        assert!(!snapshot.root.join("notes.txt").exists());
+        assert_eq!(
+            std::fs::read_to_string(snapshot.root.join("README.md")).expect("visible copy"),
+            "visible"
+        );
+        assert_eq!(
+            std::fs::metadata(&snapshot.root).expect("snapshot metadata").permissions().mode()
+                & 0o777,
+            0o555
+        );
+        assert_eq!(
+            std::fs::metadata(snapshot.root.join("README.md"))
+                .expect("file metadata")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o444
+        );
+        assert!(std::fs::metadata(source).expect("source metadata").nlink() > 1);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn private_snapshot_rejects_symlinks_that_escape_the_workspace() {
+        use std::os::unix::fs::symlink;
+
+        let workspace = tempfile::tempdir().expect("workspace");
+        let outside = tempfile::tempdir().expect("outside directory");
+        let cache = tempfile::tempdir().expect("cache");
+        std::fs::write(outside.path().join("outside.txt"), "outside").expect("outside file");
+        symlink(outside.path(), workspace.path().join("external"))
+            .expect("external directory symlink");
+
+        let error = workspace_snapshot(workspace.path(), cache.path())
+            .err()
+            .expect("external symlink must be rejected");
+
+        assert!(error.contains("symlink escapes the session folder"));
+    }
 }
