@@ -2,17 +2,44 @@
 //! server speaks real SSE so the whole stack is exercised: provider streaming,
 //! tool execution, permission gating, persistence and event publication.
 
+use futures_util::future::BoxFuture;
 use neurust::Bus;
 use neurust::catalog::Catalog;
 use neurust::config::Config;
+use neurust::error::{Error, Result};
 use neurust::permission::{Mode, Permissions};
 use neurust::provider::registry::Registry;
 use neurust::session::{CreateOptions, PromptInput, SessionManager};
+use neurust::tool::{Tool, ToolContext, ToolExecutionCapabilities, ToolExecutor, ToolOutput};
 use neurust_store::inbox::Delivery;
 use serde_json::{Value, json};
 use std::fmt::Write;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+
+/// Test-only executor for the session-runner result-flow test below.
+///
+/// The production executor rejects worker-backed tools without an OS sandbox.
+/// This fixture admits only `read` so the test can exercise Neurust's event and
+/// transcript flow without claiming to verify process isolation.
+struct ReadResultTestExecutor;
+
+impl ToolExecutor for ReadResultTestExecutor {
+    fn execute<'a>(
+        &'a self,
+        tool: Arc<dyn Tool>,
+        context: &'a ToolContext,
+        input: Value,
+        capabilities: ToolExecutionCapabilities,
+    ) -> BoxFuture<'a, Result<ToolOutput>> {
+        Box::pin(async move {
+            if tool.name() != "read" {
+                return Err(Error::tool(tool.name(), "test executor only permits read"));
+            }
+            tool.execute_with_capabilities(context, input, capabilities).await
+        })
+    }
+}
 
 /// What the mock server should answer with.
 ///
@@ -351,7 +378,6 @@ fn manager_with_permissions(
 }
 
 #[tokio::test]
-#[cfg(target_os = "linux")]
 async fn runs_a_tool_and_reports_the_result() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("target.txt"), "contents of the file").unwrap();
@@ -378,6 +404,7 @@ async fn runs_a_tool_and_reports_the_result() {
     .await;
 
     let (manager, bus, _store) = manager(config_for(&server.url), dir.path());
+    let manager = manager.with_tool_executor(Arc::new(ReadResultTestExecutor));
     let session = manager.create(CreateOptions::default()).await.unwrap();
     manager.prompt(&session.id, PromptInput::new("read it".to_string())).await.unwrap();
 
