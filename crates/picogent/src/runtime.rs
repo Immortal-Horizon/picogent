@@ -288,7 +288,8 @@ impl Runtime {
     /// resolved to a project.
     pub async fn new(cwd: PathBuf, front_end: FrontEnd) -> Result<Self, String> {
         let identity = Arc::new(crate::identity::identity());
-        let config = Config::load(&identity, &cwd)?;
+        let config =
+            Config::load_with_system_dir(&identity, &cwd, &crate::paths::system_config_dir())?;
         let store =
             Arc::new(Store::open(&identity.paths().database).map_err(|err| err.to_string())?);
         Self::with_config(cwd, config, store, front_end, identity, None, None, true).await
@@ -306,7 +307,8 @@ impl Runtime {
         front_end: FrontEnd,
     ) -> Result<Self, String> {
         let identity = Arc::new(crate::identity::identity());
-        let config = Config::load(&identity, &cwd)?;
+        let config =
+            Config::load_with_system_dir(&identity, &cwd, &crate::paths::system_config_dir())?;
         Self::with_config(cwd, config, Arc::new(store), front_end, identity, None, None, true).await
     }
 
@@ -327,7 +329,8 @@ impl Runtime {
         front_end: FrontEnd,
     ) -> Result<Self, String> {
         let identity = Arc::new(crate::identity::identity());
-        let config = Config::load(&identity, &cwd)?;
+        let config =
+            Config::load_with_system_dir(&identity, &cwd, &crate::paths::system_config_dir())?;
         Self::with_config(cwd, config, store, front_end, identity, None, None, true).await
     }
 
@@ -354,7 +357,8 @@ impl Runtime {
         tool_access: Option<neurust::permission::ToolAccessPolicy>,
     ) -> Result<Self, String> {
         let identity = Arc::new(crate::identity::identity());
-        let config = Config::load(&identity, &cwd)?;
+        let config =
+            Config::load_with_system_dir(&identity, &cwd, &crate::paths::system_config_dir())?;
         Self::with_config(cwd, config, store, front_end, identity, Some(bus), tool_access, true)
             .await
     }
@@ -626,7 +630,12 @@ impl Runtime {
     ///
     /// Returns a message naming the problem if the configuration cannot be read.
     pub async fn reload(&self) -> Result<ReloadReport, String> {
-        let config = Config::load(&self.identity, &self.cwd).map_err(|err| err.to_string())?;
+        let config = Config::load_with_system_dir(
+            &self.identity,
+            &self.cwd,
+            &crate::paths::system_config_dir(),
+        )
+        .map_err(|err| err.to_string())?;
         self.apply_reload(&config, discover_skills(&self.cwd, &self.cwd, &self.identity)).await
     }
 

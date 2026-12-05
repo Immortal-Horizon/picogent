@@ -1985,7 +1985,8 @@ fn draw_settings(
     let inner = block.inner(popup);
     frame.render_widget(block, popup);
     let area_name = match app.settings_area {
-        crate::config_model::ConfigArea::Global => "Global",
+        crate::config_model::ConfigArea::System => "System (read-only)",
+        crate::config_model::ConfigArea::Global => "User",
         crate::config_model::ConfigArea::Project => "Project",
     };
     let target = runtime
@@ -2157,7 +2158,8 @@ fn draw_provider_setup(
 
     let setup = &app.provider_setup;
     let scope = match app.settings_area {
-        crate::config_model::ConfigArea::Global => "Global config",
+        crate::config_model::ConfigArea::System => "System config (read-only)",
+        crate::config_model::ConfigArea::Global => "User config",
         crate::config_model::ConfigArea::Project => "Project config",
     };
     let popup = sized_popup(area, 28, 14, 92);

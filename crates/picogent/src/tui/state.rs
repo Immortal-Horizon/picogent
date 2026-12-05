@@ -825,6 +825,7 @@ impl Confirm {
             ConfirmKind::DeleteProviderProfile { id, area, .. } => format!(
                 "Removes `provider.{id}` from the {} config. Built-in provider templates stay available.",
                 match area {
+                    crate::config_model::ConfigArea::System => "system",
                     crate::config_model::ConfigArea::Global => "global",
                     crate::config_model::ConfigArea::Project => "project",
                 }
@@ -3363,6 +3364,7 @@ impl App {
                         self.settings_notice = format!(
                             "Deleted configured provider `{name}` from {} config",
                             match area {
+                                crate::config_model::ConfigArea::System => "system",
                                 crate::config_model::ConfigArea::Global => "global",
                                 crate::config_model::ConfigArea::Project => "project",
                             }

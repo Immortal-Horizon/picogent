@@ -698,6 +698,7 @@ fn handle_settings_key(
             app.settings_area = match app.settings_area {
                 crate::config_model::ConfigArea::Global => crate::config_model::ConfigArea::Project,
                 crate::config_model::ConfigArea::Project => crate::config_model::ConfigArea::Global,
+                crate::config_model::ConfigArea::System => crate::config_model::ConfigArea::Global,
             };
             app.settings_path_scroll = 0;
         }

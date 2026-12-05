@@ -12,7 +12,12 @@ use std::path::{Path, PathBuf};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ConfigArea {
+    /// Administrator-owned configuration shared by users; clients can inspect
+    /// it but cannot edit it.
+    System,
+    /// This OS user's global preferences under their Picogent config root.
     Global,
+    /// Configuration stored in a workspace or one of its ancestors.
     Project,
 }
 
@@ -51,6 +56,14 @@ pub struct PendingConfigEdit {
 pub enum ConfigEditError {
     MissingFile(PendingConfigEdit),
     Other(String),
+}
+
+fn ensure_writable_area(area: ConfigArea) -> Result<(), ConfigEditError> {
+    if area == ConfigArea::System {
+        Err(ConfigEditError::Other("system configuration is read-only for this client".into()))
+    } else {
+        Ok(())
+    }
 }
 
 impl std::fmt::Display for ConfigEditError {
@@ -135,6 +148,15 @@ impl ConfigWalk {
         identity: &neurust::Identity,
         cwd: &Path,
     ) -> Result<Self, String> {
+        Self::from_config_with_system_dir(config, identity, cwd, &crate::paths::system_config_dir())
+    }
+
+    fn from_config_with_system_dir(
+        config: &neurust::config::Config,
+        identity: &neurust::Identity,
+        cwd: &Path,
+        system_dir: &Path,
+    ) -> Result<Self, String> {
         let global_dir = identity.paths().config_dir.clone();
         let project_root = neurust::config::project_dirs(cwd)
             .into_iter()
@@ -148,11 +170,27 @@ impl ConfigWalk {
                 .map_err(|e| format!("cannot read config {}: {e}", path.display()))?;
             let values: Value = neurust::jsonc::from_str(&text)
                 .map_err(|e| format!("cannot parse config {}: {e}", path.display()))?;
+            let is_system = path.parent() == Some(system_dir)
+                && identity.config_files().iter().any(|name| {
+                    path.file_name().and_then(|file| file.to_str()) == Some(name.as_str())
+                });
             let is_global = path.parent() == Some(global_dir.as_path())
                 && identity.config_files().iter().any(|name| {
                     path.file_name().and_then(|file| file.to_str()) == Some(name.as_str())
                 });
-            let area = if is_global { ConfigArea::Global } else { ConfigArea::Project };
+            let area = if is_system {
+                ConfigArea::System
+            } else if is_global {
+                ConfigArea::Global
+            } else {
+                ConfigArea::Project
+            };
+            if area == ConfigArea::System && contains_provider_secret(&values) {
+                return Err(format!(
+                    "system config {} cannot contain per-user provider credentials",
+                    path.display()
+                ));
+            }
             neurust::config::merge_into(&mut tree, values.clone());
             layers.push(ConfigLayer { area, path: path.clone(), values, contents: text });
         }
@@ -179,12 +217,10 @@ impl ConfigWalk {
             .rev()
             .find(|layer| layer.area == area)
             .map(|l| l.path.clone())
-            .unwrap_or_else(|| {
-                let dir = match area {
-                    ConfigArea::Global => &self.global_dir,
-                    ConfigArea::Project => &self.project_dir,
-                };
-                dir.join("picogent.json")
+            .unwrap_or_else(|| match area {
+                ConfigArea::System => crate::paths::system_config_dir().join("picogent.json"),
+                ConfigArea::Global => self.global_dir.join("picogent.json"),
+                ConfigArea::Project => self.project_dir.join("picogent.json"),
             })
     }
 
@@ -196,6 +232,7 @@ impl ConfigWalk {
         provider_id: &str,
         value: Value,
     ) -> Result<(), ConfigEditError> {
+        ensure_writable_area(area)?;
         let target = self.target_for(area);
         let existing = self
             .layers
@@ -221,6 +258,7 @@ impl ConfigWalk {
         field: &str,
         value: &str,
     ) -> Result<(), ConfigEditError> {
+        ensure_writable_area(area)?;
         let mut provider = self.target_provider(area, provider_id);
         match field {
             "api_key" => {
@@ -371,6 +409,7 @@ impl ConfigWalk {
             ConfigEditError::Other(format!("config source disappeared: {}", path.display()))
         })?;
         let area = layer.area;
+        ensure_writable_area(area)?;
         let original = fs::read_to_string(path).map_err(|error| {
             ConfigEditError::Other(format!("cannot read {}: {error}", path.display()))
         })?;
@@ -428,6 +467,7 @@ impl ConfigWalk {
         key: &str,
         value: Value,
     ) -> Result<(), ConfigEditError> {
+        ensure_writable_area(area)?;
         let path = self.target_for(area);
         let cached = self.layers.iter().find(|layer| layer.path == path);
         let original = match fs::read_to_string(&path) {
@@ -460,6 +500,7 @@ impl ConfigWalk {
         if updates.is_empty() {
             return Ok(());
         }
+        ensure_writable_area(area)?;
         let path = self.target_for(area);
         let cached = self.layers.iter().find(|layer| layer.path == path);
         let original = match fs::read_to_string(&path) {
@@ -491,6 +532,7 @@ impl ConfigWalk {
     /// Remove one key from the selected JSONC layer without serializing the
     /// rest of the document.
     pub fn remove(&mut self, area: ConfigArea, key: &str) -> Result<(), ConfigEditError> {
+        ensure_writable_area(area)?;
         let path = self.target_for(area);
         let cached = self.layers.iter().find(|layer| layer.path == path);
         let original = match fs::read_to_string(&path) {
@@ -524,6 +566,7 @@ impl ConfigWalk {
     /// If another process recreated the file while the dialog was open, its
     /// current contents win and receive only the requested key change.
     pub fn restore_and_set(&mut self, edit: &PendingConfigEdit) -> Result<(), String> {
+        ensure_writable_area(edit.area).map_err(|error| error.to_string())?;
         let original = match fs::read_to_string(&edit.path) {
             Ok(text) => text,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => self
@@ -565,6 +608,7 @@ impl ConfigWalk {
         path: &Path,
         updated: String,
     ) -> Result<(), String> {
+        ensure_writable_area(area).map_err(|error| error.to_string())?;
         let layer_values: Value = neurust::jsonc::from_str(&updated)
             .map_err(|e| format!("config patch is invalid: {e}"))?;
         let mut layers = self.layers.clone();
@@ -726,6 +770,16 @@ fn redact_provider_secrets(config: &Value) -> Value {
         }
     }
     safe
+}
+
+fn contains_provider_secret(config: &Value) -> bool {
+    config.get("provider").and_then(Value::as_object).is_some_and(|providers| {
+        providers.values().any(|provider| {
+            provider_secret_presence(provider)
+                .as_object()
+                .is_some_and(|presence| presence.values().any(|value| value == true))
+        })
+    })
 }
 
 fn provider_secret_presence(provider: &Value) -> Value {
@@ -982,6 +1036,48 @@ mod tests {
         assert!(!missing.exists());
         assert_eq!(walk.structured.model.as_deref(), Some("example/model"));
         assert!(walk.layers[0].contents.is_empty());
+    }
+
+    #[test]
+    fn system_config_layer_cannot_be_edited_by_a_client() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("picogent.json");
+        let contents = r#"{"model":"admin/model"}"#;
+        std::fs::write(&path, contents).unwrap();
+        let values: Value = serde_json::from_str(contents).unwrap();
+        let mut walk = ConfigWalk {
+            layers: vec![ConfigLayer {
+                area: ConfigArea::System,
+                path: path.clone(),
+                values: values.clone(),
+                contents: contents.into(),
+            }],
+            tree: values,
+            values: BTreeMap::new(),
+            structured: neurust::config::Config::default(),
+            global_dir: root.path().join("user"),
+            project_dir: root.path().join("project"),
+        };
+
+        let error = walk.set(ConfigArea::System, "model", json!("user/model")).unwrap_err();
+
+        assert!(error.to_string().contains("system configuration is read-only"));
+        assert_eq!(std::fs::read_to_string(path).unwrap(), contents);
+    }
+
+    #[test]
+    fn system_config_rejects_provider_secrets() {
+        let config = json!({
+            "provider": {
+                "example": {
+                    "apiKey": "per-user-secret",
+                    "headers": {"Authorization": "Bearer token"}
+                }
+            }
+        });
+
+        assert!(contains_provider_secret(&config));
+        assert!(!contains_provider_secret(&json!({"provider":{"example":{"name":"Shared"}}})));
     }
 }
 
