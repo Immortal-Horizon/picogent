@@ -4893,11 +4893,11 @@ fn print_capability_notice(response: &Response) {
             .unwrap_or(false);
         if system_service {
             eprintln!(
-                "warning: the system daemon is active, but this Picogent build has no verified FreeBSD jail worker backend; jail-isolated tools and scheduled tasks are unavailable"
+                "warning: the system daemon is active, but this Picogent build has no verified FreeBSD Capsicum worker backend; tools and scheduled tasks requiring OS sandboxing are unavailable"
             );
         } else {
             eprintln!(
-                "warning: using the per-user daemon; jail-isolated tools and scheduled tasks require the FreeBSD system service and a verified jail backend"
+                "warning: using the per-user daemon; this Picogent build has no verified FreeBSD Capsicum worker backend, so tools and scheduled tasks requiring OS sandboxing are unavailable"
             );
         }
     }
