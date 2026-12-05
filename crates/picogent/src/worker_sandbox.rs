@@ -2005,6 +2005,22 @@ fn bubblewrap_arguments_with_entrypoint(
         (WorkspaceAccess::None, None) => {}
         _ => return Err("workspace grant does not match its resolved path".to_owned()),
     }
+    let workspace_origin = workspace
+        .root
+        .as_deref()
+        .filter(|_| workspace.access != WorkspaceAccess::None)
+        .map(Path::to_path_buf);
+    if let Some(origin) = workspace_origin.as_deref()
+        && origin != Path::new("/workspace")
+    {
+        validate_workspace_origin_mount(origin)?;
+        let mut created_directories = std::collections::HashSet::new();
+        append_mount_parent_directories(&mut args, origin, &mut created_directories);
+        args.extend(["--dir".into(), origin.as_os_str().into()]);
+        let bind_flag =
+            if workspace.access == WorkspaceAccess::ReadOnly { "--ro-bind" } else { "--bind" };
+        args.extend([bind_flag.into(), origin.as_os_str().into(), origin.as_os_str().into()]);
+    }
     #[cfg(target_os = "linux")]
     {
         use std::os::fd::AsRawFd;
@@ -2043,6 +2059,20 @@ fn bubblewrap_arguments_with_entrypoint(
                 grant.source.as_raw_fd().to_string().into(),
                 grant.mount_path.as_os_str().into(),
             ]);
+            if let Some(origin) = workspace_origin.as_deref() {
+                let relative = grant
+                    .mount_path
+                    .strip_prefix(Path::new("/workspace"))
+                    .map_err(|_| "external worker mount is outside /workspace".to_owned())?;
+                if !relative.as_os_str().is_empty() {
+                    let origin_mount = origin.join(relative);
+                    args.extend([
+                        bind_flag.into(),
+                        grant.source.as_raw_fd().to_string().into(),
+                        origin_mount.as_os_str().into(),
+                    ]);
+                }
+            }
         }
     }
     for secret in &workspace.sensitive_files {
@@ -2054,6 +2084,19 @@ fn bubblewrap_arguments_with_entrypoint(
             continue;
         }
         args.extend(["--ro-bind".into(), "/dev/null".into(), secret.path.as_os_str().into()]);
+        if let Some(origin) = workspace_origin.as_deref() {
+            let relative = secret
+                .path
+                .strip_prefix(Path::new("/workspace"))
+                .map_err(|_| "sensitive worker mount is outside /workspace".to_owned())?;
+            if !relative.as_os_str().is_empty() {
+                args.extend([
+                    "--ro-bind".into(),
+                    "/dev/null".into(),
+                    origin.join(relative).as_os_str().into(),
+                ]);
+            }
+        }
     }
     if let Some(broker) = broker {
         args.extend([
@@ -2094,6 +2137,45 @@ fn bubblewrap_arguments_with_entrypoint(
         #[cfg(target_os = "linux")]
         inherited_fds,
     })
+}
+
+fn validate_workspace_origin_mount(origin: &Path) -> Result<(), String> {
+    if !origin.is_absolute()
+        || origin.components().any(|component| {
+            !matches!(component, std::path::Component::RootDir | std::path::Component::Normal(_))
+        })
+        || origin == Path::new("/")
+        || origin == Path::new("/tmp")
+        || origin.starts_with(Path::new("/workspace"))
+        || Path::new("/workspace").starts_with(origin)
+        || protected_runtime_path(origin)
+        || ["/usr", "/bin", "/sbin", "/lib", "/lib64", "/etc", "/opt", "/proc", "/dev", "/run"]
+            .iter()
+            .any(|reserved| Path::new(reserved).starts_with(origin))
+    {
+        return Err(format!(
+            "workspace origin {} overlaps a reserved worker mount",
+            origin.display()
+        ));
+    }
+    Ok(())
+}
+
+fn append_mount_parent_directories(
+    args: &mut Vec<std::ffi::OsString>,
+    target: &Path,
+    created: &mut std::collections::HashSet<PathBuf>,
+) {
+    let mut ancestors = target.ancestors().collect::<Vec<_>>();
+    ancestors.reverse();
+    for ancestor in ancestors.into_iter().skip(1).take_while(|path| *path != target) {
+        if !protected_runtime_path(ancestor)
+            && !fixed_runtime_directory(ancestor)
+            && created.insert(ancestor.to_path_buf())
+        {
+            args.extend(["--dir".into(), ancestor.as_os_str().into()]);
+        }
+    }
 }
 
 fn append_runtime_mounts(args: &mut Vec<std::ffi::OsString>) {
@@ -2695,6 +2777,25 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn workspace_origin_mounts_reject_reserved_and_ambiguous_destinations() {
+        for path in [
+            Path::new("relative/workspace"),
+            Path::new("/"),
+            Path::new("/tmp"),
+            Path::new("/workspace"),
+            Path::new("/workspace/nested"),
+            Path::new("/usr/local/project"),
+            Path::new("/home/user/../other"),
+        ] {
+            assert!(validate_workspace_origin_mount(path).is_err(), "accepted {path:?}");
+        }
+        for path in [Path::new("/home/user/project"), Path::new("/tmp/project")] {
+            assert!(validate_workspace_origin_mount(path).is_ok(), "rejected {path:?}");
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn command_plan_has_fixed_runtime_and_no_ambient_network_or_environment() {
@@ -2740,11 +2841,18 @@ mod tests {
         assert!(
             args.windows(3).any(|triple| triple[0] == "--ro-bind" && triple[2] == "/workspace")
         );
+        assert!(args.windows(3).any(|triple| {
+            triple == ["--ro-bind", workspace.to_str().unwrap(), workspace.to_str().unwrap()]
+        }));
         assert!(
             args.windows(3).any(|triple| {
                 triple == ["--ro-bind", "/dev/null", "/workspace/.ssh/id_ed25519"]
             })
         );
+        assert!(args.windows(3).any(|triple| {
+            triple
+                == ["--ro-bind", "/dev/null", workspace.join(".ssh/id_ed25519").to_str().unwrap()]
+        }));
         assert!(
             !args
                 .windows(3)
@@ -2802,6 +2910,9 @@ mod tests {
                     triple == ["--bind", workspace.to_str().unwrap(), "/workspace"]
                 })
             );
+            assert!(checkpoint_args.windows(3).any(|triple| {
+                triple == ["--bind", workspace.to_str().unwrap(), workspace.to_str().unwrap()]
+            }));
             assert!(!checkpoint_args.iter().any(|arg| arg == "/run/picogent/broker.sock"));
             assert!(
                 checkpoint_args.ends_with(&[
@@ -2871,6 +2982,14 @@ mod tests {
             .expect("exact read-only fd bind");
 
         assert_eq!(bind, ["--ro-bind-fd", fd.as_str(), "/workspace/.external/approved.txt"]);
+        assert!(args.windows(3).any(|triple| {
+            triple
+                == [
+                    "--ro-bind-fd",
+                    fd.as_str(),
+                    workspace.join(".external/approved.txt").to_str().unwrap(),
+                ]
+        }));
         let executable_fd = grant.executable_files[0].source.as_raw_fd().to_string();
         assert!(args.windows(3).any(|triple| {
             triple == ["--ro-bind-fd", executable_fd.as_str(), "/run/agent/executables/0"]
