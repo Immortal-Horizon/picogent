@@ -202,7 +202,11 @@ impl LinuxSandboxExecutor {
         let response = match response {
             Ok(response) => response,
             Err(error) => {
-                let _ = process.terminate_and_reap().await;
+                let error = append_cleanup_failure(
+                    error,
+                    process.terminate_and_reap().await,
+                    "checkpoint worker cleanup failed",
+                );
                 if let Some(task) = stderr_task {
                     let _ = task.await;
                 }
@@ -291,20 +295,29 @@ impl LinuxSandboxExecutor {
         )
         .await;
         let Ok(Ok(_)) = read else {
-            let _ = process.terminate_and_reap().await;
+            log_worker_cleanup(process.terminate_and_reap().await, "repository context read");
             if let Some(task) = stderr_task {
                 let _ = task.await;
             }
             return None;
         };
         if output.len() > OUTPUT_LIMIT {
-            let _ = process.terminate_and_reap().await;
+            log_worker_cleanup(process.terminate_and_reap().await, "repository context output");
             if let Some(task) = stderr_task {
                 let _ = task.await;
             }
             return None;
         }
-        let status = process.wait_and_reap(limits.timeout).await.ok()?;
+        let status = match process.wait_and_reap(limits.timeout).await {
+            Ok(status) => status,
+            Err(error) => {
+                tracing::error!(target: "picogent::sandbox", %error, "repository context worker cleanup failed");
+                if let Some(task) = stderr_task {
+                    let _ = task.await;
+                }
+                return None;
+            }
+        };
         if let Some(task) = stderr_task {
             let _ = task.await;
         }
@@ -1517,6 +1530,13 @@ where
                 retained.extend_from_slice(&buffer[..count.min(remaining)]);
             }
         }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn log_worker_cleanup(result: Result<(), String>, operation: &str) {
+    if let Err(error) = result {
+        tracing::error!(target: "picogent::sandbox", %operation, %error, "worker cleanup failed");
     }
 }
 

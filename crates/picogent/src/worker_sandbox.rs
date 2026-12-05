@@ -999,8 +999,15 @@ impl Drop for GatedWorker {
         let Some(cgroup) = self.cgroup.take() else { return };
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn(async move {
-                let _ = cgroup.kill_and_remove().await;
+                if let Err(error) = cgroup.kill_and_remove().await {
+                    tracing::error!(target: "picogent::sandbox", %error, "dropped worker cgroup cleanup failed");
+                }
             });
+        } else {
+            tracing::error!(
+                target: "picogent::sandbox",
+                "dropped worker without an active runtime; cgroup kill was requested but could not be confirmed"
+            );
         }
     }
 }
