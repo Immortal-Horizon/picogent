@@ -62,6 +62,37 @@ pub fn system_config_dir() -> PathBuf {
     }
 }
 
+/// Administrator-owned storage root for a multi-user system daemon.
+#[must_use]
+pub fn system_data_dir() -> PathBuf {
+    #[cfg(target_os = "freebsd")]
+    {
+        PathBuf::from("/var/db/picogent")
+    }
+    #[cfg(target_os = "macos")]
+    {
+        PathBuf::from("/Library/Application Support/picogent")
+    }
+    #[cfg(windows)]
+    {
+        std::env::var_os("PROGRAMDATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"))
+            .join("picogent")
+    }
+    #[cfg(all(unix, not(any(target_os = "freebsd", target_os = "macos"))))]
+    {
+        PathBuf::from("/var/lib/picogent")
+    }
+}
+
+/// Storage namespace for one authenticated OS user of the system daemon.
+/// The numeric OS identity is the key; callers must never supply it over RPC.
+#[must_use]
+pub fn system_user_data_dir(uid: u32) -> PathBuf {
+    system_data_dir().join("users").join(uid.to_string())
+}
+
 /// `~/.local/share/picogent` (`%LOCALAPPDATA%\picogent` on Windows).
 #[must_use]
 pub fn data_dir() -> PathBuf {
@@ -140,11 +171,21 @@ mod tests {
             assert!(!dir.as_os_str().is_empty());
         }
         assert!(!system_config_dir().as_os_str().is_empty());
+        assert!(!system_data_dir().as_os_str().is_empty());
     }
 
     #[cfg(target_os = "freebsd")]
     #[test]
     fn freebsd_system_config_uses_local_etc() {
         assert_eq!(system_config_dir(), PathBuf::from("/usr/local/etc/picogent"));
+    }
+
+    #[test]
+    fn system_user_data_paths_use_numeric_identity_components() {
+        let first = system_user_data_dir(1001);
+        let second = system_user_data_dir(1002);
+        assert_ne!(first, second);
+        assert!(first.ends_with(PathBuf::from("users").join("1001")));
+        assert!(!first.to_string_lossy().contains(".."));
     }
 }
