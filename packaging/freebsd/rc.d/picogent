@@ -13,16 +13,17 @@ load_rc_config "$name"
 : ${picogent_enable:="NO"}
 : ${picogent_user:="picogent"}
 : ${picogent_group:="picogent"}
+# Must match `allowed_group` in /usr/local/etc/picogent/daemon.toml.
 : ${picogent_clients_group:="picogent"}
 
 pidfile="/var/run/picogent/picogent.pid"
 command="/usr/sbin/daemon"
-command_args="-P ${pidfile} -u ${picogent_user} -g ${picogent_group} /usr/local/bin/picogent system-serve"
+command_args="-P ${pidfile} -u ${picogent_user} /usr/local/bin/picogent system-serve"
 start_precmd="picogent_prestart"
 
 picogent_prestart()
 {
-	/usr/bin/install -d -o "${picogent_user}" -g "${picogent_clients_group}" -m 0710 /var/run/picogent || return 1
+	/usr/bin/install -d -o "${picogent_user}" -g "${picogent_clients_group}" -m 2710 /var/run/picogent || return 1
 	/usr/bin/install -d -o "${picogent_user}" -g "${picogent_group}" -m 0750 /var/db/picogent || return 1
 }
 

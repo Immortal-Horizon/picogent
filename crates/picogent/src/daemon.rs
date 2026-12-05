@@ -966,7 +966,7 @@ fn socket_path() -> PathBuf {
 
 #[cfg(unix)]
 fn prepare_system_socket_directory(path: &std::path::Path, gid: libc::gid_t) -> Result<(), String> {
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use std::os::unix::fs::MetadataExt;
 
     let metadata = std::fs::symlink_metadata(path).map_err(|error| {
         format!("cannot inspect system socket directory {}: {error}", path.display())
@@ -975,22 +975,13 @@ fn prepare_system_socket_directory(path: &std::path::Path, gid: libc::gid_t) -> 
     let service_uid = unsafe { libc::geteuid() };
     if !metadata.file_type().is_dir()
         || metadata.uid() != service_uid
+        || metadata.gid() != gid
         || metadata.mode() & 0o022 != 0
+        || metadata.mode() & 0o7777 != 0o2710
     {
         return Err(format!("refusing unsafe system socket directory {}", path.display()));
     }
-    // SAFETY: the path is an administrator-installed directory verified above;
-    // ownership is restricted to the configured group and current service UID.
-    use std::os::unix::ffi::OsStrExt;
-    if unsafe { libc::chown(path.as_os_str().as_bytes().as_ptr().cast(), u32::MAX, gid) } != 0 {
-        return Err(format!(
-            "cannot set system socket directory group: {}",
-            std::io::Error::last_os_error()
-        ));
-    }
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o710)).map_err(|error| {
-        format!("cannot protect system socket directory {}: {error}", path.display())
-    })
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -1260,13 +1251,6 @@ pub async fn serve_system() -> Result<(), String> {
 
     let listener = UnixListener::bind(&path)
         .map_err(|error| format!("cannot bind system daemon socket {}: {error}", path.display()))?;
-    use std::os::unix::ffi::OsStrExt;
-    // SAFETY: the socket was created by this process at the configured path.
-    if unsafe { libc::chown(path.as_os_str().as_bytes().as_ptr().cast(), u32::MAX, allowed_gid) }
-        != 0
-    {
-        return Err(format!("cannot set system socket group: {}", std::io::Error::last_os_error()));
-    }
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o660))
         .map_err(|error| format!("cannot protect system daemon socket: {error}"))?;
     let metadata = std::fs::symlink_metadata(&path)
@@ -1455,7 +1439,13 @@ where
         ("incompatible", serde_json::Value::Null)
     } else {
         match request.operation.as_str() {
-            "health" => ("ok", serde_json::Value::Null),
+            "health" => (
+                "ok",
+                serde_json::json!({
+                    "system_service": state.owner_uid.is_some(),
+                    "worker_sandbox_available": verified_worker_backend_status().await.is_ok(),
+                }),
+            ),
             "schedule.status" => ("ok", state.task_status().await),
             "schedule.reload" => match state.reload_tasks().await {
                 Ok((generation, enabled, hardlink_override_tasks)) => (
@@ -4599,6 +4589,7 @@ mod tests {
 #[cfg(unix)]
 pub async fn status() -> Result<(), String> {
     let response = probe().await?;
+    print_capability_notice(&response);
     print_status(response);
     Ok(())
 }
@@ -4799,6 +4790,7 @@ fn create_user_pipe(
 #[cfg(windows)]
 pub async fn status() -> Result<(), String> {
     let response = probe().await?;
+    print_capability_notice(&response);
     print_status(response);
     Ok(())
 }
@@ -4863,6 +4855,30 @@ async fn request(
         return Err(format!("daemon protocol mismatch (server protocol {})", response.protocol));
     }
     Ok(response)
+}
+
+fn print_capability_notice(response: &Response) {
+    #[cfg(target_os = "freebsd")]
+    if response.data.get("worker_sandbox_available").and_then(serde_json::Value::as_bool)
+        != Some(true)
+    {
+        let system_service = response
+            .data
+            .get("system_service")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        if system_service {
+            eprintln!(
+                "warning: the system daemon is active, but this Picogent build has no verified FreeBSD jail worker backend; jail-isolated tools and scheduled tasks are unavailable"
+            );
+        } else {
+            eprintln!(
+                "warning: using the per-user daemon; jail-isolated tools and scheduled tasks require the FreeBSD system service and a verified jail backend"
+            );
+        }
+    }
+    #[cfg(not(target_os = "freebsd"))]
+    let _ = response;
 }
 
 fn print_status(response: Response) {
@@ -5273,7 +5289,8 @@ pub async fn start() -> Result<(), String> {
 
 /// Connects to the daemon, launching it on first use.
 pub async fn ensure_running() -> Result<(), String> {
-    if probe().await.is_ok() {
+    if let Ok(response) = probe().await {
+        print_capability_notice(&response);
         return Ok(());
     }
 
@@ -5325,7 +5342,10 @@ pub async fn ensure_running() -> Result<(), String> {
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
     loop {
         match probe().await {
-            Ok(_) => return Ok(()),
+            Ok(response) => {
+                print_capability_notice(&response);
+                return Ok(());
+            }
             Err(error) if tokio::time::Instant::now() >= deadline => {
                 return Err(format!("picogent daemon did not become ready: {error}"));
             }

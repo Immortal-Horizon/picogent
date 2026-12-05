@@ -114,8 +114,8 @@ pub fn group_members(name: &str) -> Result<(libc::gid_t, Vec<(u32, PathBuf)>), S
 
     // Include accounts whose primary group is the configured group; NSS group
     // member lists usually contain supplementary memberships only.
-    // SAFETY: setpwent/getpwent/endpwent operate on process-global NSS state and
-    // are called synchronously during single-threaded daemon initialization.
+    // SAFETY: setpwent/getpwent/endpwent operate on process-global NSS state.
+    // This scan runs synchronously before daemon tasks or connections start.
     unsafe {
         libc::setpwent();
         loop {
