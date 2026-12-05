@@ -3,18 +3,20 @@
 //! Runtime calls stay in the daemon. The model supplies code and a language,
 //! never container flags, mounts, images to pull, or runtime arguments.
 
+use crate::worker_sandbox::ContainerWorkspacePlan;
 #[cfg(target_os = "linux")]
-use crate::worker_sandbox::{ContainerWorkspacePlan, WorkspaceGrant};
+use crate::worker_sandbox::WorkspaceGrant;
+#[cfg(target_os = "linux")]
+use neurust::tool::ApprovedExternalPath;
+#[cfg(target_os = "linux")]
 use neurust::tool::worker::WorkspaceAccess;
-use neurust::tool::{ApprovedExternalPath, ContainerRunRequest, ToolExecutionCapabilities};
+use neurust::tool::{ContainerRunRequest, ToolExecutionCapabilities};
 #[cfg(target_os = "linux")]
 use neurust::tool::{ToolContext, ToolOutput};
-#[cfg(target_os = "linux")]
 use serde_json::Value;
 #[cfg(target_os = "linux")]
 use std::collections::HashMap;
 use std::path::Path;
-#[cfg(target_os = "linux")]
 use std::path::PathBuf;
 #[cfg(target_os = "linux")]
 use std::sync::Arc;
@@ -29,9 +31,7 @@ const INTERACTIVE_PROCESS_COUNT: u32 = 16;
 const MIN_MEMORY_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_MEMORY_BYTES: u64 = 16 * 1024 * 1024 * 1024;
 const MAX_PROCESS_COUNT: u32 = 256;
-#[cfg(target_os = "linux")]
 const CONTAINER_PROXY_PATH: &str = "/run/picogent/sandbox-proxy";
-#[cfg(target_os = "linux")]
 const CONTAINER_BROKER_PATH: &str = "/run/picogent/egress.sock";
 #[cfg(target_os = "linux")]
 const MAX_OUTPUT_BYTES: usize = 64 * 1024;
@@ -115,7 +115,6 @@ fn container_name() -> String {
     format!("picogent-sandbox-{}", neurust::id::ascending())
 }
 
-#[cfg(target_os = "linux")]
 struct ContainerEgress {
     helper_path: PathBuf,
     broker_socket: PathBuf,
@@ -268,7 +267,6 @@ fn create_args(
     Ok(args)
 }
 
-#[cfg(target_os = "linux")]
 fn mount_source(source: &Path, destination: &str, writable: bool) -> Result<String, String> {
     let source =
         source.to_str().ok_or_else(|| "sandbox mount source path is not valid UTF-8".to_owned())?;
@@ -284,7 +282,6 @@ fn mount_source(source: &Path, destination: &str, writable: bool) -> Result<Stri
     Ok(format!("{source}:{destination}:{}", if writable { "rw" } else { "ro" }))
 }
 
-#[cfg(target_os = "linux")]
 fn verify_inspect(
     value: &Value,
     name: &str,
@@ -1357,6 +1354,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "linux")]
     fn sandbox_network_requires_destination_grants_and_workspace_writes_remain_admitted() {
         let capabilities = ToolExecutionCapabilities::default();
         let mut network = request();
@@ -1759,18 +1757,35 @@ mod tests {
         }));
     }
 
-    #[cfg(target_os = "linux")]
     #[test]
     fn podman_inspection_must_match_the_admitted_workspace_access() {
         let workspace = tempfile::tempdir().expect("workspace");
         std::fs::write(workspace.path().join(".env"), "secret").expect("secret file");
         let root = workspace.path().canonicalize().expect("canonical workspace");
+        #[cfg(target_os = "linux")]
+        let secret_masks = vec![PathBuf::from("/workspace/.env")];
+        #[cfg(not(target_os = "linux"))]
+        let secret_masks = Vec::new();
         let limits = ResourceLimits {
             memory_bytes: 512 * 1024 * 1024,
             process_count: 16,
             timeout: Duration::from_secs(30),
         };
         let container = |writable| {
+            let mut mounts = vec![serde_json::json!({
+                "Type": "bind",
+                "Destination": "/workspace",
+                "RW": writable,
+                "Source": root.to_string_lossy()
+            })];
+            if !secret_masks.is_empty() {
+                mounts.push(serde_json::json!({
+                    "Type": "bind",
+                    "Destination": "/workspace/.env",
+                    "RW": false,
+                    "Source": "/dev/null"
+                }));
+            }
             serde_json::json!({
                 "Name": "picogent-sandbox-test",
                 "HostConfig": {
@@ -1788,10 +1803,7 @@ mod tests {
                     "CapDrop": ["ALL"],
                     "SecurityOpt": ["no-new-privileges"]
                 },
-                "Mounts": [
-                    {"Type": "bind", "Destination": "/workspace", "RW": writable, "Source": root.to_string_lossy()},
-                    {"Type": "bind", "Destination": "/workspace/.env", "RW": false, "Source": "/dev/null"}
-                ],
+                "Mounts": mounts,
                 "Config": {"User": "65534:65534"}
             })
         };
@@ -1799,7 +1811,7 @@ mod tests {
             root: root.clone(),
             writable: false,
             external_mounts: Vec::new(),
-            secret_masks: vec![PathBuf::from("/workspace/.env")],
+            secret_masks: secret_masks.clone(),
         };
         let writable = ContainerWorkspacePlan { writable: true, ..readonly };
 

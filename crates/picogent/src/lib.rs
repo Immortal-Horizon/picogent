@@ -19,7 +19,7 @@ pub mod cli;
 pub mod commands;
 #[cfg(target_os = "linux")]
 mod container_proxy;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
 mod container_sandbox;
 // Windows atomic config replacement uses the documented OS ABI.
 #[allow(unsafe_code)]
