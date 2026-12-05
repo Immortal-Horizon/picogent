@@ -9,7 +9,7 @@ fn main() {
             }
         };
         match runtime.block_on(picogent::run_container_proxy_stdio()) {
-            Ok(code) if code == 0 => {}
+            Ok(0) => {}
             Ok(code) => std::process::exit(code),
             Err(error) => {
                 eprintln!("picogent sandbox proxy: {error}");

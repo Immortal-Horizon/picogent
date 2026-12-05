@@ -120,7 +120,6 @@ struct ContainerEgress {
 }
 
 #[cfg(target_os = "linux")]
-#[allow(unsafe_code)]
 fn verified_proxy_helper() -> Result<PathBuf, String> {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
@@ -136,16 +135,21 @@ fn verified_proxy_helper() -> Result<PathBuf, String> {
     let metadata = std::fs::metadata(&path)
         .map_err(|error| format!("cannot inspect sandbox proxy helper: {error}"))?;
     let mode = metadata.permissions().mode();
-    // SAFETY: geteuid has no preconditions and returns the caller's effective UID.
-    let effective_uid = unsafe { libc::geteuid() };
     if !metadata.is_file()
-        || (metadata.uid() != 0 && metadata.uid() != effective_uid)
+        || (metadata.uid() != 0 && metadata.uid() != current_effective_uid())
         || mode & 0o111 == 0
         || mode & 0o022 != 0
     {
         return Err("sandbox proxy helper is not a trusted executable".into());
     }
     Ok(path)
+}
+
+#[cfg(target_os = "linux")]
+#[allow(unsafe_code)]
+fn current_effective_uid() -> u32 {
+    // SAFETY: geteuid has no preconditions and returns the caller's effective UID.
+    unsafe { libc::geteuid() }
 }
 
 fn create_args(
@@ -406,7 +410,7 @@ fn verify_inspect(
             .map_err(|error| format!("cannot recheck sandbox mount source: {error}"))?;
         if !mounts.iter().any(|mount| {
             mount.get("Destination").and_then(Value::as_str) == Some(destination)
-                && mount.get("RW").and_then(Value::as_bool) == Some(writable)
+                && mount.get("RW").and_then(Value::as_bool) == Some(*writable)
                 && mount.get("Type").and_then(Value::as_str) == Some("bind")
                 && mount
                     .get("Source")
@@ -581,11 +585,10 @@ async fn bounded_output(
 }
 
 #[cfg(target_os = "linux")]
-#[allow(unsafe_code)]
 async fn verified_runtime(request: &ContainerRunRequest, home: &Path) -> Result<PathBuf, String> {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
-    if unsafe { libc::geteuid() } == 0 {
+    if current_effective_uid() == 0 {
         return Err(
             "the Picogent daemon must not run as root for the rootless Podman sandbox".into()
         );
@@ -598,7 +601,7 @@ async fn verified_runtime(request: &ContainerRunRequest, home: &Path) -> Result<
         .map_err(|error| format!("cannot inspect Podman executable: {error}"))?;
     if !metadata.is_file()
         || metadata.permissions().mode() & 0o022 != 0
-        || !matches!(metadata.uid(), 0) && metadata.uid() != unsafe { libc::geteuid() }
+        || metadata.uid() != 0 && metadata.uid() != current_effective_uid()
     {
         return Err("Podman executable must be a regular root- or user-owned file not writable by group or other".into());
     }

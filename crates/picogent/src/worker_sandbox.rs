@@ -526,6 +526,9 @@ fn admitted_external_files(
     access: WorkspaceAccess,
     approved_paths: &[ApprovedExternalPath],
 ) -> Result<Vec<ExternalPathGrant>, String> {
+    #[cfg(target_os = "linux")]
+    let _ = access;
+
     #[cfg(not(target_os = "linux"))]
     if !approved_paths.is_empty() {
         let _ = (workspace, access);
@@ -966,7 +969,6 @@ impl GatedWorker {
 #[cfg(target_os = "linux")]
 impl Drop for GatedWorker {
     fn drop(&mut self) {
-        self.child.kill_on_drop(true);
         let Some(cgroup) = self.cgroup.take() else { return };
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn(async move {
@@ -986,6 +988,7 @@ pub(crate) async fn spawn_gated(
     use std::io::{Read, Write};
     use std::os::fd::{AsRawFd, FromRawFd};
     use std::os::unix::net::UnixStream;
+    use std::os::unix::process::CommandExt;
     use std::process::Stdio;
     use tokio::process::Command;
 
@@ -1013,10 +1016,8 @@ pub(crate) async fn spawn_gated(
                     // SAFETY: each raw descriptor is owned by `command_plan`
                     // and remains open through spawn; F_GETFD/F_SETFD operate
                     // on that valid descriptor and do not retain the pointer.
-                    let flags = unsafe { libc::fcntl(*fd, libc::F_GETFD) };
-                    if flags < 0
-                        || unsafe { libc::fcntl(*fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) } < 0
-                    {
+                    let flags = libc::fcntl(*fd, libc::F_GETFD);
+                    if flags < 0 || libc::fcntl(*fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) < 0 {
                         return Err(std::io::Error::last_os_error());
                     }
                 }
@@ -1133,8 +1134,9 @@ impl Drop for CgroupLease {
 
 #[cfg(target_os = "linux")]
 fn delegated_cgroup_candidates() -> Result<Vec<PathBuf>, String> {
-    let membership = std::fs::read_to_string("/proc/self/cgroup")
-        .map_err(|error| format!("cannot read daemon cgroup membership: {error}"))?
+    let membership_contents = std::fs::read_to_string("/proc/self/cgroup")
+        .map_err(|error| format!("cannot read daemon cgroup membership: {error}"))?;
+    let membership = membership_contents
         .lines()
         .find_map(|line| line.strip_prefix("0::"))
         .ok_or_else(|| "daemon is not running in a unified cgroup v2 hierarchy".to_owned())?;
@@ -1257,7 +1259,7 @@ fn enable_required_controllers(parent: &Path) -> Result<(), String> {
         .map_err(|error| format!("cannot read cgroup subtree controls: {error}"))?;
     let missing = ["memory", "pids"]
         .into_iter()
-        .filter(|controller| !active.split_whitespace().any(|name| name == controller))
+        .filter(|controller| !active.split_whitespace().any(|name| name == *controller))
         .map(|controller| format!("+{controller}"))
         .collect::<Vec<_>>();
     if !missing.is_empty() {
@@ -2033,7 +2035,7 @@ mod tests {
             &VerifiedBubblewrap(directory.path().join("bwrap")),
             &worker,
             &grant,
-            &BrokerSocket(socket),
+            &BrokerSocket(socket.clone()),
         )
         .expect("fixed command plan");
         let args = plan.args;

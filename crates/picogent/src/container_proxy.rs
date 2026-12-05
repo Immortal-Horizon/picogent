@@ -6,7 +6,6 @@
 
 use std::ffi::OsString;
 use std::net::Ipv4Addr;
-use std::path::Path;
 use tokio::net::{TcpListener, UnixStream};
 use tokio::process::Command;
 use tokio::task::JoinSet;
@@ -142,7 +141,9 @@ async fn serve_proxies(
                 Ok((client, _)) => {
                     let execution_id = execution_id.clone();
                     handlers.spawn(async move {
-                        let broker = UnixStream::connect(BROKER_SOCKET).await?;
+                        let broker = UnixStream::connect(BROKER_SOCKET)
+                            .await
+                            .map_err(|error| format!("cannot connect to egress broker: {error}"))?;
                         neurust::tool::worker::serve_socks5_connection(
                             client, broker, &execution_id, fence_generation,
                         ).await
@@ -154,7 +155,9 @@ async fn serve_proxies(
                 Ok((client, _)) => {
                     let execution_id = execution_id.clone();
                     handlers.spawn(async move {
-                        let broker = UnixStream::connect(BROKER_SOCKET).await?;
+                        let broker = UnixStream::connect(BROKER_SOCKET)
+                            .await
+                            .map_err(|error| format!("cannot connect to egress broker: {error}"))?;
                         neurust::tool::worker::serve_http_proxy_connection(
                             client, broker, &execution_id, fence_generation,
                         ).await

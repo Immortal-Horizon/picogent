@@ -508,8 +508,8 @@ impl Runtime {
         );
         #[cfg(target_os = "linux")]
         let manager = manager
-            .with_tool_executor(Arc::clone(&sandbox_executor))
-            .with_repo_state_provider(sandbox_executor);
+            .with_tool_executor(sandbox_executor.clone())
+            .with_repo_state_provider(sandbox_executor.clone());
         #[cfg(not(target_os = "linux"))]
         let manager = manager
             .with_tool_executor(Arc::new(UnsupportedSandboxExecutor))

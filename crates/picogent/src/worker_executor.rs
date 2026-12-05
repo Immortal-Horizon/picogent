@@ -164,13 +164,13 @@ impl LinuxSandboxExecutor {
         if write_operation {
             require_checkpoint_hardlink_approval(&workspace_root, &approvals.hardlink_paths)?;
         }
-        let mut process = tokio::time::timeout_at(deadline, spawn_gated(&plan, cgroup))
+        let mut process = tokio::time::timeout_at(deadline, spawn_gated(plan, cgroup))
             .await
             .map_err(|_| "checkpoint timed out during sandbox startup".to_owned())??;
         let mut stdin = process
             .take_stdin()
             .ok_or_else(|| "checkpoint worker stdin was not created".to_owned())?;
-        let mut stdout = process
+        let stdout = process
             .take_stdout()
             .ok_or_else(|| "checkpoint worker stdout was not created".to_owned())?;
         let stderr_task =
@@ -277,10 +277,10 @@ impl LinuxSandboxExecutor {
         let bwrap = self.bubblewrap().await.ok()?;
         let plan = bubblewrap_git_status_arguments(bwrap, &workspace, &worker_cwd).ok()?;
         let cgroup = CgroupLease::create(limits).ok()?;
-        let mut process = spawn_gated(&plan, cgroup).await.ok()?;
+        let mut process = spawn_gated(plan, cgroup).await.ok()?;
         let stdin = process.take_stdin()?;
         drop(stdin);
-        let mut stdout = process.take_stdout()?;
+        let stdout = process.take_stdout()?;
         let stderr_task =
             process.take_stderr().map(|stream| tokio::spawn(drain_capped(stream, 64 * 1024)));
         let mut output = Vec::with_capacity(16 * 1024);
@@ -368,7 +368,7 @@ impl LinuxSandboxExecutor {
             return Ok(output);
         }
         let cgroup = CgroupLease::create(limits)?;
-        let mut process = tokio::time::timeout_at(deadline, spawn_gated(&plan, cgroup))
+        let mut process = tokio::time::timeout_at(deadline, spawn_gated(plan, cgroup))
             .await
             .map_err(|_| "sandbox worker timed out during startup".to_owned())??;
 
@@ -492,7 +492,7 @@ impl LinuxSandboxExecutor {
         let bwrap = self.bubblewrap().await?;
         let plan = bubblewrap_shell_job_arguments(bwrap, &worker, &workspace, &broker)?;
         let cgroup = CgroupLease::create(limits)?;
-        let mut process = spawn_gated(&plan, cgroup).await?;
+        let mut process = spawn_gated(plan, cgroup).await?;
         let mut stdin = process
             .take_stdin()
             .ok_or_else(|| "sandbox shell-job stdin was not created".to_owned())?;
@@ -596,10 +596,10 @@ impl LinuxSandboxExecutor {
             .expect("persistent browser worker was initialized")
             .execute_call(request, capabilities.egress_policy(tool.name()), context)
             .await;
-        if result.is_err() {
-            if let Some(worker) = worker.take() {
-                let _ = worker.shutdown().await;
-            }
+        if result.is_err()
+            && let Some(worker) = worker.take()
+        {
+            let _ = worker.shutdown().await;
         }
         result
     }
@@ -625,7 +625,7 @@ impl LinuxSandboxExecutor {
             .map_err(|_| "sandbox worker timed out during sandbox verification".to_owned())??;
         let plan = bubblewrap_arguments(bwrap, &worker, &workspace, &broker)?;
         let cgroup = CgroupLease::create(limits)?;
-        let mut process = tokio::time::timeout_at(deadline, spawn_gated(&plan, cgroup))
+        let mut process = tokio::time::timeout_at(deadline, spawn_gated(plan, cgroup))
             .await
             .map_err(|_| "sandbox worker timed out during startup".to_owned())??;
         let stdin = process
@@ -678,7 +678,7 @@ async fn start_mcp_transport(
     let program = program
         .canonicalize()
         .map_err(|error| format!("cannot resolve MCP executable {}: {error}", program.display()))?;
-    if program != PathBuf::from(&command[0]) {
+    if program.as_path() != Path::new(&command[0]) {
         return Err("MCP server executable must use its canonical absolute path".into());
     }
 
@@ -713,9 +713,8 @@ async fn start_mcp_transport(
     if !host_cwd.is_dir() {
         return Err("MCP cwd is not a workspace directory".into());
     }
-    let timeout_ms = config
-        .timeout_ms
-        .map_or(default_timeout.as_millis().min(u64::MAX as u128) as u64, |value| value);
+    let timeout_ms =
+        config.timeout_ms.unwrap_or(default_timeout.as_millis().min(u64::MAX as u128) as u64);
     let spec = McpServerSpec {
         server_id: format!("mcp_{}", neurust::id::ascending()),
         command: std::iter::once("/run/agent/executables/0".to_owned())
@@ -754,7 +753,7 @@ async fn start_mcp_transport(
         &broker_socket,
     )?;
     let cgroup = CgroupLease::create(limits)?;
-    let mut process = spawn_gated(&plan, cgroup).await?;
+    let mut process = spawn_gated(plan, cgroup).await?;
     let stdin = process.take_stdin().ok_or("MCP worker stdin is missing")?;
     let stdout = process.take_stdout().ok_or("MCP worker stdout is missing")?;
     let stderr_task =
@@ -791,6 +790,8 @@ struct McpWorkerSession {
 #[cfg(target_os = "linux")]
 impl McpWorkerSession {
     async fn shutdown(mut self) -> Result<(), String> {
+        use tokio::io::AsyncWriteExt;
+
         let _ = self.broker_control.set_grant(None).await;
         let broker_shutdown = self.broker_control.shutdown().await;
         if let Some(task) = self.broker_task.take() {
@@ -867,7 +868,7 @@ impl SandboxedMcpTransport {
         let (scope, grant) = if let Some(context) = context {
             let fence_generation = self
                 .next_fence
-                .fetch_update(
+                .try_update(
                     std::sync::atomic::Ordering::AcqRel,
                     std::sync::atomic::Ordering::Acquire,
                     |current| current.checked_add(1),
@@ -922,12 +923,12 @@ impl SandboxedMcpTransport {
             (Err(error), _) => Err(error),
             (_, Err(error)) => Err(error),
         };
-        if result.is_err() {
-            if let Some(session) = session_guard.take() {
-                tokio::spawn(async move {
-                    let _ = session.shutdown().await;
-                });
-            }
+        if result.is_err()
+            && let Some(session) = session_guard.take()
+        {
+            tokio::spawn(async move {
+                let _ = session.shutdown().await;
+            });
         }
         result
     }
@@ -1273,10 +1274,10 @@ impl ToolExecutor for LinuxSandboxExecutor {
                 }
                 slot
             };
-            if let Some(slot) = slot {
-                if let Some(worker) = slot.worker.lock().await.take() {
-                    worker.shutdown().await.map_err(Error::msg)?;
-                }
+            if let Some(slot) = slot
+                && let Some(worker) = slot.worker.lock().await.take()
+            {
+                worker.shutdown().await.map_err(Error::msg)?;
             }
             Ok(())
         })

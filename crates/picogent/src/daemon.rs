@@ -4644,6 +4644,8 @@ pub async fn ensure_running() -> Result<(), String> {
         // A new process group does not detach the daemon from the launching
         // terminal's session. `setsid` gives the long-lived daemon its own
         // session so a shell logout or terminal hangup cannot stop it.
+        // SAFETY: `pre_exec` runs in the child before exec; `setsid` has no
+        // pointer arguments or parent-state invariants and reports failure via errno.
         unsafe {
             command.pre_exec(|| {
                 if libc::setsid() == -1 {
