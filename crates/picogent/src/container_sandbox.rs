@@ -38,6 +38,10 @@ const MAX_OUTPUT_BYTES: usize = 64 * 1024;
 #[cfg(target_os = "linux")]
 const MAX_INSPECT_BYTES: usize = 1024 * 1024;
 #[cfg(target_os = "linux")]
+const MAX_ORPHAN_IDS_BYTES: usize = 256 * 1024;
+#[cfg(target_os = "linux")]
+const MAX_ORPHAN_CONTAINERS: usize = 4096;
+#[cfg(target_os = "linux")]
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(15);
 #[cfg(target_os = "linux")]
 const CLEANUP_TIMEOUT: Duration = Duration::from_secs(20);
@@ -457,9 +461,17 @@ impl ContainerRegistry {
     pub(crate) async fn shutdown(&self) -> Result<(), String> {
         let active = self.active.lock().await.drain().map(|(_, value)| value).collect::<Vec<_>>();
         let mut failures = Vec::new();
+        let mut retained = Vec::new();
         for container in active {
             if let Err(error) = cleanup_container(&container).await {
                 failures.push(error);
+                retained.push(container);
+            }
+        }
+        if !retained.is_empty() {
+            let mut active = self.active.lock().await;
+            for container in retained {
+                active.insert(container.name.clone(), container);
             }
         }
         if failures.is_empty() {
@@ -481,8 +493,10 @@ struct ContainerLease {
 impl ContainerLease {
     async fn cleanup(&mut self) -> Result<(), String> {
         let result = cleanup_container(&self.active).await;
-        self.registry.remove(&self.active.name).await;
-        self.armed = false;
+        if result.is_ok() {
+            self.registry.remove(&self.active.name).await;
+            self.armed = false;
+        }
         result
     }
 }
@@ -497,8 +511,15 @@ impl Drop for ContainerLease {
         let active = self.active.clone();
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn(async move {
-                let _ = cleanup_container(&active).await;
-                registry.remove(&active.name).await;
+                match cleanup_container(&active).await {
+                    Ok(()) => registry.remove(&active.name).await,
+                    Err(error) => tracing::error!(
+                        target: "picogent::sandbox",
+                        container = %active.name,
+                        %error,
+                        "container cleanup failed; retained for daemon shutdown recovery"
+                    ),
+                }
             });
         }
     }
@@ -578,10 +599,35 @@ async fn bounded_output(
     args: &[String],
     timeout: Duration,
 ) -> Result<std::process::Output, String> {
-    tokio::time::timeout(timeout, podman_command(runtime, home).args(args).output())
-        .await
-        .map_err(|_| "Podman command timed out".to_owned())?
-        .map_err(|error| format!("cannot run rootless Podman: {error}"))
+    let mut child = podman_command(runtime, home)
+        .args(args)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|error| format!("cannot run rootless Podman: {error}"))?;
+    let stdout = child.stdout.take().ok_or("Podman stdout was not piped")?;
+    let stderr = child.stderr.take().ok_or("Podman stderr was not piped")?;
+    let stdout_task = tokio::spawn(read_capped(stdout, MAX_INSPECT_BYTES));
+    let stderr_task = tokio::spawn(read_capped(stderr, MAX_INSPECT_BYTES));
+    let status = match tokio::time::timeout(timeout, child.wait()).await {
+        Ok(Ok(status)) => status,
+        Ok(Err(error)) => return Err(format!("cannot wait for rootless Podman: {error}")),
+        Err(_) => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            let _ = stdout_task.await;
+            let _ = stderr_task.await;
+            return Err("Podman command timed out".to_owned());
+        }
+    };
+    let (stdout, stdout_truncated) =
+        stdout_task.await.map_err(|error| format!("cannot read Podman stdout: {error}"))?;
+    let (stderr, stderr_truncated) =
+        stderr_task.await.map_err(|error| format!("cannot read Podman stderr: {error}"))?;
+    if stdout_truncated || stderr_truncated {
+        return Err("Podman output exceeded the 1 MiB command limit".to_owned());
+    }
+    Ok(std::process::Output { status, stdout: stdout.into_bytes(), stderr: stderr.into_bytes() })
 }
 
 #[cfg(target_os = "linux")]
@@ -641,6 +687,117 @@ async fn verified_runtime(request: &ContainerRunRequest, home: &Path) -> Result<
         );
     }
     Ok(runtime)
+}
+
+/// Stop containers left behind by a daemon crash before accepting new work.
+/// The daemon lock ensures there is no other Picogent coordinator for this
+/// identity while the label query and cleanup run.
+#[cfg(target_os = "linux")]
+pub(crate) async fn recover_orphaned_containers(home: &Path) -> Result<usize, String> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let runtime = match crate::worker_sandbox::find_executable("podman") {
+        Ok(runtime) => runtime.canonicalize().map_err(|error| {
+            format!("cannot resolve Podman executable for container recovery: {error}")
+        })?,
+        Err(error) if error.starts_with("executable `podman` was not found") => return Ok(0),
+        Err(error) => return Err(error),
+    };
+    // Picogent never creates rootful containers. Do not inspect or remove
+    // containers from a root-owned Podman store when the daemon runs as root.
+    if current_effective_uid() == 0 {
+        return Ok(0);
+    }
+    let metadata = std::fs::metadata(&runtime)
+        .map_err(|error| format!("cannot inspect Podman executable for recovery: {error}"))?;
+    if !metadata.is_file()
+        || metadata.permissions().mode() & 0o022 != 0
+        || metadata.uid() != 0 && metadata.uid() != current_effective_uid()
+    {
+        return Err("Podman executable for container recovery is not trusted".to_owned());
+    }
+
+    let list_args = vec![
+        "--remote=false".into(),
+        "ps".into(),
+        "--all".into(),
+        "--filter".into(),
+        "label=io.picogent.sandbox=true".into(),
+        "--quiet".into(),
+    ];
+    let listed = bounded_output(&runtime, home, &list_args, COMMAND_TIMEOUT).await?;
+    if !listed.status.success() {
+        return Err(format!(
+            "cannot list orphaned Picogent containers: {}",
+            String::from_utf8_lossy(&listed.stderr).trim()
+        ));
+    }
+    if listed.stdout.len() > MAX_ORPHAN_IDS_BYTES {
+        return Err("orphaned container list exceeds the recovery limit".to_owned());
+    }
+    let ids = parse_orphan_container_ids(&listed.stdout)?;
+    if ids.is_empty() {
+        return Ok(0);
+    }
+    if ids.len() > MAX_ORPHAN_CONTAINERS {
+        return Err(format!(
+            "found more than {MAX_ORPHAN_CONTAINERS} orphaned Picogent containers; refusing bulk cleanup"
+        ));
+    }
+
+    let info_args = vec!["--remote=false".into(), "info".into(), "--format".into(), "json".into()];
+    let output = bounded_output(&runtime, home, &info_args, COMMAND_TIMEOUT).await?;
+    if !output.status.success() {
+        return Err(format!(
+            "cannot verify rootless Podman before container recovery: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    let info: Value = serde_json::from_slice(&output.stdout)
+        .map_err(|_| "Podman returned invalid recovery information".to_owned())?;
+    let rootless = info
+        .get("host")
+        .or_else(|| info.get("Host"))
+        .and_then(|host| {
+            host.pointer("/security/rootless").or_else(|| host.pointer("/Security/Rootless"))
+        })
+        .and_then(Value::as_bool);
+    if rootless != Some(true) {
+        return Err("refusing to recover containers outside rootless Podman".to_owned());
+    }
+
+    for chunk in ids.chunks(64) {
+        let mut args = vec!["--remote=false".into(), "rm".into(), "--force".into()];
+        args.extend(chunk.iter().cloned());
+        let removed = bounded_output(&runtime, home, &args, CLEANUP_TIMEOUT).await?;
+        if !removed.status.success() {
+            return Err(format!(
+                "cannot stop orphaned Picogent containers: {}",
+                String::from_utf8_lossy(&removed.stderr).trim()
+            ));
+        }
+    }
+    Ok(ids.len())
+}
+
+#[cfg(target_os = "linux")]
+fn parse_orphan_container_ids(output: &[u8]) -> Result<Vec<String>, String> {
+    use std::collections::HashSet;
+
+    let text = std::str::from_utf8(output)
+        .map_err(|_| "Podman returned non-UTF-8 orphan container IDs".to_owned())?;
+    let mut ids = Vec::new();
+    let mut seen = HashSet::new();
+    for id in text.lines().map(str::trim).filter(|id| !id.is_empty()) {
+        if !(12..=64).contains(&id.len()) || !id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Err("Podman returned an invalid orphan container ID".to_owned());
+        }
+        if !seen.insert(id.to_owned()) {
+            return Err("Podman returned a duplicate orphan container ID".to_owned());
+        }
+        ids.push(id.to_owned());
+    }
+    Ok(ids)
 }
 
 #[cfg(target_os = "linux")]
@@ -1347,6 +1504,42 @@ mod tests {
         assert!(!valid_image_id("alpine:latest"));
         assert!(!valid_image_id(&format!("sha256:{}", "g".repeat(64))));
         assert!(valid_image_id(&format!("sha256:{}", "a".repeat(64))));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn orphan_container_ids_are_bounded_and_validated_before_cleanup() {
+        assert_eq!(
+            parse_orphan_container_ids(b"0123456789ab\nabcdef0123456789\n").expect("Podman IDs"),
+            vec!["0123456789ab", "abcdef0123456789"]
+        );
+        assert!(parse_orphan_container_ids(b"--all\n").is_err());
+        assert!(parse_orphan_container_ids(b"0123456789ab\n0123456789ab\n").is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn failed_container_cleanup_remains_registered_for_shutdown_retry() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let runtime = directory.path().join("podman-failure");
+        std::fs::write(&runtime, b"#!/bin/sh\nprintf 'runtime unavailable\\n' >&2\nexit 1\n")
+            .expect("fake runtime");
+        std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(0o700))
+            .expect("executable fake runtime");
+        let active = ActiveContainer {
+            name: "picogent-sandbox-test".into(),
+            runtime,
+            home: directory.path().to_path_buf(),
+        };
+        let registry = ContainerRegistry::default();
+        registry.insert(active.clone()).await;
+
+        let error = registry.shutdown().await.expect_err("cleanup failure");
+
+        assert!(error.contains("runtime unavailable"));
+        assert!(registry.active.lock().await.contains_key(&active.name));
     }
 
     #[cfg(target_os = "linux")]

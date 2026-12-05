@@ -900,6 +900,18 @@ pub async fn serve() -> Result<(), String> {
     std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))
         .map_err(|err| format!("cannot protect daemon directory {}: {err}", parent.display()))?;
     let _daemon_lock = acquire_daemon_lock(parent)?;
+    #[cfg(target_os = "linux")]
+    {
+        let recovered =
+            crate::container_sandbox::recover_orphaned_containers(&crate::paths::home()).await?;
+        if recovered > 0 {
+            tracing::warn!(
+                target: "picogent::sandbox",
+                count = recovered,
+                "stopped containers left by a previous daemon run"
+            );
+        }
+    }
     let state = Arc::new(DaemonState::new()?);
 
     match std::fs::symlink_metadata(&path) {
