@@ -1577,6 +1577,72 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[ignore = "requires rootless Podman with delegated memory/pids cgroups and a local test image"]
+    async fn rootless_podman_enforces_the_read_only_workspace_and_secret_mask() {
+        let image = std::env::var("PICOGENT_PODMAN_TEST_IMAGE")
+            .expect("set PICOGENT_PODMAN_TEST_IMAGE to a local image reference");
+        let temporary = tempfile::tempdir().expect("temporary directory");
+        let workspace = temporary.path().join("workspace");
+        std::fs::create_dir(&workspace).expect("workspace");
+        std::fs::write(workspace.join(".env"), "API_KEY=must-not-be-visible").expect("secret file");
+        std::fs::write(workspace.join("visible.txt"), "visible").expect("visible file");
+
+        let identity = Arc::new(neurust::identity::Identity::under(
+            "picogent",
+            env!("CARGO_PKG_VERSION"),
+            temporary.path().join("state"),
+            crate::paths::home(),
+        ));
+        let tool = neurust_tools::tool::sandbox::SandboxTool::new(neurust::config::SandboxConfig {
+            runtime: Some("podman".into()),
+            image,
+            language: "sh".into(),
+            timeout_ms: 30_000,
+            ..Default::default()
+        });
+        let input = serde_json::json!({
+            "code": "test \"$(/bin/busybox cat /workspace/visible.txt)\" = visible || exit 31; if printf x > /workspace/escape 2>/dev/null; then exit 32; fi; test ! -s /workspace/.env || exit 33; printf isolated",
+            "network": false,
+            "readWriteWorkspace": false,
+            "timeout": 30_000
+        });
+        let request = tool.run_request(&input).expect("sandbox request");
+        let context = ToolContext {
+            session_id: "ses_podman_integration".into(),
+            message_id: "msg_podman_integration".into(),
+            call_id: "call_podman_integration".into(),
+            agent: neurust::agent::Agent::fallback(),
+            cwd: workspace.clone(),
+            workspace_root: workspace.clone(),
+            bus: neurust::bus::Bus::new(16),
+            permissions: None,
+            subagent: None,
+            interaction: None,
+            interrupt: None,
+            shell: None,
+            identity,
+        };
+
+        let output = execute(
+            &tool,
+            &context,
+            &input,
+            request,
+            ToolExecutionCapabilities::default(),
+            Arc::new(ContainerRegistry::default()),
+        )
+        .await
+        .expect("verified rootless Podman execution");
+
+        assert_eq!(output.metadata["exitCode"], 0);
+        assert_eq!(output.metadata["containment"]["network"], "none");
+        assert_eq!(output.metadata["containment"]["rootfs"], "read-only");
+        assert!(output.text.contains("isolated"));
+        assert!(!workspace.join("escape").exists());
+    }
+
+    #[cfg(target_os = "linux")]
     #[test]
     fn container_workspace_plan_masks_secret_files_and_their_hardlink_aliases() {
         let workspace = tempfile::tempdir().expect("workspace");
