@@ -35,6 +35,7 @@ png.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+tempfile = "3"
 toml.workspace = true
 tpt-cron-parse.workspace = true
 tokio.workspace = true
@@ -52,7 +53,6 @@ libc = "0.2"
 
 [dev-dependencies]
 fs2.workspace = true
-tempfile = "3"
 
 [lints]
 workspace = true

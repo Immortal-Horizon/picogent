@@ -17,6 +17,8 @@ pub mod checkpoint_worker;
 pub mod checkpoints;
 pub mod cli;
 pub mod commands;
+#[cfg(target_os = "linux")]
+mod container_sandbox;
 // Windows atomic config replacement uses the documented OS ABI.
 #[allow(unsafe_code)]
 pub mod config_model;

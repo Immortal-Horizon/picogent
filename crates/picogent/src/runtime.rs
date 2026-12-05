@@ -431,13 +431,14 @@ impl Runtime {
         // ignore all five.
         let tools =
             Arc::new(neurust_tools::from_config_with_consent(&config, Some(consent), &identity));
-        // The container-backed tool still invokes Docker/Podman from the host
-        // and has no verified Picogent executor route. Keep its configuration
-        // parsed, but do not advertise a call that every strong executor rejects.
+        // The Linux executor owns the verified container route. Other hosts
+        // keep the configuration parsed but must not advertise it.
+        #[cfg(not(target_os = "linux"))]
         tools.register(ToolEdit::Remove("sandbox"));
+        #[cfg(not(target_os = "linux"))]
         tracing::warn!(
             target: "picogent::sandbox",
-            "container-backed sandbox tool is unavailable until a verified runtime route is configured"
+            "container-backed sandbox tool is unavailable without the verified Linux runtime route"
         );
 
         #[cfg(target_os = "linux")]
@@ -595,6 +596,18 @@ impl Runtime {
         {
             let _ = operation;
             Err("checkpoint operations require the verified Linux worker sandbox".to_owned())
+        }
+    }
+
+    /// Stop any container calls still owned by this workspace runtime.
+    pub(crate) async fn shutdown_sandbox_services(&self) -> Result<(), String> {
+        #[cfg(target_os = "linux")]
+        {
+            self.mcp_executor.shutdown_containers().await
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Ok(())
         }
     }
 

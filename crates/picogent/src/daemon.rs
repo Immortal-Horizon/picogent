@@ -609,6 +609,9 @@ impl DaemonState {
             .collect::<Vec<_>>();
         for runtime in runtimes {
             runtime.manager.shutdown().await;
+            if let Err(error) = runtime.shutdown_sandbox_services().await {
+                tracing::error!(target: "picogent::sandbox", %error, "failed to stop container workers during daemon shutdown");
+            }
         }
     }
 

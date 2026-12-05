@@ -29,6 +29,7 @@ use tokio::task::JoinSet;
 pub(crate) struct LinuxSandboxExecutor {
     bubblewrap: tokio::sync::OnceCell<VerifiedBubblewrap>,
     browser_workers: tokio::sync::Mutex<HashMap<String, Arc<BrowserWorkerSlot>>>,
+    containers: Arc<crate::container_sandbox::ContainerRegistry>,
 }
 
 fn require_checkpoint_hardlink_approval(
@@ -89,6 +90,7 @@ impl LinuxSandboxExecutor {
         Self {
             bubblewrap: tokio::sync::OnceCell::new(),
             browser_workers: tokio::sync::Mutex::new(HashMap::new()),
+            containers: Arc::new(crate::container_sandbox::ContainerRegistry::default()),
         }
     }
 
@@ -217,6 +219,10 @@ impl LinuxSandboxExecutor {
         }
         serde_json::from_slice::<Result<serde_json::Value, String>>(&response)
             .map_err(|error| format!("invalid checkpoint worker response: {error}"))?
+    }
+
+    pub(crate) async fn shutdown_containers(&self) -> Result<(), String> {
+        self.containers.shutdown().await
     }
 
     #[cfg(target_os = "linux")]
@@ -1233,10 +1239,18 @@ impl ToolExecutor for LinuxSandboxExecutor {
                     ));
                 }
                 ToolExecutionRoute::ContainerService => {
-                    return Err(Error::tool(
-                        tool.name(),
-                        "the verified container runtime service is unavailable",
-                    ));
+                    let request = tool
+                        .container_run_request(&input)
+                        .ok_or_else(|| Error::tool(tool.name(), "container request disappeared"))?
+                        .map_err(|error| Error::tool(tool.name(), error))?;
+                    return crate::container_sandbox::execute(
+                        context,
+                        request,
+                        capabilities,
+                        Arc::clone(&self.containers),
+                    )
+                    .await
+                    .map_err(|error| Error::tool(tool.name(), error));
                 }
                 ToolExecutionRoute::Worker => {}
             }
