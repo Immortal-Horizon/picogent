@@ -354,7 +354,11 @@ fn record_due_task_occurrences(
     Ok(recorded)
 }
 
-async fn scheduler_loop(state: Arc<DaemonState>, mut shutdown: tokio::sync::watch::Receiver<bool>) {
+async fn scheduler_loop(
+    state: Arc<DaemonState>,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+    global_slots: Arc<tokio::sync::Semaphore>,
+) {
     use tokio::task::JoinSet;
 
     let mut interval = tokio::time::interval(std::time::Duration::from_secs(1));
@@ -373,7 +377,7 @@ async fn scheduler_loop(state: Arc<DaemonState>, mut shutdown: tokio::sync::watc
                     Ok(count) => tracing::info!(target: "picogent::scheduler", count, "recorded due task occurrences"),
                     Err(error) => tracing::error!(target: "picogent::scheduler", %error, "scheduler tick failed"),
                 }
-                launch_claimable_task_runs(&state, &mut workers, &shutdown);
+                launch_claimable_task_runs(&state, &mut workers, &shutdown, &global_slots);
             }
             result = workers.join_next(), if !workers.is_empty() => {
                 if let Some(Err(error)) = result {
@@ -395,8 +399,11 @@ fn launch_claimable_task_runs(
     state: &Arc<DaemonState>,
     workers: &mut tokio::task::JoinSet<()>,
     shutdown: &tokio::sync::watch::Receiver<bool>,
+    global_slots: &Arc<tokio::sync::Semaphore>,
 ) {
-    let available = MAX_CONCURRENT_TASK_RUNS.saturating_sub(workers.len());
+    let available = MAX_CONCURRENT_TASK_RUNS
+        .saturating_sub(workers.len())
+        .min(global_slots.available_permits());
     if available == 0 {
         return;
     }
@@ -409,6 +416,9 @@ fn launch_claimable_task_runs(
         }
     };
     for candidate in candidates {
+        let Ok(global_permit) = Arc::clone(global_slots).try_acquire_owned() else {
+            break;
+        };
         let owner = format!("picogent-daemon-{}", std::process::id());
         let claim = match state.store.claim_task_run(
             &candidate.id,
@@ -426,6 +436,7 @@ fn launch_claimable_task_runs(
         let state = Arc::clone(state);
         let shutdown = shutdown.clone();
         workers.spawn(async move {
+            let _global_permit = global_permit;
             let run_id = claim.run.id.clone();
             let outcome = execute_claimed_task(&state, &claim, shutdown).await;
             let Some((terminal, error)) = outcome else {
@@ -1152,7 +1163,9 @@ pub async fn serve() -> Result<(), String> {
     tracing::info!(socket = %path.display(), "daemon listening");
 
     let (shutdown, mut stopped) = tokio::sync::watch::channel(false);
-    let scheduler = tokio::spawn(scheduler_loop(Arc::clone(&state), shutdown.subscribe()));
+    let global_slots = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_TASK_RUNS));
+    let scheduler =
+        tokio::spawn(scheduler_loop(Arc::clone(&state), shutdown.subscribe(), global_slots));
     let mut terminate =
         tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
             .map_err(|error| format!("cannot listen for service-manager shutdown: {error}"))?;
@@ -1281,6 +1294,7 @@ pub async fn serve_system() -> Result<(), String> {
     }
     let (shutdown, mut stopped) = tokio::sync::watch::channel(false);
     let mut schedulers = Vec::new();
+    let global_slots = Arc::new(tokio::sync::Semaphore::new(policy.max_scheduled_runs));
     // Restore every listed group member so schedules run without attached TUIs.
     for (uid, home) in members {
         let (state, created) = match registry.state_for(PrincipalId(uid), home.clone()).await {
@@ -1295,7 +1309,11 @@ pub async fn serve_system() -> Result<(), String> {
             if let Err(error) = crate::container_sandbox::recover_orphaned_containers(&home).await {
                 tracing::warn!(target: "picogent::sandbox", uid, %error, "container recovery failed for user");
             }
-            schedulers.push(tokio::spawn(scheduler_loop(state, shutdown.subscribe())));
+            schedulers.push(tokio::spawn(scheduler_loop(
+                state,
+                shutdown.subscribe(),
+                Arc::clone(&global_slots),
+            )));
         }
     }
     let mut terminate =
@@ -1347,7 +1365,11 @@ pub async fn serve_system() -> Result<(), String> {
                     if let Err(error) = crate::container_sandbox::recover_orphaned_containers(&home).await {
                         tracing::warn!(target: "picogent::sandbox", uid, %error, "container recovery failed for user");
                     }
-                    schedulers.push(tokio::spawn(scheduler_loop(state.clone(), shutdown.subscribe())));
+                    schedulers.push(tokio::spawn(scheduler_loop(
+                        state.clone(),
+                        shutdown.subscribe(),
+                        Arc::clone(&global_slots),
+                    )));
                 }
                 let shutdown_for_client = shutdown.clone();
                 let can_shutdown = uid == service_uid || uid == 0;
@@ -4690,7 +4712,9 @@ pub async fn serve() -> Result<(), String> {
     let mut server = create_user_pipe(&name, true)?;
     tracing::info!(pipe = %name, "daemon listening");
     let (shutdown, mut stopped) = tokio::sync::watch::channel(false);
-    let scheduler = tokio::spawn(scheduler_loop(Arc::clone(&state), shutdown.subscribe()));
+    let global_slots = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_TASK_RUNS));
+    let scheduler =
+        tokio::spawn(scheduler_loop(Arc::clone(&state), shutdown.subscribe(), global_slots));
     loop {
         tokio::select! {
             changed = stopped.changed() => {

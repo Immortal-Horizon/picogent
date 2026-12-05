@@ -10,6 +10,12 @@ use std::path::PathBuf;
 #[serde(deny_unknown_fields)]
 pub struct SystemDaemonConfig {
     pub allowed_group: String,
+    #[serde(default = "default_max_scheduled_runs")]
+    pub max_scheduled_runs: usize,
+}
+
+const fn default_max_scheduled_runs() -> usize {
+    4
 }
 
 impl SystemDaemonConfig {
@@ -20,6 +26,9 @@ impl SystemDaemonConfig {
             || config.allowed_group.chars().any(char::is_control)
         {
             return Err("system daemon allowed_group must be a nonempty OS group name".into());
+        }
+        if !(1..=256).contains(&config.max_scheduled_runs) {
+            return Err("system daemon max_scheduled_runs must be between 1 and 256".into());
         }
         Ok(config)
     }
@@ -147,9 +156,19 @@ mod tests {
     fn daemon_config_requires_a_nonempty_group_and_rejects_unknown_fields() {
         assert_eq!(
             SystemDaemonConfig::parse("allowed_group = \"picogent\""),
-            Ok(SystemDaemonConfig { allowed_group: "picogent".to_owned() })
+            Ok(SystemDaemonConfig { allowed_group: "picogent".to_owned(), max_scheduled_runs: 4 })
         );
         assert!(SystemDaemonConfig::parse("allowed_group = \" \"").is_err());
         assert!(SystemDaemonConfig::parse("allowed_group = \"picogent\"\nother = true").is_err());
+        assert!(
+            SystemDaemonConfig::parse("allowed_group = \"picogent\"\nmax_scheduled_runs = 0")
+                .is_err()
+        );
+        assert_eq!(
+            SystemDaemonConfig::parse("allowed_group = \"picogent\"\nmax_scheduled_runs = 8")
+                .expect("valid global cap")
+                .max_scheduled_runs,
+            8
+        );
     }
 }
