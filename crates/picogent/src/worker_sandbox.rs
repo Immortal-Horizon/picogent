@@ -1287,7 +1287,7 @@ pub(crate) async fn recover_orphaned_worker_cgroups() -> Result<usize, String> {
         }
         let mut file = std::fs::OpenOptions::new()
             .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
             .open(&record)
             .map_err(|error| format!("cannot open worker cgroup recovery record: {error}"))?;
         let metadata = file
@@ -1304,8 +1304,15 @@ pub(crate) async fn recover_orphaned_worker_cgroups() -> Result<usize, String> {
             ));
         }
         let mut root_bytes = Vec::with_capacity(metadata.len() as usize);
-        std::io::Read::read_to_end(&mut file, &mut root_bytes)
+        let mut bounded_record = std::io::Read::take(file, 4097);
+        std::io::Read::read_to_end(&mut bounded_record, &mut root_bytes)
             .map_err(|error| format!("cannot read worker cgroup recovery record: {error}"))?;
+        if root_bytes.len() > 4096 {
+            return Err(format!(
+                "worker cgroup recovery record exceeds its size limit: {}",
+                record.display()
+            ));
+        }
         let recorded_root = path_from_record(&root_bytes)?;
         let root = match validate_recorded_cgroup_root(&recorded_root, root_name, &allowed_parents)?
         {
@@ -1449,7 +1456,7 @@ fn publish_cgroup_record(record: &Path, root: &Path) -> Result<(), String> {
 fn path_from_record(bytes: &[u8]) -> Result<PathBuf, String> {
     use std::os::unix::ffi::OsStringExt;
 
-    if bytes.is_empty() || bytes.contains(&0) || bytes.contains(&b'\n') {
+    if bytes.is_empty() || bytes.len() > 4096 || bytes.contains(&0) || bytes.contains(&b'\n') {
         return Err("worker cgroup recovery record contains an invalid path".to_owned());
     }
     let path = PathBuf::from(OsString::from_vec(bytes.to_vec()));
@@ -2159,6 +2166,7 @@ mod tests {
         assert!(path_from_record(b"/sys/fs/cgroup/../system.slice/victim").is_err());
         assert!(path_from_record(b"relative/picogent-run-a1-42-1").is_err());
         assert!(path_from_record(b"/sys/fs/cgroup/victim\n").is_err());
+        assert!(path_from_record(&vec![b'a'; 4097]).is_err());
 
         assert!(valid_worker_cgroup_suffix("42-1"));
         assert!(!valid_worker_cgroup_suffix("42-1-extra"));
