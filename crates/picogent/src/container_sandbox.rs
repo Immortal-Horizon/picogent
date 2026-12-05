@@ -694,8 +694,6 @@ async fn verified_runtime(request: &ContainerRunRequest, home: &Path) -> Result<
 /// identity while the label query and cleanup run.
 #[cfg(target_os = "linux")]
 pub(crate) async fn recover_orphaned_containers(home: &Path) -> Result<usize, String> {
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
-
     let runtime = match crate::worker_sandbox::find_executable("podman") {
         Ok(runtime) => runtime.canonicalize().map_err(|error| {
             format!("cannot resolve Podman executable for container recovery: {error}")
@@ -708,7 +706,17 @@ pub(crate) async fn recover_orphaned_containers(home: &Path) -> Result<usize, St
     if current_effective_uid() == 0 {
         return Ok(0);
     }
-    let metadata = std::fs::metadata(&runtime)
+    recover_orphaned_containers_with_runtime(&runtime, home).await
+}
+
+#[cfg(target_os = "linux")]
+async fn recover_orphaned_containers_with_runtime(
+    runtime: &Path,
+    home: &Path,
+) -> Result<usize, String> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let metadata = std::fs::metadata(runtime)
         .map_err(|error| format!("cannot inspect Podman executable for recovery: {error}"))?;
     if !metadata.is_file()
         || metadata.permissions().mode() & 0o022 != 0
@@ -725,7 +733,7 @@ pub(crate) async fn recover_orphaned_containers(home: &Path) -> Result<usize, St
         "label=io.picogent.sandbox=true".into(),
         "--quiet".into(),
     ];
-    let listed = bounded_output(&runtime, home, &list_args, COMMAND_TIMEOUT).await?;
+    let listed = bounded_output(runtime, home, &list_args, COMMAND_TIMEOUT).await?;
     if !listed.status.success() {
         return Err(format!(
             "cannot list orphaned Picogent containers: {}",
@@ -746,7 +754,7 @@ pub(crate) async fn recover_orphaned_containers(home: &Path) -> Result<usize, St
     }
 
     let info_args = vec!["--remote=false".into(), "info".into(), "--format".into(), "json".into()];
-    let output = bounded_output(&runtime, home, &info_args, COMMAND_TIMEOUT).await?;
+    let output = bounded_output(runtime, home, &info_args, COMMAND_TIMEOUT).await?;
     if !output.status.success() {
         return Err(format!(
             "cannot verify rootless Podman before container recovery: {}",
@@ -769,7 +777,7 @@ pub(crate) async fn recover_orphaned_containers(home: &Path) -> Result<usize, St
     for chunk in ids.chunks(64) {
         let mut args = vec!["--remote=false".into(), "rm".into(), "--force".into()];
         args.extend(chunk.iter().cloned());
-        let removed = bounded_output(&runtime, home, &args, CLEANUP_TIMEOUT).await?;
+        let removed = bounded_output(runtime, home, &args, CLEANUP_TIMEOUT).await?;
         if !removed.status.success() {
             return Err(format!(
                 "cannot stop orphaned Picogent containers: {}",
@@ -1540,6 +1548,32 @@ mod tests {
 
         assert!(error.contains("runtime unavailable"));
         assert!(registry.active.lock().await.contains_key(&active.name));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn startup_recovery_removes_only_validated_rootless_container_ids() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let runtime = directory.path().join("mock-podman");
+        let calls = directory.path().join("calls.log");
+        let script = format!(
+            "#!/bin/sh\ncase \"$*\" in\n  *\" ps --all \"*) printf '0123456789ab\\nabcdef0123456789\\n' ;;\n  *\" info \"*) printf '{{\"host\":{{\"security\":{{\"rootless\":true}}}}}}\\n' ;;\n  *\" rm --force \"*) for arg do printf '<%s>' \"$arg\"; done; printf '\\n' >> '{}' ;;\n  *) exit 20 ;;\nesac\n",
+            calls.display()
+        );
+        std::fs::write(&runtime, script).expect("fake runtime");
+        std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(0o700))
+            .expect("executable fake runtime");
+
+        let removed = recover_orphaned_containers_with_runtime(&runtime, directory.path())
+            .await
+            .expect("recover stale containers");
+
+        assert_eq!(removed, 2);
+        let calls = std::fs::read_to_string(calls).expect("remove invocation");
+        assert!(calls.contains("<0123456789ab>"));
+        assert!(calls.contains("<abcdef0123456789>"));
     }
 
     #[cfg(target_os = "linux")]
