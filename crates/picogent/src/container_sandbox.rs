@@ -2214,6 +2214,77 @@ mod tests {
 
         #[cfg(target_os = "linux")]
         {
+            let external = tempfile::tempdir().expect("external root");
+            let external_secret = external.path().join(".env");
+            std::fs::write(&external_secret, "external secret").expect("external secret file");
+            let external_alias = PathBuf::from("/workspace/external");
+            let external_origin_alias = root.join("external");
+            let external_plan = ContainerWorkspacePlan {
+                external_mounts: vec![(external.path().to_path_buf(), external_alias.clone())],
+                secret_masks: vec![
+                    PathBuf::from("/workspace/.env"),
+                    external_alias.join(".env"),
+                    external_secret.clone(),
+                ],
+                ..writable.clone()
+            };
+            let mut admitted_external = container(true);
+            let mounts = admitted_external["Mounts"].as_array_mut().expect("mount list");
+            for destination in
+                [external_alias.as_path(), external_origin_alias.as_path(), external.path()]
+            {
+                mounts.push(serde_json::json!({
+                    "Type": "bind",
+                    "Destination": destination.to_string_lossy(),
+                    "RW": true,
+                    "Source": external.path().to_string_lossy()
+                }));
+            }
+            for destination in [
+                external_alias.join(".env"),
+                external_origin_alias.join(".env"),
+                external_secret.clone(),
+            ] {
+                mounts.push(serde_json::json!({
+                    "Type": "bind",
+                    "Destination": destination.to_string_lossy(),
+                    "RW": false,
+                    "Source": "/dev/null"
+                }));
+            }
+            verify_inspect(
+                &admitted_external,
+                "picogent-sandbox-test",
+                &external_plan,
+                None,
+                limits,
+            )
+            .expect("exact external root mounts and masks are accepted");
+
+            let mut missing_canonical_source = admitted_external.clone();
+            missing_canonical_source["Mounts"]
+                .as_array_mut()
+                .unwrap()
+                .retain(|mount| mount["Destination"] != external.path().to_string_lossy().as_ref());
+            verify_inspect(
+                &missing_canonical_source,
+                "picogent-sandbox-test",
+                &external_plan,
+                None,
+                limits,
+            )
+            .expect_err("the canonical external source mount is required");
+
+            let mut broader_parent = admitted_external;
+            broader_parent["Mounts"].as_array_mut().unwrap().push(serde_json::json!({
+                "Type": "bind",
+                "Destination": external.path().parent().unwrap().join("unreviewed-parent").to_string_lossy(),
+                "RW": true,
+                "Source": external.path().parent().unwrap().to_string_lossy()
+            }));
+            verify_inspect(&broader_parent, "picogent-sandbox-test", &external_plan, None, limits)
+                .expect_err("a parent mount exceeds the approved external root");
+
             let mut missing_origin = container(true);
             missing_origin["Mounts"]
                 .as_array_mut()
