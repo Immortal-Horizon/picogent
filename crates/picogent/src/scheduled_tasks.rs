@@ -56,7 +56,17 @@ pub fn load(path: PathBuf) -> Result<Candidate, String> {
     if source.len() as u64 > MAX_CONFIG_BYTES {
         return Err(format!("{} exceeds the 1 MiB limit", path.display()));
     }
-    let config = parse(&source).map_err(|error| format!("invalid {}: {error}", path.display()))?;
+    from_source(path, &source)
+}
+
+/// Parse and validate a bounded task configuration received over authenticated
+/// IPC. The client owns the file read; the daemon still treats the snapshot as
+/// untrusted input and applies the same schema and policy validation.
+pub fn from_source(path: PathBuf, source: &str) -> Result<Candidate, String> {
+    if source.len() as u64 > MAX_CONFIG_BYTES {
+        return Err(format!("{} exceeds the 1 MiB limit", path.display()));
+    }
+    let config = parse(source).map_err(|error| format!("invalid {}: {error}", path.display()))?;
     validate(&config)?;
     Ok(Candidate { path, config })
 }
@@ -885,6 +895,19 @@ overdue = "within_grace"
         let directory = tempfile::tempdir().expect("temporary config root");
         let candidate = load(directory.path().join("tasks.toml")).expect("missing file is empty");
         assert!(candidate.config.tasks.is_empty());
+    }
+
+    #[test]
+    fn client_snapshot_uses_the_same_strict_validation_as_file_load() {
+        let directory = tempfile::tempdir().expect("temporary config root");
+        let path = directory.path().join("tasks.toml");
+        let source = valid_in_workspace(directory.path());
+
+        let candidate = from_source(path.clone(), &source).expect("valid client snapshot");
+        assert_eq!(candidate.config, parse(&source).expect("same source parses"));
+
+        let error = from_source(path, "unknown = true").expect_err("unknown fields are rejected");
+        assert!(error.contains("unknown field"));
     }
 
     #[test]

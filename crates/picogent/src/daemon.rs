@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 const PROTOCOL_VERSION: u16 = 1;
-const MAX_REQUEST_BYTES: usize = 1024 * 1024;
+const MAX_REQUEST_BYTES: usize = 3 * 1024 * 1024;
 const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Serialize, Deserialize)]
@@ -755,9 +755,9 @@ impl DaemonState {
         })
     }
 
-    async fn reload_tasks(&self) -> Result<(u64, usize, Vec<String>), String> {
+    async fn reload_tasks(&self, source: &str) -> Result<(u64, usize, Vec<String>), String> {
         let path = self.identity.paths().config_dir.join("tasks.toml");
-        let candidate = match crate::scheduled_tasks::load(path) {
+        let candidate = match crate::scheduled_tasks::from_source(path, source) {
             Ok(candidate) => candidate,
             Err(error) => {
                 self.tasks.write().await.last_error = Some(error.clone());
@@ -788,7 +788,7 @@ impl DaemonState {
         Ok((generation, enabled, hardlink_override_tasks))
     }
 
-    async fn task_status(&self) -> serde_json::Value {
+    async fn task_status(&self, source: &str) -> serde_json::Value {
         let worker_backend = verified_worker_backend_status().await;
         let (worker_backend_available, worker_backend_error) = match worker_backend {
             Ok(()) => (true, None),
@@ -812,19 +812,20 @@ impl DaemonState {
                 });
             }
         };
-        let (reload_required, candidate_error) =
-            match crate::scheduled_tasks::load(self.identity.paths().config_dir.join("tasks.toml"))
-            {
-                Ok(candidate) => {
-                    match task_definitions(&candidate.config, neurust_store::store::now_ms()) {
-                        Ok(candidate_definitions) => {
-                            (!same_task_configuration(&definitions, &candidate_definitions), None)
-                        }
-                        Err(error) => (true, Some(error)),
+        let (reload_required, candidate_error) = match crate::scheduled_tasks::from_source(
+            self.identity.paths().config_dir.join("tasks.toml"),
+            source,
+        ) {
+            Ok(candidate) => {
+                match task_definitions(&candidate.config, neurust_store::store::now_ms()) {
+                    Ok(candidate_definitions) => {
+                        (!same_task_configuration(&definitions, &candidate_definitions), None)
                     }
+                    Err(error) => (true, Some(error)),
                 }
-                Err(error) => (true, Some(error)),
-            };
+            }
+            Err(error) => (true, Some(error)),
+        };
         let (tasks, stored_error) = match task_status_rows(&definitions) {
             Ok(tasks) => (tasks, None),
             Err(error) => (Vec::new(), Some(error)),
@@ -1468,18 +1469,34 @@ where
                     "worker_sandbox_available": verified_worker_backend_status().await.is_ok(),
                 }),
             ),
-            "schedule.status" => ("ok", state.task_status().await),
-            "schedule.reload" => match state.reload_tasks().await {
-                Ok((generation, enabled, hardlink_override_tasks)) => (
-                    "ok",
-                    serde_json::json!({
-                        "generation": generation,
-                        "enabled_tasks": enabled,
-                        "hardlink_override_tasks": hardlink_override_tasks,
-                    }),
-                ),
-                Err(error) => ("error", serde_json::json!({ "error": error })),
-            },
+            "schedule.status" => {
+                match request.data.get("source").and_then(|value| value.as_str()) {
+                    Some(source) => ("ok", state.task_status(source).await),
+                    None => (
+                        "error",
+                        serde_json::json!({"error": "schedule.status requires a client config snapshot"}),
+                    ),
+                }
+            }
+            "schedule.reload" => {
+                match request.data.get("source").and_then(|value| value.as_str()) {
+                    Some(source) => match state.reload_tasks(source).await {
+                        Ok((generation, enabled, hardlink_override_tasks)) => (
+                            "ok",
+                            serde_json::json!({
+                                "generation": generation,
+                                "enabled_tasks": enabled,
+                                "hardlink_override_tasks": hardlink_override_tasks,
+                            }),
+                        ),
+                        Err(error) => ("error", serde_json::json!({ "error": error })),
+                    },
+                    None => (
+                        "error",
+                        serde_json::json!({"error": "schedule.reload requires a client config snapshot"}),
+                    ),
+                }
+            }
             "credentials.backend.status" => {
                 match crate::credential_store::backend(&state.identity.paths().config_dir) {
                     Ok(crate::credential_store::Backend::Keyring) if state.owner_uid.is_some() => (
@@ -3577,6 +3594,24 @@ where
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn task_reload_activates_client_snapshot_without_reading_config_directory() {
+        let home = tempfile::tempdir().expect("user home");
+        let data = tempfile::tempdir().expect("daemon state");
+        let identity = Arc::new(crate::identity::system_user_identity_at(
+            home.path().to_path_buf(),
+            data.path().to_path_buf(),
+        ));
+        let state = DaemonState::new_with_identity(identity).expect("daemon state");
+
+        let (generation, enabled, _) = state.reload_tasks("").await.expect("empty snapshot");
+
+        assert_eq!(generation, 1);
+        assert_eq!(enabled, 0);
+        assert!(!state.identity.paths().config_dir.join("tasks.toml").exists());
+        assert_eq!(state.store.active_task_generation().expect("active generation").0, 1);
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn system_user_registry_separates_stores_by_authenticated_uid() {
@@ -5248,8 +5283,17 @@ pub async fn workspace_config_remove(
 #[cfg(any(unix, windows))]
 pub async fn schedule_reload() -> Result<(), String> {
     ensure_running().await?;
-    let response =
-        request("schedule.reload", None, None, None, None, None, serde_json::Value::Null).await?;
+    let source = read_client_task_config()?;
+    let response = request(
+        "schedule.reload",
+        None,
+        None,
+        None,
+        None,
+        None,
+        serde_json::json!({"source": source}),
+    )
+    .await?;
     if response.status != "ok" {
         return Err(response
             .data
@@ -5270,8 +5314,17 @@ pub async fn schedule_reload() -> Result<(), String> {
 #[cfg(any(unix, windows))]
 pub async fn schedule_status() -> Result<(), String> {
     ensure_running().await?;
-    let response =
-        request("schedule.status", None, None, None, None, None, serde_json::Value::Null).await?;
+    let source = read_client_task_config()?;
+    let response = request(
+        "schedule.status",
+        None,
+        None,
+        None,
+        None,
+        None,
+        serde_json::json!({"source": source}),
+    )
+    .await?;
     if response.status != "ok" {
         return Err(format!("daemon rejected schedule status: {}", response.status));
     }
@@ -5329,6 +5382,27 @@ pub async fn schedule_status() -> Result<(), String> {
         return Err(format!("task configuration error: {error}"));
     }
     Ok(())
+}
+
+/// Read the caller's task file before IPC. A system daemon intentionally has
+/// no need for read access to the peer's private configuration directory.
+fn read_client_task_config() -> Result<String, String> {
+    use std::io::Read;
+
+    let path = crate::identity::identity().paths().config_dir.join("tasks.toml");
+    let file = match std::fs::File::open(&path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(String::new()),
+        Err(error) => return Err(format!("cannot open {}: {error}", path.display())),
+    };
+    let mut source = String::new();
+    file.take(1024 * 1024 + 1)
+        .read_to_string(&mut source)
+        .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
+    if source.len() > 1024 * 1024 {
+        return Err(format!("{} exceeds the 1 MiB limit", path.display()));
+    }
+    Ok(source)
 }
 
 fn hardlink_override_warning(task_ids: &serde_json::Value) -> Option<String> {
