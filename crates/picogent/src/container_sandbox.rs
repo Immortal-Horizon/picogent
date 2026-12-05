@@ -78,6 +78,16 @@ fn resource_limits(
     Ok(ResourceLimits { memory_bytes, process_count, timeout: Duration::from_millis(timeout_ms) })
 }
 
+fn validate_egress_process_limit(process_count: u32, egress_enabled: bool) -> Result<(), String> {
+    if egress_enabled && process_count < 2 {
+        return Err(
+            "network-enabled sandbox calls require process_count of at least 2 for the proxy and command"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
 #[cfg(target_os = "linux")]
 fn container_egress_policy(
     capabilities: &ToolExecutionCapabilities,
@@ -1084,6 +1094,7 @@ pub(crate) async fn execute(
 ) -> Result<ToolOutput, String> {
     let limits = resource_limits(&capabilities, &request)?;
     let broker_policy = container_egress_policy(&capabilities, request.network)?;
+    validate_egress_process_limit(limits.process_count, broker_policy.is_some())?;
     let execution_id = format!("exec_{}", neurust::id::ascending());
     let mut broker_endpoint = if broker_policy.is_some() {
         Some(crate::worker_executor::create_broker_listener(&execution_id)?)
@@ -1351,6 +1362,13 @@ mod tests {
         let limits = resource_limits(&capabilities, &request()).expect("scheduled policy");
         assert_eq!(limits.memory_bytes, 384 * 1024 * 1024);
         assert_eq!(limits.process_count, 6);
+    }
+
+    #[test]
+    fn egress_proxy_and_command_must_fit_the_process_ceiling() {
+        assert!(validate_egress_process_limit(1, true).is_err());
+        assert!(validate_egress_process_limit(2, true).is_ok());
+        assert!(validate_egress_process_limit(1, false).is_ok());
     }
 
     #[test]

@@ -389,10 +389,10 @@ async fn execute_claimed_task(
         .policy
         .tools
         .iter()
-        .any(|grant| !crate::scheduled_tasks::has_verified_worker_backend(&grant.name))
+        .any(|grant| !crate::scheduled_tasks::has_verified_scheduled_backend(&grant.name))
     {
         return fail(format!(
-            "task {:?} contains a tool without a verified worker backend",
+            "task {:?} contains a tool without a verified isolated backend",
             task.id
         ));
     }

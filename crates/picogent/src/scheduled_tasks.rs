@@ -6,7 +6,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
-const VERIFIED_SCHEDULED_WORKER_TOOLS: &[&str] = &[
+const VERIFIED_SCHEDULED_TOOLS: &[&str] = &[
     "read",
     "glob",
     "grep",
@@ -17,12 +17,13 @@ const VERIFIED_SCHEDULED_WORKER_TOOLS: &[&str] = &[
     "webfetch",
     "websearch",
     "browser",
+    "sandbox",
 ];
 
-/// Whether a task grant names a tool that the verified worker executor accepts.
+/// Whether a task grant names a tool with a verified isolated execution route.
 #[must_use]
-pub fn has_verified_worker_backend(name: &str) -> bool {
-    VERIFIED_SCHEDULED_WORKER_TOOLS.contains(&name) || is_mcp_tool_name(name)
+pub fn has_verified_scheduled_backend(name: &str) -> bool {
+    VERIFIED_SCHEDULED_TOOLS.contains(&name) || is_mcp_tool_name(name)
 }
 
 fn is_mcp_tool_name(name: &str) -> bool {
@@ -276,9 +277,9 @@ pub fn validate(file: &TaskFile) -> Result<(), String> {
             if grant.name.trim().is_empty() {
                 return Err(format!("task {:?} has an empty tool grant name", task.id));
             }
-            if !has_verified_worker_backend(&grant.name) {
+            if !has_verified_scheduled_backend(&grant.name) {
                 return Err(format!(
-                    "task {:?} tool {:?} has no verified scheduled worker backend",
+                    "task {:?} tool {:?} has no verified scheduled isolated backend",
                     task.id, grant.name
                 ));
             }
@@ -306,6 +307,12 @@ pub fn validate(file: &TaskFile) -> Result<(), String> {
                 return Err(format!(
                     "task {:?} tool {:?} process_count must be between 1 and 256",
                     task.id, grant.name
+                ));
+            }
+            if grant.name == "sandbox" && !grant.egress.is_empty() && grant.process_count < 2 {
+                return Err(format!(
+                    "task {:?} sandbox network access requires process_count of at least 2 for the proxy and command",
+                    task.id
                 ));
             }
             for egress in &grant.egress {
@@ -611,11 +618,12 @@ overdue = "within_grace"
 
     #[test]
     fn scheduled_mcp_grants_require_a_namespaced_server_and_tool() {
-        assert!(has_verified_worker_backend("websearch"));
-        assert!(has_verified_worker_backend("mcp__docs__search"));
-        assert!(!has_verified_worker_backend("mcp__"));
-        assert!(!has_verified_worker_backend("mcp__docs"));
-        assert!(!has_verified_worker_backend("mcp__docs__"));
+        assert!(has_verified_scheduled_backend("sandbox"));
+        assert!(has_verified_scheduled_backend("websearch"));
+        assert!(has_verified_scheduled_backend("mcp__docs__search"));
+        assert!(!has_verified_scheduled_backend("mcp__"));
+        assert!(!has_verified_scheduled_backend("mcp__docs"));
+        assert!(!has_verified_scheduled_backend("mcp__docs__"));
     }
 
     #[test]
@@ -794,7 +802,7 @@ overdue = "within_grace"
             valid_in_workspace(directory.path()).replace("name = \"webfetch\"", "name = \"mcp\"");
         let file = parse(&source).expect("unsupported worker grant parses");
         let error = validate(&file).expect_err("unverified tools cannot run unattended");
-        assert!(error.contains("no verified scheduled worker backend"));
+        assert!(error.contains("no verified scheduled isolated backend"));
 
         let source = valid_in_workspace(directory.path())
             + "\n[[tasks.policy.tools]]\nname = \"read\"\nresources = [\"**\"]\nmemory_bytes = 16777216\nprocess_count = 1\n";
@@ -813,6 +821,20 @@ overdue = "within_grace"
         let file = parse(&source).expect("invalid host parses");
         let error = validate(&file).expect_err("egress host is not a URL");
         assert!(error.contains("invalid egress host"));
+    }
+
+    #[test]
+    fn scheduled_sandbox_egress_requires_proxy_process_headroom() {
+        let directory = tempfile::tempdir().expect("temporary workspace");
+        let source = valid_in_workspace(directory.path())
+            .replace("name = \"webfetch\"", "name = \"sandbox\"");
+        let mut task_file = parse(&source).expect("sandbox grant parses");
+        let error =
+            validate(&task_file).expect_err("one process cannot host both proxy and command");
+        assert!(error.contains("process_count of at least 2"));
+
+        task_file.tasks[0].policy.tools[1].process_count = 2;
+        validate(&task_file).expect("two processes cover proxy and command");
     }
 
     #[test]
