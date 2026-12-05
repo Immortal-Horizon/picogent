@@ -1751,6 +1751,15 @@ mod tests {
     }
 
     #[test]
+    fn container_sandbox_tool_stays_closed_until_its_runtime_has_a_trusted_route() {
+        let sandbox = neurust_tools::tool::sandbox::SandboxTool::default();
+        assert_eq!(
+            execution_route(&sandbox, &serde_json::json!({"code": "print(1)"})),
+            ToolExecutionRoute::Reject
+        );
+    }
+
+    #[test]
     fn worker_limits_reject_unbounded_or_zero_values() {
         let valid = WorkerLimits {
             memory_bytes: 256 * 1024 * 1024,
