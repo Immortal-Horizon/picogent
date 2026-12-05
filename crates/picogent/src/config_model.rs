@@ -190,6 +190,7 @@ impl ConfigWalk {
                     path.file_name().and_then(|file| file.to_str()) == Some(name.as_str())
                 });
             let area = if is_system {
+                validate_system_config_source(path, system_dir)?;
                 ConfigArea::System
             } else if is_global {
                 ConfigArea::Global
@@ -673,6 +674,50 @@ impl ConfigWalk {
         self.values = values;
         self.structured = structured;
         Ok(())
+    }
+}
+
+fn validate_system_config_source(path: &Path, system_dir: &Path) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+
+        let directory = fs::symlink_metadata(system_dir).map_err(|error| {
+            format!("cannot inspect system config directory {}: {error}", system_dir.display())
+        })?;
+        if !directory.file_type().is_dir() || directory.uid() != 0 || directory.mode() & 0o022 != 0
+        {
+            return Err(format!(
+                "system config directory must be root-owned and not group or world writable: {}",
+                system_dir.display()
+            ));
+        }
+        let file = fs::symlink_metadata(path).map_err(|error| {
+            format!("cannot inspect system config file {}: {error}", path.display())
+        })?;
+        if !file.file_type().is_file() || file.uid() != 0 || file.mode() & 0o022 != 0 {
+            return Err(format!(
+                "system config file must be root-owned, regular, and not group or world writable: {}",
+                path.display()
+            ));
+        }
+        Ok(())
+    }
+    #[cfg(windows)]
+    {
+        let _ = system_dir;
+        Err(format!(
+            "cannot trust system config until its Windows ACL is verified: {}",
+            path.display()
+        ))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = system_dir;
+        Err(format!(
+            "system config ownership cannot be verified on this platform: {}",
+            path.display()
+        ))
     }
 }
 
