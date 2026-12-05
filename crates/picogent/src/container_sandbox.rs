@@ -84,6 +84,14 @@ fn resource_limits(
     Ok(ResourceLimits { memory_bytes, process_count, timeout: Duration::from_millis(timeout_ms) })
 }
 
+#[cfg(target_os = "linux")]
+fn append_cleanup_error(primary: String, operation: &str, cleanup: Result<(), String>) -> String {
+    match cleanup {
+        Ok(()) => primary,
+        Err(error) => format!("{primary}; {operation}: {error}"),
+    }
+}
+
 fn validate_egress_process_limit(process_count: u32, egress_enabled: bool) -> Result<(), String> {
     if egress_enabled && process_count < 2 {
         return Err(
@@ -624,6 +632,23 @@ impl ContainerBrokerLease {
 }
 
 #[cfg(target_os = "linux")]
+async fn cleanup_active_container(
+    lease: &mut ContainerLease,
+    broker: Option<&mut ContainerBrokerLease>,
+) -> Result<(), String> {
+    let mut failures = Vec::new();
+    if let Some(broker) = broker
+        && let Err(error) = broker.stop().await
+    {
+        failures.push(format!("container egress broker cleanup failed: {error}"));
+    }
+    if let Err(error) = lease.cleanup().await {
+        failures.push(format!("container cleanup failed: {error}"));
+    }
+    if failures.is_empty() { Ok(()) } else { Err(failures.join("; ")) }
+}
+
+#[cfg(target_os = "linux")]
 impl Drop for ContainerBrokerLease {
     fn drop(&mut self) {
         if let Some(stop) = self.stop.take() {
@@ -648,6 +673,21 @@ fn podman_command(runtime: &Path, home: &Path) -> Command {
 }
 
 #[cfg(target_os = "linux")]
+async fn terminate_podman_child(child: &mut tokio::process::Child) -> Result<(), String> {
+    let kill_error = child.start_kill().err();
+    match tokio::time::timeout(Duration::from_secs(2), child.wait()).await {
+        Ok(Ok(_)) => Ok(()),
+        Ok(Err(wait_error)) => Err(match kill_error {
+            Some(kill_error) => format!(
+                "cannot reap rootless Podman after termination request ({kill_error}): {wait_error}"
+            ),
+            None => format!("cannot reap rootless Podman: {wait_error}"),
+        }),
+        Err(_) => Err("rootless Podman did not exit after termination request".to_owned()),
+    }
+}
+
+#[cfg(target_os = "linux")]
 async fn bounded_output(
     runtime: &Path,
     home: &Path,
@@ -661,8 +701,22 @@ async fn bounded_output(
         .stderr(std::process::Stdio::piped())
         .spawn()
         .map_err(|error| format!("cannot run rootless Podman: {error}"))?;
-    let stdout = child.stdout.take().ok_or("Podman stdout was not piped")?;
-    let stderr = child.stderr.take().ok_or("Podman stderr was not piped")?;
+    let Some(stdout) = child.stdout.take() else {
+        let cleanup = terminate_podman_child(&mut child).await;
+        return Err(append_cleanup_error(
+            "Podman stdout was not piped".to_owned(),
+            "Podman command cleanup failed",
+            cleanup,
+        ));
+    };
+    let Some(stderr) = child.stderr.take() else {
+        let cleanup = terminate_podman_child(&mut child).await;
+        return Err(append_cleanup_error(
+            "Podman stderr was not piped".to_owned(),
+            "Podman command cleanup failed",
+            cleanup,
+        ));
+    };
     let mut stdout_task = tokio::spawn(read_capped(stdout, MAX_INSPECT_BYTES));
     let mut stderr_task = tokio::spawn(read_capped(stderr, MAX_INSPECT_BYTES));
     let status = match tokio::time::timeout_at(deadline, child.wait()).await {
@@ -670,14 +724,22 @@ async fn bounded_output(
         Ok(Err(error)) => {
             stdout_task.abort();
             stderr_task.abort();
-            return Err(format!("cannot wait for rootless Podman: {error}"));
+            let cleanup = terminate_podman_child(&mut child).await;
+            return Err(append_cleanup_error(
+                format!("cannot wait for rootless Podman: {error}"),
+                "Podman command cleanup failed",
+                cleanup,
+            ));
         }
         Err(_) => {
-            let _ = child.start_kill();
-            let _ = tokio::time::timeout(Duration::from_secs(1), child.wait()).await;
             stdout_task.abort();
             stderr_task.abort();
-            return Err("Podman command timed out".to_owned());
+            let cleanup = terminate_podman_child(&mut child).await;
+            return Err(append_cleanup_error(
+                "Podman command timed out".to_owned(),
+                "Podman command cleanup failed",
+                cleanup,
+            ));
         }
     };
     let drained = tokio::time::timeout_at(deadline, async {
@@ -1145,11 +1207,6 @@ pub(crate) async fn execute(
     let workspace = workspace_grant.container_plan()?;
     validate_external_symlink_grants(&workspace.root, &capabilities.approved_external_paths)?;
     let name = container_name();
-    let active =
-        ActiveContainer { name: name.clone(), runtime: runtime.clone(), home: home.clone() };
-    registry.insert(active.clone()).await;
-    let mut lease = ContainerLease { registry, active, armed: true };
-
     let create = create_args(
         &image_id,
         &workspace,
@@ -1177,7 +1234,18 @@ pub(crate) async fn execute(
             capabilities.allow_hardlink_writes,
         )?;
     }
-    let created = bounded_output(&runtime, &home, &create, COMMAND_TIMEOUT).await?;
+    let active =
+        ActiveContainer { name: name.clone(), runtime: runtime.clone(), home: home.clone() };
+    registry.insert(active.clone()).await;
+    let mut lease = ContainerLease { registry, active, armed: true };
+
+    let created = match bounded_output(&runtime, &home, &create, COMMAND_TIMEOUT).await {
+        Ok(created) => created,
+        Err(error) => {
+            let cleanup = lease.cleanup().await;
+            return Err(append_cleanup_error(error, "container cleanup failed", cleanup));
+        }
+    };
     if !created.status.success() {
         let detail = String::from_utf8_lossy(&created.stderr).trim().to_owned();
         let cleanup = lease.cleanup().await.err();
@@ -1198,14 +1266,27 @@ pub(crate) async fn execute(
     }
 
     let mut broker = match (broker_endpoint.as_mut(), broker_policy) {
-        (Some(endpoint), Some(policy)) => Some(ContainerBrokerLease::start(
+        (Some(endpoint), Some(policy)) => match ContainerBrokerLease::start(
             endpoint,
             policy,
             execution_id,
             capabilities.policy_generation.max(1),
-        )?),
+        ) {
+            Ok(broker) => Some(broker),
+            Err(error) => {
+                let cleanup = lease.cleanup().await;
+                return Err(append_cleanup_error(error, "container cleanup failed", cleanup));
+            }
+        },
         (None, None) => None,
-        _ => return Err("container egress broker state is inconsistent".into()),
+        _ => {
+            let cleanup = lease.cleanup().await;
+            return Err(append_cleanup_error(
+                "container egress broker state is inconsistent".into(),
+                "container cleanup failed",
+                cleanup,
+            ));
+        }
     };
 
     let args = vec!["--remote=false".into(), "start".into(), "--attach".into(), name.clone()];
@@ -1218,57 +1299,108 @@ pub(crate) async fn execute(
     {
         Ok(child) => child,
         Err(error) => {
-            if let Some(broker) = broker.as_mut() {
-                let _ = broker.stop().await;
-            }
-            let cleanup = lease.cleanup().await.err();
-            return Err(match cleanup {
-                Some(cleanup) => format!(
-                    "cannot start the admitted Podman container: {error}; cleanup also failed: {cleanup}"
-                ),
-                None => format!("cannot start the admitted Podman container: {error}"),
-            });
+            let cleanup = cleanup_active_container(&mut lease, broker.as_mut()).await;
+            return Err(append_cleanup_error(
+                format!("cannot start the admitted Podman container: {error}"),
+                "cleanup failed",
+                cleanup,
+            ));
         }
     };
-    let stdout = child.stdout.take().ok_or("Podman stdout was not piped")?;
-    let stderr = child.stderr.take().ok_or("Podman stderr was not piped")?;
+    let Some(stdout) = child.stdout.take() else {
+        let child_cleanup = terminate_podman_child(&mut child).await;
+        let container_cleanup = cleanup_active_container(&mut lease, broker.as_mut()).await;
+        let error = append_cleanup_error(
+            "Podman stdout was not piped".into(),
+            "Podman process cleanup failed",
+            child_cleanup,
+        );
+        return Err(append_cleanup_error(error, "container cleanup failed", container_cleanup));
+    };
+    let Some(stderr) = child.stderr.take() else {
+        let child_cleanup = terminate_podman_child(&mut child).await;
+        let container_cleanup = cleanup_active_container(&mut lease, broker.as_mut()).await;
+        let error = append_cleanup_error(
+            "Podman stderr was not piped".into(),
+            "Podman process cleanup failed",
+            child_cleanup,
+        );
+        return Err(append_cleanup_error(error, "container cleanup failed", container_cleanup));
+    };
     let stdout_task = tokio::spawn(read_capped(stdout, MAX_OUTPUT_BYTES));
     let stderr_task = tokio::spawn(read_capped(stderr, MAX_OUTPUT_BYTES));
     let status = tokio::select! {
-        result = child.wait() => result.map_err(|error| format!("cannot wait for Podman: {error}"))?,
-        _ = tokio::time::sleep(limits.timeout) => {
-            let _ = child.kill().await;
-            let _ = child.wait().await;
-            if let Some(broker) = broker.as_mut() {
-                let _ = broker.stop().await;
+        result = child.wait() => match result {
+            Ok(status) => status,
+            Err(error) => {
+                stdout_task.abort();
+                stderr_task.abort();
+                let child_cleanup = terminate_podman_child(&mut child).await;
+                let container_cleanup = cleanup_active_container(&mut lease, broker.as_mut()).await;
+                let error = append_cleanup_error(
+                    format!("cannot wait for Podman: {error}"),
+                    "Podman process cleanup failed",
+                    child_cleanup,
+                );
+                return Err(append_cleanup_error(error, "container cleanup failed", container_cleanup));
             }
-            let cleanup = lease.cleanup().await;
-            return Err(match cleanup {
-                Ok(()) => "sandbox execution timed out and its container was stopped".into(),
-                Err(error) => format!("sandbox execution timed out; {error}"),
-            });
+        },
+        _ = tokio::time::sleep(limits.timeout) => {
+            stdout_task.abort();
+            stderr_task.abort();
+            let child_cleanup = terminate_podman_child(&mut child).await;
+            let container_cleanup = cleanup_active_container(&mut lease, broker.as_mut()).await;
+            let error = append_cleanup_error(
+                "sandbox execution timed out".into(),
+                "Podman process cleanup failed",
+                child_cleanup,
+            );
+            return Err(append_cleanup_error(error, "container cleanup failed", container_cleanup));
         }
         _ = wait_for_interrupt(context.interrupt.as_deref()) => {
             let interrupted = context.interrupt.as_deref().is_some_and(|flag| {
                 flag.load(std::sync::atomic::Ordering::Relaxed)
             });
             if interrupted {
-                let _ = child.kill().await;
-                let _ = child.wait().await;
-                if let Some(broker) = broker.as_mut() {
-                    let _ = broker.stop().await;
-                }
-                let cleanup = lease.cleanup().await;
-                return Err(match cleanup {
-                    Ok(()) => "sandbox execution was interrupted and its container was stopped".into(),
-                    Err(error) => format!("sandbox execution was interrupted; {error}"),
-                });
+                stdout_task.abort();
+                stderr_task.abort();
+                let child_cleanup = terminate_podman_child(&mut child).await;
+                let container_cleanup = cleanup_active_container(&mut lease, broker.as_mut()).await;
+                let error = append_cleanup_error(
+                    "sandbox execution was interrupted".into(),
+                    "Podman process cleanup failed",
+                    child_cleanup,
+                );
+                return Err(append_cleanup_error(error, "container cleanup failed", container_cleanup));
             }
             unreachable!("interrupt future returns only after the flag is set")
         }
     };
-    let (stdout, stdout_truncated) = stdout_task.await.map_err(|error| error.to_string())?;
-    let (stderr, stderr_truncated) = stderr_task.await.map_err(|error| error.to_string())?;
+    let stdout = match stdout_task.await {
+        Ok(output) => output,
+        Err(error) => {
+            stderr_task.abort();
+            let cleanup = cleanup_active_container(&mut lease, broker.as_mut()).await;
+            return Err(append_cleanup_error(
+                error.to_string(),
+                "container cleanup failed",
+                cleanup,
+            ));
+        }
+    };
+    let stderr = match stderr_task.await {
+        Ok(output) => output,
+        Err(error) => {
+            let cleanup = cleanup_active_container(&mut lease, broker.as_mut()).await;
+            return Err(append_cleanup_error(
+                error.to_string(),
+                "container cleanup failed",
+                cleanup,
+            ));
+        }
+    };
+    let (stdout, stdout_truncated) = stdout;
+    let (stderr, stderr_truncated) = stderr;
     let broker_cleanup =
         if let Some(broker) = broker.as_mut() { broker.stop().await } else { Ok(()) };
     let cleanup = lease.cleanup().await;
