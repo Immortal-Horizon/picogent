@@ -187,6 +187,10 @@ fn create_args(
     if memory_mb == 0 {
         return Err("sandbox memory ceiling rounds below one MiB".into());
     }
+    let memory_swap_bytes = limits
+        .memory_bytes
+        .checked_mul(2)
+        .ok_or_else(|| "sandbox memory-plus-swap ceiling overflows".to_owned())?;
 
     let entrypoint = egress.map_or(argv[0].as_str(), |_| CONTAINER_PROXY_PATH);
     let mut args = vec![
@@ -205,6 +209,8 @@ fn create_args(
         limits.process_count.to_string(),
         "--memory".into(),
         format!("{memory_mb}m"),
+        "--memory-swap".into(),
+        format!("{memory_swap_bytes}b"),
         "--cpus=1".into(),
         "--tmpfs".into(),
         "/tmp:rw,noexec,nosuid,nodev,size=64m".into(),
@@ -307,7 +313,12 @@ fn verify_inspect(
         Some(_) => false,
     };
     let memory = host.get("Memory").and_then(Value::as_u64);
+    let memory_swap = host.get("MemorySwap").and_then(Value::as_i64);
+    let expected_memory_swap =
+        limits.memory_bytes.checked_mul(2).and_then(|bytes| i64::try_from(bytes).ok());
+    let nano_cpus = host.get("NanoCpus").and_then(Value::as_i64);
     let pids = host.get("PidsLimit").and_then(Value::as_i64);
+    let cgroups = host.get("Cgroups").and_then(Value::as_str);
     let network = host.get("NetworkMode").and_then(Value::as_str);
     let readonly = host.get("ReadonlyRootfs").and_then(Value::as_bool);
     let cap_drop = host.get("CapDrop").and_then(Value::as_array);
@@ -328,7 +339,10 @@ fn verify_inspect(
             },
         );
     if memory != Some((limits.memory_bytes / (1024 * 1024)) * 1024 * 1024)
+        || memory_swap != expected_memory_swap
+        || nano_cpus != Some(1_000_000_000)
         || pids != Some(i64::from(limits.process_count))
+        || cgroups != Some("default")
         || network != Some("none")
         || readonly != Some(true)
         || host.get("Privileged").and_then(Value::as_bool) != Some(false)
@@ -718,13 +732,14 @@ async fn verified_runtime(request: &ContainerRunRequest, home: &Path) -> Result<
         .or_else(|| host.get("CgroupControllers"))
         .and_then(Value::as_array);
     let has_required_controllers = controllers.is_some_and(|controllers| {
-        ["memory", "pids"]
+        ["cpu", "memory", "pids"]
             .into_iter()
             .all(|required| controllers.iter().any(|value| value.as_str() == Some(required)))
     });
     if rootless != Some(true) || cgroup_version != Some("v2") || !has_required_controllers {
         return Err(
-            "Podman must verify rootless mode with cgroup v2 memory and pids controllers".into()
+            "Podman must verify rootless mode with cgroup v2 cpu, memory, and pids controllers"
+                .into(),
         );
     }
     Ok(runtime)
@@ -1452,6 +1467,7 @@ mod tests {
         assert!(args.contains(&"/tmp/private-workspace:/workspace:ro".into()));
         assert!(args.windows(2).any(|pair| pair == ["--entrypoint", "/bin/sh"]));
         assert!(args.windows(2).any(|pair| pair == ["--pids-limit", "16"]));
+        assert!(args.windows(2).any(|pair| pair == ["--memory-swap", "1073741824b"]));
         assert!(args.iter().any(|argument| argument == "echo one; echo two"));
         assert!(
             create_args(
@@ -1619,7 +1635,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[tokio::test]
-    #[ignore = "requires rootless Podman with delegated memory/pids cgroups and a local test image"]
+    #[ignore = "requires rootless Podman with delegated cpu/memory/pids cgroups and a local test image"]
     async fn rootless_podman_enforces_the_read_only_workspace_and_secret_mask() {
         let image = std::env::var("PICOGENT_PODMAN_TEST_IMAGE")
             .expect("set PICOGENT_PODMAN_TEST_IMAGE to a local image reference");
@@ -1759,7 +1775,10 @@ mod tests {
                 "Name": "picogent-sandbox-test",
                 "HostConfig": {
                     "Memory": limits.memory_bytes,
+                    "MemorySwap": limits.memory_bytes * 2,
+                    "NanoCpus": 1_000_000_000,
                     "PidsLimit": limits.process_count,
+                    "Cgroups": "default",
                     "NetworkMode": "none",
                     "ReadonlyRootfs": true,
                     "UsernsMode": "",
@@ -1807,6 +1826,9 @@ mod tests {
 
         for (field, unsafe_value) in [
             ("Privileged", serde_json::json!(true)),
+            ("NanoCpus", serde_json::json!(0)),
+            ("MemorySwap", serde_json::json!(-1)),
+            ("Cgroups", serde_json::json!("disabled")),
             ("CapAdd", serde_json::json!(["SYS_ADMIN"])),
             ("Devices", serde_json::json!([{"PathOnHost": "/dev/kvm"}])),
             ("DeviceRequests", serde_json::json!([{"Count": -1}])),
