@@ -703,10 +703,10 @@ pub(crate) enum ToolExecutionRoute {
 }
 
 pub(crate) fn execution_route(tool: &dyn Tool, input: &serde_json::Value) -> ToolExecutionRoute {
-    if tool.runs_in_daemon_for_input(input) {
-        ToolExecutionRoute::DaemonService
-    } else if tool.container_run_request(input).is_some() {
+    if tool.container_run_request(input).is_some() {
         ToolExecutionRoute::ContainerService
+    } else if tool.runs_in_daemon_for_input(input) {
+        ToolExecutionRoute::DaemonService
     } else if tool.worker_spec().is_some() {
         ToolExecutionRoute::Worker
     } else if tool.runs_in_daemon() {
@@ -2110,7 +2110,7 @@ mod tests {
             worker: Some(neurust::tool::worker::WorkerTool::Read),
             container_service: true,
             daemon_service: false,
-            daemon_for_flagged_input: false,
+            daemon_for_flagged_input: true,
         };
         let websearch = RouteFixture {
             worker: Some(neurust::tool::worker::WorkerTool::WebSearch {
@@ -2130,6 +2130,10 @@ mod tests {
         assert_eq!(execution_route(&question, &input), ToolExecutionRoute::DaemonService);
         assert_eq!(execution_route(&worker, &input), ToolExecutionRoute::Worker);
         assert_eq!(execution_route(&dual_contract, &input), ToolExecutionRoute::ContainerService);
+        assert_eq!(
+            execution_route(&dual_contract, &serde_json::json!({"daemonRead": true})),
+            ToolExecutionRoute::ContainerService
+        );
         assert_eq!(execution_route(&websearch, &input), ToolExecutionRoute::Worker);
         assert_eq!(
             execution_route(&dynamic, &serde_json::json!({"daemonRead": true})),
