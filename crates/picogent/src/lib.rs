@@ -21,6 +21,7 @@ pub mod commands;
 mod container_proxy;
 #[cfg(any(target_os = "linux", test))]
 mod container_sandbox;
+pub mod credential_broker;
 // Windows atomic config replacement uses the documented OS ABI.
 #[allow(unsafe_code)]
 pub mod config_model;
