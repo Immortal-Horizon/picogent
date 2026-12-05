@@ -141,10 +141,21 @@ fn verified_proxy_helper() -> Result<PathBuf, String> {
     let parent = executable
         .parent()
         .ok_or_else(|| "Picogent executable has no parent directory".to_owned())?;
-    let path = parent
-        .join("picogent-sandbox-proxy")
+    let helper_name = "picogent-sandbox-proxy";
+    let mut candidates = vec![parent.join(helper_name)];
+    // Cargo places unit-test executables in `target/<profile>/deps` while
+    // sibling binaries, including the proxy helper, live one directory up.
+    if parent.file_name() == Some(std::ffi::OsStr::new("deps")) {
+        if let Some(profile_directory) = parent.parent() {
+            candidates.push(profile_directory.join(helper_name));
+        }
+    }
+    let path = candidates
+        .into_iter()
+        .find(|candidate| candidate.is_file())
+        .ok_or_else(|| "cannot locate sandbox proxy helper beside Picogent".to_owned())?
         .canonicalize()
-        .map_err(|error| format!("cannot locate sandbox proxy helper: {error}"))?;
+        .map_err(|error| format!("cannot resolve sandbox proxy helper: {error}"))?;
     let metadata = std::fs::metadata(&path)
         .map_err(|error| format!("cannot inspect sandbox proxy helper: {error}"))?;
     let mode = metadata.permissions().mode();
@@ -1652,7 +1663,10 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[tokio::test]
     #[ignore = "requires rootless Podman with delegated cpu/memory/pids cgroups and a local test image"]
-    async fn rootless_podman_enforces_the_read_only_workspace_and_secret_mask() {
+    async fn rootless_podman_enforces_workspace_policy_and_brokered_http_egress() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
         let image = std::env::var("PICOGENT_PODMAN_TEST_IMAGE")
             .expect("set PICOGENT_PODMAN_TEST_IMAGE to a local image reference");
         let temporary = tempfile::tempdir().expect("temporary directory");
@@ -1713,6 +1727,61 @@ mod tests {
         assert_eq!(output.metadata["containment"]["rootfs"], "read-only");
         assert!(output.text.contains("isolated"));
         assert!(!workspace.join("escape").exists());
+
+        let egress_listener = TcpListener::bind(("127.0.0.2", 0))
+            .await
+            .expect("local test endpoint binds on a distinct loopback address");
+        let egress_address = egress_listener.local_addr().expect("test endpoint address");
+        let endpoint = tokio::spawn(async move {
+            let (mut stream, _) = egress_listener.accept().await.expect("proxy connects");
+            let mut request = Vec::new();
+            let mut byte = [0_u8; 1];
+            while !request.ends_with(b"\r\n\r\n") {
+                stream.read_exact(&mut byte).await.expect("HTTP request header");
+                request.push(byte[0]);
+                assert!(request.len() < 16 * 1024, "request headers stay bounded");
+            }
+            assert!(request.starts_with(b"GET /broker-check HTTP/1."));
+            stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\nbrokered-ok",
+                )
+                .await
+                .expect("test response writes");
+        });
+
+        let network_input = serde_json::json!({
+            "code": format!(
+                "/bin/busybox wget -Y on -qO- http://{}:{}/broker-check",
+                egress_address.ip(),
+                egress_address.port(),
+            ),
+            "network": true,
+            "readWriteWorkspace": false,
+            "timeout": 30_000
+        });
+        let network_request = tool.run_request(&network_input).expect("network sandbox request");
+        let capabilities = ToolExecutionCapabilities {
+            session_shell_egress: vec![neurust::tool::NetworkDestination {
+                host: egress_address.ip().to_string(),
+                port: egress_address.port(),
+            }],
+            ..Default::default()
+        };
+        let network_output = execute(
+            &tool,
+            &context,
+            &network_input,
+            network_request,
+            capabilities,
+            Arc::new(ContainerRegistry::default()),
+        )
+        .await
+        .expect("verified brokered HTTP execution");
+        endpoint.await.expect("test endpoint completes");
+        assert_eq!(network_output.metadata["exitCode"], 0);
+        assert!(network_output.text.contains("brokered-ok"));
+        assert_eq!(network_output.metadata["containment"]["network"], "none");
     }
 
     #[cfg(target_os = "linux")]
