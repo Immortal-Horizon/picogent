@@ -2139,7 +2139,7 @@ fn bubblewrap_arguments_with_entrypoint(
     })
 }
 
-fn validate_workspace_origin_mount(origin: &Path) -> Result<(), String> {
+pub(crate) fn validate_workspace_origin_mount(origin: &Path) -> Result<(), String> {
     if !origin.is_absolute()
         || origin.components().any(|component| {
             !matches!(component, std::path::Component::RootDir | std::path::Component::Normal(_))

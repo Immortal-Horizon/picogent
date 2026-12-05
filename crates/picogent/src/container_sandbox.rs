@@ -7,6 +7,8 @@ use crate::worker_sandbox::ContainerWorkspacePlan;
 #[cfg(target_os = "linux")]
 use crate::worker_sandbox::WorkspaceGrant;
 #[cfg(target_os = "linux")]
+use crate::worker_sandbox::validate_workspace_origin_mount;
+#[cfg(target_os = "linux")]
 use neurust::tool::ApprovedExternalPath;
 #[cfg(target_os = "linux")]
 use neurust::tool::worker::WorkspaceAccess;
@@ -203,6 +205,15 @@ fn create_args(
         return Err("container runtime did not return an immutable image ID".into());
     }
     let root_mount = mount_source(&workspace.root, "/workspace", workspace.writable)?;
+    #[cfg(target_os = "linux")]
+    validate_workspace_origin_mount(&workspace.root)?;
+    #[cfg(target_os = "linux")]
+    let workspace_origin = workspace
+        .root
+        .to_str()
+        .ok_or_else(|| "canonical workspace path is not valid UTF-8".to_owned())?;
+    #[cfg(target_os = "linux")]
+    let origin_mount = mount_source(&workspace.root, workspace_origin, workspace.writable)?;
     let expected_interpreter = match language {
         "sh" | "shell" | "bash" => ("/bin/sh", "-c"),
         "python" | "python3" | "py" => ("python3", "-c"),
@@ -259,15 +270,21 @@ fn create_args(
         "--entrypoint".into(),
         entrypoint.into(),
     ];
+    #[cfg(target_os = "linux")]
+    args.extend(["--volume".into(), origin_mount]);
     for (source, destination) in &workspace.external_mounts {
+        let destination = destination
+            .to_str()
+            .ok_or_else(|| "approved external mount path is not valid UTF-8".to_owned())?;
         args.push("--volume".into());
-        args.push(mount_source(
-            source,
-            destination
-                .to_str()
-                .ok_or_else(|| "approved external mount path is not valid UTF-8".to_owned())?,
-            workspace.writable,
-        )?);
+        args.push(mount_source(source, destination, workspace.writable)?);
+        #[cfg(target_os = "linux")]
+        {
+            let origin_destination =
+                workspace_origin_destination(&workspace.root, Path::new(destination))?;
+            args.push("--volume".into());
+            args.push(mount_source(source, &origin_destination, workspace.writable)?);
+        }
     }
     for secret in &workspace.secret_masks {
         let destination =
@@ -277,6 +294,12 @@ fn create_args(
         }
         args.push("--volume".into());
         args.push(mount_source(Path::new("/dev/null"), destination, false)?);
+        #[cfg(target_os = "linux")]
+        {
+            let origin_destination = workspace_origin_destination(&workspace.root, secret)?;
+            args.push("--volume".into());
+            args.push(mount_source(Path::new("/dev/null"), &origin_destination, false)?);
+        }
     }
     if let Some(egress) = egress {
         args.push("--volume".into());
@@ -300,6 +323,28 @@ fn create_args(
         args.extend(argv.iter().skip(1).cloned());
     }
     Ok(args)
+}
+
+#[cfg(target_os = "linux")]
+fn workspace_origin_destination(
+    origin: &Path,
+    workspace_destination: &Path,
+) -> Result<String, String> {
+    let relative = workspace_destination
+        .strip_prefix("/workspace")
+        .map_err(|_| "workspace alias mount is outside /workspace".to_owned())?;
+    if relative.as_os_str().is_empty()
+        || relative
+            .components()
+            .any(|component| !matches!(component, std::path::Component::Normal(_)))
+    {
+        return Err("workspace alias mount path is not normalized".into());
+    }
+    origin
+        .join(relative)
+        .to_str()
+        .map(str::to_owned)
+        .ok_or_else(|| "canonical workspace alias path is not valid UTF-8".to_owned())
 }
 
 fn mount_source(source: &Path, destination: &str, writable: bool) -> Result<String, String> {
@@ -405,27 +450,53 @@ fn verify_inspect(
         .get("Mounts")
         .and_then(Value::as_array)
         .ok_or_else(|| "Podman inspect omitted container mounts".to_owned())?;
-    let mut expected_mounts =
+    #[cfg(target_os = "linux")]
+    validate_workspace_origin_mount(&workspace.root)?;
+    #[cfg(target_os = "linux")]
+    let workspace_origin = workspace
+        .root
+        .to_str()
+        .ok_or_else(|| "canonical workspace path is not valid UTF-8".to_owned())?;
+    let mut expected_mounts: Vec<(PathBuf, PathBuf, bool)> =
         Vec::with_capacity(1 + workspace.external_mounts.len() + workspace.secret_masks.len());
-    expected_mounts.push((workspace.root.as_path(), Path::new("/workspace"), workspace.writable));
-    expected_mounts.extend(workspace.external_mounts.iter().map(|(source, destination)| {
-        (source.as_path(), destination.as_path(), workspace.writable)
-    }));
+    expected_mounts.push((workspace.root.clone(), PathBuf::from("/workspace"), workspace.writable));
+    #[cfg(target_os = "linux")]
+    expected_mounts.push((
+        workspace.root.clone(),
+        PathBuf::from(workspace_origin),
+        workspace.writable,
+    ));
+    expected_mounts.extend(
+        workspace
+            .external_mounts
+            .iter()
+            .map(|(source, destination)| (source.clone(), destination.clone(), workspace.writable)),
+    );
+    #[cfg(target_os = "linux")]
+    for (source, destination) in &workspace.external_mounts {
+        let alias = workspace_origin_destination(&workspace.root, destination)?;
+        expected_mounts.push((source.clone(), PathBuf::from(alias), workspace.writable));
+    }
     expected_mounts.extend(
         workspace
             .secret_masks
             .iter()
-            .map(|destination| (Path::new("/dev/null"), destination.as_path(), false)),
+            .map(|destination| (PathBuf::from("/dev/null"), destination.clone(), false)),
     );
+    #[cfg(target_os = "linux")]
+    for destination in &workspace.secret_masks {
+        let alias = workspace_origin_destination(&workspace.root, destination)?;
+        expected_mounts.push((PathBuf::from("/dev/null"), PathBuf::from(alias), false));
+    }
     if let Some(egress) = egress {
         expected_mounts.push((
-            egress.helper_path.as_path(),
-            Path::new(CONTAINER_PROXY_PATH),
+            egress.helper_path.clone(),
+            PathBuf::from(CONTAINER_PROXY_PATH),
             false,
         ));
         expected_mounts.push((
-            egress.broker_socket.as_path(),
-            Path::new(CONTAINER_BROKER_PATH),
+            egress.broker_socket.clone(),
+            PathBuf::from(CONTAINER_BROKER_PATH),
             false,
         ));
     }
@@ -1646,6 +1717,8 @@ mod tests {
         assert!(args.contains(&"--cap-drop=ALL".into()));
         assert!(args.contains(&"--security-opt=no-new-privileges".into()));
         assert!(args.contains(&"/tmp/private-workspace:/workspace:ro".into()));
+        #[cfg(target_os = "linux")]
+        assert!(args.contains(&"/tmp/private-workspace:/tmp/private-workspace:ro".into()));
         assert!(args.windows(2).any(|pair| pair == ["--entrypoint", "/bin/sh"]));
         assert!(args.windows(2).any(|pair| pair == ["--pids-limit", "16"]));
         assert!(args.windows(2).any(|pair| pair == ["--memory-swap", "1073741824b"]));
@@ -2020,10 +2093,24 @@ mod tests {
                 "RW": writable,
                 "Source": root.to_string_lossy()
             })];
+            #[cfg(target_os = "linux")]
+            mounts.push(serde_json::json!({
+                "Type": "bind",
+                "Destination": root.to_string_lossy(),
+                "RW": writable,
+                "Source": root.to_string_lossy()
+            }));
             if !secret_masks.is_empty() {
                 mounts.push(serde_json::json!({
                     "Type": "bind",
                     "Destination": "/workspace/.env",
+                    "RW": false,
+                    "Source": "/dev/null"
+                }));
+                #[cfg(target_os = "linux")]
+                mounts.push(serde_json::json!({
+                    "Type": "bind",
+                    "Destination": root.join(".env").to_string_lossy(),
                     "RW": false,
                     "Source": "/dev/null"
                 }));
@@ -2061,6 +2148,17 @@ mod tests {
             .expect_err("a read-only mount cannot satisfy an admitted write grant");
         verify_inspect(&container(true), "picogent-sandbox-test", &writable, None, limits)
             .expect("an admitted writable mount is accepted");
+
+        #[cfg(target_os = "linux")]
+        {
+            let mut missing_origin = container(true);
+            missing_origin["Mounts"]
+                .as_array_mut()
+                .expect("mount list")
+                .retain(|mount| mount["Destination"] != root.to_string_lossy().as_ref());
+            verify_inspect(&missing_origin, "picogent-sandbox-test", &writable, None, limits)
+                .expect_err("the canonical workspace path must remain mounted");
+        }
 
         let mut extra_mount = container(true);
         extra_mount["Mounts"].as_array_mut().expect("mount list").push(serde_json::json!({
