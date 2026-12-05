@@ -7,6 +7,7 @@
 use crate::egress_broker::{self, ExecutionGrant};
 use crate::worker_sandbox::ToolExecutionRoute;
 use crate::worker_sandbox::admitted_worker_cwd;
+use crate::worker_sandbox::append_cleanup_failure;
 use crate::worker_sandbox::execution_route;
 use crate::worker_sandbox::{
     BrokerSocket, CgroupLease, GatedWorker, VerifiedBubblewrap, VerifiedWorker, WorkerLimits,
@@ -406,15 +407,25 @@ impl LinuxSandboxExecutor {
             () = wait_interrupt(context.interrupt.as_deref()) => Err("sandbox worker was cancelled".to_owned()),
         };
 
-        if outcome.is_err() {
-            let _ = stop_broker.send(());
-            let _ = process.terminate_and_reap().await;
-            let _ = broker_task.await;
-            if let Some(stderr_task) = stderr_task {
-                let _ = stderr_task.await;
+        let response = match outcome {
+            Ok(response) => response,
+            Err(mut error) => {
+                let _ = stop_broker.send(());
+                error = append_cleanup_failure(
+                    error,
+                    process.terminate_and_reap().await,
+                    "sandbox worker cleanup failed",
+                );
+                let broker_cleanup =
+                    broker_task.await.map_err(|error| error.to_string()).and_then(|result| result);
+                error =
+                    append_cleanup_failure(error, broker_cleanup, "egress broker cleanup failed");
+                if let Some(stderr_task) = stderr_task {
+                    let _ = stderr_task.await;
+                }
+                return Err(error);
             }
-            return outcome.and_then(|_| unreachable!());
-        }
+        };
 
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         let status = process.wait_and_reap(remaining).await;
@@ -427,7 +438,6 @@ impl LinuxSandboxExecutor {
         if !status.success() {
             return Err(format!("sandbox worker exited with status {status}"));
         }
-        let response = outcome?;
         match response.outcome {
             WorkerOutcome::Completed { output } => Ok(output),
             WorkerOutcome::Failed { kind, message } => Err(format!("{kind:?}: {message}")),
@@ -596,12 +606,16 @@ impl LinuxSandboxExecutor {
             .expect("persistent browser worker was initialized")
             .execute_call(request, capabilities.egress_policy(tool.name()), context)
             .await;
-        if result.is_err()
-            && let Some(worker) = worker.take()
-        {
-            let _ = worker.shutdown().await;
+        match result {
+            Ok(output) => Ok(output),
+            Err(error) => {
+                let cleanup = match worker.take() {
+                    Some(worker) => worker.shutdown().await,
+                    None => Ok(()),
+                };
+                Err(append_cleanup_failure(error, cleanup, "browser worker shutdown failed"))
+            }
         }
-        result
     }
 
     async fn start_persistent_browser(
@@ -792,24 +806,46 @@ impl McpWorkerSession {
     async fn shutdown(mut self) -> Result<(), String> {
         use tokio::io::AsyncWriteExt;
 
-        let _ = self.broker_control.set_grant(None).await;
+        let mut cleanup_errors = Vec::new();
+        if let Err(error) = self.broker_control.set_grant(None).await {
+            cleanup_errors.push(format!("MCP egress grant revocation failed: {error}"));
+        }
         let broker_shutdown = self.broker_control.shutdown().await;
-        if let Some(task) = self.broker_task.take() {
-            task.await.map_err(|error| error.to_string())??;
+        if let Err(error) = broker_shutdown {
+            cleanup_errors.push(format!("MCP egress broker shutdown failed: {error}"));
         }
         self.endpoint.take();
         let process_result = match self.process.take() {
-            Some(process) => {
-                self.stdin.shutdown().await.map_err(|error| error.to_string())?;
-                process.wait_and_reap(Duration::from_secs(3)).await.map(|_| ())
-            }
+            Some(process) => match self.stdin.shutdown().await {
+                Ok(()) => process.wait_and_reap(Duration::from_secs(3)).await.map(|_| ()),
+                Err(error) => Err(append_cleanup_failure(
+                    format!("cannot close MCP worker stdin: {error}"),
+                    process.terminate_and_reap().await,
+                    "MCP worker cleanup failed",
+                )),
+            },
             None => Ok(()),
         };
-        if let Some(task) = self.stderr_task.take() {
-            let _ = task.await;
+        if let Some(task) = self.broker_task.take() {
+            match task.await {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => {
+                    cleanup_errors.push(format!("MCP egress broker task failed: {error}"));
+                }
+                Err(error) => {
+                    cleanup_errors.push(format!("MCP egress broker join failed: {error}"))
+                }
+            }
         }
-        broker_shutdown?;
-        process_result
+        if let Err(error) = process_result {
+            cleanup_errors.push(format!("MCP worker cleanup failed: {error}"));
+        }
+        if let Some(task) = self.stderr_task.take()
+            && let Err(error) = task.await
+        {
+            cleanup_errors.push(format!("MCP worker stderr task failed: {error}"));
+        }
+        if cleanup_errors.is_empty() { Ok(()) } else { Err(cleanup_errors.join("; ")) }
     }
 }
 
@@ -892,10 +928,11 @@ impl SandboxedMcpTransport {
             (None, None)
         };
         if let Err(error) = session.broker_control.set_grant(grant).await {
-            if let Some(session) = session_guard.take() {
-                let _ = session.shutdown().await;
-            }
-            return Err(error);
+            let cleanup = match session_guard.take() {
+                Some(session) => session.shutdown().await,
+                None => Ok(()),
+            };
+            return Err(append_cleanup_failure(error, cleanup, "MCP worker shutdown failed"));
         }
         let request = McpWorkerRequest {
             protocol: neurust::tool::worker::PROTOCOL_VERSION,
@@ -920,17 +957,22 @@ impl SandboxedMcpTransport {
         let revoke = session.broker_control.set_grant(None).await;
         let result = match (result, revoke) {
             (Ok(value), Ok(())) => Ok(value),
-            (Err(error), _) => Err(error),
+            (Err(error), Err(revoke_error)) => {
+                Err(format!("{error}; MCP egress grant revocation failed: {revoke_error}"))
+            }
+            (Err(error), Ok(())) => Err(error),
             (_, Err(error)) => Err(error),
         };
-        if result.is_err()
-            && let Some(session) = session_guard.take()
-        {
-            tokio::spawn(async move {
-                let _ = session.shutdown().await;
-            });
+        match result {
+            Ok(value) => Ok(value),
+            Err(error) => {
+                let cleanup = match session_guard.take() {
+                    Some(session) => session.shutdown().await,
+                    None => Ok(()),
+                };
+                Err(append_cleanup_failure(error, cleanup, "MCP worker shutdown failed"))
+            }
         }
-        result
     }
 }
 
@@ -968,7 +1010,9 @@ impl neurust::mcp::transport::Transport for SandboxedMcpTransport {
     fn close<'a>(&'a self) -> BoxFuture<'a, ()> {
         Box::pin(async move {
             if let Some(session) = self.state.lock().await.take() {
-                let _ = session.shutdown().await;
+                if let Err(error) = session.shutdown().await {
+                    tracing::error!(target: "picogent::sandbox", %error, "MCP worker cleanup failed during close");
+                }
             }
         })
     }

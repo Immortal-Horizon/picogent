@@ -908,6 +908,18 @@ fn wait_cleanup_error(wait_error: &std::io::Error, cleanup: Result<(), String>) 
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn append_cleanup_failure(
+    primary: String,
+    cleanup: Result<(), String>,
+    operation: &str,
+) -> String {
+    match cleanup {
+        Ok(()) => primary,
+        Err(error) => format!("{primary}; {operation}: {error}"),
+    }
+}
+
 #[cfg(target_os = "linux")]
 impl GatedWorker {
     pub(crate) fn take_stdin(&mut self) -> Option<tokio::process::ChildStdin> {
@@ -1060,21 +1072,47 @@ pub(crate) async fn spawn_gated(
         command.spawn().map_err(|error| format!("cannot start Bubblewrap worker: {error}"))?;
     drop(blocked);
 
-    let pid = child.id().ok_or_else(|| "sandbox worker has no process ID".to_owned())?;
-    if let Err(error) = cgroup.attach_gated_pid(pid) {
-        let _ = child.start_kill();
-        let _ = child.wait().await;
-        let _ = cgroup.kill_and_remove().await;
+    let Some(pid) = child.id() else {
+        let error =
+            cleanup_failed_spawn(&mut child, cgroup, "sandbox worker has no process ID".to_owned())
+                .await;
         return Err(error);
+    };
+    if let Err(error) = cgroup.attach_gated_pid(pid) {
+        return Err(cleanup_failed_spawn(&mut child, cgroup, error).await);
     }
     if let Err(error) = release.write_all(&[1]) {
-        let _ = child.start_kill();
-        let _ = child.wait().await;
-        let _ = cgroup.kill_and_remove().await;
-        return Err(format!("cannot release sandbox worker start gate: {error}"));
+        return Err(cleanup_failed_spawn(
+            &mut child,
+            cgroup,
+            format!("cannot release sandbox worker start gate: {error}"),
+        )
+        .await);
     }
     drop(release);
     Ok(GatedWorker { child, cgroup: Some(cgroup) })
+}
+
+#[cfg(target_os = "linux")]
+async fn cleanup_failed_spawn(
+    child: &mut tokio::process::Child,
+    cgroup: CgroupLease,
+    mut error: String,
+) -> String {
+    let kill = child.start_kill();
+    if let Err(wait_error) = child.wait().await {
+        error = append_cleanup_failure(
+            error,
+            kill.map_err(|kill_error| kill_error.to_string()),
+            "sandbox worker kill failed",
+        );
+        error = append_cleanup_failure(
+            error,
+            Err(wait_error.to_string()),
+            "sandbox worker reap failed",
+        );
+    }
+    append_cleanup_failure(error, cgroup.kill_and_remove().await, "cgroup cleanup failed")
 }
 
 #[cfg(target_os = "linux")]
@@ -1979,6 +2017,22 @@ pub(crate) fn find_executable(name: &str) -> Result<PathBuf, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cleanup_failures_are_retained_with_the_original_worker_error() {
+        assert_eq!(
+            append_cleanup_failure(
+                "browser call timed out".into(),
+                Err("cgroup remained populated".into()),
+                "browser worker shutdown failed",
+            ),
+            "browser call timed out; browser worker shutdown failed: cgroup remained populated"
+        );
+        assert_eq!(
+            append_cleanup_failure("browser call timed out".into(), Ok(()), "shutdown failed"),
+            "browser call timed out"
+        );
+    }
 
     #[test]
     fn worker_wait_errors_report_unconfirmed_cgroup_cleanup() {
