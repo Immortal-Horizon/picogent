@@ -70,6 +70,7 @@ pub(crate) struct WorkspaceGrant {
     executable_files: Vec<PinnedExecutableGrant>,
     sensitive_files: Vec<SensitiveWorkspaceMount>,
     approved_sensitive_paths: Vec<PathBuf>,
+    _scratch_workspace: Option<tempfile::TempDir>,
 }
 
 /// Validated paths for the container executor's direct workspace bind.
@@ -172,6 +173,46 @@ struct PinnedExecutableGrant {
     source: std::fs::File,
 }
 
+fn normalized_workspace_file(root: &Path, path: &Path, label: &str) -> Result<PathBuf, String> {
+    let candidate = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        if path.as_os_str().is_empty()
+            || path.components().any(|part| !matches!(part, std::path::Component::Normal(_)))
+        {
+            return Err(format!("{label} must be a normalized workspace-relative path"));
+        }
+        root.join(path)
+    };
+    let resolved = candidate
+        .canonicalize()
+        .map_err(|error| format!("cannot resolve {label} {}: {error}", candidate.display()))?;
+    let relative = resolved
+        .strip_prefix(root)
+        .map_err(|_| format!("{label} resolves outside the workspace"))?;
+    if !resolved.is_file() {
+        return Err(format!("{label} {} is not a regular file", relative.display()));
+    }
+    Ok(relative.to_path_buf())
+}
+
+fn copy_workspace_file(
+    source_root: &Path,
+    scratch_root: &Path,
+    relative: &Path,
+    label: &str,
+) -> Result<(), String> {
+    let source = source_root.join(relative);
+    let destination = scratch_root.join(relative);
+    let parent = destination.parent().ok_or_else(|| format!("{label} has no parent directory"))?;
+    std::fs::create_dir_all(parent)
+        .map_err(|error| format!("cannot prepare {label} directory: {error}"))?;
+    std::fs::copy(&source, &destination).map_err(|error| {
+        format!("cannot copy {label} {} into scratch: {error}", relative.display())
+    })?;
+    Ok(())
+}
+
 impl WorkspaceGrant {
     pub(crate) fn from_admitted_path(
         path: &Path,
@@ -207,6 +248,7 @@ impl WorkspaceGrant {
                 executable_files,
                 sensitive_files: Vec::new(),
                 approved_sensitive_paths: Vec::new(),
+                _scratch_workspace: None,
             });
         }
         let root = path
@@ -263,7 +305,52 @@ impl WorkspaceGrant {
             executable_files,
             sensitive_files,
             approved_sensitive_paths: canonical_approved_sensitive_paths,
+            _scratch_workspace: None,
         })
+    }
+
+    /// Build a private workspace containing only the formatter target and
+    /// explicitly selected project config files. Worker writes stay in this
+    /// temporary tree; the daemon decides whether to apply the returned target.
+    pub(crate) fn formatter_scratch(
+        workspace_path: &Path,
+        target: &Path,
+        config_files: &[PathBuf],
+    ) -> Result<(Self, PathBuf), String> {
+        let root = workspace_path
+            .canonicalize()
+            .map_err(|error| format!("cannot resolve formatter workspace: {error}"))?;
+        let target = normalized_workspace_file(&root, target, "formatter target")?;
+        if neurust::tool::worker::is_sensitive_workspace_file(&root, &root.join(&target)) {
+            return Err("formatter target is a protected secret file".to_owned());
+        }
+
+        let scratch = tempfile::Builder::new()
+            .prefix("picogent-formatter-")
+            .tempdir()
+            .map_err(|error| format!("cannot create formatter scratch workspace: {error}"))?;
+        copy_workspace_file(&root, scratch.path(), &target, "formatter target")?;
+        for config in config_files {
+            let relative = normalized_workspace_file(&root, config, "formatter config")?;
+            if neurust::tool::worker::is_sensitive_workspace_file(&root, &root.join(&relative)) {
+                return Err(format!(
+                    "formatter config {} is a protected secret file",
+                    relative.display()
+                ));
+            }
+            copy_workspace_file(&root, scratch.path(), &relative, "formatter config")?;
+        }
+
+        let grant = Self {
+            root: Some(scratch.path().to_path_buf()),
+            access: WorkspaceAccess::TargetWrite,
+            external_files: Vec::new(),
+            executable_files: Vec::new(),
+            sensitive_files: Vec::new(),
+            approved_sensitive_paths: Vec::new(),
+            _scratch_workspace: Some(scratch),
+        };
+        Ok((grant, target))
     }
 
     pub(crate) fn container_plan(&self) -> Result<ContainerWorkspacePlan, String> {
@@ -1874,6 +1961,11 @@ fn bubblewrap_arguments_with_entrypoint(
         (WorkspaceAccess::ReadWrite, Some(root)) => {
             args.extend(["--bind".into(), root.as_os_str().into(), "/workspace".into()])
         }
+        // This root is a daemon-created scratch copy containing the formatter
+        // target and admitted config files, never the user's real workspace.
+        (WorkspaceAccess::TargetWrite, Some(root)) => {
+            args.extend(["--bind".into(), root.as_os_str().into(), "/workspace".into()])
+        }
         (WorkspaceAccess::None, None) => {}
         _ => return Err("workspace grant does not match its resolved path".to_owned()),
     }
@@ -2395,6 +2487,37 @@ mod tests {
                 .root
                 .is_none()
         );
+    }
+
+    #[test]
+    fn formatter_scratch_contains_only_the_target_and_admitted_config_files() {
+        let directory = tempfile::tempdir().expect("temporary workspace");
+        let source_dir = directory.path().join("src");
+        std::fs::create_dir(&source_dir).expect("source directory");
+        let target = source_dir.join("main.rs");
+        let config = directory.path().join("rustfmt.toml");
+        std::fs::write(&target, "fn main(){}\n").expect("target file");
+        std::fs::write(&config, "edition = \"2024\"\n").expect("formatter config");
+        std::fs::write(directory.path().join(".env"), "secret=value").expect("secret file");
+        std::fs::write(directory.path().join("notes.txt"), "not admitted").expect("other file");
+
+        let (grant, relative) = WorkspaceGrant::formatter_scratch(
+            directory.path(),
+            &target,
+            &[PathBuf::from("rustfmt.toml")],
+        )
+        .expect("formatter scratch workspace");
+        let scratch = grant.root.as_deref().expect("scratch root");
+        assert_eq!(grant.access, WorkspaceAccess::TargetWrite);
+        assert_ne!(scratch, directory.path());
+        assert_eq!(relative, PathBuf::from("src/main.rs"));
+        assert_eq!(std::fs::read_to_string(scratch.join(&relative)).unwrap(), "fn main(){}\n");
+        assert!(scratch.join("rustfmt.toml").is_file());
+        assert!(!scratch.join(".env").exists());
+        assert!(!scratch.join("notes.txt").exists());
+
+        std::fs::write(scratch.join(&relative), "fn main() {}\n").expect("change scratch copy");
+        assert_eq!(std::fs::read_to_string(target).unwrap(), "fn main(){}\n");
     }
 
     #[test]
