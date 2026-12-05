@@ -431,6 +431,14 @@ impl Runtime {
         // ignore all five.
         let tools =
             Arc::new(neurust_tools::from_config_with_consent(&config, Some(consent), &identity));
+        // The container-backed tool still invokes Docker/Podman from the host
+        // and has no verified Picogent executor route. Keep its configuration
+        // parsed, but do not advertise a call that every strong executor rejects.
+        tools.register(ToolEdit::Remove("sandbox"));
+        tracing::warn!(
+            target: "picogent::sandbox",
+            "container-backed sandbox tool is unavailable until a verified runtime route is configured"
+        );
 
         #[cfg(target_os = "linux")]
         let sandbox_executor = Arc::new(crate::worker_executor::LinuxSandboxExecutor::new());

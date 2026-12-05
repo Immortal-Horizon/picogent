@@ -1,21 +1,9 @@
-//! The tool set is the configuration's, not the front end's.
+//! Verify that the runtime builds one configured tool set for every front end.
 //!
-//! ## Why this needs a test
-//!
-//! The terminal interface built its tools with `ToolRegistry::builtin()` —
-//! the built-ins at their default settings — while the headless commands built
-//! theirs with `ToolRegistry::from_config_with_consent()`. So five sections of
-//! the user's configuration were read by the terminal interface and thrown
-//! away: `websearch`, `sandbox`, `shell`, `tools` and `formatter`.
-//!
-//! That is the worst kind of bug. Nothing failed. `sandbox.runtime` parsed,
-//! validated, serialised and was then discarded, while the sandbox tool's own
-//! error message told the user to go and set `sandbox.runtime`. A setting that
-//! looks like it works is worse than a setting that is refused.
-//!
-//! These tests are the guard. The same configuration must produce the same
-//! tools whichever front end is driving, and each of those five sections must
-//! be visible in what the tool actually holds.
+//! The container-backed `sandbox` settings remain in the loaded config, but the
+//! tool is removed from the model-visible registry until its host runtime has a
+//! verified executor route. The remaining tests check that the supported tools
+//! continue to receive their configured values.
 
 use neurust::tool::Tool;
 use neurust_store::Store;
@@ -84,25 +72,22 @@ async fn both_front_ends_are_offered_the_same_tools() {
     );
 }
 
-/// The sandbox tool is built from the configuration.
-///
-/// `sandbox.runtime` was the setting the tool's own error message named, so it
-/// has to be the one the tool holds.
+/// Keep the user's container settings, but do not advertise an unrouted tool.
 #[tokio::test]
-async fn the_sandbox_tool_is_built_from_the_configuration() {
+async fn the_container_sandbox_is_not_offered_without_a_verified_route() {
     let runtime = runtime_for(
         FrontEnd::Terminal,
         r#"{ "sandbox": { "runtime": "podman", "image": "python:3.12-slim" } }"#,
     )
     .await;
 
-    let read =
-        with_tool::<neurust_tools::tool::sandbox::SandboxTool, _>(&runtime, "sandbox", |sandbox| {
-            (sandbox.config().runtime.clone(), sandbox.config().image.clone())
-        })
-        .expect("the sandbox tool is always offered");
-    assert_eq!(read.0.as_deref(), Some("podman"));
-    assert_eq!(read.1, "python:3.12-slim");
+    assert!(
+        with_tool::<neurust_tools::tool::sandbox::SandboxTool, _>(&runtime, "sandbox", |_| ())
+            .is_none(),
+        "an unrouted host container launcher must not be advertised to the model"
+    );
+    assert_eq!(runtime.config.sandbox.runtime.as_deref(), Some("podman"));
+    assert_eq!(runtime.config.sandbox.image, "python:3.12-slim");
 }
 
 /// The shell tool is built from the configuration.
