@@ -147,6 +147,9 @@ pub struct Runtime {
     /// Edits land here and sessions hold the same handle, so a reload is seen
     /// without rebuilding anything a running step is holding.
     pub tools: Arc<ToolRegistry>,
+    /// Mutable allowlist snapshot used to hide tools denied by the administrator
+    /// from model discovery. Dispatch independently enforces the same ceiling.
+    system_allowed_tools: Arc<std::sync::RwLock<Option<Vec<String>>>>,
     /// The session manager every front end drives.
     pub manager: SessionManager,
     /// The permissions the manager answers through.
@@ -474,6 +477,9 @@ impl Runtime {
         // ignore all five.
         let tools =
             Arc::new(neurust_tools::from_config_with_consent(&config, Some(consent), &identity));
+        let system_allowed_tools = Arc::new(std::sync::RwLock::new(
+            config_walk.system_security_policy.allowed_tools.clone(),
+        ));
         // The Linux executor owns the verified container route. Other hosts
         // keep the configuration parsed but must not advertise it.
         #[cfg(not(target_os = "linux"))]
@@ -538,6 +544,12 @@ impl Runtime {
             tool_access,
         ));
         permissions.set_system_tool_ceiling(config_walk.system_security_policy.neurust_ceiling());
+        let filter_state = Arc::clone(&system_allowed_tools);
+        tools.register(ToolEdit::Apply(Arc::new(move |set| {
+            let allowed =
+                filter_state.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+            apply_system_tool_filter(set, allowed.as_deref());
+        })));
 
         let manager = SessionManager::new(
             Arc::new(config.clone()),
@@ -574,6 +586,7 @@ impl Runtime {
             bus,
             project,
             tools,
+            system_allowed_tools,
             manager,
             permissions,
             mcp,
@@ -760,6 +773,9 @@ impl Runtime {
             self.tools.register(ToolEdit::add(tool));
         }
 
+        *self.system_allowed_tools.write().unwrap_or_else(std::sync::PoisonError::into_inner) =
+            config_walk.system_security_policy.allowed_tools.clone();
+
         // The previous connections are replaced, not kept: their tools have been
         // removed from the registry and would otherwise be unreachable ghosts
         // still holding child processes open.
@@ -805,6 +821,15 @@ impl Runtime {
             .unwrap_or_else(|| {
                 "none configured (set `model` or export a provider API key)".to_string()
             })
+    }
+}
+
+fn apply_system_tool_filter(set: &mut neurust::registry::ToolSet, allowed: Option<&[String]>) {
+    let Some(allowed) = allowed else { return };
+    for name in set.names() {
+        if !allowed.iter().any(|allowed| allowed == name) {
+            set.remove(name);
+        }
     }
 }
 
@@ -972,5 +997,34 @@ fn register_skill_tool(tools: &ToolRegistry, skills: &[Skill]) {
         tools.register(ToolEdit::Add(Arc::new(neurust_tools::tool::skill::SkillTool::new(
             skills.to_vec(),
         ))));
+    }
+}
+
+#[cfg(test)]
+mod system_tool_filter_tests {
+    use super::apply_system_tool_filter;
+
+    #[test]
+    fn administrator_allowlist_filters_tools_from_discovery() {
+        let registry = neurust_tools::toolbox::builtin();
+        let mut tools = registry.scope();
+        let allowed = vec!["read".to_owned()];
+
+        apply_system_tool_filter(&mut tools, Some(&allowed));
+
+        let names = tools.names();
+        assert!(names.contains(&"read"));
+        assert!(!names.contains(&"shell"));
+    }
+
+    #[test]
+    fn absent_administrator_allowlist_keeps_existing_tools() {
+        let registry = neurust_tools::toolbox::builtin();
+        let mut tools = registry.scope();
+        let before = tools.names();
+
+        apply_system_tool_filter(&mut tools, None);
+
+        assert_eq!(tools.names(), before);
     }
 }
