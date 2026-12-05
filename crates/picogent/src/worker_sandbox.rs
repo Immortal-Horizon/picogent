@@ -705,10 +705,10 @@ pub(crate) enum ToolExecutionRoute {
 pub(crate) fn execution_route(tool: &dyn Tool, input: &serde_json::Value) -> ToolExecutionRoute {
     if tool.runs_in_daemon_for_input(input) {
         ToolExecutionRoute::DaemonService
-    } else if tool.worker_spec().is_some() {
-        ToolExecutionRoute::Worker
     } else if tool.container_run_request(input).is_some() {
         ToolExecutionRoute::ContainerService
+    } else if tool.worker_spec().is_some() {
+        ToolExecutionRoute::Worker
     } else if tool.runs_in_daemon() {
         ToolExecutionRoute::DaemonService
     } else {
@@ -2016,6 +2016,7 @@ mod tests {
 
     struct RouteFixture {
         worker: Option<neurust::tool::worker::WorkerTool>,
+        container_service: bool,
         daemon_service: bool,
         daemon_for_flagged_input: bool,
     }
@@ -2031,6 +2032,28 @@ mod tests {
 
         fn worker_spec(&self) -> Option<neurust::tool::worker::WorkerTool> {
             self.worker.clone()
+        }
+
+        fn container_run_request(
+            &self,
+            _input: &serde_json::Value,
+        ) -> Option<Result<neurust::tool::ContainerRunRequest, String>> {
+            self.container_service.then(|| {
+                Ok(neurust::tool::ContainerRunRequest {
+                    runtime: Some("podman".into()),
+                    image:
+                        "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+                            .into(),
+                    language: "python".into(),
+                    argv: vec!["python3".into(), "-e".into(), "print(1)".into()],
+                    network: false,
+                    read_write_workspace: false,
+                    memory_mb: 256,
+                    cpu_cores: 1.0,
+                    process_count: 1,
+                    timeout_ms: 30_000,
+                })
+            })
         }
 
         fn runs_in_daemon(&self) -> bool {
@@ -2059,19 +2082,35 @@ mod tests {
 
     #[test]
     fn only_explicit_daemon_services_can_bypass_the_worker() {
-        let ordinary =
-            RouteFixture { worker: None, daemon_service: false, daemon_for_flagged_input: false };
-        let question =
-            RouteFixture { worker: None, daemon_service: true, daemon_for_flagged_input: false };
+        let ordinary = RouteFixture {
+            worker: None,
+            container_service: false,
+            daemon_service: false,
+            daemon_for_flagged_input: false,
+        };
+        let question = RouteFixture {
+            worker: None,
+            container_service: false,
+            daemon_service: true,
+            daemon_for_flagged_input: false,
+        };
         let worker = RouteFixture {
             worker: Some(neurust::tool::worker::WorkerTool::Read),
+            container_service: false,
             daemon_service: false,
             daemon_for_flagged_input: false,
         };
         let dynamic = RouteFixture {
             worker: Some(neurust::tool::worker::WorkerTool::Read),
+            container_service: false,
             daemon_service: false,
             daemon_for_flagged_input: true,
+        };
+        let dual_contract = RouteFixture {
+            worker: Some(neurust::tool::worker::WorkerTool::Read),
+            container_service: true,
+            daemon_service: false,
+            daemon_for_flagged_input: false,
         };
         let websearch = RouteFixture {
             worker: Some(neurust::tool::worker::WorkerTool::WebSearch {
@@ -2081,6 +2120,7 @@ mod tests {
                     user_agent: "agent-test/1".into(),
                 },
             }),
+            container_service: false,
             daemon_service: false,
             daemon_for_flagged_input: false,
         };
@@ -2089,6 +2129,7 @@ mod tests {
         assert_eq!(execution_route(&ordinary, &input), ToolExecutionRoute::Reject);
         assert_eq!(execution_route(&question, &input), ToolExecutionRoute::DaemonService);
         assert_eq!(execution_route(&worker, &input), ToolExecutionRoute::Worker);
+        assert_eq!(execution_route(&dual_contract, &input), ToolExecutionRoute::ContainerService);
         assert_eq!(execution_route(&websearch, &input), ToolExecutionRoute::Worker);
         assert_eq!(
             execution_route(&dynamic, &serde_json::json!({"daemonRead": true})),
