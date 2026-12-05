@@ -104,6 +104,27 @@ pub fn dispatch(args: Cli) -> Result<(), String> {
 
     let front_end = args.front_end();
     let cwd = args.cwd()?;
+    if let Some(cli::Commands::Workspace { command }) = &args.command {
+        let response = match command {
+            cli::WorkspaceCommands::Revoke {} => tokio.block_on(daemon::workspace_revoke(&cwd))?,
+            cli::WorkspaceCommands::Restore {} => {
+                tokio.block_on(daemon::workspace_restore(&cwd))?
+            }
+        };
+        if let Some(path) = response["workspace"].as_str() {
+            match command {
+                cli::WorkspaceCommands::Revoke {} => {
+                    println!(
+                        "stopped workspace workers for {path}; remove the service ACL, then run `picogent workspace restore` after granting access again"
+                    )
+                }
+                cli::WorkspaceCommands::Restore {} => {
+                    println!("workspace access restored for {path}")
+                }
+            }
+        }
+        return Ok(());
+    }
     if let Some(cli::Commands::Sessions { limit, format }) = &args.command {
         let sessions = tokio.block_on(daemon::sessions(&cwd, *limit))?;
         return commands::sessions::list_rows(&sessions, *format);

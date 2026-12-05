@@ -148,6 +148,11 @@ pub enum Commands {
         #[command(subcommand)]
         command: ScheduleCommands,
     },
+    /// Stop all workspace workers before revoking the daemon service ACL
+    Workspace {
+        #[command(subcommand)]
+        command: WorkspaceCommands,
+    },
     /// Inspect or change provider credential storage
     Credentials {
         #[command(subcommand)]
@@ -168,6 +173,14 @@ pub enum ScheduleCommands {
     Reload {},
     /// Show the active task configuration generation
     Status {},
+}
+
+#[derive(Subcommand, Debug, Clone)]
+pub enum WorkspaceCommands {
+    /// Stop workers and fence this workspace until access is restored
+    Revoke {},
+    /// Re-enable a workspace after its daemon service ACL is restored
+    Restore {},
 }
 
 #[derive(Subcommand, Debug, Clone)]

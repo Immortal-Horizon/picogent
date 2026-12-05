@@ -67,6 +67,8 @@ struct DaemonState {
             Arc<tokio::sync::OnceCell<Arc<crate::runtime::Runtime>>>,
         >,
     >,
+    runtime_gate: tokio::sync::RwLock<()>,
+    revoked_workspaces: tokio::sync::Mutex<std::collections::HashSet<PathBuf>>,
     tasks: tokio::sync::RwLock<TaskSnapshot>,
 }
 
@@ -164,6 +166,25 @@ fn verify_workspace_owner(workspace: &std::path::Path, expected_uid: u32) -> Res
         ));
     }
     Ok(())
+}
+
+fn canonical_workspace_path(workspace: &str) -> Result<PathBuf, String> {
+    let workspace = std::fs::canonicalize(workspace)
+        .map_err(|error| format!("cannot resolve workspace `{workspace}`: {error}"))?;
+    #[cfg(windows)]
+    let workspace = {
+        let value = workspace.to_string_lossy();
+        if let Some(unc) = value.strip_prefix("\\\\?\\UNC\\") {
+            PathBuf::from(format!("\\\\{unc}"))
+        } else if let Some(drive) = value.strip_prefix("\\\\?\\")
+            && drive.as_bytes().get(1) == Some(&b':')
+        {
+            PathBuf::from(drive)
+        } else {
+            workspace
+        }
+    };
+    Ok(workspace)
 }
 
 struct TaskSnapshot {
@@ -751,6 +772,8 @@ impl DaemonState {
             store: Arc::new(store),
             buses: tokio::sync::Mutex::default(),
             runtimes: tokio::sync::Mutex::default(),
+            runtime_gate: tokio::sync::RwLock::default(),
+            revoked_workspaces: tokio::sync::Mutex::default(),
             tasks: tokio::sync::RwLock::new(tasks),
         })
     }
@@ -856,23 +879,16 @@ impl DaemonState {
         workspace: &str,
         mode: &str,
     ) -> Result<Arc<crate::runtime::Runtime>, String> {
-        let workspace = std::fs::canonicalize(workspace)
-            .map_err(|err| format!("cannot resolve workspace `{workspace}`: {err}"))?;
-        #[cfg(windows)]
-        let workspace = {
-            let value = workspace.to_string_lossy();
-            if let Some(unc) = value.strip_prefix("\\\\?\\UNC\\") {
-                PathBuf::from(format!("\\\\{unc}"))
-            } else if let Some(drive) = value.strip_prefix("\\\\?\\")
-                && drive.as_bytes().get(1) == Some(&b':')
-            {
-                PathBuf::from(drive)
-            } else {
-                workspace
-            }
-        };
+        let _runtime_gate = self.runtime_gate.read().await;
+        let workspace = canonical_workspace_path(workspace)?;
         if !workspace.is_dir() {
             return Err(format!("{} is not a directory", workspace.display()));
+        }
+        if self.revoked_workspaces.lock().await.contains(&workspace) {
+            return Err(format!(
+                "workspace access is revoked for {}; restore workspace access after its ACL is available",
+                workspace.display()
+            ));
         }
         #[cfg(unix)]
         if let Some(owner_uid) = self.owner_uid {
@@ -931,6 +947,66 @@ impl DaemonState {
             })
             .await?;
         Ok(Arc::clone(runtime))
+    }
+
+    async fn revoke_workspace(&self, workspace: &str) -> Result<(), String> {
+        let _runtime_gate = self.runtime_gate.write().await;
+        let workspace = canonical_workspace_path(workspace)?;
+        if !workspace.is_dir() {
+            return Err(format!("{} is not a directory", workspace.display()));
+        }
+        #[cfg(unix)]
+        if let Some(owner_uid) = self.owner_uid {
+            verify_workspace_owner(&workspace, owner_uid)?;
+        }
+        self.revoked_workspaces.lock().await.insert(workspace.clone());
+
+        let runtime =
+            self.runtimes.lock().await.get(&workspace).and_then(|cell| cell.get().cloned());
+        if let Some(runtime) = runtime {
+            let sessions = runtime.sessions(usize::MAX);
+            for session in sessions {
+                if let Err(error) = runtime.manager.interrupt(&session.id).await {
+                    tracing::debug!(%error, session = %session.id, "workspace revoke found no active session to interrupt");
+                }
+            }
+            runtime.manager.shutdown().await;
+            for session in runtime.sessions(usize::MAX) {
+                runtime
+                    .manager
+                    .await_idle_timeout(&session.id, std::time::Duration::from_secs(10))
+                    .await
+                    .map_err(|error| {
+                        format!("workspace revoke could not stop session {}: {error}", session.id)
+                    })?;
+            }
+            runtime.shutdown_sandbox_services().await?;
+        }
+
+        self.runtimes.lock().await.remove(&workspace);
+        self.buses.lock().await.remove(&workspace);
+        Ok(())
+    }
+
+    async fn restore_workspace(&self, workspace: &str) -> Result<PathBuf, String> {
+        let _runtime_gate = self.runtime_gate.write().await;
+        let workspace = canonical_workspace_path(workspace)?;
+        if !workspace.is_dir() {
+            return Err(format!("{} is not a directory", workspace.display()));
+        }
+        #[cfg(unix)]
+        if let Some(owner_uid) = self.owner_uid {
+            verify_workspace_owner(&workspace, owner_uid)?;
+        }
+        // Verify that the service account can traverse and enumerate the root
+        // before permitting runtime construction after a revocation.
+        std::fs::read_dir(&workspace).map_err(|error| {
+            format!("workspace ACL is not available for {}: {error}", workspace.display())
+        })?;
+        self.revoked_workspaces.lock().await.remove(&workspace);
+        self.runtimes.lock().await.remove(&workspace);
+        self.buses.lock().await.remove(&workspace);
+        Ok(workspace)
     }
 
     async fn restore_task_tool_policies(
@@ -1553,6 +1629,33 @@ where
                     Err(error) => ("error", serde_json::json!({"error": error})),
                 }
             }
+            "workspace.revoke" => match request.workspace.as_deref() {
+                Some(workspace) => match state.revoke_workspace(workspace).await {
+                    Ok(()) => (
+                        "ok",
+                        serde_json::json!({
+                            "workspace": workspace,
+                            "revoked": true,
+                            "next_step": "remove the daemon service account's workspace ACL; use workspace restore after access is granted again",
+                        }),
+                    ),
+                    Err(error) => ("error", serde_json::json!({"error": error})),
+                },
+                None => {
+                    ("error", serde_json::json!({"error": "workspace.revoke requires workspace"}))
+                }
+            },
+            "workspace.restore" => match request.workspace.as_deref() {
+                Some(workspace) => match state.restore_workspace(workspace).await {
+                    Ok(workspace) => {
+                        ("ok", serde_json::json!({"workspace": workspace, "revoked": false}))
+                    }
+                    Err(error) => ("error", serde_json::json!({"error": error})),
+                },
+                None => {
+                    ("error", serde_json::json!({"error": "workspace.restore requires workspace"}))
+                }
+            },
             "workspace.config.snapshot" => {
                 let result = match (request.workspace.as_deref(), request.mode.as_deref()) {
                     (Some(workspace), Some(mode)) => {
@@ -3612,6 +3715,29 @@ mod tests {
         assert_eq!(state.store.active_task_generation().expect("active generation").0, 1);
     }
 
+    #[tokio::test]
+    async fn workspace_revoke_stops_runtime_and_requires_explicit_restore() {
+        let home = tempfile::tempdir().expect("user home");
+        let data = tempfile::tempdir().expect("daemon state");
+        let workspace = tempfile::tempdir().expect("workspace");
+        let identity = Arc::new(crate::identity::system_user_identity_at(
+            home.path().to_path_buf(),
+            data.path().to_path_buf(),
+        ));
+        let state = DaemonState::new_with_identity(identity).expect("daemon state");
+        let path = workspace.path().to_string_lossy().into_owned();
+        let original = state.runtime(&path, "terminal").await.expect("runtime");
+        original.manager.create(neurust::session::CreateOptions::default()).await.expect("session");
+
+        state.revoke_workspace(&path).await.expect("stop workspace workers");
+        assert!(original.manager.create(neurust::session::CreateOptions::default()).await.is_err());
+        assert!(state.runtime(&path, "terminal").await.is_err());
+
+        state.restore_workspace(&path).await.expect("restore after ACL grant");
+        let restored = state.runtime(&path, "terminal").await.expect("new runtime");
+        assert!(!Arc::ptr_eq(&original, &restored));
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn system_user_registry_separates_stores_by_authenticated_uid() {
@@ -3768,6 +3894,8 @@ mod tests {
             store: Arc::clone(&store),
             buses: tokio::sync::Mutex::default(),
             runtimes: tokio::sync::Mutex::default(),
+            runtime_gate: tokio::sync::RwLock::default(),
+            revoked_workspaces: tokio::sync::Mutex::default(),
             tasks: tokio::sync::RwLock::new(TaskSnapshot {
                 generation: 1,
                 config: crate::scheduled_tasks::TaskFile::default(),
@@ -3841,6 +3969,8 @@ mod tests {
                 store,
                 buses: tokio::sync::Mutex::default(),
                 runtimes: tokio::sync::Mutex::default(),
+                runtime_gate: tokio::sync::RwLock::default(),
+                revoked_workspaces: tokio::sync::Mutex::default(),
                 tasks: tokio::sync::RwLock::new(TaskSnapshot {
                     generation: 1,
                     config: crate::scheduled_tasks::TaskFile::default(),
@@ -3926,6 +4056,8 @@ mod tests {
             store,
             buses: tokio::sync::Mutex::default(),
             runtimes: tokio::sync::Mutex::default(),
+            runtime_gate: tokio::sync::RwLock::default(),
+            revoked_workspaces: tokio::sync::Mutex::default(),
             tasks: tokio::sync::RwLock::new(TaskSnapshot {
                 generation: 1,
                 config: crate::scheduled_tasks::TaskFile::default(),
@@ -3949,6 +4081,8 @@ mod tests {
             store: Arc::new(neurust_store::Store::memory().expect("shared store")),
             buses: tokio::sync::Mutex::default(),
             runtimes: tokio::sync::Mutex::default(),
+            runtime_gate: tokio::sync::RwLock::default(),
+            revoked_workspaces: tokio::sync::Mutex::default(),
             tasks: tokio::sync::RwLock::new(TaskSnapshot {
                 generation: 0,
                 config: crate::scheduled_tasks::TaskFile::default(),
@@ -3985,6 +4119,8 @@ mod tests {
             store: Arc::new(neurust_store::Store::memory().expect("shared store")),
             buses: tokio::sync::Mutex::default(),
             runtimes: tokio::sync::Mutex::default(),
+            runtime_gate: tokio::sync::RwLock::default(),
+            revoked_workspaces: tokio::sync::Mutex::default(),
             tasks: tokio::sync::RwLock::new(TaskSnapshot {
                 generation: 0,
                 config: crate::scheduled_tasks::TaskFile::default(),
@@ -4032,6 +4168,8 @@ mod tests {
             store: Arc::new(neurust_store::Store::memory().expect("shared store")),
             buses: tokio::sync::Mutex::default(),
             runtimes: tokio::sync::Mutex::default(),
+            runtime_gate: tokio::sync::RwLock::default(),
+            revoked_workspaces: tokio::sync::Mutex::default(),
             tasks: tokio::sync::RwLock::new(TaskSnapshot {
                 generation: 0,
                 config: crate::scheduled_tasks::TaskFile::default(),
@@ -4084,6 +4222,8 @@ mod tests {
             store: Arc::new(neurust_store::Store::memory().expect("shared store")),
             buses: tokio::sync::Mutex::default(),
             runtimes: tokio::sync::Mutex::default(),
+            runtime_gate: tokio::sync::RwLock::default(),
+            revoked_workspaces: tokio::sync::Mutex::default(),
             tasks: tokio::sync::RwLock::new(TaskSnapshot {
                 generation: 0,
                 config: crate::scheduled_tasks::TaskFile::default(),
@@ -4156,6 +4296,8 @@ mod tests {
             store: Arc::new(neurust_store::Store::memory().expect("shared store")),
             buses: tokio::sync::Mutex::default(),
             runtimes: tokio::sync::Mutex::default(),
+            runtime_gate: tokio::sync::RwLock::default(),
+            revoked_workspaces: tokio::sync::Mutex::default(),
             tasks: tokio::sync::RwLock::new(TaskSnapshot {
                 generation: 0,
                 config: crate::scheduled_tasks::TaskFile::default(),
@@ -4205,6 +4347,8 @@ mod tests {
             store: Arc::new(neurust_store::Store::memory().expect("shared store")),
             buses: tokio::sync::Mutex::default(),
             runtimes: tokio::sync::Mutex::default(),
+            runtime_gate: tokio::sync::RwLock::default(),
+            revoked_workspaces: tokio::sync::Mutex::default(),
             tasks: tokio::sync::RwLock::new(TaskSnapshot {
                 generation: 0,
                 config: crate::scheduled_tasks::TaskFile::default(),
@@ -4406,6 +4550,8 @@ mod tests {
             store: Arc::new(neurust_store::Store::memory().expect("shared store")),
             buses: tokio::sync::Mutex::default(),
             runtimes: tokio::sync::Mutex::default(),
+            runtime_gate: tokio::sync::RwLock::default(),
+            revoked_workspaces: tokio::sync::Mutex::default(),
             tasks: tokio::sync::RwLock::new(TaskSnapshot {
                 generation: 0,
                 config: crate::scheduled_tasks::TaskFile::default(),
@@ -5603,6 +5749,41 @@ pub async fn workspace_open(workspace: &std::path::Path) -> Result<serde_json::V
             .and_then(serde_json::Value::as_str)
             .map(str::to_string)
             .unwrap_or_else(|| format!("daemon rejected workspace.open: {}", response.status)));
+    }
+    Ok(response.data)
+}
+
+/// Stop workspace-owned workers and fence future calls until explicit restore.
+pub async fn workspace_revoke(workspace: &std::path::Path) -> Result<serde_json::Value, String> {
+    workspace_access_operation("workspace.revoke", workspace).await
+}
+
+/// Re-enable a revoked workspace after its service-account ACL is restored.
+pub async fn workspace_restore(workspace: &std::path::Path) -> Result<serde_json::Value, String> {
+    workspace_access_operation("workspace.restore", workspace).await
+}
+
+async fn workspace_access_operation(
+    operation: &str,
+    workspace: &std::path::Path,
+) -> Result<serde_json::Value, String> {
+    let response = request(
+        operation,
+        Some(&workspace.to_string_lossy()),
+        None,
+        None,
+        None,
+        None,
+        serde_json::Value::Null,
+    )
+    .await?;
+    if response.protocol != PROTOCOL_VERSION || response.status != "ok" {
+        return Err(response
+            .data
+            .get("error")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("daemon rejected {operation}: {}", response.status)));
     }
     Ok(response.data)
 }
