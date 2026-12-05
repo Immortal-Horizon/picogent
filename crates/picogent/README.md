@@ -17,6 +17,9 @@ From a Picogent checkout:
 cargo install --path crates/picogent --bins
 ```
 
+On Linux, the sandbox proxy helper is statically linked so it can run inside
+container images with different C libraries from the host.
+
 Set the API key for your provider (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, or
 `GEMINI_API_KEY`), configure a model in `picogent.json`, then start the terminal
 interface with:
