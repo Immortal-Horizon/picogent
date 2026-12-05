@@ -106,6 +106,17 @@ struct UserStateRegistry {
     states: tokio::sync::Mutex<std::collections::HashMap<PrincipalId, Arc<DaemonState>>>,
 }
 
+#[cfg(any(unix, test))]
+fn startup_admitted_uids(
+    members: &[(u32, PathBuf)],
+    service_uid: u32,
+) -> std::collections::HashSet<u32> {
+    let mut uids = members.iter().map(|(uid, _)| *uid).collect::<std::collections::HashSet<_>>();
+    uids.insert(service_uid);
+    uids.insert(0);
+    uids
+}
+
 #[cfg(unix)]
 impl UserStateRegistry {
     fn new(state_root: PathBuf) -> Self {
@@ -1547,6 +1558,7 @@ pub async fn serve_system() -> Result<(), String> {
         .map_err(|error| format!("cannot verify system daemon socket: {error}"))?;
     // SAFETY: geteuid reads the effective UID of this service process.
     let service_uid = unsafe { libc::geteuid() };
+    let admitted_uids = startup_admitted_uids(&members, service_uid);
     if !metadata.file_type().is_socket()
         || metadata.uid() != service_uid
         || metadata.gid() != allowed_gid
@@ -1623,6 +1635,10 @@ pub async fn serve_system() -> Result<(), String> {
                     }
                 };
                 let uid = peer.uid();
+                if !admitted_uids.contains(&uid) {
+                    tracing::warn!(uid, "system daemon peer was not admitted at service startup");
+                    continue;
+                }
                 let home = match home_for_uid(uid) {
                     Ok(home) => home,
                     Err(error) => {
@@ -4425,6 +4441,19 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn system_peer_admission_uses_the_startup_membership_snapshot() {
+        let members =
+            vec![(1001, PathBuf::from("/home/alice")), (1002, PathBuf::from("/home/bob"))];
+        let admitted = startup_admitted_uids(&members, 995);
+
+        assert!(admitted.contains(&1001));
+        assert!(admitted.contains(&1002));
+        assert!(admitted.contains(&995));
+        assert!(admitted.contains(&0));
+        assert!(!admitted.contains(&1003));
+    }
 
     #[test]
     fn credential_broker_requires_matching_authenticated_uid() {
