@@ -278,6 +278,16 @@ fn create_args(
             .ok_or_else(|| "approved external mount path is not valid UTF-8".to_owned())?;
         args.push("--volume".into());
         args.push(mount_source(source, destination, workspace.writable)?);
+        if source.to_str() != Some(destination) {
+            args.push("--volume".into());
+            args.push(mount_source(
+                source,
+                source
+                    .to_str()
+                    .ok_or_else(|| "approved external source path is not valid UTF-8".to_owned())?,
+                workspace.writable,
+            )?);
+        }
         #[cfg(target_os = "linux")]
         {
             let origin_destination =
@@ -289,13 +299,17 @@ fn create_args(
     for secret in &workspace.secret_masks {
         let destination =
             secret.to_str().ok_or_else(|| "secret mask path is not valid UTF-8".to_owned())?;
-        if !destination.starts_with("/workspace/") {
-            return Err("secret mask must be below the workspace mount".into());
+        let workspace_alias = destination.starts_with("/workspace/");
+        let external_alias = workspace.external_mounts.iter().any(|(source, _)| {
+            if source.is_file() { secret == source } else { secret.starts_with(source) }
+        });
+        if !workspace_alias && !external_alias {
+            return Err("secret mask is outside admitted workspace and external roots".into());
         }
         args.push("--volume".into());
         args.push(mount_source(Path::new("/dev/null"), destination, false)?);
         #[cfg(target_os = "linux")]
-        {
+        if workspace_alias {
             let origin_destination = workspace_origin_destination(&workspace.root, secret)?;
             args.push("--volume".into());
             args.push(mount_source(Path::new("/dev/null"), &origin_destination, false)?);
@@ -472,6 +486,9 @@ fn verify_inspect(
             .iter()
             .map(|(source, destination)| (source.clone(), destination.clone(), workspace.writable)),
     );
+    expected_mounts.extend(workspace.external_mounts.iter().filter_map(|(source, destination)| {
+        (source != destination).then_some((source.clone(), source.clone(), workspace.writable))
+    }));
     #[cfg(target_os = "linux")]
     for (source, destination) in &workspace.external_mounts {
         let alias = workspace_origin_destination(&workspace.root, destination)?;
@@ -484,7 +501,8 @@ fn verify_inspect(
             .map(|destination| (PathBuf::from("/dev/null"), destination.clone(), false)),
     );
     #[cfg(target_os = "linux")]
-    for destination in &workspace.secret_masks {
+    for destination in workspace.secret_masks.iter().filter(|path| path.starts_with("/workspace/"))
+    {
         let alias = workspace_origin_destination(&workspace.root, destination)?;
         expected_mounts.push((PathBuf::from("/dev/null"), PathBuf::from(alias), false));
     }
@@ -1754,6 +1772,8 @@ mod tests {
     #[test]
     fn container_argv_mirrors_external_mounts_and_secret_masks_at_workspace_origin() {
         let external = tempfile::tempdir().expect("external mount source");
+        let secret = external.path().join(".env");
+        std::fs::write(&secret, b"secret").expect("external secret");
         let plan = ContainerWorkspacePlan {
             root: PathBuf::from("/tmp/private-workspace"),
             writable: true,
@@ -1761,7 +1781,7 @@ mod tests {
                 external.path().to_path_buf(),
                 PathBuf::from("/workspace/external"),
             )],
-            secret_masks: vec![PathBuf::from("/workspace/.env")],
+            secret_masks: vec![PathBuf::from("/workspace/.env"), secret.clone()],
         };
         let args = create_args(
             &format!("sha256:{}", "a".repeat(64)),
@@ -1783,8 +1803,14 @@ mod tests {
             "{}:/tmp/private-workspace/external:rw",
             external.path().display()
         )));
+        assert!(args.contains(&format!(
+            "{}:{}:rw",
+            external.path().display(),
+            external.path().display()
+        )));
         assert!(args.contains(&"/dev/null:/workspace/.env:ro".into()));
         assert!(args.contains(&"/dev/null:/tmp/private-workspace/.env:ro".into()));
+        assert!(args.contains(&format!("/dev/null:{}:ro", secret.display())));
     }
 
     #[cfg(target_os = "linux")]

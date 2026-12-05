@@ -432,7 +432,7 @@ impl WorkspaceGrant {
             .iter()
             .map(|grant| (grant.source_path.clone(), grant.mount_path.clone()))
             .collect();
-        let secret_masks = self
+        let mut secret_masks: Vec<PathBuf> = self
             .sensitive_files
             .iter()
             .filter(|secret| {
@@ -443,6 +443,15 @@ impl WorkspaceGrant {
             })
             .map(|secret| secret.path.clone())
             .collect();
+        let workspace_secret_masks = secret_masks.clone();
+        for secret in &workspace_secret_masks {
+            for grant in &self.external_files {
+                let Ok(relative) = secret.strip_prefix(&grant.mount_path) else { continue };
+                secret_masks.push(grant.source_path.join(relative));
+            }
+        }
+        secret_masks.sort();
+        secret_masks.dedup();
         Ok(ContainerWorkspacePlan {
             root,
             writable: self.access == WorkspaceAccess::ReadWrite,
@@ -724,7 +733,11 @@ fn admitted_external_files(
                 canonical.display()
             ));
         }
-        if protected_runtime_path(&canonical) || reserved_worker_mount_path(&mount_path) {
+        if protected_runtime_path(&canonical)
+            || canonical == Path::new("/workspace")
+            || canonical.starts_with("/workspace")
+            || reserved_worker_mount_path(&mount_path)
+        {
             return Err(format!(
                 "approved external target {} overlaps a host-owned runtime mount",
                 mount_path.display()
@@ -2100,6 +2113,25 @@ fn bubblewrap_arguments_with_entrypoint(
                 grant.source.as_raw_fd().to_string().into(),
                 grant.mount_path.as_os_str().into(),
             ]);
+            if grant.source_path != grant.mount_path {
+                let mut ancestors = grant.source_path.ancestors().collect::<Vec<_>>();
+                ancestors.reverse();
+                for ancestor in
+                    ancestors.into_iter().skip(1).take_while(|path| *path != grant.source_path)
+                {
+                    if !protected_runtime_path(ancestor)
+                        && !fixed_runtime_directory(ancestor)
+                        && created_directories.insert(ancestor.to_path_buf())
+                    {
+                        args.extend(["--dir".into(), ancestor.as_os_str().into()]);
+                    }
+                }
+                args.extend([
+                    bind_flag.into(),
+                    grant.source.as_raw_fd().to_string().into(),
+                    grant.source_path.as_os_str().into(),
+                ]);
+            }
             if let Some(origin) = workspace_origin.as_deref() {
                 let relative = grant
                     .mount_path
@@ -2125,6 +2157,11 @@ fn bubblewrap_arguments_with_entrypoint(
             continue;
         }
         args.extend(["--ro-bind".into(), "/dev/null".into(), secret.path.as_os_str().into()]);
+        for grant in &workspace.external_files {
+            let Ok(relative) = secret.path.strip_prefix(&grant.mount_path) else { continue };
+            let external_secret = grant.source_path.join(relative);
+            args.extend(["--ro-bind".into(), "/dev/null".into(), external_secret.into()]);
+        }
         if let Some(origin) = workspace_origin.as_deref() {
             let relative = secret
                 .path
@@ -3031,6 +3068,11 @@ mod tests {
                     workspace.join(".external/approved.txt").to_str().unwrap(),
                 ]
         }));
+        assert!(
+            args.windows(3).any(|triple| {
+                triple == ["--ro-bind-fd", fd.as_str(), secret.to_str().unwrap()]
+            })
+        );
         let executable_fd = grant.executable_files[0].source.as_raw_fd().to_string();
         assert!(args.windows(3).any(|triple| {
             triple == ["--ro-bind-fd", executable_fd.as_str(), "/run/agent/executables/0"]
