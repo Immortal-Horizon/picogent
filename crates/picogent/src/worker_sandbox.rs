@@ -656,6 +656,7 @@ fn fixed_runtime_directory(path: &Path) -> bool {
 pub(crate) enum ToolExecutionRoute {
     Worker,
     DaemonService,
+    ContainerService,
     Reject,
 }
 
@@ -664,6 +665,8 @@ pub(crate) fn execution_route(tool: &dyn Tool, input: &serde_json::Value) -> Too
         ToolExecutionRoute::DaemonService
     } else if tool.worker_spec().is_some() {
         ToolExecutionRoute::Worker
+    } else if tool.container_run_request(input).is_some() {
+        ToolExecutionRoute::ContainerService
     } else if tool.runs_in_daemon() {
         ToolExecutionRoute::DaemonService
     } else {
@@ -1751,22 +1754,18 @@ mod tests {
     }
 
     #[test]
-    fn container_sandbox_tool_stays_closed_until_its_runtime_has_a_trusted_route() {
+    fn container_sandbox_tool_uses_a_distinct_runtime_service_route() {
         let sandbox = neurust_tools::tool::sandbox::SandboxTool::default();
         for input in [
             serde_json::json!({"code": "print(1)"}),
             serde_json::json!({"code": "print(1)", "network": true}),
             serde_json::json!({"code": "print(1)", "readWriteWorkspace": true}),
-            serde_json::json!({
-                "code": "print(1)",
-                "network": true,
-                "readWriteWorkspace": true
-            }),
+            serde_json::Value::Null,
         ] {
             assert_eq!(
                 execution_route(&sandbox, &input),
-                ToolExecutionRoute::Reject,
-                "container sandbox request must not bypass the reviewed route: {input}"
+                ToolExecutionRoute::ContainerService,
+                "container sandbox request must use its dedicated route: {input}"
             );
         }
     }

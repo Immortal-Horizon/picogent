@@ -855,6 +855,12 @@ impl ToolExecutor for UnsupportedSandboxExecutor {
                     return tool.execute_with_capabilities(context, input, _capabilities).await;
                 }
                 ToolExecutionRoute::Worker | ToolExecutionRoute::Reject => {}
+                ToolExecutionRoute::ContainerService => {
+                    return Err(Error::tool(
+                        tool.name(),
+                        "the verified container runtime service is unavailable on this platform",
+                    ));
+                }
             }
             Err(Error::tool(tool.name(), "verified worker sandbox is unavailable on this platform"))
         })

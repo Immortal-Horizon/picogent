@@ -1232,6 +1232,12 @@ impl ToolExecutor for LinuxSandboxExecutor {
                         "has no verified isolated worker contract",
                     ));
                 }
+                ToolExecutionRoute::ContainerService => {
+                    return Err(Error::tool(
+                        tool.name(),
+                        "the verified container runtime service is unavailable",
+                    ));
+                }
                 ToolExecutionRoute::Worker => {}
             }
             self.execute_worker(tool.clone(), context, input, capabilities)
