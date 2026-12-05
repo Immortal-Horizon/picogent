@@ -294,6 +294,8 @@ fn verify_inspect(
     let host = container
         .get("HostConfig")
         .ok_or_else(|| "Podman inspect omitted HostConfig".to_owned())?;
+    // Rootless Podman does not report keep-id in UsernsMode; create_args pins
+    // that option and this inspection verifies the effective container user.
     let empty_or_null_array = |field: &str| match host.get(field) {
         None | Some(Value::Null) => true,
         Some(Value::Array(values)) => values.is_empty(),
@@ -310,7 +312,6 @@ fn verify_inspect(
     let readonly = host.get("ReadonlyRootfs").and_then(Value::as_bool);
     let cap_drop = host.get("CapDrop").and_then(Value::as_array);
     let security = host.get("SecurityOpt").and_then(Value::as_array);
-    let user_namespace = host.get("UsernsMode").and_then(Value::as_str);
     let shm_size = host.get("ShmSize").and_then(Value::as_u64);
     let tmpfs_policy =
         host.get("Tmpfs").and_then(|value| value.get("/tmp")).and_then(Value::as_str).is_some_and(
@@ -339,7 +340,6 @@ fn verify_inspect(
         || !namespace_is_private("IpcMode")
         || !namespace_is_private("UTSMode")
         || !namespace_is_private("CgroupnsMode")
-        || user_namespace != Some("keep-id:uid=65534,gid=65534")
         || shm_size != Some(64 * 1024 * 1024)
         || !tmpfs_policy
         || !cap_drop.is_some_and(|values| values.iter().any(|value| value.as_str() == Some("ALL")))
@@ -1762,7 +1762,7 @@ mod tests {
                     "PidsLimit": limits.process_count,
                     "NetworkMode": "none",
                     "ReadonlyRootfs": true,
-                    "UsernsMode": "keep-id:uid=65534,gid=65534",
+                    "UsernsMode": "",
                     "Privileged": false,
                     "ShmSize": 64 * 1024 * 1024,
                     "Tmpfs": {"/tmp": "rw,noexec,nosuid,nodev,size=64m"},
