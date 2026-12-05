@@ -25,7 +25,20 @@ pub enum ConfigArea {
 pub struct ConfigSnapshot {
     pub tree: Value,
     pub layers: Vec<ConfigSnapshotLayer>,
+    #[serde(default)]
+    pub assets: Vec<ConfigSnapshotAsset>,
 }
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct ConfigSnapshotAsset {
+    /// Path relative to the user's Picogent config directory.
+    pub path: PathBuf,
+    pub contents: String,
+}
+
+const MAX_CONFIG_ASSET_COUNT: usize = 128;
+const MAX_CONFIG_ASSET_BYTES: usize = 64 * 1024;
+const MAX_CONFIG_ASSETS_BYTES: usize = 512 * 1024;
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct ConfigSnapshotLayer {
@@ -110,6 +123,7 @@ impl ConfigWalk {
                     values: redact_provider_secrets(&layer.values),
                 })
                 .collect(),
+            assets: Vec::new(),
         }
     }
 
@@ -154,6 +168,61 @@ impl ConfigWalk {
         })
     }
 
+    /// Applies the daemon's trusted system layer to the client-owned view while
+    /// retaining local source text and the local Neurust search directories.
+    pub fn merge_daemon_system_layer(
+        &mut self,
+        snapshot: &ConfigSnapshot,
+        identity: &neurust::Identity,
+    ) -> Result<(), String> {
+        let system_layers = snapshot
+            .layers
+            .iter()
+            .filter(|layer| layer.area == ConfigArea::System)
+            .cloned()
+            .collect::<Vec<_>>();
+        let system_dir = crate::paths::system_config_dir();
+        for layer in &system_layers {
+            let expected = layer.path.parent() == Some(system_dir.as_path())
+                && layer.path.file_name().is_some_and(|file| {
+                    file.to_str().is_some_and(|name| {
+                        identity.config_files().iter().any(|candidate| candidate == name)
+                    })
+                });
+            if !expected || contains_provider_secret(&layer.values) {
+                return Err("daemon returned an invalid system config layer".into());
+            }
+        }
+        let mut layers = system_layers
+            .into_iter()
+            .map(|layer| ConfigLayer {
+                area: layer.area,
+                path: layer.path,
+                contents: String::new(),
+                values: layer.values,
+            })
+            .collect::<Vec<_>>();
+        layers.extend(self.layers.iter().filter(|layer| layer.area != ConfigArea::System).cloned());
+        let mut merged = Map::new();
+        for layer in &layers {
+            neurust::config::merge_into(&mut merged, layer.values.clone());
+        }
+        let tree = Value::Object(merged);
+        let dirs = self.structured.dirs.clone();
+        let mut structured: neurust::config::Config =
+            serde_json::from_value(tree.clone()).map_err(|error| error.to_string())?;
+        structured.document = tree.clone();
+        structured.sources = layers.iter().map(|layer| layer.path.clone()).collect();
+        structured.dirs = dirs;
+        self.system_security_policy = system_security_policy(&layers)?;
+        self.values.clear();
+        flatten("", &tree, &mut self.values);
+        self.tree = tree;
+        self.layers = layers;
+        self.structured = structured;
+        Ok(())
+    }
+
     pub fn from_config(
         config: &neurust::config::Config,
         identity: &neurust::Identity,
@@ -174,7 +243,9 @@ impl ConfigWalk {
         if walk.layers.iter().any(|layer| layer.area == ConfigArea::System) {
             return Err("client config snapshot unexpectedly contains a system layer".into());
         }
-        checked_config_snapshot(walk.redacted_snapshot())
+        let mut snapshot = walk.redacted_snapshot();
+        snapshot.assets = collect_client_config_assets(identity, &walk.tree)?;
+        checked_config_snapshot(snapshot)
     }
 
     /// Loads user and project config with source text for client-owned edits.
@@ -199,6 +270,11 @@ impl ConfigWalk {
             return Err("client config snapshot must not contain a system layer".into());
         }
         validate_client_snapshot_paths(&snapshot.layers, identity, cwd)?;
+        validate_client_snapshot_assets(
+            &snapshot.assets,
+            &snapshot.tree,
+            &identity.paths().config_dir,
+        )?;
         let mut merged = Map::new();
         for layer in &snapshot.layers {
             let values = layer.values.as_object().ok_or_else(|| {
@@ -209,8 +285,33 @@ impl ConfigWalk {
         if Value::Object(merged) != snapshot.tree {
             return Err("client config snapshot tree does not match its ordered layers".into());
         }
-        let mut walk = Self::from_snapshot(snapshot, identity, cwd)?;
-        walk.system_security_policy = load_system_security_policy(identity)?;
+        let mut layers = Vec::new();
+        if let Some(system) = load_system_config_layer(identity)? {
+            layers.push(ConfigSnapshotLayer {
+                area: ConfigArea::System,
+                path: system.path,
+                values: system.values,
+            });
+        }
+        layers.extend(snapshot.layers);
+        let mut merged = Map::new();
+        for layer in &layers {
+            let values = layer.values.as_object().ok_or_else(|| {
+                format!("config layer {} must be an object", layer.path.display())
+            })?;
+            neurust::config::merge_into(&mut merged, Value::Object(values.clone()));
+        }
+        let asset_dir = materialize_client_config_assets(identity, cwd, &snapshot.assets)?;
+        let mut walk = Self::from_snapshot(
+            checked_config_snapshot(ConfigSnapshot {
+                tree: Value::Object(merged),
+                layers,
+                assets: Vec::new(),
+            })?,
+            identity,
+            cwd,
+        )?;
+        walk.structured.dirs = runtime_config_dirs(identity, cwd, &asset_dir);
         Ok(walk)
     }
 
@@ -776,6 +877,306 @@ fn validate_client_snapshot_paths(
     Ok(())
 }
 
+fn collect_client_config_assets(
+    identity: &neurust::Identity,
+    tree: &Value,
+) -> Result<Vec<ConfigSnapshotAsset>, String> {
+    let root = &identity.paths().config_dir;
+    let mut paths = Vec::new();
+    for directory in ["agent", "agents", "mode", "modes"] {
+        collect_markdown_files(&root.join(directory), 0, &mut paths)?;
+    }
+    for entry in tree.get("instructions").and_then(Value::as_array).into_iter().flatten() {
+        let Some(entry) = entry.as_str() else { continue };
+        if entry.contains('*') || entry.contains('?') || entry.contains('[') {
+            let matches = neurust::util::glob_files(root, entry, MAX_CONFIG_ASSET_COUNT + 1);
+            paths.extend(matches.into_iter().filter(|path| {
+                path.starts_with(root)
+                    && path.extension().is_some_and(|extension| extension == "md")
+            }));
+        } else {
+            let path = Path::new(entry);
+            let path = if path.is_absolute() { path.to_path_buf() } else { root.join(path) };
+            if path.starts_with(root) && path.extension().is_some_and(|ext| ext == "md") {
+                paths.push(path);
+            }
+        }
+    }
+    paths.sort();
+    paths.dedup();
+    if paths.len() > MAX_CONFIG_ASSET_COUNT {
+        return Err(format!("user config assets exceed the {MAX_CONFIG_ASSET_COUNT} file limit"));
+    }
+    let mut total = 0usize;
+    let mut assets = Vec::with_capacity(paths.len());
+    for path in paths {
+        let relative = path
+            .strip_prefix(root)
+            .map_err(|_| "user config asset escaped its config directory".to_string())?;
+        validate_config_asset_path(relative)?;
+        let metadata = fs::symlink_metadata(&path).map_err(|error| {
+            format!("cannot inspect user config asset {}: {error}", path.display())
+        })?;
+        if !metadata.file_type().is_file() {
+            continue;
+        }
+        if metadata.len() as usize > MAX_CONFIG_ASSET_BYTES {
+            return Err(format!(
+                "user config asset {} exceeds the per-file size limit",
+                path.display()
+            ));
+        }
+        let contents = fs::read_to_string(&path).map_err(|error| {
+            format!("cannot read user config asset {}: {error}", path.display())
+        })?;
+        total = total.saturating_add(contents.len());
+        if total > MAX_CONFIG_ASSETS_BYTES {
+            return Err(format!(
+                "user config assets exceed the {MAX_CONFIG_ASSETS_BYTES} byte limit"
+            ));
+        }
+        assets.push(ConfigSnapshotAsset { path: relative.to_path_buf(), contents });
+    }
+    Ok(assets)
+}
+
+fn collect_markdown_files(
+    directory: &Path,
+    depth: usize,
+    paths: &mut Vec<PathBuf>,
+) -> Result<(), String> {
+    if depth > 16 {
+        return Err(format!(
+            "user config asset directory is nested too deeply: {}",
+            directory.display()
+        ));
+    }
+    let metadata = match fs::symlink_metadata(directory) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => {
+            return Err(format!(
+                "cannot inspect user config asset directory {}: {error}",
+                directory.display()
+            ));
+        }
+    };
+    if !metadata.file_type().is_dir() {
+        return Ok(());
+    }
+    for entry in fs::read_dir(directory).map_err(|error| {
+        format!("cannot read user config asset directory {}: {error}", directory.display())
+    })? {
+        let entry = entry.map_err(|error| error.to_string())?;
+        let path = entry.path();
+        let metadata = fs::symlink_metadata(&path).map_err(|error| {
+            format!("cannot inspect user config asset {}: {error}", path.display())
+        })?;
+        if metadata.file_type().is_symlink() {
+            continue;
+        }
+        if metadata.file_type().is_dir() {
+            collect_markdown_files(&path, depth + 1, paths)?;
+        } else if metadata.file_type().is_file() && path.extension().is_some_and(|ext| ext == "md")
+        {
+            paths.push(path);
+        }
+        if paths.len() > MAX_CONFIG_ASSET_COUNT {
+            return Err(format!(
+                "user config assets exceed the {MAX_CONFIG_ASSET_COUNT} file limit"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_config_asset_path(path: &Path) -> Result<(), String> {
+    if path.is_absolute()
+        || path.extension().is_none_or(|extension| extension != "md")
+        || path.components().any(|component| !matches!(component, std::path::Component::Normal(_)))
+    {
+        return Err(format!("invalid user config asset path: {}", path.display()));
+    }
+    Ok(())
+}
+
+fn materialize_client_config_assets(
+    identity: &neurust::Identity,
+    workspace: &Path,
+    assets: &[ConfigSnapshotAsset],
+) -> Result<PathBuf, String> {
+    use sha2::Digest;
+
+    let assets = validate_config_assets(assets)?;
+    let mut hasher = sha2::Sha256::new();
+    for asset in &assets {
+        hasher.update(asset.path.to_string_lossy().as_bytes());
+        hasher.update([0]);
+        hasher.update(asset.contents.as_bytes());
+        hasher.update([0]);
+    }
+    let version = hasher.finalize().iter().map(|byte| format!("{byte:02x}")).collect::<String>();
+    let workspace_hash = sha2::Sha256::digest(workspace.to_string_lossy().as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    let root = identity
+        .paths()
+        .data_dir
+        .join("workspace-config-assets")
+        .join(workspace_hash)
+        .join(version);
+    fs::create_dir_all(&root).map_err(|error| {
+        format!("cannot create workspace config asset store {}: {error}", root.display())
+    })?;
+    let metadata = fs::symlink_metadata(&root).map_err(|error| {
+        format!("cannot inspect workspace config asset store {}: {error}", root.display())
+    })?;
+    if !metadata.file_type().is_dir() {
+        return Err(format!("refusing unsafe workspace config asset store {}", root.display()));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).map_err(|error| {
+            format!("cannot protect workspace config asset store {}: {error}", root.display())
+        })?;
+    }
+    for asset in assets {
+        let path = root.join(&asset.path);
+        let parent = path.parent().expect("validated asset path has a parent");
+        ensure_config_asset_parent(&root, parent)?;
+        if let Ok(metadata) = fs::symlink_metadata(&path)
+            && !metadata.file_type().is_file()
+        {
+            return Err(format!("refusing unsafe workspace config asset {}", path.display()));
+        }
+        atomic_write(&path, asset.contents.as_bytes())?;
+    }
+    Ok(root)
+}
+
+fn ensure_config_asset_parent(root: &Path, parent: &Path) -> Result<(), String> {
+    let relative = parent
+        .strip_prefix(root)
+        .map_err(|_| "workspace config asset parent escaped its store".to_string())?;
+    let mut current = root.to_path_buf();
+    for component in relative.components() {
+        let std::path::Component::Normal(component) = component else {
+            return Err("workspace config asset parent has an invalid component".into());
+        };
+        current.push(component);
+        match fs::symlink_metadata(&current) {
+            Ok(metadata) if metadata.file_type().is_dir() => {}
+            Ok(_) => {
+                return Err(format!(
+                    "refusing unsafe workspace config asset directory {}",
+                    current.display()
+                ));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                fs::create_dir(&current).map_err(|error| {
+                    format!(
+                        "cannot create workspace config asset directory {}: {error}",
+                        current.display()
+                    )
+                })?;
+            }
+            Err(error) => {
+                return Err(format!(
+                    "cannot inspect workspace config asset directory {}: {error}",
+                    current.display()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_config_assets(
+    assets: &[ConfigSnapshotAsset],
+) -> Result<Vec<ConfigSnapshotAsset>, String> {
+    if assets.len() > MAX_CONFIG_ASSET_COUNT {
+        return Err(format!("user config assets exceed the {MAX_CONFIG_ASSET_COUNT} file limit"));
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut total = 0usize;
+    for asset in assets {
+        validate_config_asset_path(&asset.path)?;
+        if !seen.insert(&asset.path) {
+            return Err(format!("duplicate user config asset path: {}", asset.path.display()));
+        }
+        if asset.contents.len() > MAX_CONFIG_ASSET_BYTES {
+            return Err(format!(
+                "user config asset {} exceeds the per-file size limit",
+                asset.path.display()
+            ));
+        }
+        total = total.saturating_add(asset.contents.len());
+    }
+    if total > MAX_CONFIG_ASSETS_BYTES {
+        return Err(format!("user config assets exceed the {MAX_CONFIG_ASSETS_BYTES} byte limit"));
+    }
+    let mut assets = assets.to_vec();
+    assets.sort_by(|left, right| left.path.cmp(&right.path));
+    Ok(assets)
+}
+
+fn validate_client_snapshot_assets(
+    assets: &[ConfigSnapshotAsset],
+    tree: &Value,
+    config_dir: &Path,
+) -> Result<(), String> {
+    let instruction_entries = tree
+        .get("instructions")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect::<Vec<_>>();
+    for asset in assets {
+        let path = asset.path.to_string_lossy().replace('\\', "/");
+        let is_agent_asset = asset.path.components().next().is_some_and(|component| {
+            matches!(component, std::path::Component::Normal(name) if name.to_str().is_some_and(|name| ["agent", "agents", "mode", "modes"].contains(&name)))
+        });
+        let is_instruction_asset = instruction_entries.iter().any(|entry| {
+            let configured = Path::new(entry);
+            let configured = if configured.is_absolute() {
+                let Ok(relative) = configured.strip_prefix(config_dir) else { return false };
+                relative.to_string_lossy().replace('\\', "/")
+            } else {
+                configured.to_string_lossy().replace('\\', "/")
+            };
+            if configured.contains('*') || configured.contains('?') {
+                neurust::util::wildcard_match(&path, &configured)
+            } else {
+                configured == path
+            }
+        });
+        if !is_agent_asset && !is_instruction_asset {
+            return Err(format!(
+                "user config asset is not referenced by config: {}",
+                asset.path.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn runtime_config_dirs(
+    identity: &neurust::Identity,
+    cwd: &Path,
+    user_asset_dir: &Path,
+) -> Vec<PathBuf> {
+    let mut dirs = vec![crate::paths::system_config_dir(), user_asset_dir.to_path_buf()];
+    for directory in neurust::config::project_dirs(cwd) {
+        let mut candidates = vec![directory.join(identity.project_dir())];
+        candidates.extend(identity.config_dirs().iter().map(|name| directory.join(name)));
+        dirs.push(candidates.into_iter().find(|path| path.is_dir()).unwrap_or(directory));
+    }
+    dirs
+}
+
 fn normalize_absolute_path(path: &Path) -> Option<PathBuf> {
     if !path.is_absolute() {
         return None;
@@ -842,9 +1243,7 @@ fn validate_system_config_source(path: &Path, system_dir: &Path) -> Result<(), S
     }
 }
 
-fn load_system_security_policy(
-    identity: &neurust::Identity,
-) -> Result<crate::security_policy::SystemSecurityPolicy, String> {
+fn load_system_config_layer(identity: &neurust::Identity) -> Result<Option<ConfigLayer>, String> {
     let directory = crate::paths::system_config_dir();
     for name in identity.config_files() {
         let path = directory.join(name);
@@ -872,9 +1271,9 @@ fn load_system_security_policy(
                 path.display()
             ));
         }
-        return crate::security_policy::SystemSecurityPolicy::from_config(&values);
+        return Ok(Some(ConfigLayer { area: ConfigArea::System, path, values, contents }));
     }
-    Ok(crate::security_policy::SystemSecurityPolicy::default())
+    Ok(None)
 }
 
 fn merge_provider_update(
@@ -1169,6 +1568,7 @@ mod tests {
         let snapshot = ConfigSnapshot {
             tree: json!({"large": "x".repeat(MAX_CONFIG_SNAPSHOT_BYTES)}),
             layers: vec![],
+            assets: vec![],
         };
 
         let error = checked_config_snapshot(snapshot).unwrap_err();
@@ -1219,6 +1619,111 @@ mod tests {
                 .as_bool()
                 .unwrap()
         );
+    }
+
+    #[test]
+    fn ui_config_merges_daemon_system_values_without_losing_client_sources() {
+        let root = tempfile::tempdir().unwrap();
+        let config_dir = root.path().join("config");
+        let workspace = root.path().join("workspace");
+        std::fs::create_dir_all(&config_dir).unwrap();
+        std::fs::create_dir_all(&workspace).unwrap();
+        let global_config = config_dir.join("picogent.json");
+        let text = "{\"model\":\"provider/user\"}";
+        std::fs::write(&global_config, text).unwrap();
+        let identity = neurust::identity::Identity::new(
+            "picogent",
+            env!("CARGO_PKG_VERSION"),
+            neurust::identity::Paths {
+                home: root.path().to_path_buf(),
+                config_dir,
+                data_dir: root.path().join("data"),
+                state_dir: root.path().join("state"),
+                cache_dir: root.path().join("cache"),
+                database: root.path().join("data/picogent.db"),
+            },
+        );
+        let mut walk = ConfigWalk::load_client(&identity, &workspace).unwrap();
+        let system_path = crate::paths::system_config_dir().join(&identity.config_files()[0]);
+        let system_snapshot = ConfigSnapshot {
+            tree: json!({"model":"provider/admin","smallModel":"provider/fast"}),
+            layers: vec![ConfigSnapshotLayer {
+                area: ConfigArea::System,
+                path: system_path.clone(),
+                values: json!({"model":"provider/admin","smallModel":"provider/fast"}),
+            }],
+            assets: vec![],
+        };
+
+        walk.merge_daemon_system_layer(&system_snapshot, &identity).unwrap();
+
+        assert_eq!(walk.structured.model.as_deref(), Some("provider/user"));
+        assert_eq!(walk.structured.small_model.as_deref(), Some("provider/fast"));
+        assert_eq!(walk.layers[0].area, ConfigArea::System);
+        assert_eq!(walk.layers[0].path, system_path);
+        assert_eq!(walk.layers[1].path, global_config);
+        assert_eq!(walk.layers[1].contents, text);
+    }
+
+    #[test]
+    fn client_snapshot_carries_bounded_agent_and_instruction_assets() {
+        let root = tempfile::tempdir().unwrap();
+        let config_dir = root.path().join("config");
+        let workspace = root.path().join("workspace");
+        std::fs::create_dir_all(config_dir.join("agents")).unwrap();
+        std::fs::create_dir_all(config_dir.join("guidance")).unwrap();
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::write(
+            config_dir.join("picogent.json"),
+            r#"{"instructions":["guidance/guide.md"]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            config_dir.join("agents/reviewer.md"),
+            "---\nname: Reviewer\n---\nReview code.",
+        )
+        .unwrap();
+        std::fs::write(config_dir.join("guidance/guide.md"), "Follow the local guide.").unwrap();
+        std::fs::write(config_dir.join("unreferenced.md"), "Do not include this.").unwrap();
+        let identity = neurust::identity::Identity::new(
+            "picogent",
+            env!("CARGO_PKG_VERSION"),
+            neurust::identity::Paths {
+                home: root.path().to_path_buf(),
+                config_dir: config_dir.clone(),
+                data_dir: root.path().join("data"),
+                state_dir: root.path().join("state"),
+                cache_dir: root.path().join("cache"),
+                database: root.path().join("data/picogent.db"),
+            },
+        );
+
+        let snapshot = ConfigWalk::client_snapshot(&identity, &workspace).unwrap();
+
+        assert_eq!(snapshot.assets.len(), 2);
+        assert!(snapshot.assets.iter().any(|asset| asset.path == Path::new("agents/reviewer.md")));
+        assert!(snapshot.assets.iter().any(|asset| asset.path == Path::new("guidance/guide.md")));
+        assert!(!snapshot.assets.iter().any(|asset| asset.path == Path::new("unreferenced.md")));
+        let walk = ConfigWalk::from_client_snapshot(snapshot, &identity, &workspace).unwrap();
+        let user_assets = walk.structured.dirs.get(1).unwrap();
+        assert!(user_assets.join("agents/reviewer.md").is_file());
+        assert_eq!(
+            std::fs::read_to_string(user_assets.join("guidance/guide.md")).unwrap(),
+            "Follow the local guide."
+        );
+    }
+
+    #[test]
+    fn client_config_asset_validation_rejects_traversal_and_oversized_assets() {
+        let traversal =
+            ConfigSnapshotAsset { path: PathBuf::from("../outside.md"), contents: String::new() };
+        assert!(validate_config_assets(&[traversal]).is_err());
+
+        let oversized = ConfigSnapshotAsset {
+            path: PathBuf::from("agents/large.md"),
+            contents: "x".repeat(MAX_CONFIG_ASSET_BYTES + 1),
+        };
+        assert!(validate_config_assets(&[oversized]).is_err());
     }
 
     #[test]
@@ -1305,6 +1810,7 @@ mod tests {
                 path: missing.clone(),
                 values: json!({"model": "example/model"}),
             }],
+            assets: vec![],
         };
         let identity = crate::identity::identity();
 

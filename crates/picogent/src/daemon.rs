@@ -4038,9 +4038,16 @@ mod tests {
         let data = tempfile::tempdir().expect("daemon state");
         let workspace = tempfile::tempdir().expect("workspace");
         let config_dir = home.path().join(".config/picogent");
-        std::fs::create_dir_all(&config_dir).expect("user config directory");
-        std::fs::write(config_dir.join("picogent.json"), r#"{"model":"provider/model"}"#)
-            .expect("user config");
+        std::fs::create_dir_all(config_dir.join("agents")).expect("user config directory");
+        std::fs::write(
+            config_dir.join("picogent.json"),
+            r#"{"model":"provider/model","instructions":["notes.md"]}"#,
+        )
+        .expect("user config");
+        std::fs::write(config_dir.join("agents/reviewer.md"), "---\nname: Reviewer\n---\nReview.")
+            .expect("user agent asset");
+        std::fs::write(config_dir.join("notes.md"), "User-level instructions.")
+            .expect("user instruction asset");
         let identity = Arc::new(crate::identity::system_user_identity_at(
             home.path().to_path_buf(),
             data.path().to_path_buf(),
@@ -4050,6 +4057,10 @@ mod tests {
                 .expect("client snapshot");
         std::fs::remove_file(config_dir.join("picogent.json"))
             .expect("daemon must not need the user's config file");
+        std::fs::remove_dir_all(config_dir.join("agents"))
+            .expect("daemon must not need the user's agent files");
+        std::fs::remove_file(config_dir.join("notes.md"))
+            .expect("daemon must not need the user's instruction files");
         let first =
             DaemonState::new_with_identity(Arc::clone(&identity)).expect("first daemon state");
         let path = workspace.path().to_string_lossy().into_owned();
@@ -4058,15 +4069,28 @@ mod tests {
             .await
             .expect("persist client snapshot");
 
-        let restarted = DaemonState::new_with_identity(identity).expect("restarted daemon state");
+        let restarted =
+            DaemonState::new_with_identity(Arc::clone(&identity)).expect("restarted daemon state");
         let restored = restarted
             .client_config_snapshot(workspace.path())
             .await
             .expect("load persisted snapshot")
             .expect("snapshot is present after restart");
         assert_eq!(
-            serde_json::to_value(restored).unwrap(),
+            serde_json::to_value(&restored).unwrap(),
             serde_json::to_value(submitted).unwrap()
+        );
+        let runtime_config = crate::config_model::ConfigWalk::from_client_snapshot(
+            restored,
+            &identity,
+            workspace.path(),
+        )
+        .expect("restore runtime config assets");
+        let user_assets = runtime_config.structured.dirs.get(1).expect("user asset dir");
+        assert!(user_assets.join("agents/reviewer.md").is_file());
+        assert_eq!(
+            std::fs::read_to_string(user_assets.join("notes.md")).unwrap(),
+            "User-level instructions."
         );
     }
 
