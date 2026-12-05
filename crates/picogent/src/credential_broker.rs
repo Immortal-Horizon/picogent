@@ -6,6 +6,10 @@
 
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::sync::{mpsc, oneshot};
 
 pub const BROKER_PROTOCOL_VERSION: u16 = 1;
 pub const MAX_BROKER_SECRET_BYTES: usize = 64 * 1024;
@@ -59,6 +63,163 @@ pub struct BrokerResponse {
     pub result: Result<Option<String>, String>,
 }
 
+pub(crate) struct PendingCommand {
+    request: BrokerRequest,
+    response: oneshot::Sender<Result<Option<String>, String>>,
+}
+
+/// Handle to one authenticated per-user helper connection.
+pub(crate) struct BrokerClient {
+    commands: mpsc::Sender<PendingCommand>,
+    next_id: AtomicU64,
+    shutdown: tokio::sync::watch::Sender<bool>,
+}
+
+impl BrokerClient {
+    pub(crate) fn channel()
+    -> (Arc<Self>, mpsc::Receiver<PendingCommand>, tokio::sync::watch::Receiver<bool>) {
+        let (commands, receiver) = mpsc::channel(32);
+        let (shutdown, stopped) = tokio::sync::watch::channel(false);
+        (Arc::new(Self { commands, next_id: AtomicU64::new(1), shutdown }), receiver, stopped)
+    }
+
+    pub(crate) fn close(&self) {
+        let _ = self.shutdown.send(true);
+    }
+
+    pub(crate) async fn call(
+        &self,
+        operation: BrokerOperation,
+        provider: &str,
+        scope: &std::path::Path,
+        field: BrokerField,
+        secret: Option<String>,
+    ) -> Result<Option<String>, String> {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        if id == 0 || id == u64::MAX {
+            return Err("credential broker request ID space exhausted".into());
+        }
+        let request = BrokerRequest {
+            id,
+            operation,
+            provider: provider.to_owned(),
+            scope: scope.to_path_buf(),
+            field,
+            secret,
+        };
+        request.validate()?;
+        let (response, receiver) = oneshot::channel();
+        self.commands
+            .send(PendingCommand { request, response })
+            .await
+            .map_err(|_| "per-user credential broker is disconnected".to_string())?;
+        tokio::time::timeout(std::time::Duration::from_secs(30), receiver)
+            .await
+            .map_err(|_| "per-user credential broker request timed out".to_string())?
+            .map_err(|_| "per-user credential broker disconnected before replying".to_string())?
+    }
+}
+
+/// Serves one registered helper connection until either side disconnects.
+/// Every pending request is failed when the stream ends so callers never wait
+/// forever on a vanished login service.
+pub(crate) async fn serve<S>(
+    stream: S,
+    mut commands: mpsc::Receiver<PendingCommand>,
+    mut stopped: tokio::sync::watch::Receiver<bool>,
+) -> Result<(), String>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let (reader, mut writer) = tokio::io::split(stream);
+    let (incoming_tx, mut incoming_rx) = mpsc::channel(32);
+    let reader_task = tokio::spawn(async move {
+        let mut reader = reader;
+        loop {
+            let result = read_response(&mut reader).await;
+            let disconnected = result.is_err();
+            if incoming_tx.send(result).await.is_err() || disconnected {
+                return;
+            }
+        }
+    });
+    let mut pending = std::collections::HashMap::new();
+    let result = loop {
+        tokio::select! {
+            changed = stopped.changed() => {
+                if changed.is_err() || *stopped.borrow() {
+                    break Err("per-user credential broker registration was replaced".into());
+                }
+            }
+            command = commands.recv() => {
+                let Some(command) = command else {
+                    break Err("per-user credential broker was unregistered".into());
+                };
+                let id = command.request.id;
+                if pending.insert(id, command.response).is_some() {
+                    break Err("duplicate credential broker request ID".into());
+                }
+                if let Err(error) = write_frame(&mut writer, &command.request).await {
+                    break Err(error);
+                }
+            }
+            response = incoming_rx.recv() => {
+                match response {
+                    Some(Ok(response)) => {
+                        if let Err(error) = response.validate() {
+                            break Err(error);
+                        }
+                        let Some(sender) = pending.remove(&response.id) else {
+                            break Err("credential broker returned an unknown request ID".into());
+                        };
+                        let _ = sender.send(response.result);
+                    }
+                    Some(Err(error)) => break Err(error),
+                    None => break Err("credential broker connection closed".into()),
+                }
+            }
+        }
+    };
+    reader_task.abort();
+    for (_, response) in pending {
+        let _ = response.send(Err("per-user credential broker disconnected".into()));
+    }
+    result
+}
+
+async fn read_response<R>(reader: &mut R) -> Result<BrokerResponse, String>
+where
+    R: AsyncRead + Unpin,
+{
+    let mut length = [0_u8; 4];
+    reader.read_exact(&mut length).await.map_err(|error| error.to_string())?;
+    let length = u32::from_be_bytes(length) as usize;
+    if length == 0 || length > MAX_BROKER_SECRET_BYTES + 8192 {
+        return Err("invalid credential broker response frame size".into());
+    }
+    let mut bytes = vec![0; length];
+    reader.read_exact(&mut bytes).await.map_err(|error| error.to_string())?;
+    let response: BrokerResponse =
+        serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;
+    response.validate()?;
+    Ok(response)
+}
+
+async fn write_frame<W, T>(writer: &mut W, value: &T) -> Result<(), String>
+where
+    W: AsyncWrite + Unpin,
+    T: Serialize,
+{
+    let bytes = serde_json::to_vec(value).map_err(|error| error.to_string())?;
+    if bytes.is_empty() || bytes.len() > MAX_BROKER_SECRET_BYTES + 8192 {
+        return Err("credential broker request exceeds its frame size limit".into());
+    }
+    let length = u32::try_from(bytes.len()).map_err(|error| error.to_string())?;
+    writer.write_all(&length.to_be_bytes()).await.map_err(|error| error.to_string())?;
+    writer.write_all(&bytes).await.map_err(|error| error.to_string())?;
+    Ok(())
+}
+
 impl BrokerRequest {
     pub fn validate(&self) -> Result<(), String> {
         if self.id == 0 {
@@ -109,6 +270,7 @@ impl BrokerResponse {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     fn request(operation: BrokerOperation, secret: Option<String>) -> BrokerRequest {
         BrokerRequest {
@@ -157,5 +319,68 @@ mod tests {
 
         let oversized_error = BrokerResponse { id: 1, result: Err("x".repeat(4097)) };
         assert!(oversized_error.validate().is_err());
+    }
+
+    #[tokio::test]
+    async fn broker_client_correlates_responses_and_returns_secret() {
+        let (client, commands, stopped) = BrokerClient::channel();
+        let (daemon_stream, mut helper_stream) = tokio::io::duplex(128 * 1024);
+        tokio::spawn(serve(daemon_stream, commands, stopped));
+
+        let call_client = Arc::clone(&client);
+        let call = tokio::spawn(async move {
+            call_client
+                .call(
+                    BrokerOperation::Get,
+                    "provider-a",
+                    std::path::Path::new("/workspace/config.json"),
+                    BrokerField::ApiKey,
+                    None,
+                )
+                .await
+        });
+
+        let mut length = [0_u8; 4];
+        helper_stream.read_exact(&mut length).await.unwrap();
+        let length = u32::from_be_bytes(length) as usize;
+        let mut bytes = vec![0; length];
+        helper_stream.read_exact(&mut bytes).await.unwrap();
+        let request: BrokerRequest = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(request.operation, BrokerOperation::Get);
+
+        let response = serde_json::to_vec(&BrokerResponse {
+            id: request.id,
+            result: Ok(Some("transient-secret".into())),
+        })
+        .unwrap();
+        helper_stream.write_all(&(response.len() as u32).to_be_bytes()).await.unwrap();
+        helper_stream.write_all(&response).await.unwrap();
+        assert_eq!(call.await.unwrap().unwrap(), Some("transient-secret".into()));
+    }
+
+    #[tokio::test]
+    async fn broker_disconnect_fails_pending_calls() {
+        let (client, commands, stopped) = BrokerClient::channel();
+        let (daemon_stream, mut helper_stream) = tokio::io::duplex(128 * 1024);
+        tokio::spawn(serve(daemon_stream, commands, stopped));
+
+        let call_client = Arc::clone(&client);
+        let call = tokio::spawn(async move {
+            call_client
+                .call(
+                    BrokerOperation::Get,
+                    "provider-a",
+                    std::path::Path::new("/workspace/config.json"),
+                    BrokerField::ApiKey,
+                    None,
+                )
+                .await
+        });
+
+        let mut length = [0_u8; 4];
+        helper_stream.read_exact(&mut length).await.unwrap();
+        drop(helper_stream);
+        let error = call.await.unwrap().unwrap_err();
+        assert!(error.contains("disconnected"));
     }
 }

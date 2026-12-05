@@ -60,6 +60,7 @@ pub async fn run(runtime: &Runtime, args: Cli) -> Result<(), String> {
         }
         Commands::Serve {}
         | Commands::SystemServe {}
+        | Commands::CredentialBroker {}
         | Commands::DaemonStart {}
         | Commands::DaemonStop {}
         | Commands::DaemonStatus {}

@@ -88,6 +88,9 @@ pub fn dispatch(args: Cli) -> Result<(), String> {
         }
         Some(cli::Commands::Serve {}) => return tokio.block_on(daemon::serve()),
         Some(cli::Commands::SystemServe {}) => return tokio.block_on(daemon::serve_system()),
+        Some(cli::Commands::CredentialBroker {}) => {
+            return tokio.block_on(daemon::serve_credential_broker());
+        }
         Some(cli::Commands::DaemonStart {}) => return tokio.block_on(daemon::start()),
         Some(cli::Commands::DaemonStop {}) => return tokio.block_on(daemon::stop()),
         Some(cli::Commands::DaemonStatus {}) => return tokio.block_on(daemon::status()),
