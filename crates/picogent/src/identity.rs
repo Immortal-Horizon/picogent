@@ -29,21 +29,59 @@ use neurust::identity::{Identity, Paths};
 /// ```
 #[must_use]
 pub fn identity() -> Identity {
-    Identity::new(
-        "picogent",
-        env!("CARGO_PKG_VERSION"),
-        Paths {
-            home: crate::paths::home(),
-            config_dir: crate::paths::config_dir(),
-            data_dir: crate::paths::data_dir(),
-            state_dir: crate::paths::state_dir(),
-            cache_dir: crate::paths::cache_dir(),
-            database: crate::paths::database(),
-        },
-    )
-    // `opencode.json` is read as well, so a configuration written for the
-    // reference keeps working. The names live here rather than in the engine
-    // because they are this product's choice to make.
-    .with_config_files(["opencode.json", "opencode.jsonc"])
-    .with_config_dirs([".opencode"])
+    identity_with_paths(Paths {
+        home: crate::paths::home(),
+        config_dir: crate::paths::config_dir(),
+        data_dir: crate::paths::data_dir(),
+        state_dir: crate::paths::state_dir(),
+        cache_dir: crate::paths::cache_dir(),
+        database: crate::paths::database(),
+    })
+}
+
+/// Build an identity for a peer authenticated by the system daemon.
+///
+/// `home` must come from the operating system account database after IPC peer
+/// authentication; it must never come from an RPC request.
+#[must_use]
+pub fn system_user_identity(uid: u32, home: std::path::PathBuf) -> Identity {
+    let data_dir = crate::paths::system_user_data_dir(uid);
+    let config_dir = crate::paths::config_dir_for_home(&home);
+    identity_with_paths(Paths {
+        home,
+        config_dir,
+        data_dir: data_dir.clone(),
+        state_dir: data_dir.join("state"),
+        cache_dir: data_dir.join("cache"),
+        database: data_dir.join("picogent.db"),
+    })
+}
+
+fn identity_with_paths(paths: Paths) -> Identity {
+    Identity::new("picogent", env!("CARGO_PKG_VERSION"), paths)
+        // `opencode.json` is read as well, so a configuration written for the
+        // reference keeps working. The names live here rather than in the engine
+        // because they are this product's choice to make.
+        .with_config_files(["opencode.json", "opencode.jsonc"])
+        .with_config_dirs([".opencode"])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn system_user_identity_separates_storage_and_uses_peer_home_config() {
+        let home = std::path::PathBuf::from("/home/alice");
+        let identity = system_user_identity(1001, home.clone());
+        assert_eq!(identity.paths().home, home);
+        assert_eq!(
+            identity.paths().config_dir,
+            std::path::PathBuf::from("/home/alice/.config/picogent")
+        );
+        assert_eq!(
+            identity.paths().database,
+            crate::paths::system_user_data_dir(1001).join("picogent.db")
+        );
+    }
 }

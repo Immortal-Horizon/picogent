@@ -33,9 +33,15 @@ pub fn config_dir() -> PathBuf {
         }
         #[cfg(not(windows))]
         {
-            home().join(".config").join("picogent")
+            config_dir_for_home(&home())
         }
     })
+}
+
+/// Per-user configuration path derived from an OS account home directory.
+#[must_use]
+pub fn config_dir_for_home(home: &std::path::Path) -> PathBuf {
+    home.join(".config").join("picogent")
 }
 
 /// The administrator-owned configuration directory shared by Picogent users.
