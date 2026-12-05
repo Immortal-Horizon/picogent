@@ -133,6 +133,10 @@ pub struct Runtime {
     pub config: Config,
     /// Ordered config layers and the mutable operational key/value tree.
     pub config_walk: std::sync::Mutex<ConfigWalk>,
+    /// Authenticated user-session helper used by system mode for OS keyring
+    /// access. Per-user daemons leave this unset and use the local keyring.
+    credential_broker: std::sync::RwLock<Option<Arc<crate::credential_broker::BrokerClient>>>,
+    credential_broker_required: bool,
     /// The database handle.
     ///
     /// One handle for the process. Two would mean two databases, and anything
@@ -378,7 +382,8 @@ impl Runtime {
 
     /// Builds a daemon workspace runtime from a validated client-owned config
     /// snapshot while loading administrator security policy in the daemon.
-    pub async fn with_shared_store_and_bus_with_client_snapshot(
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn with_shared_store_and_bus_with_client_snapshot(
         cwd: PathBuf,
         store: Arc<Store>,
         bus: Bus,
@@ -386,6 +391,7 @@ impl Runtime {
         identity: Arc<neurust::Identity>,
         tool_access: Option<neurust::permission::ToolAccessPolicy>,
         snapshot: crate::config_model::ConfigSnapshot,
+        credential_broker: Option<Arc<crate::credential_broker::BrokerClient>>,
     ) -> Result<Self, String> {
         let config_walk =
             crate::config_model::ConfigWalk::from_client_snapshot(snapshot, &identity, &cwd)?;
@@ -399,6 +405,8 @@ impl Runtime {
             identity,
             Some(bus),
             tool_access,
+            true,
+            credential_broker,
             true,
         )
         .await
@@ -448,6 +456,8 @@ impl Runtime {
             bus,
             tool_access,
             connect_mcp,
+            None,
+            false,
         )
         .await
     }
@@ -464,6 +474,8 @@ impl Runtime {
         bus: Option<Bus>,
         tool_access: Option<neurust::permission::ToolAccessPolicy>,
         connect_mcp: bool,
+        credential_broker: Option<Arc<crate::credential_broker::BrokerClient>>,
+        credential_broker_required: bool,
     ) -> Result<Self, String> {
         for server in config.mcp.values_mut() {
             if let Some(maximum) = config_walk.system_security_policy.max_memory_bytes {
@@ -478,13 +490,15 @@ impl Runtime {
             }
         }
         if connect_mcp {
-            let backend = crate::credential_store::backend(&identity.paths().config_dir)?;
-            config = crate::credential_store::resolve_provider_secrets(
+            config = resolve_credentials(
                 config,
-                backend,
+                config_walk.credential_backend,
                 &config_walk,
                 &cwd,
-            )?;
+                credential_broker.as_deref(),
+                credential_broker_required,
+            )
+            .await?;
         }
         let (settings, settings_problems) = Settings::from_config(&config);
         for problem in &settings_problems {
@@ -614,6 +628,8 @@ impl Runtime {
             identity,
             config,
             config_walk: std::sync::Mutex::new(config_walk),
+            credential_broker: std::sync::RwLock::new(credential_broker),
+            credential_broker_required,
             store,
             bus,
             project,
@@ -725,15 +741,20 @@ impl Runtime {
     }
 
     /// Activates a client-provided effective config snapshot for future turns.
-    pub async fn reload_with_client_snapshot(
+    pub(crate) async fn reload_with_client_snapshot(
         &self,
         snapshot: crate::config_model::ConfigSnapshot,
+        credential_broker: Option<Arc<crate::credential_broker::BrokerClient>>,
     ) -> Result<ReloadReport, String> {
         let config_walk = crate::config_model::ConfigWalk::from_client_snapshot(
             snapshot,
             &self.identity,
             &self.cwd,
         )?;
+        *self
+            .credential_broker
+            .write()
+            .map_err(|_| "credential broker state is unavailable".to_string())? = credential_broker;
         let config = config_walk.structured.clone();
         self.apply_reload_with_walk(
             &config,
@@ -741,6 +762,17 @@ impl Runtime {
             config_walk,
         )
         .await
+    }
+
+    pub(crate) fn set_credential_broker(
+        &self,
+        broker: Option<Arc<crate::credential_broker::BrokerClient>>,
+    ) -> Result<(), String> {
+        *self
+            .credential_broker
+            .write()
+            .map_err(|_| "credential broker state is unavailable".to_string())? = broker;
+        Ok(())
     }
 
     /// The reload itself, with discovery passed in rather than done here, so a
@@ -760,7 +792,6 @@ impl Runtime {
         skills: Vec<Skill>,
         config_walk: ConfigWalk,
     ) -> Result<ReloadReport, String> {
-        let backend = crate::credential_store::backend(&self.identity.paths().config_dir)?;
         let mut config = config.clone();
         for server in config.mcp.values_mut() {
             if let Some(maximum) = config_walk.system_security_policy.max_memory_bytes {
@@ -774,12 +805,20 @@ impl Runtime {
                 server.process_count = Some(configured.min(maximum));
             }
         }
-        let config = crate::credential_store::resolve_provider_secrets(
+        let broker = self
+            .credential_broker
+            .read()
+            .map_err(|_| "credential broker state is unavailable".to_string())?
+            .clone();
+        let config = resolve_credentials(
             config,
-            backend,
+            config_walk.credential_backend,
             &config_walk,
             &self.cwd,
-        )?;
+            broker.as_deref(),
+            self.credential_broker_required,
+        )
+        .await?;
         let providers = Arc::new(Registry::build(&config, Catalog::bundled(), &self.identity));
         let before = neurust::registry::tool_names(&self.tools.scope());
 
@@ -1081,6 +1120,33 @@ fn register_skill_tool(tools: &ToolRegistry, skills: &[Skill]) {
         tools.register(ToolEdit::Add(Arc::new(neurust_tools::tool::skill::SkillTool::new(
             skills.to_vec(),
         ))));
+    }
+}
+
+async fn resolve_credentials(
+    config: Config,
+    backend: crate::credential_store::Backend,
+    config_walk: &ConfigWalk,
+    workspace: &std::path::Path,
+    broker: Option<&crate::credential_broker::BrokerClient>,
+    broker_required: bool,
+) -> Result<Config, String> {
+    if backend == crate::credential_store::Backend::Config {
+        return Ok(config);
+    }
+    if let Some(broker) = broker {
+        crate::credential_store::resolve_provider_secrets_with_broker(
+            config,
+            backend,
+            config_walk,
+            workspace,
+            broker,
+        )
+        .await
+    } else if broker_required {
+        Err("per-user credential broker is unavailable; OS keyring access is denied".into())
+    } else {
+        crate::credential_store::resolve_provider_secrets(config, backend, config_walk, workspace)
     }
 }
 

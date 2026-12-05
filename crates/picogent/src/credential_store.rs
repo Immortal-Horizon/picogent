@@ -135,6 +135,87 @@ pub fn resolve_provider_secrets(
     Ok(config)
 }
 
+/// Resolves keyring entries through the authenticated user's login-session
+/// broker. This is used by the multi-user system daemon, which must never
+/// access the service account's keyring as a substitute for the caller's.
+pub(crate) async fn resolve_provider_secrets_with_broker(
+    mut config: neurust::config::Config,
+    backend: Backend,
+    config_walk: &crate::config_model::ConfigWalk,
+    workspace: &Path,
+    broker: &crate::credential_broker::BrokerClient,
+) -> Result<neurust::config::Config, String> {
+    if backend == Backend::Config {
+        return Ok(config);
+    }
+
+    use crate::credential_broker::{BrokerField, BrokerOperation};
+
+    broker
+        .call(BrokerOperation::Probe, "probe", Path::new("probe"), BrokerField::ApiKey, None)
+        .await?;
+
+    for (provider_id, provider) in &mut config.provider {
+        let api_scope = config_walk
+            .provider_secret_source(provider_id, "api_key")
+            .or_else(|| config_walk.source_for(&format!("provider.{provider_id}")))
+            .unwrap_or(workspace);
+        let configured_api_key =
+            provider.api_key.clone().filter(|secret| !secret.is_empty()).or_else(|| {
+                ["apiKey", "api_key", "key", "token"].iter().find_map(|name| {
+                    provider
+                        .options
+                        .get(*name)
+                        .and_then(serde_json::Value::as_str)
+                        .filter(|secret| !secret.is_empty())
+                        .map(str::to_owned)
+                })
+            });
+        let keyring_api_key = broker
+            .call(BrokerOperation::Get, provider_id, api_scope, BrokerField::ApiKey, None)
+            .await?;
+        provider.api_key = keyring_api_key.or(configured_api_key);
+        for name in ["apiKey", "api_key", "key", "token"] {
+            provider.options.remove(name);
+        }
+
+        let mut secret_headers = provider
+            .headers
+            .keys()
+            .filter(|name| is_secret_header(name))
+            .cloned()
+            .collect::<std::collections::BTreeSet<_>>();
+        if let Some(names) =
+            config_walk.tree["provider"][provider_id]["_picogentSecretPresence"]["headers"]
+                .as_array()
+        {
+            secret_headers.extend(names.iter().filter_map(|name| name.as_str().map(str::to_owned)));
+        }
+        for name in secret_headers {
+            let scope = config_walk
+                .provider_secret_source(provider_id, &format!("header:{name}"))
+                .unwrap_or(api_scope);
+            let configured =
+                provider.headers.get(&name).filter(|secret| !secret.is_empty()).cloned();
+            let keyring_value = broker
+                .call(
+                    BrokerOperation::Get,
+                    provider_id,
+                    scope,
+                    BrokerField::Header(name.clone()),
+                    None,
+                )
+                .await?;
+            if let Some(secret) = keyring_value.or(configured) {
+                provider.headers.insert(name, secret);
+            } else {
+                provider.headers.remove(&name);
+            }
+        }
+    }
+    Ok(config)
+}
+
 fn choose_keyring_secret(configured: Option<String>, keyring: Option<String>) -> Option<String> {
     keyring.or(configured)
 }
@@ -230,6 +311,7 @@ fn digest(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     #[test]
     fn missing_settings_keep_config_file_storage() {
@@ -282,5 +364,114 @@ mod tests {
             choose_keyring_secret(Some("config-value".into()), None),
             Some("config-value".into())
         );
+    }
+
+    #[tokio::test]
+    async fn system_runtime_resolves_provider_secrets_only_through_user_broker() {
+        let root = tempfile::tempdir().unwrap();
+        let config_dir = root.path().join("config");
+        let workspace = root.path().join("workspace");
+        std::fs::create_dir_all(&config_dir).unwrap();
+        std::fs::create_dir_all(&workspace).unwrap();
+        let identity = neurust::identity::Identity::new(
+            "picogent",
+            env!("CARGO_PKG_VERSION"),
+            neurust::identity::Paths {
+                home: root.path().to_path_buf(),
+                config_dir: config_dir.clone(),
+                data_dir: root.path().join("data"),
+                state_dir: root.path().join("state"),
+                cache_dir: root.path().join("cache"),
+                database: root.path().join("data/picogent.db"),
+            },
+        );
+        let path = config_dir.join("picogent.json");
+        let layer = serde_json::json!({
+            "provider": {
+                "sample": {
+                    "apiKey": "",
+                    "headers": {},
+                    "_picogentSecretPresence": {
+                        "apiKey": true,
+                        "headers": ["X-API-Key"]
+                    }
+                }
+            }
+        });
+        let walk = crate::config_model::ConfigWalk::from_snapshot(
+            crate::config_model::ConfigSnapshot {
+                tree: layer.clone(),
+                layers: vec![crate::config_model::ConfigSnapshotLayer {
+                    area: crate::config_model::ConfigArea::Global,
+                    path,
+                    values: layer,
+                }],
+                assets: Vec::new(),
+                credential_backend: Backend::Keyring,
+            },
+            &identity,
+            &workspace,
+        )
+        .unwrap();
+        let mut config: neurust::config::Config = serde_json::from_value(serde_json::json!({
+            "provider": {"sample": {"apiKey": "", "headers": {}}}
+        }))
+        .unwrap();
+
+        let (broker, commands, stopped) = crate::credential_broker::BrokerClient::channel();
+        let (daemon_stream, mut helper_stream) = tokio::io::duplex(32 * 1024);
+        let serving =
+            tokio::spawn(crate::credential_broker::serve(daemon_stream, commands, stopped));
+        let helper = tokio::spawn(async move {
+            loop {
+                let mut length = [0_u8; 4];
+                if helper_stream.read_exact(&mut length).await.is_err() {
+                    break;
+                }
+                let length = u32::from_be_bytes(length) as usize;
+                let mut bytes = vec![0; length];
+                if helper_stream.read_exact(&mut bytes).await.is_err() {
+                    break;
+                }
+                let request: crate::credential_broker::BrokerRequest =
+                    serde_json::from_slice(&bytes).unwrap();
+                let value = match request.operation {
+                    crate::credential_broker::BrokerOperation::Probe => None,
+                    crate::credential_broker::BrokerOperation::Get => match request.field {
+                        crate::credential_broker::BrokerField::ApiKey => {
+                            Some("keyring-api-key".to_string())
+                        }
+                        crate::credential_broker::BrokerField::Header(_) => {
+                            Some("keyring-header".to_string())
+                        }
+                    },
+                    _ => None,
+                };
+                let response =
+                    crate::credential_broker::BrokerResponse { id: request.id, result: Ok(value) };
+                let bytes = serde_json::to_vec(&response).unwrap();
+                helper_stream.write_all(&(bytes.len() as u32).to_be_bytes()).await.unwrap();
+                helper_stream.write_all(&bytes).await.unwrap();
+            }
+        });
+
+        config = resolve_provider_secrets_with_broker(
+            config,
+            Backend::Keyring,
+            &walk,
+            &workspace,
+            &broker,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(config.provider["sample"].api_key.as_deref(), Some("keyring-api-key"));
+        assert_eq!(
+            config.provider["sample"].headers.get("X-API-Key").map(String::as_str),
+            Some("keyring-header")
+        );
+        broker.close();
+        helper.abort();
+        let _ = serving.await;
     }
 }

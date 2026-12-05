@@ -27,6 +27,9 @@ pub struct ConfigSnapshot {
     pub layers: Vec<ConfigSnapshotLayer>,
     #[serde(default)]
     pub assets: Vec<ConfigSnapshotAsset>,
+    /// The per-user credential backend selected by the client.
+    #[serde(default)]
+    pub credential_backend: crate::credential_store::Backend,
 }
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -102,6 +105,8 @@ pub struct ConfigWalk {
     pub structured: neurust::config::Config,
     /// Administrator policy parsed only from system-owned config layers.
     pub system_security_policy: crate::security_policy::SystemSecurityPolicy,
+    /// Credential storage selected by the client for this workspace snapshot.
+    pub credential_backend: crate::credential_store::Backend,
     global_dir: PathBuf,
     project_dir: PathBuf,
 }
@@ -124,6 +129,7 @@ impl ConfigWalk {
                 })
                 .collect(),
             assets: Vec::new(),
+            credential_backend: self.credential_backend,
         }
     }
 
@@ -163,6 +169,7 @@ impl ConfigWalk {
             values,
             structured,
             system_security_policy,
+            credential_backend: snapshot.credential_backend,
             global_dir,
             project_dir,
         })
@@ -244,6 +251,8 @@ impl ConfigWalk {
             return Err("client config snapshot unexpectedly contains a system layer".into());
         }
         let mut snapshot = walk.redacted_snapshot();
+        snapshot.credential_backend =
+            crate::credential_store::backend(&identity.paths().config_dir)?;
         snapshot.assets = collect_client_config_assets(identity, &walk.tree)?;
         checked_config_snapshot(snapshot)
     }
@@ -307,6 +316,7 @@ impl ConfigWalk {
                 tree: Value::Object(merged),
                 layers,
                 assets: Vec::new(),
+                credential_backend: snapshot.credential_backend,
             })?,
             identity,
             cwd,
@@ -372,6 +382,7 @@ impl ConfigWalk {
             values,
             structured: config.clone(),
             system_security_policy,
+            credential_backend: crate::credential_store::backend(&global_dir)?,
             global_dir,
             project_dir,
         })
@@ -423,8 +434,8 @@ impl ConfigWalk {
     }
 
     /// Writes one provider secret into the selected layer. This method is
-    /// called only by the daemon's credential RPC; the TUI sends the secret in
-    /// a dedicated request and never includes it in a config profile update.
+    /// called by the client for config-file storage and to retain empty field
+    /// markers for keyring storage. Secret values never enter config snapshots.
     pub fn set_provider_secret(
         &mut self,
         area: ConfigArea,
@@ -1436,11 +1447,15 @@ fn provider_secret_presence(provider: &Value) -> Value {
         );
     let mut authorization = false;
     let mut other_headers = false;
+    let mut secret_headers = std::collections::BTreeSet::new();
     for (name, value) in headers {
-        if value.as_str().is_some_and(|secret| !secret.is_empty()) && is_secret_header(name) {
-            if name.eq_ignore_ascii_case("authorization") {
+        if is_secret_header(name) {
+            secret_headers.insert(name.clone());
+            if value.as_str().is_some_and(|secret| !secret.is_empty())
+                && name.eq_ignore_ascii_case("authorization")
+            {
                 authorization = true;
-            } else {
+            } else if value.as_str().is_some_and(|secret| !secret.is_empty()) {
                 other_headers = true;
             }
         }
@@ -1449,6 +1464,7 @@ fn provider_secret_presence(provider: &Value) -> Value {
         "apiKey": key_configured,
         "authorization": authorization,
         "otherHeaders": other_headers,
+        "headers": secret_headers,
     })
 }
 
@@ -1536,6 +1552,7 @@ mod tests {
             values: BTreeMap::new(),
             structured: neurust::config::Config::default(),
             system_security_policy: crate::security_policy::SystemSecurityPolicy::default(),
+            credential_backend: crate::credential_store::Backend::Config,
             global_dir: PathBuf::new(),
             project_dir: PathBuf::new(),
         };
@@ -1561,6 +1578,10 @@ mod tests {
                 .as_bool()
                 .unwrap()
         );
+        assert_eq!(
+            snapshot.tree["provider"]["example"]["_picogentSecretPresence"]["headers"],
+            serde_json::json!(["Authorization", "Proxy-Authorization", "X-Subscription-Key"])
+        );
         assert_eq!(snapshot.tree["provider"]["example"]["headers"]["X-Tenant"], "tenant-a");
         assert_eq!(snapshot.layers[0].values["provider"]["example"]["options"]["model"], "model-a");
     }
@@ -1571,6 +1592,7 @@ mod tests {
             tree: json!({"large": "x".repeat(MAX_CONFIG_SNAPSHOT_BYTES)}),
             layers: vec![],
             assets: vec![],
+            credential_backend: crate::credential_store::Backend::Config,
         };
 
         let error = checked_config_snapshot(snapshot).unwrap_err();
@@ -1590,6 +1612,11 @@ mod tests {
         std::fs::write(
             config_dir.join("picogent.json"),
             r#"{"model":"provider/global","provider":{"sample":{"apiKey":"user-secret"}}}"#,
+        )
+        .unwrap();
+        crate::credential_store::set_backend(
+            &config_dir,
+            crate::credential_store::Backend::Keyring,
         )
         .unwrap();
         std::fs::write(
@@ -1612,6 +1639,7 @@ mod tests {
         let snapshot = ConfigWalk::client_snapshot(&identity, &workspace).unwrap();
         let encoded = serde_json::to_string(&snapshot).unwrap();
 
+        assert_eq!(snapshot.credential_backend, crate::credential_store::Backend::Keyring);
         assert_eq!(snapshot.tree["model"], "provider/global");
         assert_eq!(snapshot.tree["smallModel"], "provider/project");
         assert!(snapshot.layers.iter().all(|layer| layer.area != ConfigArea::System));
@@ -1655,6 +1683,7 @@ mod tests {
                 values: json!({"model":"provider/admin","smallModel":"provider/fast"}),
             }],
             assets: vec![],
+            credential_backend: crate::credential_store::Backend::Config,
         };
 
         walk.merge_daemon_system_layer(&system_snapshot, &identity).unwrap();
@@ -1724,6 +1753,7 @@ mod tests {
                 tree: Value::Object(Map::new()),
                 layers: vec![],
                 assets: vec![traversal],
+                credential_backend: crate::credential_store::Backend::Config,
             })
             .is_err()
         );
@@ -1737,6 +1767,7 @@ mod tests {
                 tree: Value::Object(Map::new()),
                 layers: vec![],
                 assets: vec![oversized],
+                credential_backend: crate::credential_store::Backend::Config,
             })
             .is_err()
         );
@@ -1791,6 +1822,7 @@ mod tests {
             values: BTreeMap::new(),
             structured: neurust::config::Config::default(),
             system_security_policy: crate::security_policy::SystemSecurityPolicy::default(),
+            credential_backend: crate::credential_store::Backend::Config,
             global_dir: root.path().to_path_buf(),
             project_dir: root.path().to_path_buf(),
         };
@@ -1827,6 +1859,7 @@ mod tests {
                 values: json!({"model": "example/model"}),
             }],
             assets: vec![],
+            credential_backend: crate::credential_store::Backend::Config,
         };
         let identity = crate::identity::identity();
 
@@ -1855,6 +1888,7 @@ mod tests {
             values: BTreeMap::new(),
             structured: neurust::config::Config::default(),
             system_security_policy: crate::security_policy::SystemSecurityPolicy::default(),
+            credential_backend: crate::credential_store::Backend::Config,
             global_dir: root.path().join("user"),
             project_dir: root.path().join("project"),
         };

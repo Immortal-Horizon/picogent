@@ -1059,15 +1059,6 @@ impl DaemonState {
         if let Some(owner_uid) = self.owner_uid {
             verify_workspace_owner(&workspace, owner_uid)?;
         }
-        if self.owner_uid.is_some()
-            && crate::credential_store::backend(&self.identity.paths().config_dir)?
-                == crate::credential_store::Backend::Keyring
-        {
-            return Err(
-                "system daemon keyring access requires the per-user credential broker, which is unavailable"
-                    .to_owned(),
-            );
-        }
         let _ = permission_mode(mode)?;
         let store = Arc::clone(&self.store);
         let bus = {
@@ -1092,6 +1083,28 @@ impl DaemonState {
         } else {
             None
         };
+        let credential_broker = if self.owner_uid.is_some() {
+            self.credential_broker.lock().await.clone()
+        } else {
+            None
+        };
+        if client_snapshot.as_ref().is_some_and(|snapshot| {
+            snapshot.credential_backend == crate::credential_store::Backend::Keyring
+        }) {
+            let broker = credential_broker
+                .as_ref()
+                .ok_or_else(|| "per-user credential broker is unavailable".to_string())?;
+            broker
+                .call(
+                    crate::credential_broker::BrokerOperation::Probe,
+                    "probe",
+                    std::path::Path::new("probe"),
+                    crate::credential_broker::BrokerField::ApiKey,
+                    None,
+                )
+                .await?;
+        }
+        let runtime_broker = credential_broker.clone();
         let runtime = cell
             .get_or_try_init(|| async move {
                 let runtime = if let Some(snapshot) = client_snapshot {
@@ -1103,6 +1116,7 @@ impl DaemonState {
                         Arc::clone(&self.identity),
                         None,
                         snapshot,
+                        runtime_broker,
                     )
                     .await?
                 } else {
@@ -1129,6 +1143,9 @@ impl DaemonState {
                 Ok::<Arc<crate::runtime::Runtime>, String>(Arc::new(runtime))
             })
             .await?;
+        if self.owner_uid.is_some() {
+            runtime.set_credential_broker(credential_broker)?;
+        }
         Ok(Arc::clone(runtime))
     }
 
@@ -1971,8 +1988,13 @@ where
                 }
             }
             "credentials.backend.status" => {
-                match crate::credential_store::backend(&state.identity.paths().config_dir) {
-                    Ok(crate::credential_store::Backend::Keyring) if state.owner_uid.is_some() => {
+                let backend = request.data.get("backend").cloned().and_then(|value| {
+                    serde_json::from_value::<crate::credential_store::Backend>(value).ok()
+                });
+                match backend {
+                    Some(crate::credential_store::Backend::Keyring)
+                        if state.owner_uid.is_some() =>
+                    {
                         let broker = state.credential_broker.lock().await.clone();
                         match broker {
                             Some(broker) => match broker
@@ -2000,15 +2022,30 @@ where
                             ),
                         }
                     }
-                    Ok(backend) => ("ok", serde_json::json!({"backend": backend})),
-                    Err(error) => ("error", serde_json::json!({"error": error})),
+                    Some(crate::credential_store::Backend::Keyring) => {
+                        match crate::credential_store::Keyring::probe() {
+                            Ok(()) => (
+                                "ok",
+                                serde_json::json!({"backend": crate::credential_store::Backend::Keyring, "available": true}),
+                            ),
+                            Err(error) => (
+                                "error",
+                                serde_json::json!({"error": error, "backend": crate::credential_store::Backend::Keyring, "available": false}),
+                            ),
+                        }
+                    }
+                    Some(backend) => ("ok", serde_json::json!({"backend": backend})),
+                    None => (
+                        "error",
+                        serde_json::json!({"error": "client credential backend is required"}),
+                    ),
                 }
             }
             "credentials.backend.set" => match request.data.get("backend") {
                 Some(backend) => match serde_json::from_value::<crate::credential_store::Backend>(
                     backend.clone(),
                 ) {
-                    Ok(backend) => match set_credential_backend(&state, backend).await {
+                    Ok(backend) => match validate_credential_backend(&state, backend).await {
                         Ok(()) => ("ok", serde_json::json!({"backend": backend})),
                         Err(error) => ("error", serde_json::json!({"error": error})),
                     },
@@ -2209,7 +2246,8 @@ where
                         let reload = if state.owner_uid.is_some()
                             && let Some(snapshot) = request.client_config.clone()
                         {
-                            runtime.reload_with_client_snapshot(snapshot).await
+                            let broker = state.credential_broker.lock().await.clone();
+                            runtime.reload_with_client_snapshot(snapshot, broker).await
                         } else {
                             runtime.reload().await
                         };
@@ -2791,7 +2829,8 @@ async fn activate_workspace_config(
 ) -> Result<serde_json::Value, String> {
     let runtime = state.runtime(workspace, mode).await?;
     let reload = if state.owner_uid.is_some() {
-        runtime.reload_with_client_snapshot(snapshot).await?
+        let broker = state.credential_broker.lock().await.clone();
+        runtime.reload_with_client_snapshot(snapshot, broker).await?
     } else {
         runtime.reload().await?
     };
@@ -2954,12 +2993,6 @@ async fn apply_provider_secrets(
     mode: &str,
     data: serde_json::Value,
 ) -> Result<serde_json::Value, String> {
-    if state.owner_uid.is_some() {
-        return Err(
-            "provider credential operations require the per-user credential broker in system mode"
-                .to_owned(),
-        );
-    }
     let area: crate::config_model::ConfigArea =
         serde_json::from_value(data.get("area").cloned().ok_or("secret update requires an area")?)
             .map_err(|error| format!("invalid config area: {error}"))?;
@@ -2979,12 +3012,26 @@ async fn apply_provider_secrets(
         .filter(|updates| !updates.is_empty())
         .ok_or("secret update requires at least one secret")?;
     let runtime = state.runtime(workspace, mode).await?;
-    let backend = crate::credential_store::backend(&runtime.identity.paths().config_dir)?;
-    let scope = runtime
-        .config_walk
-        .lock()
-        .map_err(|_| "workspace config is unavailable".to_string())?
-        .target_for(area);
+    let (backend, scope) = {
+        let walk = runtime
+            .config_walk
+            .lock()
+            .map_err(|_| "workspace config is unavailable".to_string())?;
+        (walk.credential_backend, walk.target_for(area))
+    };
+    let broker =
+        if state.owner_uid.is_some() && backend == crate::credential_store::Backend::Keyring {
+            Some(
+                state
+                    .credential_broker
+                    .lock()
+                    .await
+                    .clone()
+                    .ok_or_else(|| "per-user credential broker is unavailable".to_string())?,
+            )
+        } else {
+            None
+        };
 
     for update in updates {
         let field = update
@@ -3007,6 +3054,11 @@ async fn apply_provider_secrets(
         };
         match backend {
             crate::credential_store::Backend::Config => {
+                if state.owner_uid.is_some() {
+                    return Err(
+                        "config-file credential writes must be performed by the client".into()
+                    );
+                }
                 let field_name = match &field {
                     crate::credential_store::SecretField::ApiKey => "api_key".to_string(),
                     crate::credential_store::SecretField::Header(name) => {
@@ -3021,12 +3073,40 @@ async fn apply_provider_secrets(
                     .map_err(|error| error.to_string())?;
             }
             crate::credential_store::Backend::Keyring => {
-                crate::credential_store::Keyring::set(provider, &scope, &field, value)?;
+                if let Some(broker) = &broker {
+                    let broker_field = match &field {
+                        crate::credential_store::SecretField::ApiKey => {
+                            crate::credential_broker::BrokerField::ApiKey
+                        }
+                        crate::credential_store::SecretField::Header(name) => {
+                            crate::credential_broker::BrokerField::Header(name.clone())
+                        }
+                    };
+                    broker
+                        .call(
+                            crate::credential_broker::BrokerOperation::Set,
+                            provider,
+                            &scope,
+                            broker_field,
+                            Some(value.to_string()),
+                        )
+                        .await?;
+                } else {
+                    crate::credential_store::Keyring::set(provider, &scope, &field, value)?;
+                }
             }
         }
     }
 
-    let reload = runtime.reload().await?;
+    let reload = if state.owner_uid.is_some() {
+        let snapshot =
+            state.client_config_snapshot(std::path::Path::new(workspace)).await?.ok_or_else(
+                || "client config snapshot is required for credential reload".to_string(),
+            )?;
+        runtime.reload_with_client_snapshot(snapshot, broker).await?
+    } else {
+        runtime.reload().await?
+    };
     let snapshot = runtime_config_snapshot(&runtime)?;
     Ok(serde_json::json!({
         "snapshot": snapshot,
@@ -3076,6 +3156,35 @@ async fn set_credential_backend(
         }
     }
     Ok(())
+}
+
+async fn validate_credential_backend(
+    state: &DaemonState,
+    backend: crate::credential_store::Backend,
+) -> Result<(), String> {
+    if backend == crate::credential_store::Backend::Config {
+        return Ok(());
+    }
+    if state.owner_uid.is_some() {
+        let broker = state
+            .credential_broker
+            .lock()
+            .await
+            .clone()
+            .ok_or_else(|| "per-user credential broker is unavailable".to_string())?;
+        broker
+            .call(
+                crate::credential_broker::BrokerOperation::Probe,
+                "probe",
+                std::path::Path::new("probe"),
+                crate::credential_broker::BrokerField::ApiKey,
+                None,
+            )
+            .await?;
+        Ok(())
+    } else {
+        crate::credential_store::Keyring::probe()
+    }
 }
 
 async fn migrate_provider_secrets(
@@ -5914,6 +6023,22 @@ pub async fn provider_secrets_set(
     provider: &str,
     secrets: &[(String, String)],
 ) -> Result<serde_json::Value, String> {
+    let identity = crate::identity::identity();
+    let mut walk = crate::config_model::ConfigWalk::load_client(&identity, workspace)?;
+    if walk.credential_backend == crate::credential_store::Backend::Config {
+        for (field, value) in secrets {
+            walk.set_provider_secret(area, provider, field, value)
+                .map_err(|error| error.to_string())?;
+        }
+        return activate_client_config(workspace).await;
+    }
+
+    // Keep empty field markers in the client-owned config. The daemon uses
+    // them to recover keyring field names and source scopes after restart;
+    // secret values travel only to the authenticated broker request below.
+    for (field, _) in secrets {
+        walk.set_provider_secret(area, provider, field, "").map_err(|error| error.to_string())?;
+    }
     let response = request(
         "provider.secrets.set",
         Some(&workspace.to_string_lossy()),
@@ -5946,6 +6071,8 @@ pub async fn provider_secrets_set(
 
 #[cfg(any(unix, windows))]
 pub async fn credential_backend_status() -> Result<(), String> {
+    let backend =
+        crate::credential_store::backend(&crate::identity::identity().paths().config_dir)?;
     let response = request(
         "credentials.backend.status",
         None,
@@ -5953,7 +6080,7 @@ pub async fn credential_backend_status() -> Result<(), String> {
         None,
         None,
         None,
-        serde_json::Value::Null,
+        serde_json::json!({"backend": backend}),
     )
     .await?;
     if response.status != "ok" {
@@ -5977,8 +6104,14 @@ pub async fn credential_backend_status() -> Result<(), String> {
 pub async fn credential_backend_set(
     backend: crate::credential_store::Backend,
 ) -> Result<(), String> {
-    let response = request(
-        "credentials.backend.set",
+    let config_dir = crate::identity::identity().paths().config_dir.clone();
+    let previous = crate::credential_store::backend(&config_dir)?;
+    if previous == backend {
+        return credential_backend_status().await;
+    }
+    crate::credential_store::set_backend(&config_dir, backend)?;
+    let response = match request(
+        "credentials.backend.status",
         None,
         None,
         None,
@@ -5986,8 +6119,30 @@ pub async fn credential_backend_set(
         None,
         serde_json::json!({ "backend": backend }),
     )
-    .await?;
+    .await
+    {
+        Ok(response) => response,
+        Err(error) => {
+            if let Err(rollback_error) = crate::credential_store::set_backend(&config_dir, previous)
+            {
+                return Err(format!(
+                    "credential backend validation failed ({error}) and selection rollback failed: {rollback_error}"
+                ));
+            }
+            return Err(error);
+        }
+    };
     if response.status != "ok" {
+        if let Err(rollback_error) = crate::credential_store::set_backend(&config_dir, previous) {
+            return Err(format!(
+                "credential backend validation failed and selection rollback failed: {}; {rollback_error}",
+                response
+                    .data
+                    .get("error")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("daemon rejected credential backend")
+            ));
+        }
         return Err(response
             .data
             .get("error")
