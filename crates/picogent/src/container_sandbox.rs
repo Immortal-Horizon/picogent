@@ -141,7 +141,8 @@ fn create_args(
         format!("{memory_mb}m"),
         "--cpus=1".into(),
         "--tmpfs".into(),
-        "/tmp:rw,noexec,nosuid,size=64m".into(),
+        "/tmp:rw,noexec,nosuid,nodev,size=64m".into(),
+        "--shm-size=64m".into(),
         "--userns=keep-id:uid=65534,gid=65534".into(),
         "--user".into(),
         "65534:65534".into(),
@@ -214,11 +215,28 @@ fn verify_inspect(
     let cap_drop = host.get("CapDrop").and_then(Value::as_array);
     let security = host.get("SecurityOpt").and_then(Value::as_array);
     let user_namespace = host.get("UsernsMode").and_then(Value::as_str);
+    let shm_size = host.get("ShmSize").and_then(Value::as_u64);
+    let tmpfs_policy =
+        host.get("Tmpfs").and_then(|value| value.get("/tmp")).and_then(Value::as_str).is_some_and(
+            |value| {
+                let options = value.split(',').collect::<Vec<_>>();
+                let unique = options.iter().copied().collect::<std::collections::HashSet<_>>();
+                ["rw", "noexec", "nosuid", "nodev", "size=64m"]
+                    .into_iter()
+                    .all(|required| unique.contains(required))
+                    && !["ro", "exec", "suid", "dev"]
+                        .into_iter()
+                        .any(|forbidden| unique.contains(forbidden))
+                    && options.iter().filter(|option| option.starts_with("size=")).count() == 1
+            },
+        );
     if memory != Some((limits.memory_bytes / (1024 * 1024)) * 1024 * 1024)
         || pids != Some(i64::from(limits.process_count))
         || network != Some("none")
         || readonly != Some(true)
         || user_namespace != Some("keep-id:uid=65534,gid=65534")
+        || shm_size != Some(64 * 1024 * 1024)
+        || !tmpfs_policy
         || !cap_drop.is_some_and(|values| values.iter().any(|value| value.as_str() == Some("ALL")))
         || !security.is_some_and(|values| {
             values.iter().any(|value| {
@@ -238,21 +256,68 @@ fn verify_inspect(
         .get("Mounts")
         .and_then(Value::as_array)
         .ok_or_else(|| "Podman inspect omitted container mounts".to_owned())?;
-    for (source, destination, writable) in
-        std::iter::once((workspace.root.as_path(), Path::new("/workspace"), workspace.writable))
-            .chain(workspace.external_mounts.iter().map(|(source, destination)| {
-                (source.as_path(), destination.as_path(), workspace.writable)
-            }))
-    {
-        let source = source
-            .canonicalize()
-            .map_err(|error| format!("cannot recheck sandbox mount source: {error}"))?;
+    let mut expected_mounts =
+        Vec::with_capacity(1 + workspace.external_mounts.len() + workspace.secret_masks.len());
+    expected_mounts.push((workspace.root.as_path(), Path::new("/workspace"), workspace.writable));
+    expected_mounts.extend(workspace.external_mounts.iter().map(|(source, destination)| {
+        (source.as_path(), destination.as_path(), workspace.writable)
+    }));
+    expected_mounts.extend(
+        workspace
+            .secret_masks
+            .iter()
+            .map(|destination| (Path::new("/dev/null"), destination.as_path(), false)),
+    );
+
+    let mut seen_mounts = std::collections::HashSet::new();
+    for mount in mounts {
+        let destination = mount
+            .get("Destination")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "Podman returned a mount without a destination".to_owned())?;
+        if !expected_mounts.iter().any(|(_, expected, _)| expected.to_str() == Some(destination)) {
+            let host_configured_tmpfs = destination == "/tmp"
+                && mount.get("Type").and_then(Value::as_str) == Some("tmpfs")
+                && host
+                    .get("Tmpfs")
+                    .and_then(|value| value.get("/tmp"))
+                    .and_then(Value::as_str)
+                    .is_some_and(|value| {
+                        value.contains("rw")
+                            && value.contains("noexec")
+                            && value.contains("nosuid")
+                            && value.contains("size=64m")
+                    });
+            let default_shm = destination == "/dev/shm"
+                && mount.get("Type").and_then(Value::as_str) == Some("tmpfs");
+            if (host_configured_tmpfs || default_shm)
+                && mount.get("RW").and_then(Value::as_bool) == Some(true)
+            {
+                continue;
+            }
+            return Err(format!("Podman added an unapproved container mount at {destination}"));
+        }
+        if !seen_mounts.insert(destination.to_owned()) {
+            return Err(format!("Podman mounted {destination} more than once"));
+        }
+        if mount.get("Type").and_then(Value::as_str) != Some("bind") {
+            return Err(format!("Podman used an unexpected mount type at {destination}"));
+        }
+    }
+    for (source, destination, writable) in &expected_mounts {
         let destination = destination
             .to_str()
             .ok_or_else(|| "sandbox mount destination is not valid UTF-8".to_owned())?;
+        if !seen_mounts.contains(destination) {
+            return Err(format!("Podman omitted the admitted mount at {destination}"));
+        }
+        let source = source
+            .canonicalize()
+            .map_err(|error| format!("cannot recheck sandbox mount source: {error}"))?;
         if !mounts.iter().any(|mount| {
             mount.get("Destination").and_then(Value::as_str) == Some(destination)
                 && mount.get("RW").and_then(Value::as_bool) == Some(writable)
+                && mount.get("Type").and_then(Value::as_str) == Some("bind")
                 && mount
                     .get("Source")
                     .and_then(Value::as_str)
@@ -261,17 +326,6 @@ fn verify_inspect(
             return Err(format!(
                 "Podman did not verify the admitted workspace mount at {destination}"
             ));
-        }
-    }
-    for destination in &workspace.secret_masks {
-        let destination =
-            destination.to_str().ok_or_else(|| "secret mask path is not valid UTF-8".to_owned())?;
-        if !mounts.iter().any(|mount| {
-            mount.get("Destination").and_then(Value::as_str) == Some(destination)
-                && mount.get("RW").and_then(Value::as_bool) == Some(false)
-                && mount.get("Source").and_then(Value::as_str) == Some("/dev/null")
-        }) {
-            return Err(format!("Podman did not apply the secret-file mask at {destination}"));
         }
     }
     if container.get("Config").and_then(|config| config.get("User")).and_then(Value::as_str)
@@ -929,6 +983,8 @@ mod tests {
         assert!(args.contains(&"--network=none".into()));
         assert!(args.contains(&"--read-only".into()));
         assert!(args.contains(&"--userns=keep-id:uid=65534,gid=65534".into()));
+        assert!(args.contains(&"/tmp:rw,noexec,nosuid,nodev,size=64m".into()));
+        assert!(args.contains(&"--shm-size=64m".into()));
         assert!(args.contains(&"--pull=never".into()));
         assert!(args.contains(&"--cap-drop=ALL".into()));
         assert!(args.contains(&"--security-opt=no-new-privileges".into()));
@@ -1049,12 +1105,14 @@ mod tests {
                     "NetworkMode": "none",
                     "ReadonlyRootfs": true,
                     "UsernsMode": "keep-id:uid=65534,gid=65534",
+                    "ShmSize": 64 * 1024 * 1024,
+                    "Tmpfs": {"/tmp": "rw,noexec,nosuid,nodev,size=64m"},
                     "CapDrop": ["ALL"],
                     "SecurityOpt": ["no-new-privileges"]
                 },
                 "Mounts": [
-                    {"Destination": "/workspace", "RW": writable, "Source": root.to_string_lossy()},
-                    {"Destination": "/workspace/.env", "RW": false, "Source": "/dev/null"}
+                    {"Type": "bind", "Destination": "/workspace", "RW": writable, "Source": root.to_string_lossy()},
+                    {"Type": "bind", "Destination": "/workspace/.env", "RW": false, "Source": "/dev/null"}
                 ],
                 "Config": {"User": "65534:65534"}
             })
@@ -1071,5 +1129,21 @@ mod tests {
             .expect_err("a read-only mount cannot satisfy an admitted write grant");
         verify_inspect(&container(true), "picogent-sandbox-test", &writable, limits)
             .expect("an admitted writable mount is accepted");
+
+        let mut extra_mount = container(true);
+        extra_mount["Mounts"].as_array_mut().expect("mount list").push(serde_json::json!({
+            "Type": "bind",
+            "Destination": "/host-data",
+            "RW": false,
+            "Source": "/home/user/private"
+        }));
+        verify_inspect(&extra_mount, "picogent-sandbox-test", &writable, limits)
+            .expect_err("unexpected mounts are denied");
+
+        let mut executable_tmpfs = container(true);
+        executable_tmpfs["HostConfig"]["Tmpfs"]["/tmp"] =
+            serde_json::Value::String("rw,exec,nosuid,nodev,size=64m".into());
+        verify_inspect(&executable_tmpfs, "picogent-sandbox-test", &writable, limits)
+            .expect_err("an executable temporary filesystem is denied");
     }
 }
