@@ -345,7 +345,30 @@ impl Runtime {
         bus: Bus,
         front_end: FrontEnd,
     ) -> Result<Self, String> {
-        Self::with_shared_store_and_bus_with_tool_access(cwd, store, bus, front_end, None).await
+        Self::with_shared_store_and_bus_with_identity(
+            cwd,
+            store,
+            bus,
+            front_end,
+            Arc::new(crate::identity::identity()),
+            None,
+        )
+        .await
+    }
+
+    /// Builds a daemon workspace runtime under the authenticated user's identity.
+    pub async fn with_shared_store_and_bus_with_identity(
+        cwd: PathBuf,
+        store: Arc<Store>,
+        bus: Bus,
+        front_end: FrontEnd,
+        identity: Arc<neurust::Identity>,
+        tool_access: Option<neurust::permission::ToolAccessPolicy>,
+    ) -> Result<Self, String> {
+        let config =
+            Config::load_with_system_dir(&identity, &cwd, &crate::paths::system_config_dir())?;
+        Self::with_config(cwd, config, store, front_end, identity, Some(bus), tool_access, true)
+            .await
     }
 
     /// Builds a workspace runtime with a tool/resource allowlist for unattended work.
@@ -356,11 +379,15 @@ impl Runtime {
         front_end: FrontEnd,
         tool_access: Option<neurust::permission::ToolAccessPolicy>,
     ) -> Result<Self, String> {
-        let identity = Arc::new(crate::identity::identity());
-        let config =
-            Config::load_with_system_dir(&identity, &cwd, &crate::paths::system_config_dir())?;
-        Self::with_config(cwd, config, store, front_end, identity, Some(bus), tool_access, true)
-            .await
+        Self::with_shared_store_and_bus_with_identity(
+            cwd,
+            store,
+            bus,
+            front_end,
+            Arc::new(crate::identity::identity()),
+            tool_access,
+        )
+        .await
     }
 
     /// The wiring, given everything it needs.

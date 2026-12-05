@@ -56,6 +56,7 @@ pub struct ShellChunk {
 }
 
 struct DaemonState {
+    identity: Arc<neurust::Identity>,
     store: Arc<neurust_store::Store>,
     buses: tokio::sync::Mutex<std::collections::HashMap<PathBuf, neurust::bus::Bus>>,
     runtimes: tokio::sync::Mutex<
@@ -616,7 +617,10 @@ impl DaemonState {
     }
 
     fn new() -> Result<Self, String> {
-        let identity = crate::identity::identity();
+        Self::new_with_identity(Arc::new(crate::identity::identity()))
+    }
+
+    fn new_with_identity(identity: Arc<neurust::Identity>) -> Result<Self, String> {
         let store = neurust_store::Store::open(&identity.paths().database)
             .map_err(|err| err.to_string())?;
         let (stored_generation, stored_definitions) =
@@ -626,6 +630,7 @@ impl DaemonState {
         // activated snapshot so daemon restarts cannot widen task authority.
         let tasks = task_snapshot_from_generation(stored_generation, stored_definitions);
         Ok(Self {
+            identity,
             store: Arc::new(store),
             buses: tokio::sync::Mutex::default(),
             runtimes: tokio::sync::Mutex::default(),
@@ -634,7 +639,7 @@ impl DaemonState {
     }
 
     async fn reload_tasks(&self) -> Result<(u64, usize, Vec<String>), String> {
-        let path = crate::paths::config_dir().join("tasks.toml");
+        let path = self.identity.paths().config_dir.join("tasks.toml");
         let candidate = match crate::scheduled_tasks::load(path) {
             Ok(candidate) => candidate,
             Err(error) => {
@@ -691,7 +696,8 @@ impl DaemonState {
             }
         };
         let (reload_required, candidate_error) =
-            match crate::scheduled_tasks::load(crate::paths::config_dir().join("tasks.toml")) {
+            match crate::scheduled_tasks::load(self.identity.paths().config_dir.join("tasks.toml"))
+            {
                 Ok(candidate) => {
                     match task_definitions(&candidate.config, neurust_store::store::now_ms()) {
                         Ok(candidate_definitions) => {
@@ -771,11 +777,13 @@ impl DaemonState {
         };
         let runtime = cell
             .get_or_try_init(|| async move {
-                let runtime = crate::runtime::Runtime::with_shared_store_and_bus(
+                let runtime = crate::runtime::Runtime::with_shared_store_and_bus_with_identity(
                     workspace,
                     store,
                     bus,
                     crate::runtime::FrontEnd::Terminal,
+                    Arc::clone(&self.identity),
+                    None,
                 )
                 .await?;
                 self.restore_task_tool_policies(&runtime).await?;
@@ -1073,8 +1081,7 @@ where
                 Err(error) => ("error", serde_json::json!({ "error": error })),
             },
             "credentials.backend.status" => {
-                let identity = crate::identity::identity();
-                match crate::credential_store::backend(&identity.paths().config_dir) {
+                match crate::credential_store::backend(&state.identity.paths().config_dir) {
                     Ok(backend) => ("ok", serde_json::json!({"backend": backend})),
                     Err(error) => ("error", serde_json::json!({"error": error})),
                 }
@@ -2006,7 +2013,7 @@ async fn set_credential_backend(
     if backend == crate::credential_store::Backend::Keyring {
         crate::credential_store::Keyring::probe()?;
     }
-    let identity = crate::identity::identity();
+    let identity = &state.identity;
     let previous = crate::credential_store::backend(&identity.paths().config_dir)?;
     if previous == backend {
         return Ok(());
@@ -3250,6 +3257,7 @@ mod tests {
             .expect("claim occurrence")
             .expect("occurrence is claimable");
         let state = Arc::new(DaemonState {
+            identity: Arc::new(crate::identity::identity()),
             store: Arc::clone(&store),
             buses: tokio::sync::Mutex::default(),
             runtimes: tokio::sync::Mutex::default(),
@@ -3360,6 +3368,7 @@ mod tests {
             .expect("claim queued task")
             .expect("task was claimable");
         let state = Arc::new(DaemonState {
+            identity: Arc::new(crate::identity::identity()),
             store,
             buses: tokio::sync::Mutex::default(),
             runtimes: tokio::sync::Mutex::default(),
@@ -3381,6 +3390,7 @@ mod tests {
     async fn usage_report_uses_the_daemon_workspace_project_scope() {
         let workspace = tempfile::tempdir().expect("temporary workspace");
         let state = Arc::new(DaemonState {
+            identity: Arc::new(crate::identity::identity()),
             store: Arc::new(neurust_store::Store::memory().expect("shared store")),
             buses: tokio::sync::Mutex::default(),
             runtimes: tokio::sync::Mutex::default(),
@@ -3415,6 +3425,7 @@ mod tests {
         let workspace = tempfile::tempdir().expect("temporary workspace");
         let other_workspace = tempfile::tempdir().expect("other workspace");
         let state = Arc::new(DaemonState {
+            identity: Arc::new(crate::identity::identity()),
             store: Arc::new(neurust_store::Store::memory().expect("shared store")),
             buses: tokio::sync::Mutex::default(),
             runtimes: tokio::sync::Mutex::default(),
@@ -3460,6 +3471,7 @@ mod tests {
         let workspace = tempfile::tempdir().expect("temporary workspace");
         let other_workspace = tempfile::tempdir().expect("other workspace");
         let state = Arc::new(DaemonState {
+            identity: Arc::new(crate::identity::identity()),
             store: Arc::new(neurust_store::Store::memory().expect("shared store")),
             buses: tokio::sync::Mutex::default(),
             runtimes: tokio::sync::Mutex::default(),
@@ -3510,6 +3522,7 @@ mod tests {
     async fn session_mutations_run_on_the_daemon_workspace_manager() {
         let workspace = tempfile::tempdir().expect("temporary workspace");
         let state = Arc::new(DaemonState {
+            identity: Arc::new(crate::identity::identity()),
             store: Arc::new(neurust_store::Store::memory().expect("shared store")),
             buses: tokio::sync::Mutex::default(),
             runtimes: tokio::sync::Mutex::default(),
@@ -3580,6 +3593,7 @@ mod tests {
         let workspace = tempfile::tempdir().expect("temporary workspace");
         let other_workspace = tempfile::tempdir().expect("other workspace");
         let state = Arc::new(DaemonState {
+            identity: Arc::new(crate::identity::identity()),
             store: Arc::new(neurust_store::Store::memory().expect("shared store")),
             buses: tokio::sync::Mutex::default(),
             runtimes: tokio::sync::Mutex::default(),
@@ -3627,6 +3641,7 @@ mod tests {
         let workspace = tempfile::tempdir().expect("temporary workspace");
         let other_workspace = tempfile::tempdir().expect("other workspace");
         let state = Arc::new(DaemonState {
+            identity: Arc::new(crate::identity::identity()),
             store: Arc::new(neurust_store::Store::memory().expect("shared store")),
             buses: tokio::sync::Mutex::default(),
             runtimes: tokio::sync::Mutex::default(),
@@ -3826,6 +3841,7 @@ mod tests {
     async fn every_attached_follower_sees_and_can_answer_the_pending_question() {
         let workspace = tempfile::tempdir().expect("temporary workspace");
         let state = Arc::new(DaemonState {
+            identity: Arc::new(crate::identity::identity()),
             store: Arc::new(neurust_store::Store::memory().expect("shared store")),
             buses: tokio::sync::Mutex::default(),
             runtimes: tokio::sync::Mutex::default(),
