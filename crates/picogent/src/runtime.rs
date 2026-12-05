@@ -374,6 +374,34 @@ impl Runtime {
             .await
     }
 
+    /// Builds a daemon workspace runtime from a validated client-owned config
+    /// snapshot while loading administrator security policy in the daemon.
+    pub async fn with_shared_store_and_bus_with_client_snapshot(
+        cwd: PathBuf,
+        store: Arc<Store>,
+        bus: Bus,
+        front_end: FrontEnd,
+        identity: Arc<neurust::Identity>,
+        tool_access: Option<neurust::permission::ToolAccessPolicy>,
+        snapshot: crate::config_model::ConfigSnapshot,
+    ) -> Result<Self, String> {
+        let config_walk =
+            crate::config_model::ConfigWalk::from_client_snapshot(snapshot, &identity, &cwd)?;
+        let config = config_walk.structured.clone();
+        Self::with_config_and_walk(
+            cwd,
+            config,
+            config_walk,
+            store,
+            front_end,
+            identity,
+            Some(bus),
+            tool_access,
+            true,
+        )
+        .await
+    }
+
     /// Builds a workspace runtime with a tool/resource allowlist for unattended work.
     pub async fn with_shared_store_and_bus_with_tool_access(
         cwd: PathBuf,
@@ -694,6 +722,25 @@ impl Runtime {
         self.apply_reload(&config, discover_skills(&self.cwd, &self.cwd, &self.identity)).await
     }
 
+    /// Activates a client-provided effective config snapshot for future turns.
+    pub async fn reload_with_client_snapshot(
+        &self,
+        snapshot: crate::config_model::ConfigSnapshot,
+    ) -> Result<ReloadReport, String> {
+        let config_walk = crate::config_model::ConfigWalk::from_client_snapshot(
+            snapshot,
+            &self.identity,
+            &self.cwd,
+        )?;
+        let config = config_walk.structured.clone();
+        self.apply_reload_with_walk(
+            &config,
+            discover_skills(&self.cwd, &self.cwd, &self.identity),
+            config_walk,
+        )
+        .await
+    }
+
     /// The reload itself, with discovery passed in rather than done here, so a
     /// test can drive it without a config on disk.
     async fn apply_reload(
@@ -701,8 +748,17 @@ impl Runtime {
         config: &Config,
         skills: Vec<Skill>,
     ) -> Result<ReloadReport, String> {
-        let backend = crate::credential_store::backend(&self.identity.paths().config_dir)?;
         let config_walk = ConfigWalk::from_config(config, &self.identity, &self.cwd)?;
+        self.apply_reload_with_walk(config, skills, config_walk).await
+    }
+
+    async fn apply_reload_with_walk(
+        &self,
+        config: &Config,
+        skills: Vec<Skill>,
+        config_walk: ConfigWalk,
+    ) -> Result<ReloadReport, String> {
+        let backend = crate::credential_store::backend(&self.identity.paths().config_dir)?;
         let mut config = config.clone();
         for server in config.mcp.values_mut() {
             if let Some(maximum) = config_walk.system_security_policy.max_memory_bytes {

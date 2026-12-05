@@ -28,6 +28,23 @@ struct Request {
     after: Option<i64>,
     #[serde(default)]
     data: serde_json::Value,
+    #[serde(default)]
+    client_config: Option<crate::config_model::ConfigSnapshot>,
+    #[serde(default)]
+    client_configs: Vec<ClientWorkspaceConfig>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct ClientWorkspaceConfig {
+    workspace: String,
+    snapshot: crate::config_model::ConfigSnapshot,
+}
+
+#[derive(Serialize, Deserialize)]
+struct StoredWorkspaceConfig {
+    version: u8,
+    workspace: PathBuf,
+    snapshot: crate::config_model::ConfigSnapshot,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -69,6 +86,8 @@ struct DaemonState {
     >,
     runtime_gate: tokio::sync::RwLock<()>,
     revoked_workspaces: tokio::sync::Mutex<std::collections::HashSet<PathBuf>>,
+    workspace_configs:
+        tokio::sync::Mutex<std::collections::HashMap<PathBuf, crate::config_model::ConfigSnapshot>>,
     tasks: tokio::sync::RwLock<TaskSnapshot>,
 }
 
@@ -774,8 +793,152 @@ impl DaemonState {
             runtimes: tokio::sync::Mutex::default(),
             runtime_gate: tokio::sync::RwLock::default(),
             revoked_workspaces: tokio::sync::Mutex::default(),
+            workspace_configs: tokio::sync::Mutex::default(),
             tasks: tokio::sync::RwLock::new(tasks),
         })
+    }
+
+    fn workspace_config_path(&self, workspace: &std::path::Path) -> PathBuf {
+        use sha2::Digest;
+
+        let digest = sha2::Sha256::digest(workspace.to_string_lossy().as_bytes());
+        let name = digest.iter().map(|byte| format!("{byte:02x}")).collect::<String>();
+        self.identity.paths().data_dir.join("workspace-configs").join(format!("{name}.json"))
+    }
+
+    fn write_workspace_config_snapshot(
+        &self,
+        workspace: &std::path::Path,
+        snapshot: &crate::config_model::ConfigSnapshot,
+    ) -> Result<(), String> {
+        use std::io::Write;
+
+        let path = self.workspace_config_path(workspace);
+        let directory = path.parent().expect("workspace config cache has a parent");
+        std::fs::create_dir_all(directory).map_err(|error| {
+            format!("cannot create workspace config cache {}: {error}", directory.display())
+        })?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            let metadata = std::fs::symlink_metadata(directory).map_err(|error| {
+                format!("cannot inspect workspace config cache {}: {error}", directory.display())
+            })?;
+            // SAFETY: geteuid has no pointer arguments and returns the service's effective UID.
+            let effective_uid = unsafe { libc::geteuid() };
+            if !metadata.file_type().is_dir() || metadata.uid() != effective_uid {
+                return Err(format!(
+                    "refusing unsafe workspace config cache {}",
+                    directory.display()
+                ));
+            }
+            std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o700)).map_err(
+                |error| {
+                    format!(
+                        "cannot protect workspace config cache {}: {error}",
+                        directory.display()
+                    )
+                },
+            )?;
+        }
+        let envelope = StoredWorkspaceConfig {
+            version: 1,
+            workspace: workspace.to_path_buf(),
+            snapshot: snapshot.clone(),
+        };
+        let bytes = serde_json::to_vec(&envelope).map_err(|error| error.to_string())?;
+        if bytes.len() > crate::config_model::MAX_CONFIG_SNAPSHOT_BYTES + 4096 {
+            return Err("stored workspace config snapshot exceeds its size limit".into());
+        }
+        let mut temporary = tempfile::NamedTempFile::new_in(directory).map_err(|error| {
+            format!("cannot create workspace config snapshot in {}: {error}", directory.display())
+        })?;
+        temporary.write_all(&bytes).map_err(|error| error.to_string())?;
+        temporary.as_file().sync_all().map_err(|error| error.to_string())?;
+        temporary.persist(&path).map_err(|error| {
+            format!("cannot activate workspace config snapshot {}: {error}", path.display())
+        })?;
+        Ok(())
+    }
+
+    async fn cache_workspace_config_snapshot(
+        &self,
+        workspace: &str,
+        snapshot: crate::config_model::ConfigSnapshot,
+    ) -> Result<PathBuf, String> {
+        let workspace = canonical_workspace_path(workspace)?;
+        if !workspace.is_dir() {
+            return Err(format!("{} is not a directory", workspace.display()));
+        }
+        #[cfg(unix)]
+        if let Some(owner_uid) = self.owner_uid {
+            verify_workspace_owner(&workspace, owner_uid)?;
+        }
+        let mut snapshots = self.workspace_configs.lock().await;
+        if let Some(current) = snapshots.get(&workspace)
+            && serde_json::to_vec(current).map_err(|error| error.to_string())?
+                == serde_json::to_vec(&snapshot).map_err(|error| error.to_string())?
+        {
+            return Ok(workspace);
+        }
+        crate::config_model::ConfigWalk::from_client_snapshot(
+            snapshot.clone(),
+            &self.identity,
+            &workspace,
+        )?;
+        self.write_workspace_config_snapshot(&workspace, &snapshot)?;
+        snapshots.insert(workspace.clone(), snapshot);
+        Ok(workspace)
+    }
+
+    async fn client_config_snapshot(
+        &self,
+        workspace: &std::path::Path,
+    ) -> Result<Option<crate::config_model::ConfigSnapshot>, String> {
+        let mut snapshots = self.workspace_configs.lock().await;
+        if let Some(snapshot) = snapshots.get(workspace) {
+            return Ok(Some(snapshot.clone()));
+        }
+        let path = self.workspace_config_path(workspace);
+        let metadata = match std::fs::symlink_metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => {
+                return Err(format!("cannot inspect workspace config snapshot: {error}"));
+            }
+        };
+        if !metadata.file_type().is_file()
+            || metadata.len() as usize > crate::config_model::MAX_CONFIG_SNAPSHOT_BYTES + 4096
+        {
+            return Err(format!("refusing unsafe workspace config snapshot {}", path.display()));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            // SAFETY: geteuid has no pointer arguments and returns the service's effective UID.
+            let effective_uid = unsafe { libc::geteuid() };
+            if metadata.uid() != effective_uid || metadata.mode() & 0o077 != 0 {
+                return Err(format!(
+                    "refusing unprotected workspace config snapshot {}",
+                    path.display()
+                ));
+            }
+        }
+        let bytes = std::fs::read(&path).map_err(|error| {
+            format!("cannot read workspace config snapshot {}: {error}", path.display())
+        })?;
+        let stored: StoredWorkspaceConfig = serde_json::from_slice(&bytes)
+            .map_err(|error| format!("invalid workspace config snapshot: {error}"))?;
+        if stored.version != 1 || stored.workspace != workspace {
+            return Err("workspace config snapshot identity or version does not match".into());
+        }
+        crate::config_model::ConfigWalk::from_client_snapshot(
+            stored.snapshot.clone(),
+            &self.identity,
+            workspace,
+        )?;
+        snapshots.insert(workspace.to_path_buf(), stored.snapshot.clone());
+        Ok(Some(stored.snapshot))
     }
 
     async fn reload_tasks(&self, source: &str) -> Result<(u64, usize, Vec<String>), String> {
@@ -922,17 +1085,35 @@ impl DaemonState {
                 runtimes.entry(key).or_insert_with(|| Arc::new(tokio::sync::OnceCell::new())),
             )
         };
+        let client_snapshot = if self.owner_uid.is_some() {
+            self.client_config_snapshot(&workspace).await?
+        } else {
+            None
+        };
         let runtime = cell
             .get_or_try_init(|| async move {
-                let runtime = crate::runtime::Runtime::with_shared_store_and_bus_with_identity(
-                    workspace,
-                    store,
-                    bus,
-                    crate::runtime::FrontEnd::Terminal,
-                    Arc::clone(&self.identity),
-                    None,
-                )
-                .await?;
+                let runtime = if let Some(snapshot) = client_snapshot {
+                    crate::runtime::Runtime::with_shared_store_and_bus_with_client_snapshot(
+                        workspace,
+                        store,
+                        bus,
+                        crate::runtime::FrontEnd::Terminal,
+                        Arc::clone(&self.identity),
+                        None,
+                        snapshot,
+                    )
+                    .await?
+                } else {
+                    crate::runtime::Runtime::with_shared_store_and_bus_with_identity(
+                        workspace,
+                        store,
+                        bus,
+                        crate::runtime::FrontEnd::Terminal,
+                        Arc::clone(&self.identity),
+                        None,
+                    )
+                    .await?
+                };
                 self.restore_task_tool_policies(&runtime).await?;
                 let recoveries = runtime.recover().await?;
                 for recovery in recoveries {
@@ -1527,6 +1708,47 @@ where
     stream.read_exact(&mut bytes).await.map_err(|err| err.to_string())?;
     let request: Request = serde_json::from_slice(&bytes).map_err(|err| err.to_string())?;
     let compatible = request.protocol == PROTOCOL_VERSION;
+    if compatible
+        && let (Some(workspace), Some(snapshot)) =
+            (request.workspace.as_deref(), request.client_config.clone())
+        && let Err(error) = state.cache_workspace_config_snapshot(workspace, snapshot).await
+    {
+        let response = Response {
+            protocol: PROTOCOL_VERSION,
+            status: "error".to_string(),
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            pid: std::process::id(),
+            data: serde_json::json!({"error": error}),
+        };
+        let response = serde_json::to_vec(&response).map_err(|error| error.to_string())?;
+        stream
+            .write_all(&(response.len() as u32).to_be_bytes())
+            .await
+            .map_err(|error| error.to_string())?;
+        stream.write_all(&response).await.map_err(|error| error.to_string())?;
+        return Ok(());
+    }
+    for client_config in request.client_configs.iter().filter(|_| compatible).cloned() {
+        if let Err(error) = state
+            .cache_workspace_config_snapshot(&client_config.workspace, client_config.snapshot)
+            .await
+        {
+            let response = Response {
+                protocol: PROTOCOL_VERSION,
+                status: "error".to_string(),
+                version: env!("CARGO_PKG_VERSION").to_string(),
+                pid: std::process::id(),
+                data: serde_json::json!({"error": error}),
+            };
+            let response = serde_json::to_vec(&response).map_err(|error| error.to_string())?;
+            stream
+                .write_all(&(response.len() as u32).to_be_bytes())
+                .await
+                .map_err(|error| error.to_string())?;
+            stream.write_all(&response).await.map_err(|error| error.to_string())?;
+            return Ok(());
+        }
+    }
     if compatible && request.operation == "session.run" {
         return handle_run_connection(stream, request, state).await;
     }
@@ -1749,18 +1971,27 @@ where
                     _ => Err("workspace.reload requires workspace and mode".to_string()),
                 };
                 match result {
-                    Ok(runtime) => match runtime.reload().await {
-                        Ok(report) => (
-                            "ok",
-                            serde_json::json!({
-                                "reconnected": report.reconnected,
-                                "removed": report.removed,
-                                "failed": report.failed,
-                                "tools": report.tools,
-                            }),
-                        ),
-                        Err(error) => ("error", serde_json::json!({"error": error})),
-                    },
+                    Ok(runtime) => {
+                        let reload = if state.owner_uid.is_some()
+                            && let Some(snapshot) = request.client_config.clone()
+                        {
+                            runtime.reload_with_client_snapshot(snapshot).await
+                        } else {
+                            runtime.reload().await
+                        };
+                        match reload {
+                            Ok(report) => (
+                                "ok",
+                                serde_json::json!({
+                                    "reconnected": report.reconnected,
+                                    "removed": report.removed,
+                                    "failed": report.failed,
+                                    "tools": report.tools,
+                                }),
+                            ),
+                            Err(error) => ("error", serde_json::json!({"error": error})),
+                        }
+                    }
                     Err(error) => ("error", serde_json::json!({"error": error})),
                 }
             }
@@ -3738,6 +3969,44 @@ mod tests {
         assert!(!Arc::ptr_eq(&original, &restored));
     }
 
+    #[tokio::test]
+    async fn client_config_snapshot_survives_daemon_state_reconstruction() {
+        let home = tempfile::tempdir().expect("user home");
+        let data = tempfile::tempdir().expect("daemon state");
+        let workspace = tempfile::tempdir().expect("workspace");
+        let config_dir = home.path().join(".config/picogent");
+        std::fs::create_dir_all(&config_dir).expect("user config directory");
+        std::fs::write(config_dir.join("picogent.json"), r#"{"model":"provider/model"}"#)
+            .expect("user config");
+        let identity = Arc::new(crate::identity::system_user_identity_at(
+            home.path().to_path_buf(),
+            data.path().to_path_buf(),
+        ));
+        let submitted =
+            crate::config_model::ConfigWalk::client_snapshot(&identity, workspace.path())
+                .expect("client snapshot");
+        std::fs::remove_file(config_dir.join("picogent.json"))
+            .expect("daemon must not need the user's config file");
+        let first =
+            DaemonState::new_with_identity(Arc::clone(&identity)).expect("first daemon state");
+        let path = workspace.path().to_string_lossy().into_owned();
+        first
+            .cache_workspace_config_snapshot(&path, submitted.clone())
+            .await
+            .expect("persist client snapshot");
+
+        let restarted = DaemonState::new_with_identity(identity).expect("restarted daemon state");
+        let restored = restarted
+            .client_config_snapshot(workspace.path())
+            .await
+            .expect("load persisted snapshot")
+            .expect("snapshot is present after restart");
+        assert_eq!(
+            serde_json::to_value(restored).unwrap(),
+            serde_json::to_value(submitted).unwrap()
+        );
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn system_user_registry_separates_stores_by_authenticated_uid() {
@@ -3896,6 +4165,7 @@ mod tests {
             runtimes: tokio::sync::Mutex::default(),
             runtime_gate: tokio::sync::RwLock::default(),
             revoked_workspaces: tokio::sync::Mutex::default(),
+            workspace_configs: tokio::sync::Mutex::default(),
             tasks: tokio::sync::RwLock::new(TaskSnapshot {
                 generation: 1,
                 config: crate::scheduled_tasks::TaskFile::default(),
@@ -3971,6 +4241,7 @@ mod tests {
                 runtimes: tokio::sync::Mutex::default(),
                 runtime_gate: tokio::sync::RwLock::default(),
                 revoked_workspaces: tokio::sync::Mutex::default(),
+                workspace_configs: tokio::sync::Mutex::default(),
                 tasks: tokio::sync::RwLock::new(TaskSnapshot {
                     generation: 1,
                     config: crate::scheduled_tasks::TaskFile::default(),
@@ -4058,6 +4329,7 @@ mod tests {
             runtimes: tokio::sync::Mutex::default(),
             runtime_gate: tokio::sync::RwLock::default(),
             revoked_workspaces: tokio::sync::Mutex::default(),
+            workspace_configs: tokio::sync::Mutex::default(),
             tasks: tokio::sync::RwLock::new(TaskSnapshot {
                 generation: 1,
                 config: crate::scheduled_tasks::TaskFile::default(),
@@ -4083,6 +4355,7 @@ mod tests {
             runtimes: tokio::sync::Mutex::default(),
             runtime_gate: tokio::sync::RwLock::default(),
             revoked_workspaces: tokio::sync::Mutex::default(),
+            workspace_configs: tokio::sync::Mutex::default(),
             tasks: tokio::sync::RwLock::new(TaskSnapshot {
                 generation: 0,
                 config: crate::scheduled_tasks::TaskFile::default(),
@@ -4121,6 +4394,7 @@ mod tests {
             runtimes: tokio::sync::Mutex::default(),
             runtime_gate: tokio::sync::RwLock::default(),
             revoked_workspaces: tokio::sync::Mutex::default(),
+            workspace_configs: tokio::sync::Mutex::default(),
             tasks: tokio::sync::RwLock::new(TaskSnapshot {
                 generation: 0,
                 config: crate::scheduled_tasks::TaskFile::default(),
@@ -4170,6 +4444,7 @@ mod tests {
             runtimes: tokio::sync::Mutex::default(),
             runtime_gate: tokio::sync::RwLock::default(),
             revoked_workspaces: tokio::sync::Mutex::default(),
+            workspace_configs: tokio::sync::Mutex::default(),
             tasks: tokio::sync::RwLock::new(TaskSnapshot {
                 generation: 0,
                 config: crate::scheduled_tasks::TaskFile::default(),
@@ -4224,6 +4499,7 @@ mod tests {
             runtimes: tokio::sync::Mutex::default(),
             runtime_gate: tokio::sync::RwLock::default(),
             revoked_workspaces: tokio::sync::Mutex::default(),
+            workspace_configs: tokio::sync::Mutex::default(),
             tasks: tokio::sync::RwLock::new(TaskSnapshot {
                 generation: 0,
                 config: crate::scheduled_tasks::TaskFile::default(),
@@ -4298,6 +4574,7 @@ mod tests {
             runtimes: tokio::sync::Mutex::default(),
             runtime_gate: tokio::sync::RwLock::default(),
             revoked_workspaces: tokio::sync::Mutex::default(),
+            workspace_configs: tokio::sync::Mutex::default(),
             tasks: tokio::sync::RwLock::new(TaskSnapshot {
                 generation: 0,
                 config: crate::scheduled_tasks::TaskFile::default(),
@@ -4349,6 +4626,7 @@ mod tests {
             runtimes: tokio::sync::Mutex::default(),
             runtime_gate: tokio::sync::RwLock::default(),
             revoked_workspaces: tokio::sync::Mutex::default(),
+            workspace_configs: tokio::sync::Mutex::default(),
             tasks: tokio::sync::RwLock::new(TaskSnapshot {
                 generation: 0,
                 config: crate::scheduled_tasks::TaskFile::default(),
@@ -4552,6 +4830,7 @@ mod tests {
             runtimes: tokio::sync::Mutex::default(),
             runtime_gate: tokio::sync::RwLock::default(),
             revoked_workspaces: tokio::sync::Mutex::default(),
+            workspace_configs: tokio::sync::Mutex::default(),
             tasks: tokio::sync::RwLock::new(TaskSnapshot {
                 generation: 0,
                 config: crate::scheduled_tasks::TaskFile::default(),
@@ -4611,6 +4890,8 @@ mod tests {
                 session: Some(session.id.clone()),
                 after: Some(0),
                 data: serde_json::Value::Null,
+                client_config: None,
+                client_configs: Vec::new(),
             };
             let follower =
                 tokio::spawn(handle_follow_connection(server, request, Arc::clone(&state)));
@@ -4663,15 +4944,18 @@ mod tests {
             "id": "question-1",
             "outcome": InteractionAnswer::Answered { answers: vec!["yes".to_string()] },
         });
-        let bytes = encode_request(
-            "interaction.answer",
-            Some("/workspace"),
-            None,
-            None,
-            None,
-            None,
-            payload.clone(),
-        )
+        let bytes = encode_request(Request {
+            protocol: PROTOCOL_VERSION,
+            operation: "interaction.answer".into(),
+            workspace: Some("/workspace".into()),
+            mode: None,
+            limit: None,
+            session: None,
+            after: None,
+            data: payload.clone(),
+            client_config: None,
+            client_configs: Vec::new(),
+        })
         .unwrap();
         let request: Request = serde_json::from_slice(&bytes).unwrap();
 
@@ -4817,15 +5101,18 @@ mod tests {
         assert_eq!(prompt.input.text, "inspect the changes");
         assert!(prompt.queue);
 
-        let bytes = encode_request(
-            "session.mutate",
-            Some("/workspace"),
-            Some("terminal"),
-            None,
-            Some("ses_1"),
-            None,
-            serde_json::json!({"action": "rename", "value": {"title": "Review"}}),
-        )
+        let bytes = encode_request(Request {
+            protocol: PROTOCOL_VERSION,
+            operation: "session.mutate".into(),
+            workspace: Some("/workspace".into()),
+            mode: Some("terminal".into()),
+            limit: None,
+            session: Some("ses_1".into()),
+            after: None,
+            data: serde_json::json!({"action": "rename", "value": {"title": "Review"}}),
+            client_config: None,
+            client_configs: Vec::new(),
+        })
         .unwrap();
         let request: Request = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(request.operation, "session.mutate");
@@ -4883,7 +5170,28 @@ async fn request(
             (path, stream)
         }
     };
-    let bytes = encode_request(operation, workspace, mode, limit, session, after, data)?;
+    let client_config = match workspace {
+        Some(workspace) if !matches!(operation, "workspace.revoke" | "workspace.restore") => {
+            Some(crate::config_model::ConfigWalk::client_snapshot(
+                &crate::identity::identity(),
+                std::path::Path::new(workspace),
+            )?)
+        }
+        _ => None,
+    };
+    let client_configs = client_workspace_configs(operation, &data)?;
+    let bytes = encode_request(Request {
+        protocol: PROTOCOL_VERSION,
+        operation: operation.to_string(),
+        workspace: workspace.map(str::to_string),
+        mode: mode.map(str::to_string),
+        limit,
+        session: session.map(str::to_string),
+        after,
+        data,
+        client_config,
+        client_configs,
+    })?;
     stream.write_all(&(bytes.len() as u32).to_be_bytes()).await.map_err(|err| err.to_string())?;
     stream.write_all(&bytes).await.map_err(|err| err.to_string())?;
     let mut length = [0_u8; 4];
@@ -4901,26 +5209,41 @@ async fn request(
     Ok(response)
 }
 
-fn encode_request(
+fn encode_request(request: Request) -> Result<Vec<u8>, String> {
+    let bytes = serde_json::to_vec(&request).map_err(|err| err.to_string())?;
+    if bytes.len() > MAX_REQUEST_BYTES {
+        return Err(format!("daemon request exceeds the {} byte limit", MAX_REQUEST_BYTES));
+    }
+    Ok(bytes)
+}
+
+fn client_workspace_configs(
     operation: &str,
-    workspace: Option<&str>,
-    mode: Option<&str>,
-    limit: Option<usize>,
-    session: Option<&str>,
-    after: Option<i64>,
-    data: serde_json::Value,
-) -> Result<Vec<u8>, String> {
-    serde_json::to_vec(&Request {
-        protocol: PROTOCOL_VERSION,
-        operation: operation.to_string(),
-        workspace: workspace.map(str::to_string),
-        mode: mode.map(str::to_string),
-        limit,
-        session: session.map(str::to_string),
-        after,
-        data,
-    })
-    .map_err(|err| err.to_string())
+    data: &serde_json::Value,
+) -> Result<Vec<ClientWorkspaceConfig>, String> {
+    if operation != "schedule.reload" {
+        return Ok(Vec::new());
+    }
+    let source = data
+        .get("source")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| "schedule reload requires a client tasks.toml snapshot".to_owned())?;
+    let tasks = crate::scheduled_tasks::parse(source).map_err(|error| error.to_string())?;
+    crate::scheduled_tasks::validate(&tasks)?;
+    let mut workspaces = std::collections::BTreeSet::new();
+    for task in tasks.tasks.iter().filter(|task| task.enabled) {
+        workspaces.insert(task.workspace.clone());
+    }
+    workspaces
+        .into_iter()
+        .map(|workspace| {
+            let snapshot = crate::config_model::ConfigWalk::client_snapshot(
+                &crate::identity::identity(),
+                std::path::Path::new(&workspace),
+            )?;
+            Ok(ClientWorkspaceConfig { workspace, snapshot })
+        })
+        .collect()
 }
 
 #[cfg(windows)]
@@ -5090,7 +5413,28 @@ async fn request(
             }
         }
     };
-    let bytes = encode_request(operation, workspace, mode, limit, session, after, data)?;
+    let client_config = match workspace {
+        Some(workspace) if !matches!(operation, "workspace.revoke" | "workspace.restore") => {
+            Some(crate::config_model::ConfigWalk::client_snapshot(
+                &crate::identity::identity(),
+                std::path::Path::new(workspace),
+            )?)
+        }
+        _ => None,
+    };
+    let client_configs = client_workspace_configs(operation, &data)?;
+    let bytes = encode_request(Request {
+        protocol: PROTOCOL_VERSION,
+        operation: operation.to_string(),
+        workspace: workspace.map(str::to_string),
+        mode: mode.map(str::to_string),
+        limit,
+        session: session.map(str::to_string),
+        after,
+        data,
+        client_config,
+        client_configs,
+    })?;
     stream.write_all(&(bytes.len() as u32).to_be_bytes()).await.map_err(|err| err.to_string())?;
     stream.write_all(&bytes).await.map_err(|err| err.to_string())?;
     let mut length = [0_u8; 4];
@@ -6536,6 +6880,8 @@ where
         session: Some(session.to_string()),
         after: Some(after),
         data: serde_json::Value::Null,
+        client_config: None,
+        client_configs: Vec::new(),
     })
     .map_err(|err| err.to_string())?;
     stream.write_all(&(bytes.len() as u32).to_be_bytes()).await.map_err(|err| err.to_string())?;
@@ -6699,6 +7045,11 @@ where
         session: None,
         after: None,
         data: serde_json::to_value(input).map_err(|err| err.to_string())?,
+        client_config: Some(crate::config_model::ConfigWalk::client_snapshot(
+            &crate::identity::identity(),
+            workspace,
+        )?),
+        client_configs: Vec::new(),
     };
     let bytes = serde_json::to_vec(&request).map_err(|err| err.to_string())?;
     if bytes.is_empty() || bytes.len() > MAX_REQUEST_BYTES {

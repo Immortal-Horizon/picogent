@@ -178,6 +178,33 @@ impl ConfigWalk {
         checked_config_snapshot(walk.redacted_snapshot())
     }
 
+    /// Rebuilds an operational config view from a client snapshot and the
+    /// daemon's independently loaded administrator policy.
+    pub fn from_client_snapshot(
+        snapshot: ConfigSnapshot,
+        identity: &neurust::Identity,
+        cwd: &Path,
+    ) -> Result<Self, String> {
+        let snapshot = checked_config_snapshot(snapshot)?;
+        if snapshot.layers.iter().any(|layer| layer.area == ConfigArea::System) {
+            return Err("client config snapshot must not contain a system layer".into());
+        }
+        validate_client_snapshot_paths(&snapshot.layers, identity, cwd)?;
+        let mut merged = Map::new();
+        for layer in &snapshot.layers {
+            let values = layer.values.as_object().ok_or_else(|| {
+                format!("config layer {} must be an object", layer.path.display())
+            })?;
+            neurust::config::merge_into(&mut merged, Value::Object(values.clone()));
+        }
+        if Value::Object(merged) != snapshot.tree {
+            return Err("client config snapshot tree does not match its ordered layers".into());
+        }
+        let mut walk = Self::from_snapshot(snapshot, identity, cwd)?;
+        walk.system_security_policy = load_system_security_policy(identity)?;
+        Ok(walk)
+    }
+
     fn from_config_with_system_dir(
         config: &neurust::config::Config,
         identity: &neurust::Identity,
@@ -693,6 +720,75 @@ impl ConfigWalk {
     }
 }
 
+fn validate_client_snapshot_paths(
+    layers: &[ConfigSnapshotLayer],
+    identity: &neurust::Identity,
+    cwd: &Path,
+) -> Result<(), String> {
+    let mut global_paths = Vec::new();
+    for name in identity.config_files() {
+        global_paths.push(identity.paths().config_dir.join(name));
+    }
+    let mut project_paths = Vec::new();
+    for directory in neurust::config::project_dirs(cwd) {
+        let mut config_dirs = vec![directory.clone().join(identity.project_dir())];
+        config_dirs.extend(identity.config_dirs().iter().map(|name| directory.join(name)));
+        for config_dir in config_dirs {
+            for name in identity.config_files() {
+                project_paths.push(config_dir.join(name));
+            }
+        }
+        for name in identity.config_files() {
+            project_paths.push(directory.join(name));
+        }
+    }
+    for layer in layers {
+        let allowed = match layer.area {
+            ConfigArea::System => {
+                return Err("client config snapshot must not contain a system layer".into());
+            }
+            ConfigArea::Global => &global_paths,
+            ConfigArea::Project => &project_paths,
+        };
+        let layer_path = normalize_absolute_path(&layer.path).ok_or_else(|| {
+            format!("client config layer path is not absolute: {}", layer.path.display())
+        })?;
+        if !allowed
+            .iter()
+            .filter_map(|candidate| normalize_absolute_path(candidate))
+            .any(|candidate| candidate == layer_path)
+        {
+            return Err(format!(
+                "client config layer path is outside its declared scope: {}",
+                layer.path.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn normalize_absolute_path(path: &Path) -> Option<PathBuf> {
+    if !path.is_absolute() {
+        return None;
+    }
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::Prefix(_) | std::path::Component::RootDir => {
+                normalized.push(component.as_os_str());
+            }
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if !normalized.pop() {
+                    return None;
+                }
+            }
+            std::path::Component::Normal(part) => normalized.push(part),
+        }
+    }
+    Some(normalized)
+}
+
 fn validate_system_config_source(path: &Path, system_dir: &Path) -> Result<(), String> {
     #[cfg(unix)]
     {
@@ -735,6 +831,41 @@ fn validate_system_config_source(path: &Path, system_dir: &Path) -> Result<(), S
             path.display()
         ))
     }
+}
+
+fn load_system_security_policy(
+    identity: &neurust::Identity,
+) -> Result<crate::security_policy::SystemSecurityPolicy, String> {
+    let directory = crate::paths::system_config_dir();
+    for name in identity.config_files() {
+        let path = directory.join(name);
+        let metadata = match fs::symlink_metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                return Err(format!("cannot inspect system config {}: {error}", path.display()));
+            }
+        };
+        if metadata.len() > MAX_CONFIG_SNAPSHOT_BYTES as u64 {
+            return Err(format!("system config {} exceeds the size limit", path.display()));
+        }
+        validate_system_config_source(&path, &directory)?;
+        let contents = fs::read_to_string(&path)
+            .map_err(|error| format!("cannot read system config {}: {error}", path.display()))?;
+        let values: Value = neurust::jsonc::from_str(&contents)
+            .map_err(|error| format!("cannot parse system config {}: {error}", path.display()))?;
+        if !values.is_object() {
+            return Err(format!("system config {} must be a JSON object", path.display()));
+        }
+        if contains_provider_secret(&values) {
+            return Err(format!(
+                "system config {} cannot contain per-user provider credentials",
+                path.display()
+            ));
+        }
+        return crate::security_policy::SystemSecurityPolicy::from_config(&values);
+    }
+    Ok(crate::security_policy::SystemSecurityPolicy::default())
 }
 
 fn merge_provider_update(
@@ -945,7 +1076,7 @@ fn is_secret_header(name: &str) -> bool {
         .any(|marker| name.contains(marker))
 }
 
-const MAX_CONFIG_SNAPSHOT_BYTES: usize = 1024 * 1024;
+pub(crate) const MAX_CONFIG_SNAPSHOT_BYTES: usize = 1024 * 1024;
 
 pub(crate) fn checked_config_snapshot(snapshot: ConfigSnapshot) -> Result<ConfigSnapshot, String> {
     let size = serde_json::to_vec(&snapshot).map_err(|error| error.to_string())?.len();
