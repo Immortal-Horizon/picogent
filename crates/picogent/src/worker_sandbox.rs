@@ -1456,9 +1456,7 @@ fn publish_cgroup_record(record: &Path, root: &Path) -> Result<(), String> {
 fn path_from_record(bytes: &[u8]) -> Result<PathBuf, String> {
     use std::os::unix::ffi::OsStringExt;
 
-    if bytes.is_empty() || bytes.len() > 4096 || bytes.contains(&0) || bytes.contains(&b'\n') {
-        return Err("worker cgroup recovery record contains an invalid path".to_owned());
-    }
+    validate_worker_cgroup_record_bytes(bytes)?;
     let path = PathBuf::from(OsString::from_vec(bytes.to_vec()));
     if !path.is_absolute()
         || path.components().any(|component| {
@@ -1470,6 +1468,14 @@ fn path_from_record(bytes: &[u8]) -> Result<PathBuf, String> {
         );
     }
     Ok(path)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn validate_worker_cgroup_record_bytes(bytes: &[u8]) -> Result<(), String> {
+    if bytes.is_empty() || bytes.len() > 4096 || bytes.contains(&0) || bytes.contains(&b'\n') {
+        return Err("worker cgroup recovery record contains an invalid path".to_owned());
+    }
+    Ok(())
 }
 
 #[cfg(target_os = "linux")]
@@ -2228,6 +2234,15 @@ mod tests {
                 .expect("missing cgroup is stale"),
             None
         );
+    }
+
+    #[test]
+    fn worker_cgroup_recovery_record_bytes_are_bounded_and_unambiguous() {
+        assert!(validate_worker_cgroup_record_bytes(b"/sys/fs/cgroup/worker").is_ok());
+        assert!(validate_worker_cgroup_record_bytes(b"").is_err());
+        assert!(validate_worker_cgroup_record_bytes(&vec![b'a'; 4097]).is_err());
+        assert!(validate_worker_cgroup_record_bytes(b"/sys/fs/cgroup\0/worker").is_err());
+        assert!(validate_worker_cgroup_record_bytes(b"/sys/fs/cgroup\n/worker").is_err());
     }
 
     #[test]
