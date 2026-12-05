@@ -2307,7 +2307,7 @@ impl App {
                 }
             }
             "/sessions" => self.show_sessions(),
-            "/shell-egress" => {
+            "/shell-egress" | "/session-egress" => {
                 let Some(session_id) = self.session_id.clone() else {
                     self.push_row(Row::Notice { text: "open a session first".into() });
                     return;
@@ -2331,7 +2331,7 @@ impl App {
                                 .collect::<Vec<_>>()
                                 .join(", ");
                             self.push_row(Row::Notice { text: format!(
-                                "interactive shell egress for this session: {} · use /shell-egress host:port, ... to replace, or /shell-egress clear",
+                                "interactive shell and sandbox egress for this session: {} · use /session-egress host:port, ... to replace, or /session-egress clear",
                                 if rendered.is_empty() { "none" } else { &rendered },
                             )});
                         }
@@ -2348,7 +2348,7 @@ impl App {
                             )) {
                                 Ok(()) => self.push_row(Row::Notice {
                                     text: format!(
-                                        "saved {} shell egress destination(s) for this session",
+                                        "saved {} session egress destination(s)",
                                         destinations.len(),
                                     ),
                                 }),
