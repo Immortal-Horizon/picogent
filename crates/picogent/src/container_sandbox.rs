@@ -1535,6 +1535,22 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn bounded_output_reaps_the_podman_process_after_timeout() {
+        let temporary = tempfile::tempdir().expect("temporary home");
+        let error = bounded_output(
+            Path::new("/bin/sleep"),
+            temporary.path(),
+            &["30".into()],
+            Duration::from_millis(50),
+        )
+        .await
+        .expect_err("sleep must exceed the command timeout");
+
+        assert_eq!(error, "Podman command timed out");
+    }
+
+    #[cfg(target_os = "linux")]
     #[test]
     fn sandbox_egress_is_limited_to_its_admitted_destinations() {
         use neurust::permission::{EgressGrant, ToolAccessPolicy};
