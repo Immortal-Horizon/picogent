@@ -162,6 +162,22 @@ impl ConfigWalk {
         Self::from_config_with_system_dir(config, identity, cwd, &crate::paths::system_config_dir())
     }
 
+    /// Loads the per-user and workspace/project layers in the client process,
+    /// then sends only the bounded, redacted effective snapshot to the daemon.
+    /// Administrator policy is deliberately excluded and must be loaded by
+    /// the daemon from its trusted system config root.
+    pub fn client_snapshot(
+        identity: &neurust::Identity,
+        cwd: &Path,
+    ) -> Result<ConfigSnapshot, String> {
+        let config = neurust::config::Config::load_with_global(identity, cwd)?;
+        let walk = Self::from_config(&config, identity, cwd)?;
+        if walk.layers.iter().any(|layer| layer.area == ConfigArea::System) {
+            return Err("client config snapshot unexpectedly contains a system layer".into());
+        }
+        checked_config_snapshot(walk.redacted_snapshot())
+    }
+
     fn from_config_with_system_dir(
         config: &neurust::config::Config,
         identity: &neurust::Identity,
@@ -1019,6 +1035,50 @@ mod tests {
 
         assert!(error.contains("redacted workspace config snapshot"));
         assert!(error.contains("limit is 1048576 bytes"));
+    }
+
+    #[test]
+    fn client_snapshot_combines_user_and_project_layers_without_system_policy() {
+        let root = tempfile::tempdir().unwrap();
+        let config_dir = root.path().join("config");
+        let workspace = root.path().join("workspace");
+        let project_config = workspace.join(".picogent");
+        std::fs::create_dir_all(&config_dir).unwrap();
+        std::fs::create_dir_all(&project_config).unwrap();
+        std::fs::write(
+            config_dir.join("picogent.json"),
+            r#"{"model":"provider/global","provider":{"sample":{"apiKey":"user-secret"}}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            project_config.join("picogent.json"),
+            r#"{"smallModel":"provider/project"}"#,
+        )
+        .unwrap();
+        let identity = neurust::identity::Identity::new(
+            "picogent",
+            env!("CARGO_PKG_VERSION"),
+            neurust::identity::Paths {
+                home: root.path().to_path_buf(),
+                config_dir: config_dir.clone(),
+                data_dir: root.path().join("data"),
+                state_dir: root.path().join("state"),
+                cache_dir: root.path().join("cache"),
+                database: root.path().join("data/picogent.db"),
+            },
+        );
+        let snapshot = ConfigWalk::client_snapshot(&identity, &workspace).unwrap();
+        let encoded = serde_json::to_string(&snapshot).unwrap();
+
+        assert_eq!(snapshot.tree["model"], "provider/global");
+        assert_eq!(snapshot.tree["smallModel"], "provider/project");
+        assert!(snapshot.layers.iter().all(|layer| layer.area != ConfigArea::System));
+        assert!(!encoded.contains("user-secret"));
+        assert!(
+            snapshot.tree["provider"]["sample"]["_picogentSecretPresence"]["apiKey"]
+                .as_bool()
+                .unwrap()
+        );
     }
 
     #[test]
