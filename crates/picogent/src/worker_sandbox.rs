@@ -1306,44 +1306,17 @@ pub(crate) async fn recover_orphaned_worker_cgroups() -> Result<usize, String> {
         let mut root_bytes = Vec::with_capacity(metadata.len() as usize);
         std::io::Read::read_to_end(&mut file, &mut root_bytes)
             .map_err(|error| format!("cannot read worker cgroup recovery record: {error}"))?;
-        let root = path_from_record(&root_bytes)?;
-        let expected_root_name = std::ffi::OsStr::new(root_name);
-        if root.file_name().is_none_or(|file_name| file_name != expected_root_name) {
-            return Err(format!(
-                "worker cgroup record name does not match its path: {}",
-                record.display()
-            ));
-        }
-        let recorded_root = root.clone();
-        let root = match root.canonicalize() {
-            Ok(root) => root,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+        let recorded_root = path_from_record(&root_bytes)?;
+        let root = match validate_recorded_cgroup_root(&recorded_root, root_name, &allowed_parents)?
+        {
+            Some(root) => root,
+            None => {
                 std::fs::remove_file(&record).map_err(|error| {
                     format!("cannot remove stale worker cgroup recovery record: {error}")
                 })?;
                 continue;
             }
-            Err(error) => return Err(format!("cannot resolve recorded worker cgroup: {error}")),
         };
-        if root != recorded_root
-            || root.file_name().is_none_or(|file_name| file_name != expected_root_name)
-        {
-            return Err(format!(
-                "recorded worker cgroup path changed during resolution: {}",
-                record.display()
-            ));
-        }
-        let parent = root
-            .parent()
-            .ok_or_else(|| "recorded worker cgroup has no parent".to_owned())?
-            .canonicalize()
-            .map_err(|error| format!("cannot resolve recorded worker cgroup parent: {error}"))?;
-        if !allowed_parents.iter().any(|candidate| candidate == &parent) {
-            return Err(format!(
-                "recorded worker cgroup is outside delegated candidates: {}",
-                root.display()
-            ));
-        }
         let worker = root.join("worker");
         match std::fs::symlink_metadata(&worker) {
             Ok(worker_metadata) => {
@@ -1374,6 +1347,41 @@ pub(crate) async fn recover_orphaned_worker_cgroups() -> Result<usize, String> {
         recovered += 1;
     }
     Ok(recovered)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn validate_recorded_cgroup_root(
+    root: &Path,
+    expected_name: &str,
+    allowed_parents: &[PathBuf],
+) -> Result<Option<PathBuf>, String> {
+    if root.file_name().is_none_or(|file_name| file_name != std::ffi::OsStr::new(expected_name)) {
+        return Err("worker cgroup record name does not match its path".to_owned());
+    }
+    let canonical = match root.canonicalize() {
+        Ok(path) => path,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(format!("cannot resolve recorded worker cgroup: {error}")),
+    };
+    if canonical.as_path() != root
+        || canonical
+            .file_name()
+            .is_none_or(|file_name| file_name != std::ffi::OsStr::new(expected_name))
+    {
+        return Err("recorded worker cgroup path changed during resolution".to_owned());
+    }
+    let parent = canonical
+        .parent()
+        .ok_or_else(|| "recorded worker cgroup has no parent".to_owned())?
+        .canonicalize()
+        .map_err(|error| format!("cannot resolve recorded worker cgroup parent: {error}"))?;
+    if !allowed_parents.iter().any(|candidate| candidate == &parent) {
+        return Err(format!(
+            "recorded worker cgroup is outside delegated candidates: {}",
+            canonical.display()
+        ));
+    }
+    Ok(Some(canonical))
 }
 
 #[cfg(target_os = "linux")]
@@ -2155,6 +2163,63 @@ mod tests {
         assert!(valid_worker_cgroup_suffix("42-1"));
         assert!(!valid_worker_cgroup_suffix("42-1-extra"));
         assert!(!valid_worker_cgroup_suffix("42-x"));
+    }
+
+    #[test]
+    fn worker_cgroup_recovery_path_must_be_an_exact_delegated_child() {
+        let directory = tempfile::tempdir().expect("temporary cgroup mount");
+        let delegated = directory.path().join("delegated");
+        let other = directory.path().join("other");
+        std::fs::create_dir(&delegated).expect("delegated directory");
+        std::fs::create_dir(&other).expect("other directory");
+        let delegated = delegated.canonicalize().expect("canonical delegated directory");
+        let allowed = delegated.clone();
+        let name = "picogent-run-scope-42-1";
+        let root = delegated.join(name);
+        std::fs::create_dir(&root).expect("recorded cgroup");
+
+        assert_eq!(
+            validate_recorded_cgroup_root(&root, name, std::slice::from_ref(&allowed))
+                .expect("valid recorded cgroup"),
+            Some(root.canonicalize().expect("canonical recorded cgroup"))
+        );
+        assert!(
+            validate_recorded_cgroup_root(
+                &root,
+                "picogent-run-scope-43-1",
+                std::slice::from_ref(&allowed)
+            )
+            .is_err()
+        );
+
+        let other = other.canonicalize().expect("canonical other directory");
+        let outside_root = other.join(name);
+        std::fs::create_dir(&outside_root).expect("outside cgroup");
+        assert!(
+            validate_recorded_cgroup_root(&outside_root, name, std::slice::from_ref(&allowed))
+                .is_err()
+        );
+
+        #[cfg(unix)]
+        {
+            let alias = delegated.join("picogent-run-scope-44-1");
+            std::os::unix::fs::symlink(&root, &alias).expect("cgroup alias");
+            assert!(
+                validate_recorded_cgroup_root(
+                    &alias,
+                    "picogent-run-scope-44-1",
+                    std::slice::from_ref(&allowed)
+                )
+                .is_err()
+            );
+        }
+
+        let absent = delegated.join("picogent-run-scope-45-1");
+        assert_eq!(
+            validate_recorded_cgroup_root(&absent, "picogent-run-scope-45-1", &[allowed])
+                .expect("missing cgroup is stale"),
+            None
+        );
     }
 
     #[test]
