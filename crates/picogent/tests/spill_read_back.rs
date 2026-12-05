@@ -11,6 +11,7 @@ use neurust_tools::tool::write::WriteTool;
 async fn the_model_can_read_back_what_it_was_told_it_saved() {
     let dir = tempfile::tempdir().unwrap();
     let ctx = neurust::tool::ToolContext {
+        workspace_fs: None,
         identity: std::sync::Arc::new(neurust::identity::Identity::anonymous()),
         session_id: "ses_1".into(),
         message_id: "msg_1".into(),

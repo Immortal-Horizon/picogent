@@ -78,6 +78,7 @@ async fn harness() -> Harness {
 /// Drives the shell tool directly, which is how a turn reaches it.
 async fn call(harness: &Harness, input: Value) -> Result<ToolOutput, String> {
     let context = ToolContext {
+        workspace_fs: None,
         identity: std::sync::Arc::new(neurust::identity::Identity::anonymous()),
         session_id: harness.session.clone(),
         message_id: "msg_1".to_string(),

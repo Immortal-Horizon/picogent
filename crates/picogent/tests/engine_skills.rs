@@ -25,6 +25,7 @@ fn environment(dir: &Path) -> neurust::prompt::Environment<'_> {
 
 fn context(dir: &Path) -> ToolContext {
     ToolContext {
+        workspace_fs: None,
         identity: std::sync::Arc::new(neurust::identity::Identity::anonymous()),
         session_id: "ses_test".into(),
         message_id: "msg_test".into(),

@@ -1850,6 +1850,7 @@ mod tests {
         });
         let request = tool.run_request(&input).expect("sandbox request");
         let context = ToolContext {
+            workspace_fs: None,
             session_id: "ses_podman_integration".into(),
             message_id: "msg_podman_integration".into(),
             call_id: "call_podman_integration".into(),
