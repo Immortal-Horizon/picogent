@@ -142,6 +142,7 @@ fn create_args(
         "--cpus=1".into(),
         "--tmpfs".into(),
         "/tmp:rw,noexec,nosuid,size=64m".into(),
+        "--userns=keep-id:uid=65534,gid=65534".into(),
         "--user".into(),
         "65534:65534".into(),
         "--volume".into(),
@@ -212,10 +213,12 @@ fn verify_inspect(
     let readonly = host.get("ReadonlyRootfs").and_then(Value::as_bool);
     let cap_drop = host.get("CapDrop").and_then(Value::as_array);
     let security = host.get("SecurityOpt").and_then(Value::as_array);
+    let user_namespace = host.get("UsernsMode").and_then(Value::as_str);
     if memory != Some((limits.memory_bytes / (1024 * 1024)) * 1024 * 1024)
         || pids != Some(i64::from(limits.process_count))
         || network != Some("none")
         || readonly != Some(true)
+        || user_namespace != Some("keep-id:uid=65534,gid=65534")
         || !cap_drop.is_some_and(|values| values.iter().any(|value| value.as_str() == Some("ALL")))
         || !security.is_some_and(|values| {
             values.iter().any(|value| {
@@ -224,7 +227,7 @@ fn verify_inspect(
         })
     {
         return Err(
-            "Podman did not apply the required network, filesystem, capability, or resource limits"
+                "Podman did not apply the required network, filesystem, identity, capability, or resource limits"
                 .into(),
         );
     }
@@ -925,6 +928,7 @@ mod tests {
         .expect("safe create args");
         assert!(args.contains(&"--network=none".into()));
         assert!(args.contains(&"--read-only".into()));
+        assert!(args.contains(&"--userns=keep-id:uid=65534,gid=65534".into()));
         assert!(args.contains(&"--pull=never".into()));
         assert!(args.contains(&"--cap-drop=ALL".into()));
         assert!(args.contains(&"--security-opt=no-new-privileges".into()));
@@ -1044,6 +1048,7 @@ mod tests {
                     "PidsLimit": limits.process_count,
                     "NetworkMode": "none",
                     "ReadonlyRootfs": true,
+                    "UsernsMode": "keep-id:uid=65534,gid=65534",
                     "CapDrop": ["ALL"],
                     "SecurityOpt": ["no-new-privileges"]
                 },
