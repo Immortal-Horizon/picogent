@@ -339,7 +339,7 @@ fn verify_inspect(
         || !namespace_is_private("PidMode")
         || !namespace_is_private("IpcMode")
         || !namespace_is_private("UTSMode")
-        || !namespace_is_private("CgroupnsMode")
+        || !namespace_is_private("CgroupMode")
         || shm_size != Some(64 * 1024 * 1024)
         || !tmpfs_policy
         || !cap_drop.is_some_and(|values| values.iter().any(|value| value.as_str() == Some("ALL")))
@@ -1815,7 +1815,7 @@ mod tests {
             ("PidMode", serde_json::json!("container:untrusted")),
             ("IpcMode", serde_json::json!("host")),
             ("UTSMode", serde_json::json!("host")),
-            ("CgroupnsMode", serde_json::json!("host")),
+            ("CgroupMode", serde_json::json!("host")),
             ("SecurityOpt", serde_json::json!(["no-new-privileges", "seccomp=unconfined"])),
         ] {
             let mut weakened = container(true);
