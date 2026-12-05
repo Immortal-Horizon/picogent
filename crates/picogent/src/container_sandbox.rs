@@ -599,6 +599,7 @@ async fn bounded_output(
     args: &[String],
     timeout: Duration,
 ) -> Result<std::process::Output, String> {
+    let deadline = tokio::time::Instant::now() + timeout;
     let mut child = podman_command(runtime, home)
         .args(args)
         .stdout(std::process::Stdio::piped())
@@ -607,23 +608,46 @@ async fn bounded_output(
         .map_err(|error| format!("cannot run rootless Podman: {error}"))?;
     let stdout = child.stdout.take().ok_or("Podman stdout was not piped")?;
     let stderr = child.stderr.take().ok_or("Podman stderr was not piped")?;
-    let stdout_task = tokio::spawn(read_capped(stdout, MAX_INSPECT_BYTES));
-    let stderr_task = tokio::spawn(read_capped(stderr, MAX_INSPECT_BYTES));
-    let status = match tokio::time::timeout(timeout, child.wait()).await {
+    let mut stdout_task = tokio::spawn(read_capped(stdout, MAX_INSPECT_BYTES));
+    let mut stderr_task = tokio::spawn(read_capped(stderr, MAX_INSPECT_BYTES));
+    let status = match tokio::time::timeout_at(deadline, child.wait()).await {
         Ok(Ok(status)) => status,
-        Ok(Err(error)) => return Err(format!("cannot wait for rootless Podman: {error}")),
+        Ok(Err(error)) => {
+            stdout_task.abort();
+            stderr_task.abort();
+            return Err(format!("cannot wait for rootless Podman: {error}"));
+        }
         Err(_) => {
-            let _ = child.kill().await;
-            let _ = child.wait().await;
-            let _ = stdout_task.await;
-            let _ = stderr_task.await;
+            let _ = child.start_kill();
+            let _ = tokio::time::timeout(Duration::from_secs(1), child.wait()).await;
+            stdout_task.abort();
+            stderr_task.abort();
             return Err("Podman command timed out".to_owned());
         }
     };
-    let (stdout, stdout_truncated) =
-        stdout_task.await.map_err(|error| format!("cannot read Podman stdout: {error}"))?;
-    let (stderr, stderr_truncated) =
-        stderr_task.await.map_err(|error| format!("cannot read Podman stderr: {error}"))?;
+    let drained = tokio::time::timeout_at(deadline, async {
+        let stdout = (&mut stdout_task)
+            .await
+            .map_err(|error| format!("cannot read Podman stdout: {error}"))?;
+        let stderr = (&mut stderr_task)
+            .await
+            .map_err(|error| format!("cannot read Podman stderr: {error}"))?;
+        Ok::<_, String>((stdout, stderr))
+    })
+    .await;
+    let ((stdout, stdout_truncated), (stderr, stderr_truncated)) = match drained {
+        Ok(Ok(output)) => output,
+        Ok(Err(error)) => {
+            stdout_task.abort();
+            stderr_task.abort();
+            return Err(error);
+        }
+        Err(_) => {
+            stdout_task.abort();
+            stderr_task.abort();
+            return Err("Podman output streams did not close before the command timeout".to_owned());
+        }
+    };
     if stdout_truncated || stderr_truncated {
         return Err("Podman output exceeded the 1 MiB command limit".to_owned());
     }
