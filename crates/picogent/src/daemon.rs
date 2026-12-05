@@ -3788,6 +3788,52 @@ mod tests {
         store
     }
 
+    #[tokio::test]
+    async fn separate_user_schedulers_share_the_system_run_cap() {
+        use neurust_store::scheduled_tasks::RunState;
+
+        let first_workspace = tempfile::tempdir().expect("first workspace");
+        let second_workspace = tempfile::tempdir().expect("second workspace");
+        let first_store = Arc::new(scheduler_store(first_workspace.path()));
+        let second_store = Arc::new(scheduler_store(second_workspace.path()));
+        record_due_task_occurrences(&first_store, 60_000).expect("queue first user's run");
+        record_due_task_occurrences(&second_store, 60_000).expect("queue second user's run");
+
+        let make_state = |store: Arc<neurust_store::Store>| {
+            Arc::new(DaemonState {
+                identity: Arc::new(crate::identity::identity()),
+                owner_uid: None,
+                store,
+                buses: tokio::sync::Mutex::default(),
+                runtimes: tokio::sync::Mutex::default(),
+                tasks: tokio::sync::RwLock::new(TaskSnapshot {
+                    generation: 1,
+                    config: crate::scheduled_tasks::TaskFile::default(),
+                    last_error: None,
+                }),
+            })
+        };
+        let first = make_state(Arc::clone(&first_store));
+        let second = make_state(Arc::clone(&second_store));
+        let global_slots = Arc::new(tokio::sync::Semaphore::new(1));
+        let (_shutdown_tx, shutdown) = tokio::sync::watch::channel(false);
+        let mut workers = tokio::task::JoinSet::new();
+
+        launch_claimable_task_runs(&first, &mut workers, &shutdown, &global_slots);
+        launch_claimable_task_runs(&second, &mut workers, &shutdown, &global_slots);
+
+        assert_eq!(workers.len(), 1, "the shared cap admits only one user's run");
+        assert_eq!(
+            first_store.task_run("task_nightly_g1_60000").unwrap().unwrap().state,
+            RunState::Running
+        );
+        assert_eq!(
+            second_store.task_run("task_nightly_g1_60000").unwrap().unwrap().state,
+            RunState::Queued
+        );
+        workers.abort_all();
+    }
+
     #[test]
     fn scheduler_records_due_occurrence_once_and_advances_cursor() {
         let workspace = tempfile::tempdir().expect("temporary workspace");
