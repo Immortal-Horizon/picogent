@@ -7,6 +7,8 @@
 
 use neurust::tool::worker::WorkspaceAccess;
 use neurust::tool::{ApprovedExternalPath, Tool};
+#[cfg(target_os = "linux")]
+use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 #[cfg(target_os = "linux")]
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -884,6 +886,7 @@ impl VerifiedBubblewrap {
 pub(crate) struct CgroupLease {
     root: PathBuf,
     path: PathBuf,
+    recovery_record: PathBuf,
 }
 
 /// A launcher whose first instruction after `fork` waits for the daemon to
@@ -1066,11 +1069,13 @@ pub(crate) async fn spawn_gated(
 impl CgroupLease {
     pub(crate) fn create(limits: WorkerLimits) -> Result<Self, String> {
         let limits = limits.validate()?;
-        let root = create_delegated_run_root()?;
+        let (root, recovery_record) = create_registered_delegated_run_root()?;
 
         let path = root.join("worker");
         if let Err(error) = std::fs::create_dir(&path) {
-            let _ = std::fs::remove_dir(&root);
+            if std::fs::remove_dir(&root).is_ok() {
+                let _ = std::fs::remove_file(&recovery_record);
+            }
             return Err(format!("cannot create worker cgroup {}: {error}", path.display()));
         }
 
@@ -1084,11 +1089,12 @@ impl CgroupLease {
             Ok::<(), String>(())
         })();
         if let Err(error) = configured {
-            let _ = std::fs::remove_dir(&path);
-            let _ = std::fs::remove_dir(&root);
+            if remove_cgroup_tree(&root, &path).is_ok() {
+                let _ = std::fs::remove_file(&recovery_record);
+            }
             return Err(error);
         }
-        Ok(Self { root, path })
+        Ok(Self { root, path, recovery_record })
     }
 
     /// Move a launcher that is blocked on its start gate into this cgroup.
@@ -1103,16 +1109,16 @@ impl CgroupLease {
     /// empty. A caller must treat timeout as a failed cleanup and keep the
     /// execution fenced.
     pub(crate) async fn kill_and_remove(self) -> Result<(), String> {
-        write_cgroup_value(&self.path.join("cgroup.kill"), "1")?;
+        write_cgroup_value(&self.root.join("cgroup.kill"), "1")?;
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         loop {
-            let events = std::fs::read_to_string(self.path.join("cgroup.events"))
-                .map_err(|error| format!("cannot read worker cgroup events: {error}"))?;
+            let events = std::fs::read_to_string(self.root.join("cgroup.events"))
+                .map_err(|error| format!("cannot read worker cgroup root events: {error}"))?;
             if events.lines().any(|line| line == "populated 0") {
-                std::fs::remove_dir(&self.path)
-                    .map_err(|error| format!("cannot remove worker cgroup: {error}"))?;
-                std::fs::remove_dir(&self.root)
-                    .map_err(|error| format!("cannot remove worker cgroup parent: {error}"))?;
+                remove_cgroup_tree(&self.root, &self.path)?;
+                std::fs::remove_file(&self.recovery_record).map_err(|error| {
+                    format!("cannot remove worker cgroup recovery record: {error}")
+                })?;
                 return Ok(());
             }
             if tokio::time::Instant::now() >= deadline {
@@ -1126,9 +1132,12 @@ impl CgroupLease {
 #[cfg(target_os = "linux")]
 impl Drop for CgroupLease {
     fn drop(&mut self) {
-        let _ = write_cgroup_value(&self.path.join("cgroup.kill"), "1");
-        let _ = std::fs::remove_dir(&self.path);
-        let _ = std::fs::remove_dir(&self.root);
+        if write_cgroup_value(&self.root.join("cgroup.kill"), "1").is_ok()
+            && cgroup_is_empty(&self.root).unwrap_or(false)
+            && remove_cgroup_tree(&self.root, &self.path).is_ok()
+        {
+            let _ = std::fs::remove_file(&self.recovery_record);
+        }
     }
 }
 
@@ -1174,20 +1183,34 @@ fn delegated_cgroup_candidates() -> Result<Vec<PathBuf>, String> {
 }
 
 #[cfg(target_os = "linux")]
-fn create_delegated_run_root() -> Result<PathBuf, String> {
+fn create_registered_delegated_run_root() -> Result<(PathBuf, PathBuf), String> {
+    let marker_dir = worker_cgroup_record_dir()?;
+    let scope = worker_cgroup_scope();
     let mut failures = Vec::new();
     for parent in delegated_cgroup_candidates()? {
         let suffix = NEXT_CGROUP.fetch_add(1, Ordering::Relaxed);
-        let root = parent.join(format!("picogent-run-{}-{suffix}", std::process::id()));
+        let root = parent.join(format!("picogent-run-{scope}-{}-{suffix}", std::process::id()));
+        let root_name = root
+            .file_name()
+            .ok_or_else(|| "worker cgroup root has no directory name".to_owned())?;
+        let record = marker_dir.join(format!("{}.record", root_name.to_string_lossy()));
+        publish_cgroup_record(&record, &root)?;
         match std::fs::create_dir(&root) {
             Ok(()) => {}
             Err(error) => {
+                std::fs::remove_file(&record).map_err(|cleanup| {
+                    format!("cannot remove unused worker cgroup recovery record: {cleanup}")
+                })?;
                 failures.push(format!("{}: {error}", parent.display()));
                 continue;
             }
         }
-        match enable_required_controllers(&root) {
-            Ok(()) => return Ok(root),
+        let ready = enable_required_controllers(&root).and_then(|()| {
+            require_cgroup_file(&root, "cgroup.kill")?;
+            require_cgroup_file(&root, "cgroup.events")
+        });
+        match ready {
+            Ok(()) => return Ok((root, record)),
             Err(error) => {
                 if let Err(cleanup) = std::fs::remove_dir(&root) {
                     return Err(format!(
@@ -1195,6 +1218,9 @@ fn create_delegated_run_root() -> Result<PathBuf, String> {
                         root.display()
                     ));
                 }
+                std::fs::remove_file(&record).map_err(|cleanup| {
+                    format!("cannot remove failed worker cgroup recovery record: {cleanup}")
+                })?;
                 failures.push(format!("{}: {error}", root.display()));
             }
         }
@@ -1203,6 +1229,272 @@ fn create_delegated_run_root() -> Result<PathBuf, String> {
         "no writable delegated cgroup v2 subtree exposes memory and pids controllers ({})",
         failures.join("; ")
     ))
+}
+
+/// Kill workers left by a previous daemon process before accepting clients.
+/// The private recovery records bind cleanup to this Picogent state directory.
+#[cfg(target_os = "linux")]
+pub(crate) async fn recover_orphaned_worker_cgroups() -> Result<usize, String> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+
+    let marker_dir = worker_cgroup_record_dir()?;
+    let metadata = match std::fs::symlink_metadata(&marker_dir) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(error) => {
+            return Err(format!("cannot inspect worker cgroup record directory: {error}"));
+        }
+    };
+    // SAFETY: `geteuid` takes no pointers and reads the current effective UID.
+    let effective_uid = unsafe { libc::geteuid() };
+    if !metadata.file_type().is_dir() || metadata.uid() != effective_uid {
+        return Err(format!(
+            "refusing unsafe worker cgroup record directory {}",
+            marker_dir.display()
+        ));
+    }
+    std::fs::set_permissions(&marker_dir, std::fs::Permissions::from_mode(0o700))
+        .map_err(|error| format!("cannot protect worker cgroup record directory: {error}"))?;
+
+    let scope = worker_cgroup_scope();
+    let expected_prefix = format!("picogent-run-{scope}-");
+    let mut records = std::fs::read_dir(&marker_dir)
+        .map_err(|error| format!("cannot list worker cgroup recovery records: {error}"))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| format!("cannot read worker cgroup recovery record entry: {error}"))?;
+    records.sort_by_key(std::fs::DirEntry::file_name);
+    if records.is_empty() {
+        return Ok(0);
+    }
+    let allowed_parents = delegated_cgroup_candidates()?;
+
+    let mut recovered = 0;
+    for entry in records {
+        let record = entry.path();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let Some(root_name) = name.strip_suffix(".record") else {
+            return Err(format!(
+                "unexpected file in worker cgroup record directory: {}",
+                record.display()
+            ));
+        };
+        if !root_name.starts_with(&expected_prefix)
+            || !valid_worker_cgroup_suffix(
+                root_name.strip_prefix(&expected_prefix).unwrap_or_default(),
+            )
+        {
+            return Err(format!("invalid worker cgroup recovery record name: {name}"));
+        }
+        let mut file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(&record)
+            .map_err(|error| format!("cannot open worker cgroup recovery record: {error}"))?;
+        let metadata = file
+            .metadata()
+            .map_err(|error| format!("cannot inspect worker cgroup recovery record: {error}"))?;
+        if !metadata.file_type().is_file()
+            || metadata.uid() != effective_uid
+            || metadata.nlink() != 1
+            || metadata.len() > 4096
+        {
+            return Err(format!(
+                "refusing unsafe worker cgroup recovery record {}",
+                record.display()
+            ));
+        }
+        let mut root_bytes = Vec::with_capacity(metadata.len() as usize);
+        std::io::Read::read_to_end(&mut file, &mut root_bytes)
+            .map_err(|error| format!("cannot read worker cgroup recovery record: {error}"))?;
+        let root = path_from_record(&root_bytes)?;
+        let expected_root_name = std::ffi::OsStr::new(root_name);
+        if root.file_name().is_none_or(|file_name| file_name != expected_root_name) {
+            return Err(format!(
+                "worker cgroup record name does not match its path: {}",
+                record.display()
+            ));
+        }
+        let recorded_root = root.clone();
+        let root = match root.canonicalize() {
+            Ok(root) => root,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                std::fs::remove_file(&record).map_err(|error| {
+                    format!("cannot remove stale worker cgroup recovery record: {error}")
+                })?;
+                continue;
+            }
+            Err(error) => return Err(format!("cannot resolve recorded worker cgroup: {error}")),
+        };
+        if root != recorded_root
+            || root.file_name().is_none_or(|file_name| file_name != expected_root_name)
+        {
+            return Err(format!(
+                "recorded worker cgroup path changed during resolution: {}",
+                record.display()
+            ));
+        }
+        let parent = root
+            .parent()
+            .ok_or_else(|| "recorded worker cgroup has no parent".to_owned())?
+            .canonicalize()
+            .map_err(|error| format!("cannot resolve recorded worker cgroup parent: {error}"))?;
+        if !allowed_parents.iter().any(|candidate| candidate == &parent) {
+            return Err(format!(
+                "recorded worker cgroup is outside delegated candidates: {}",
+                root.display()
+            ));
+        }
+        let worker = root.join("worker");
+        match std::fs::symlink_metadata(&worker) {
+            Ok(worker_metadata) => {
+                if !worker_metadata.file_type().is_dir() {
+                    return Err(format!(
+                        "refusing non-directory worker cgroup {}",
+                        worker.display()
+                    ));
+                }
+                require_cgroup_file(&root, "cgroup.kill")?;
+                require_cgroup_file(&root, "cgroup.events")?;
+                write_cgroup_value(&root.join("cgroup.kill"), "1")?;
+                wait_for_empty_cgroup(&root).await?;
+                remove_cgroup_tree(&root, &worker)?;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                require_cgroup_file(&root, "cgroup.kill")?;
+                require_cgroup_file(&root, "cgroup.events")?;
+                write_cgroup_value(&root.join("cgroup.kill"), "1")?;
+                wait_for_empty_cgroup(&root).await?;
+                std::fs::remove_dir(&root)
+                    .map_err(|error| format!("cannot remove empty worker cgroup root: {error}"))?;
+            }
+            Err(error) => return Err(format!("cannot inspect recorded worker cgroup: {error}")),
+        }
+        std::fs::remove_file(&record)
+            .map_err(|error| format!("cannot remove recovered worker cgroup record: {error}"))?;
+        recovered += 1;
+    }
+    Ok(recovered)
+}
+
+#[cfg(target_os = "linux")]
+fn worker_cgroup_scope() -> String {
+    use std::os::unix::ffi::OsStrExt;
+
+    let digest = Sha256::digest(crate::paths::state_dir().as_os_str().as_bytes());
+    digest[..8].iter().fold(String::with_capacity(16), |mut scope, byte| {
+        use std::fmt::Write as _;
+        let _ = write!(scope, "{byte:02x}");
+        scope
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn worker_cgroup_record_dir() -> Result<PathBuf, String> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let path = crate::paths::state_dir().join("runtime").join("worker-cgroups");
+    std::fs::create_dir_all(&path)
+        .map_err(|error| format!("cannot create worker cgroup record directory: {error}"))?;
+    let metadata = std::fs::symlink_metadata(&path)
+        .map_err(|error| format!("cannot inspect worker cgroup record directory: {error}"))?;
+    // SAFETY: `geteuid` takes no pointers and reads the current effective UID.
+    let effective_uid = unsafe { libc::geteuid() };
+    if !metadata.file_type().is_dir() || metadata.uid() != effective_uid {
+        return Err(format!("refusing unsafe worker cgroup record directory {}", path.display()));
+    }
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700))
+        .map_err(|error| format!("cannot protect worker cgroup record directory: {error}"))?;
+    Ok(path)
+}
+
+#[cfg(target_os = "linux")]
+fn publish_cgroup_record(record: &Path, root: &Path) -> Result<(), String> {
+    use std::io::Write;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(record)
+        .map_err(|error| format!("cannot create worker cgroup recovery record: {error}"))?;
+    if let Err(error) = file.write_all(root.as_os_str().as_bytes()).and_then(|()| file.sync_all()) {
+        let _ = std::fs::remove_file(record);
+        return Err(format!("cannot persist worker cgroup recovery record: {error}"));
+    }
+    let directory = std::fs::File::open(
+        record
+            .parent()
+            .ok_or_else(|| "worker cgroup recovery record has no parent directory".to_owned())?,
+    )
+    .map_err(|error| format!("cannot open worker cgroup recovery directory: {error}"))?;
+    if let Err(error) = directory.sync_all() {
+        let _ = std::fs::remove_file(record);
+        return Err(format!("cannot persist worker cgroup recovery directory: {error}"));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn path_from_record(bytes: &[u8]) -> Result<PathBuf, String> {
+    use std::os::unix::ffi::OsStringExt;
+
+    if bytes.is_empty() || bytes.contains(&0) || bytes.contains(&b'\n') {
+        return Err("worker cgroup recovery record contains an invalid path".to_owned());
+    }
+    let path = PathBuf::from(OsString::from_vec(bytes.to_vec()));
+    if !path.is_absolute()
+        || path.components().any(|component| {
+            !matches!(component, std::path::Component::RootDir | std::path::Component::Normal(_))
+        })
+    {
+        return Err(
+            "worker cgroup recovery record path is not a normalized absolute path".to_owned()
+        );
+    }
+    Ok(path)
+}
+
+#[cfg(target_os = "linux")]
+fn valid_worker_cgroup_suffix(suffix: &str) -> bool {
+    let mut parts = suffix.split('-');
+    matches!((parts.next(), parts.next(), parts.next()), (Some(pid), Some(sequence), None)
+        if !pid.is_empty() && !sequence.is_empty()
+            && pid.bytes().all(|byte| byte.is_ascii_digit())
+            && sequence.bytes().all(|byte| byte.is_ascii_digit()))
+}
+
+#[cfg(target_os = "linux")]
+async fn wait_for_empty_cgroup(path: &Path) -> Result<(), String> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if cgroup_is_empty(path)? {
+            return Ok(());
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(format!("worker cgroup remained populated after kill: {}", path.display()));
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn cgroup_is_empty(path: &Path) -> Result<bool, String> {
+    let events = std::fs::read_to_string(path.join("cgroup.events"))
+        .map_err(|error| format!("cannot read worker cgroup events: {error}"))?;
+    Ok(events.lines().any(|line| line == "populated 0"))
+}
+
+#[cfg(target_os = "linux")]
+fn remove_cgroup_tree(root: &Path, worker: &Path) -> Result<(), String> {
+    if worker.exists() {
+        std::fs::remove_dir(worker)
+            .map_err(|error| format!("cannot remove worker cgroup: {error}"))?;
+    }
+    std::fs::remove_dir(root)
+        .map_err(|error| format!("cannot remove worker cgroup parent: {error}"))
 }
 
 fn find_cgroup2_mount(mountinfo: &str) -> Result<(PathBuf, PathBuf), String> {
@@ -1850,6 +2142,19 @@ mod tests {
         let escaped = "29 23 0:26 / /sys/fs/cgroup/user\\040slice rw - cgroup2 cgroup rw";
         let (_, mount) = find_cgroup2_mount(escaped).expect("escaped mount path");
         assert_eq!(mount, PathBuf::from("/sys/fs/cgroup/user slice"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn worker_cgroup_recovery_records_reject_path_traversal_and_bad_names() {
+        assert!(path_from_record(b"/sys/fs/cgroup/user/picogent-run-a1-42-1").is_ok());
+        assert!(path_from_record(b"/sys/fs/cgroup/../system.slice/victim").is_err());
+        assert!(path_from_record(b"relative/picogent-run-a1-42-1").is_err());
+        assert!(path_from_record(b"/sys/fs/cgroup/victim\n").is_err());
+
+        assert!(valid_worker_cgroup_suffix("42-1"));
+        assert!(!valid_worker_cgroup_suffix("42-1-extra"));
+        assert!(!valid_worker_cgroup_suffix("42-x"));
     }
 
     #[test]

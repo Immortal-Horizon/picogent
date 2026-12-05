@@ -902,6 +902,14 @@ pub async fn serve() -> Result<(), String> {
     let _daemon_lock = acquire_daemon_lock(parent)?;
     #[cfg(target_os = "linux")]
     {
+        let recovered = crate::worker_sandbox::recover_orphaned_worker_cgroups().await?;
+        if recovered > 0 {
+            tracing::warn!(
+                target: "picogent::sandbox",
+                count = recovered,
+                "stopped worker cgroups left by a previous daemon run"
+            );
+        }
         let recovered =
             crate::container_sandbox::recover_orphaned_containers(&crate::paths::home()).await?;
         if recovered > 0 {
