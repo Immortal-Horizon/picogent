@@ -1753,10 +1753,22 @@ mod tests {
     #[test]
     fn container_sandbox_tool_stays_closed_until_its_runtime_has_a_trusted_route() {
         let sandbox = neurust_tools::tool::sandbox::SandboxTool::default();
-        assert_eq!(
-            execution_route(&sandbox, &serde_json::json!({"code": "print(1)"})),
-            ToolExecutionRoute::Reject
-        );
+        for input in [
+            serde_json::json!({"code": "print(1)"}),
+            serde_json::json!({"code": "print(1)", "network": true}),
+            serde_json::json!({"code": "print(1)", "readWriteWorkspace": true}),
+            serde_json::json!({
+                "code": "print(1)",
+                "network": true,
+                "readWriteWorkspace": true
+            }),
+        ] {
+            assert_eq!(
+                execution_route(&sandbox, &input),
+                ToolExecutionRoute::Reject,
+                "container sandbox request must not bypass the reviewed route: {input}"
+            );
+        }
     }
 
     #[test]
