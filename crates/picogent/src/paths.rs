@@ -92,6 +92,20 @@ pub fn system_data_dir() -> PathBuf {
     }
 }
 
+/// Local IPC endpoint shared by users admitted to the system daemon group.
+#[cfg(unix)]
+#[must_use]
+pub fn system_socket_path() -> PathBuf {
+    #[cfg(any(target_os = "freebsd", target_os = "macos"))]
+    {
+        PathBuf::from("/var/run/picogent/daemon.sock")
+    }
+    #[cfg(all(unix, not(any(target_os = "freebsd", target_os = "macos"))))]
+    {
+        PathBuf::from("/run/picogent/daemon.sock")
+    }
+}
+
 /// Storage namespace for one authenticated OS user of the system daemon.
 /// The numeric OS identity is the key; callers must never supply it over RPC.
 #[must_use]
@@ -178,6 +192,8 @@ mod tests {
         }
         assert!(!system_config_dir().as_os_str().is_empty());
         assert!(!system_data_dir().as_os_str().is_empty());
+        #[cfg(unix)]
+        assert!(system_socket_path().ends_with(PathBuf::from("picogent").join("daemon.sock")));
     }
 
     #[cfg(target_os = "freebsd")]

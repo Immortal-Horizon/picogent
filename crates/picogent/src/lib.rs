@@ -35,6 +35,8 @@ pub mod runtime;
 pub mod scheduled_tasks;
 pub mod security_policy;
 pub mod settings;
+#[cfg(any(unix, test))]
+mod system_daemon;
 pub mod theme;
 pub mod tui;
 #[cfg(target_os = "linux")]
@@ -84,6 +86,7 @@ pub fn dispatch(args: Cli) -> Result<(), String> {
             return Ok(());
         }
         Some(cli::Commands::Serve {}) => return tokio.block_on(daemon::serve()),
+        Some(cli::Commands::SystemServe {}) => return tokio.block_on(daemon::serve_system()),
         Some(cli::Commands::DaemonStart {}) => return tokio.block_on(daemon::start()),
         Some(cli::Commands::DaemonStop {}) => return tokio.block_on(daemon::stop()),
         Some(cli::Commands::DaemonStatus {}) => return tokio.block_on(daemon::status()),

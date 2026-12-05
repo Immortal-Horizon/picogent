@@ -45,7 +45,15 @@ pub fn identity() -> Identity {
 /// authentication; it must never come from an RPC request.
 #[must_use]
 pub fn system_user_identity(uid: u32, home: std::path::PathBuf) -> Identity {
-    let data_dir = crate::paths::system_user_data_dir(uid);
+    system_user_identity_at(home, crate::paths::system_user_data_dir(uid))
+}
+
+/// Build a system-user identity with an injected storage root.
+///
+/// This seam is used by isolated tests and by service managers that provide a
+/// non-default state directory.
+#[must_use]
+pub fn system_user_identity_at(home: std::path::PathBuf, data_dir: std::path::PathBuf) -> Identity {
     let config_dir = crate::paths::config_dir_for_home(&home);
     identity_with_paths(Paths {
         home,

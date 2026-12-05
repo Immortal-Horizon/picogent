@@ -12,6 +12,7 @@ const MAX_REQUEST_BYTES: usize = 1024 * 1024;
 const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Request {
     protocol: u16,
     operation: String,
@@ -57,6 +58,7 @@ pub struct ShellChunk {
 
 struct DaemonState {
     identity: Arc<neurust::Identity>,
+    owner_uid: Option<u32>,
     store: Arc<neurust_store::Store>,
     buses: tokio::sync::Mutex<std::collections::HashMap<PathBuf, neurust::bus::Bus>>,
     runtimes: tokio::sync::Mutex<
@@ -66,6 +68,102 @@ struct DaemonState {
         >,
     >,
     tasks: tokio::sync::RwLock<TaskSnapshot>,
+}
+
+/// Identity captured from the operating system on an accepted IPC connection.
+/// It is deliberately not serializable and never comes from `Request`.
+#[cfg(unix)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+struct PrincipalId(u32);
+
+/// Per-user state table used by the system service. Every value owns a distinct
+/// store, scheduler snapshot, runtime cache, and workspace event streams.
+#[cfg(unix)]
+struct UserStateRegistry {
+    state_root: PathBuf,
+    states: tokio::sync::Mutex<std::collections::HashMap<PrincipalId, Arc<DaemonState>>>,
+}
+
+#[cfg(unix)]
+impl UserStateRegistry {
+    fn new(state_root: PathBuf) -> Self {
+        Self { state_root, states: tokio::sync::Mutex::default() }
+    }
+
+    async fn state_for(
+        &self,
+        principal: PrincipalId,
+        home: PathBuf,
+    ) -> Result<(Arc<DaemonState>, bool), String> {
+        let mut states = self.states.lock().await;
+        if let Some(state) = states.get(&principal) {
+            return Ok((Arc::clone(state), false));
+        }
+        let user_root = self.state_root.join("users").join(principal.0.to_string());
+        prepare_user_state_directory(&self.state_root, &user_root)?;
+        let identity = Arc::new(crate::identity::system_user_identity_at(home, user_root));
+        let state = Arc::new(DaemonState::new_with_principal(identity, Some(principal.0))?);
+        states.insert(principal, Arc::clone(&state));
+        Ok((state, true))
+    }
+
+    async fn all(&self) -> Vec<Arc<DaemonState>> {
+        self.states.lock().await.values().cloned().collect()
+    }
+}
+
+#[cfg(unix)]
+fn prepare_user_state_directory(
+    root: &std::path::Path,
+    user_root: &std::path::Path,
+) -> Result<(), String> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let root_metadata = std::fs::symlink_metadata(root)
+        .map_err(|error| format!("cannot inspect system state root {}: {error}", root.display()))?;
+    // SAFETY: `geteuid` takes no pointers and returns this daemon's effective UID.
+    let service_uid = unsafe { libc::geteuid() };
+    if !root_metadata.file_type().is_dir()
+        || root_metadata.uid() != service_uid
+        || root_metadata.mode() & 0o022 != 0
+    {
+        return Err(format!("refusing unsafe system state root {}", root.display()));
+    }
+
+    let users_root = root.join("users");
+    std::fs::create_dir_all(&users_root).map_err(|error| {
+        format!("cannot create user state directory {}: {error}", users_root.display())
+    })?;
+    for directory in [users_root.as_path(), user_root] {
+        std::fs::create_dir_all(directory).map_err(|error| {
+            format!("cannot create user state directory {}: {error}", directory.display())
+        })?;
+        let metadata = std::fs::symlink_metadata(directory).map_err(|error| {
+            format!("cannot inspect user state directory {}: {error}", directory.display())
+        })?;
+        if !metadata.file_type().is_dir() || metadata.uid() != service_uid {
+            return Err(format!("refusing unsafe user state directory {}", directory.display()));
+        }
+        std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o700)).map_err(
+            |error| format!("cannot protect user state directory {}: {error}", directory.display()),
+        )?;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn verify_workspace_owner(workspace: &std::path::Path, expected_uid: u32) -> Result<(), String> {
+    use std::os::unix::fs::MetadataExt;
+
+    let metadata = std::fs::metadata(workspace)
+        .map_err(|error| format!("cannot inspect workspace {}: {error}", workspace.display()))?;
+    if metadata.uid() != expected_uid {
+        return Err(format!(
+            "workspace {} is not owned by authenticated user {expected_uid}",
+            workspace.display()
+        ));
+    }
+    Ok(())
 }
 
 struct TaskSnapshot {
@@ -621,6 +719,13 @@ impl DaemonState {
     }
 
     fn new_with_identity(identity: Arc<neurust::Identity>) -> Result<Self, String> {
+        Self::new_with_principal(identity, None)
+    }
+
+    fn new_with_principal(
+        identity: Arc<neurust::Identity>,
+        owner_uid: Option<u32>,
+    ) -> Result<Self, String> {
         let store = neurust_store::Store::open(&identity.paths().database)
             .map_err(|err| err.to_string())?;
         let (stored_generation, stored_definitions) =
@@ -631,6 +736,7 @@ impl DaemonState {
         let tasks = task_snapshot_from_generation(stored_generation, stored_definitions);
         Ok(Self {
             identity,
+            owner_uid,
             store: Arc::new(store),
             buses: tokio::sync::Mutex::default(),
             runtimes: tokio::sync::Mutex::default(),
@@ -756,6 +862,19 @@ impl DaemonState {
         if !workspace.is_dir() {
             return Err(format!("{} is not a directory", workspace.display()));
         }
+        #[cfg(unix)]
+        if let Some(owner_uid) = self.owner_uid {
+            verify_workspace_owner(&workspace, owner_uid)?;
+        }
+        if self.owner_uid.is_some()
+            && crate::credential_store::backend(&self.identity.paths().config_dir)?
+                == crate::credential_store::Backend::Keyring
+        {
+            return Err(
+                "system daemon keyring access requires the per-user credential broker, which is unavailable"
+                    .to_owned(),
+            );
+        }
         let _ = permission_mode(mode)?;
         let store = Arc::clone(&self.store);
         let bus = {
@@ -843,6 +962,72 @@ fn permission_mode(mode: &str) -> Result<neurust::permission::Mode, String> {
 #[cfg(unix)]
 fn socket_path() -> PathBuf {
     crate::paths::state_dir().join("runtime").join("daemon.sock")
+}
+
+#[cfg(unix)]
+fn prepare_system_socket_directory(path: &std::path::Path, gid: libc::gid_t) -> Result<(), String> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let metadata = std::fs::symlink_metadata(path).map_err(|error| {
+        format!("cannot inspect system socket directory {}: {error}", path.display())
+    })?;
+    // SAFETY: `geteuid` takes no pointers and returns this daemon's effective UID.
+    let service_uid = unsafe { libc::geteuid() };
+    if !metadata.file_type().is_dir()
+        || metadata.uid() != service_uid
+        || metadata.mode() & 0o022 != 0
+    {
+        return Err(format!("refusing unsafe system socket directory {}", path.display()));
+    }
+    // SAFETY: the path is an administrator-installed directory verified above;
+    // ownership is restricted to the configured group and current service UID.
+    use std::os::unix::ffi::OsStrExt;
+    if unsafe { libc::chown(path.as_os_str().as_bytes().as_ptr().cast(), u32::MAX, gid) } != 0 {
+        return Err(format!(
+            "cannot set system socket directory group: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o710)).map_err(|error| {
+        format!("cannot protect system socket directory {}: {error}", path.display())
+    })
+}
+
+#[cfg(unix)]
+fn home_for_uid(uid: u32) -> Result<PathBuf, String> {
+    use std::ffi::CStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let mut record = std::mem::MaybeUninit::<libc::passwd>::zeroed();
+    let mut result = std::ptr::null_mut();
+    let mut buffer = vec![0_u8; 16 * 1024];
+    // SAFETY: record, result, and buffer are writable and live for the call;
+    // getpwuid_r initializes result only on success.
+    let status = unsafe {
+        libc::getpwuid_r(
+            uid,
+            record.as_mut_ptr(),
+            buffer.as_mut_ptr().cast(),
+            buffer.len(),
+            &mut result,
+        )
+    };
+    if status != 0 || result.is_null() {
+        return Err(format!("cannot resolve authenticated OS user {uid}"));
+    }
+    // SAFETY: successful getpwuid_r initialized `record` and returned its address.
+    let record = unsafe { record.assume_init() };
+    if record.pw_dir.is_null() {
+        return Err(format!("OS user {uid} has no home directory"));
+    }
+    // SAFETY: pw_dir is a NUL-terminated field in the live account record.
+    let home = PathBuf::from(std::ffi::OsStr::from_bytes(unsafe {
+        CStr::from_ptr(record.pw_dir).to_bytes()
+    }));
+    if !home.is_absolute() {
+        return Err(format!("OS user {uid} has a non-absolute home directory"));
+    }
+    Ok(home)
 }
 
 #[cfg(any(unix, test))]
@@ -977,12 +1162,24 @@ pub async fn serve() -> Result<(), String> {
 
     let (shutdown, mut stopped) = tokio::sync::watch::channel(false);
     let scheduler = tokio::spawn(scheduler_loop(Arc::clone(&state), shutdown.subscribe()));
+    let mut terminate =
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            .map_err(|error| format!("cannot listen for service-manager shutdown: {error}"))?;
     loop {
         tokio::select! {
             changed = stopped.changed() => {
                 if changed.is_err() || *stopped.borrow() {
                     break;
                 }
+            }
+            signal = tokio::signal::ctrl_c() => {
+                signal.map_err(|error| format!("cannot listen for daemon shutdown: {error}"))?;
+                let _ = shutdown.send(true);
+                break;
+            }
+            _ = terminate.recv() => {
+                let _ = shutdown.send(true);
+                break;
             }
             accepted = listener.accept() => {
                 let (stream, _) = accepted.map_err(|err| format!("daemon accept failed: {err}"))?;
@@ -1013,6 +1210,196 @@ pub async fn serve() -> Result<(), String> {
     Ok(())
 }
 
+/// Runs the administrator-installed multi-user daemon. The service manager
+/// owns this process; ordinary TUI startup never invokes it.
+#[cfg(unix)]
+pub async fn serve_system() -> Result<(), String> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
+    use tokio::net::UnixListener;
+
+    let policy =
+        crate::system_daemon::SystemDaemonConfig::load(&crate::paths::system_config_dir())?;
+    let (allowed_gid, members) = crate::system_daemon::group_members(&policy.allowed_group)?;
+    let path = crate::paths::system_socket_path();
+    let parent =
+        path.parent().ok_or_else(|| "system daemon socket has no parent directory".to_string())?;
+    prepare_system_socket_directory(parent, allowed_gid)?;
+    let _daemon_lock = acquire_daemon_lock(parent)?;
+
+    match std::fs::symlink_metadata(&path) {
+        Ok(metadata) if metadata.file_type().is_socket() => {
+            // SAFETY: geteuid reads the effective UID of this service process.
+            let service_uid = unsafe { libc::geteuid() };
+            if metadata.uid() != service_uid || metadata.gid() != allowed_gid {
+                return Err(format!("refusing foreign system daemon socket {}", path.display()));
+            }
+            match tokio::net::UnixStream::connect(&path).await {
+                Ok(_) => {
+                    return Err(
+                        "system Picogent daemon is already accepting connections".to_owned()
+                    );
+                }
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::NotFound
+                    ) => {}
+                Err(error) => return Err(format!("cannot probe system daemon socket: {error}")),
+            }
+            std::fs::remove_file(&path)
+                .map_err(|error| format!("cannot remove stale system socket: {error}"))?;
+        }
+        Ok(_) => {
+            return Err(format!("refusing to replace non-socket system path {}", path.display()));
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(format!("cannot inspect system socket {}: {error}", path.display()));
+        }
+    }
+
+    let listener = UnixListener::bind(&path)
+        .map_err(|error| format!("cannot bind system daemon socket {}: {error}", path.display()))?;
+    use std::os::unix::ffi::OsStrExt;
+    // SAFETY: the socket was created by this process at the configured path.
+    if unsafe { libc::chown(path.as_os_str().as_bytes().as_ptr().cast(), u32::MAX, allowed_gid) }
+        != 0
+    {
+        return Err(format!("cannot set system socket group: {}", std::io::Error::last_os_error()));
+    }
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o660))
+        .map_err(|error| format!("cannot protect system daemon socket: {error}"))?;
+    let metadata = std::fs::symlink_metadata(&path)
+        .map_err(|error| format!("cannot verify system daemon socket: {error}"))?;
+    // SAFETY: geteuid reads the effective UID of this service process.
+    let service_uid = unsafe { libc::geteuid() };
+    if !metadata.file_type().is_socket()
+        || metadata.uid() != service_uid
+        || metadata.gid() != allowed_gid
+        || metadata.mode() & 0o777 != 0o660
+    {
+        return Err(format!(
+            "system daemon socket failed ownership verification: {}",
+            path.display()
+        ));
+    }
+    let socket_identity = (metadata.dev(), metadata.ino());
+    tracing::info!(socket = %path.display(), group = %policy.allowed_group, "multi-user daemon listening");
+
+    let state_root = crate::paths::system_data_dir();
+    let registry = Arc::new(UserStateRegistry::new(state_root));
+    #[cfg(target_os = "linux")]
+    {
+        let recovered = crate::worker_sandbox::recover_orphaned_worker_cgroups().await?;
+        if recovered > 0 {
+            tracing::warn!(target: "picogent::sandbox", count = recovered, "stopped worker cgroups left by a previous daemon run");
+        }
+    }
+    let (shutdown, mut stopped) = tokio::sync::watch::channel(false);
+    let mut schedulers = Vec::new();
+    // Restore every listed group member so schedules run without attached TUIs.
+    for (uid, home) in members {
+        let (state, created) = match registry.state_for(PrincipalId(uid), home.clone()).await {
+            Ok(value) => value,
+            Err(error) => {
+                tracing::error!(uid, %error, "cannot initialize scheduled-task state for group member");
+                continue;
+            }
+        };
+        if created {
+            #[cfg(target_os = "linux")]
+            if let Err(error) = crate::container_sandbox::recover_orphaned_containers(&home).await {
+                tracing::warn!(target: "picogent::sandbox", uid, %error, "container recovery failed for user");
+            }
+            schedulers.push(tokio::spawn(scheduler_loop(state, shutdown.subscribe())));
+        }
+    }
+    let mut terminate =
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            .map_err(|error| format!("cannot listen for service-manager shutdown: {error}"))?;
+
+    loop {
+        tokio::select! {
+            changed = stopped.changed() => {
+                if changed.is_err() || *stopped.borrow() {
+                    break;
+                }
+            }
+            signal = tokio::signal::ctrl_c() => {
+                signal.map_err(|error| format!("cannot listen for daemon shutdown: {error}"))?;
+                let _ = shutdown.send(true);
+                break;
+            }
+            _ = terminate.recv() => {
+                let _ = shutdown.send(true);
+                break;
+            }
+            accepted = listener.accept() => {
+                let (stream, _) = accepted.map_err(|error| format!("system daemon accept failed: {error}"))?;
+                let peer = match stream.peer_cred() {
+                    Ok(peer) => peer,
+                    Err(error) => {
+                        tracing::warn!(%error, "cannot authenticate system daemon peer");
+                        continue;
+                    }
+                };
+                let uid = peer.uid();
+                let home = match home_for_uid(uid) {
+                    Ok(home) => home,
+                    Err(error) => {
+                        tracing::warn!(uid, %error, "cannot resolve system daemon peer account");
+                        continue;
+                    }
+                };
+                let (state, created) = match registry.state_for(PrincipalId(uid), home.clone()).await {
+                    Ok(value) => value,
+                    Err(error) => {
+                        tracing::error!(uid, %error, "cannot initialize per-user daemon state");
+                        continue;
+                    }
+                };
+                if created {
+                    #[cfg(target_os = "linux")]
+                    if let Err(error) = crate::container_sandbox::recover_orphaned_containers(&home).await {
+                        tracing::warn!(target: "picogent::sandbox", uid, %error, "container recovery failed for user");
+                    }
+                    schedulers.push(tokio::spawn(scheduler_loop(state.clone(), shutdown.subscribe())));
+                }
+                let shutdown_for_client = shutdown.clone();
+                let can_shutdown = uid == service_uid || uid == 0;
+                tokio::spawn(async move {
+                    if let Err(error) = handle_connection(stream, shutdown_for_client, state, can_shutdown).await {
+                        tracing::debug!(uid, %error, "system daemon client disconnected with an error");
+                    }
+                });
+            }
+        }
+    }
+
+    for scheduler in schedulers {
+        if let Err(error) = scheduler.await {
+            tracing::warn!(target: "picogent::scheduler", %error, "per-user scheduler did not stop cleanly");
+        }
+    }
+    for state in registry.all().await {
+        state.shutdown_workspaces().await;
+    }
+    drop(listener);
+    let current = std::fs::symlink_metadata(&path)
+        .map_err(|error| format!("cannot inspect system socket during shutdown: {error}"))?;
+    if !current.file_type().is_socket() || (current.dev(), current.ino()) != socket_identity {
+        return Err(format!("refusing to remove replaced system socket {}", path.display()));
+    }
+    std::fs::remove_file(&path)
+        .map_err(|error| format!("cannot remove system socket {}: {error}", path.display()))?;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+pub async fn serve_system() -> Result<(), String> {
+    Err("multi-user system daemon transport is not available on this platform".to_owned())
+}
+
 #[cfg(unix)]
 async fn handle_unix_connection(
     stream: tokio::net::UnixStream,
@@ -1024,7 +1411,7 @@ async fn handle_unix_connection(
         .peer_cred()
         .map_err(|err| format!("cannot verify daemon peer credentials: {err}"))?;
     verify_unix_peer_uid(peer.uid(), socket_owner)?;
-    handle_connection(stream, shutdown, state).await
+    handle_connection(stream, shutdown, state, true).await
 }
 
 #[cfg(unix)]
@@ -1040,6 +1427,7 @@ async fn handle_connection<S>(
     mut stream: S,
     shutdown: tokio::sync::watch::Sender<bool>,
     state: Arc<DaemonState>,
+    can_shutdown: bool,
 ) -> Result<(), String>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
@@ -1062,7 +1450,7 @@ where
     if compatible && request.operation == "session.follow" {
         return handle_follow_connection(stream, request, state).await;
     }
-    let stopping = compatible && request.operation == "shutdown";
+    let stopping = compatible && can_shutdown && request.operation == "shutdown";
     let (status, data) = if !compatible {
         ("incompatible", serde_json::Value::Null)
     } else {
@@ -1082,6 +1470,10 @@ where
             },
             "credentials.backend.status" => {
                 match crate::credential_store::backend(&state.identity.paths().config_dir) {
+                    Ok(crate::credential_store::Backend::Keyring) if state.owner_uid.is_some() => (
+                        "error",
+                        serde_json::json!({ "error": "system daemon keyring access requires the per-user credential broker, which is unavailable" }),
+                    ),
                     Ok(backend) => ("ok", serde_json::json!({"backend": backend})),
                     Err(error) => ("error", serde_json::json!({"error": error})),
                 }
@@ -1110,7 +1502,11 @@ where
                     Err(error) => ("error", serde_json::json!({"error": error})),
                 }
             }
-            "shutdown" => ("stopping", serde_json::Value::Null),
+            "shutdown" if can_shutdown => ("stopping", serde_json::Value::Null),
+            "shutdown" => (
+                "error",
+                serde_json::json!({ "error": "system daemon shutdown requires the service account" }),
+            ),
             "workspace.open" => {
                 let result = match (request.workspace.as_deref(), request.mode.as_deref()) {
                     (Some(workspace), Some(mode)) => {
@@ -2010,6 +2406,12 @@ async fn set_credential_backend(
     state: &DaemonState,
     backend: crate::credential_store::Backend,
 ) -> Result<(), String> {
+    if state.owner_uid.is_some() && backend == crate::credential_store::Backend::Keyring {
+        return Err(
+            "system daemon keyring access requires the per-user credential broker, which is unavailable"
+                .to_owned(),
+        );
+    }
     if backend == crate::credential_store::Backend::Keyring {
         crate::credential_store::Keyring::probe()?;
     }
@@ -2046,6 +2448,12 @@ async fn migrate_provider_secrets(
     workspace: &str,
     mode: &str,
 ) -> Result<usize, String> {
+    if state.owner_uid.is_some() {
+        return Err(
+            "provider-secret migration requires the per-user credential broker in system mode"
+                .to_owned(),
+        );
+    }
     crate::credential_store::Keyring::probe()?;
     let runtime = state.runtime(workspace, mode).await?;
     let secrets = runtime
@@ -3157,6 +3565,57 @@ where
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn system_user_registry_separates_stores_by_authenticated_uid() {
+        use std::os::unix::fs::MetadataExt;
+
+        let state_root = tempfile::tempdir().expect("system state root");
+        let first_home = tempfile::tempdir().expect("first user home");
+        let second_home = tempfile::tempdir().expect("second user home");
+        // SAFETY: geteuid takes no pointers and returns the current test user's UID.
+        let first_uid = unsafe { libc::geteuid() };
+        let second_uid = first_uid.wrapping_add(1);
+        let registry = UserStateRegistry::new(state_root.path().to_path_buf());
+
+        let (first, created) = registry
+            .state_for(PrincipalId(first_uid), first_home.path().to_path_buf())
+            .await
+            .expect("first user state");
+        assert!(created);
+        let (same_first, created) = registry
+            .state_for(PrincipalId(first_uid), second_home.path().to_path_buf())
+            .await
+            .expect("existing state");
+        assert!(!created);
+        assert!(Arc::ptr_eq(&first, &same_first));
+
+        let (second, created) = registry
+            .state_for(PrincipalId(second_uid), second_home.path().to_path_buf())
+            .await
+            .expect("second user state");
+        assert!(created);
+        assert_ne!(first.identity.paths().database, second.identity.paths().database);
+        assert!(!Arc::ptr_eq(&first.store, &second.store));
+        assert_eq!(
+            std::fs::metadata(first.identity.paths().data_dir.as_path())
+                .expect("first private state directory")
+                .mode()
+                & 0o777,
+            0o700
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn system_workspace_access_requires_the_authenticated_owner() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        // SAFETY: geteuid takes no pointers and returns the current test user's UID.
+        let uid = unsafe { libc::geteuid() };
+        assert!(verify_workspace_owner(workspace.path(), uid).is_ok());
+        assert!(verify_workspace_owner(workspace.path(), uid.wrapping_add(1)).is_err());
+    }
+
     async fn read_response<R>(reader: &mut R) -> Response
     where
         R: tokio::io::AsyncRead + Unpin,
@@ -3258,6 +3717,7 @@ mod tests {
             .expect("occurrence is claimable");
         let state = Arc::new(DaemonState {
             identity: Arc::new(crate::identity::identity()),
+            owner_uid: None,
             store: Arc::clone(&store),
             buses: tokio::sync::Mutex::default(),
             runtimes: tokio::sync::Mutex::default(),
@@ -3369,6 +3829,7 @@ mod tests {
             .expect("task was claimable");
         let state = Arc::new(DaemonState {
             identity: Arc::new(crate::identity::identity()),
+            owner_uid: None,
             store,
             buses: tokio::sync::Mutex::default(),
             runtimes: tokio::sync::Mutex::default(),
@@ -3391,6 +3852,7 @@ mod tests {
         let workspace = tempfile::tempdir().expect("temporary workspace");
         let state = Arc::new(DaemonState {
             identity: Arc::new(crate::identity::identity()),
+            owner_uid: None,
             store: Arc::new(neurust_store::Store::memory().expect("shared store")),
             buses: tokio::sync::Mutex::default(),
             runtimes: tokio::sync::Mutex::default(),
@@ -3426,6 +3888,7 @@ mod tests {
         let other_workspace = tempfile::tempdir().expect("other workspace");
         let state = Arc::new(DaemonState {
             identity: Arc::new(crate::identity::identity()),
+            owner_uid: None,
             store: Arc::new(neurust_store::Store::memory().expect("shared store")),
             buses: tokio::sync::Mutex::default(),
             runtimes: tokio::sync::Mutex::default(),
@@ -3472,6 +3935,7 @@ mod tests {
         let other_workspace = tempfile::tempdir().expect("other workspace");
         let state = Arc::new(DaemonState {
             identity: Arc::new(crate::identity::identity()),
+            owner_uid: None,
             store: Arc::new(neurust_store::Store::memory().expect("shared store")),
             buses: tokio::sync::Mutex::default(),
             runtimes: tokio::sync::Mutex::default(),
@@ -3523,6 +3987,7 @@ mod tests {
         let workspace = tempfile::tempdir().expect("temporary workspace");
         let state = Arc::new(DaemonState {
             identity: Arc::new(crate::identity::identity()),
+            owner_uid: None,
             store: Arc::new(neurust_store::Store::memory().expect("shared store")),
             buses: tokio::sync::Mutex::default(),
             runtimes: tokio::sync::Mutex::default(),
@@ -3594,6 +4059,7 @@ mod tests {
         let other_workspace = tempfile::tempdir().expect("other workspace");
         let state = Arc::new(DaemonState {
             identity: Arc::new(crate::identity::identity()),
+            owner_uid: None,
             store: Arc::new(neurust_store::Store::memory().expect("shared store")),
             buses: tokio::sync::Mutex::default(),
             runtimes: tokio::sync::Mutex::default(),
@@ -3642,6 +4108,7 @@ mod tests {
         let other_workspace = tempfile::tempdir().expect("other workspace");
         let state = Arc::new(DaemonState {
             identity: Arc::new(crate::identity::identity()),
+            owner_uid: None,
             store: Arc::new(neurust_store::Store::memory().expect("shared store")),
             buses: tokio::sync::Mutex::default(),
             runtimes: tokio::sync::Mutex::default(),
@@ -3842,6 +4309,7 @@ mod tests {
         let workspace = tempfile::tempdir().expect("temporary workspace");
         let state = Arc::new(DaemonState {
             identity: Arc::new(crate::identity::identity()),
+            owner_uid: None,
             store: Arc::new(neurust_store::Store::memory().expect("shared store")),
             buses: tokio::sync::Mutex::default(),
             runtimes: tokio::sync::Mutex::default(),
@@ -3971,6 +4439,18 @@ mod tests {
         assert_eq!(request.operation, "interaction.answer");
         assert_eq!(request.workspace.as_deref(), Some("/workspace"));
         assert_eq!(request.data, payload);
+    }
+
+    #[test]
+    fn requests_cannot_supply_an_os_principal() {
+        let request = serde_json::json!({
+            "protocol": PROTOCOL_VERSION,
+            "operation": "health",
+            "uid": 0,
+            "user_id": 0,
+            "home": "/root"
+        });
+        assert!(serde_json::from_value::<Request>(request).is_err());
     }
 
     #[test]
@@ -4152,10 +4632,17 @@ async fn request(
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::UnixStream;
 
-    let path = socket_path();
-    let mut stream = UnixStream::connect(&path)
-        .await
-        .map_err(|err| format!("picogent daemon is not available at {}: {err}", path.display()))?;
+    let system_path = crate::paths::system_socket_path();
+    let (path, mut stream) = match UnixStream::connect(&system_path).await {
+        Ok(stream) => (system_path, stream),
+        Err(_) => {
+            let path = socket_path();
+            let stream = UnixStream::connect(&path).await.map_err(|err| {
+                format!("picogent daemon is not available at {}: {err}", path.display())
+            })?;
+            (path, stream)
+        }
+    };
     let bytes = encode_request(operation, workspace, mode, limit, session, after, data)?;
     stream.write_all(&(bytes.len() as u32).to_be_bytes()).await.map_err(|err| err.to_string())?;
     stream.write_all(&bytes).await.map_err(|err| err.to_string())?;
@@ -4226,7 +4713,7 @@ pub async fn serve() -> Result<(), String> {
                 let state = Arc::clone(&state);
                 let connected = server;
                 tokio::spawn(async move {
-                    if let Err(err) = handle_connection(connected, shutdown, state).await {
+                    if let Err(err) = handle_connection(connected, shutdown, state, true).await {
                         tracing::debug!(error = %err, "daemon client disconnected with an error");
                     }
                 });

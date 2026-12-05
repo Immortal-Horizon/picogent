@@ -137,6 +137,8 @@ pub enum Commands {
     Tui {},
     /// Run the per-user daemon in the foreground
     Serve {},
+    /// Run the multi-user system daemon in the foreground (service manager use)
+    SystemServe {},
     /// Start the per-user daemon in the background if it is not running
     DaemonStart {},
     /// Stop the per-user daemon
@@ -297,5 +299,11 @@ mod tests {
             migration.command,
             Some(Commands::Credentials { command: CredentialCommands::Migrate {} })
         ));
+    }
+
+    #[test]
+    fn system_daemon_command_is_explicit() {
+        let cli = Cli::try_parse_from(["picogent", "system-serve"]).unwrap();
+        assert!(matches!(cli.command, Some(Commands::SystemServe {})));
     }
 }
