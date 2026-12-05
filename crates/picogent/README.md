@@ -14,11 +14,15 @@ This is the product crate. It uses the [`neurust`](https://crates.io/crates/neur
 From a Picogent checkout:
 
 ```sh
-cargo install --path crates/picogent --bins
+cargo install --path crates/picogent --bin picogent
 ```
 
-On Linux, the sandbox proxy helper is statically linked so it can run inside
-container images with different C libraries from the host.
+On Linux, build and install the static musl proxy helper alongside Picogent:
+
+```sh
+rustup target add x86_64-unknown-linux-musl
+cargo install --path crates/picogent --bin picogent-sandbox-proxy --target x86_64-unknown-linux-musl
+```
 
 Set the API key for your provider (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, or
 `GEMINI_API_KEY`), configure a model in `picogent.json`, then start the terminal

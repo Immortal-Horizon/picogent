@@ -154,6 +154,9 @@ jobs:
           rustup toolchain install stable --profile minimal
           rustup default stable
           rustup target add ${{ matrix.target }}
+          if [[ "${{ matrix.target }}" == "x86_64-unknown-linux-gnu" ]]; then
+            rustup target add x86_64-unknown-linux-musl
+          fi
       - uses: Swatinem/rust-cache@v2
 
       - name: Build
@@ -178,7 +181,10 @@ jobs:
         if: matrix.target == 'x86_64-unknown-linux-gnu'
         shell: bash
         run: |
-          proxy="target/${{ matrix.target }}/release/picogent-sandbox-proxy"
+          sudo apt-get update
+          sudo apt-get install -y musl-tools
+          cargo build --release --locked --bin picogent-sandbox-proxy --target x86_64-unknown-linux-musl
+          proxy="target/x86_64-unknown-linux-musl/release/picogent-sandbox-proxy"
           if readelf -l "$proxy" | grep -q 'INTERP'; then
             echo "the sandbox proxy helper must not depend on an image-provided dynamic loader"
             exit 1
@@ -190,7 +196,7 @@ jobs:
           mkdir -p staging
           cp "target/${{ matrix.target }}/release/${{ matrix.binary }}" staging/
           if [[ "${{ matrix.target }}" == "x86_64-unknown-linux-gnu" ]]; then
-            cp "target/${{ matrix.target }}/release/picogent-sandbox-proxy" staging/
+            cp "target/x86_64-unknown-linux-musl/release/picogent-sandbox-proxy" staging/
             chmod 755 staging/picogent-sandbox-proxy
           fi
           cp README.md LICENSE staging/
