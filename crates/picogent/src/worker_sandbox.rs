@@ -252,6 +252,40 @@ fn copy_formatter_workspace(source_root: &Path, scratch_root: &Path) -> Result<(
 }
 
 impl WorkspaceGrant {
+    #[cfg(target_os = "linux")]
+    pub(crate) fn external_workspace_roots(
+        &self,
+    ) -> Result<Vec<neurust::tool::worker::ExternalWorkspaceRoot>, String> {
+        let mut roots = Vec::with_capacity(self.external_files.len());
+        for grant in &self.external_files {
+            let metadata = grant
+                .source
+                .metadata()
+                .map_err(|error| format!("cannot inspect pinned external root: {error}"))?;
+            let alias = grant
+                .mount_path
+                .strip_prefix("/workspace")
+                .map_err(|_| "external workspace root is outside /workspace".to_owned())?;
+            roots.push(neurust::tool::worker::ExternalWorkspaceRoot {
+                origin: grant.source_path.clone(),
+                alias: alias.to_path_buf(),
+                exact_file: metadata.is_file(),
+            });
+        }
+        Ok(roots)
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub(crate) fn external_workspace_roots(
+        &self,
+    ) -> Result<Vec<neurust::tool::worker::ExternalWorkspaceRoot>, String> {
+        if self.external_files.is_empty() {
+            Ok(Vec::new())
+        } else {
+            Err("external workspace roots require the verified Linux sandbox".to_owned())
+        }
+    }
+
     pub(crate) fn from_admitted_path(
         path: &Path,
         access: WorkspaceAccess,
@@ -528,13 +562,21 @@ fn sensitive_workspace_mounts(
     const MAX_ENTRIES: usize = 250_000;
     const MAX_DEPTH: usize = 128;
 
+    let mut candidates = Vec::new();
     let mut scan_roots = vec![(root.to_path_buf(), PathBuf::from("/workspace"))];
     for grant in external_files {
         if grant.source_path.is_dir() && grant.mount_path.starts_with(Path::new("/workspace")) {
             scan_roots.push((grant.source_path.clone(), grant.mount_path.clone()));
+        } else if grant.source_path.is_file()
+            && grant.mount_path.starts_with(Path::new("/workspace"))
+            && neurust::tool::worker::is_sensitive_workspace_file(
+                grant.source_path.parent().unwrap_or(Path::new("/")),
+                &grant.source_path,
+            )
+        {
+            candidates.push(grant.mount_path.clone());
         }
     }
-    let mut candidates = Vec::new();
     #[cfg(unix)]
     let mut all_files = Vec::new();
     #[cfg(unix)]

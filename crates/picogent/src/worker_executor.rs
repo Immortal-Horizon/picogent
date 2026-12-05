@@ -405,6 +405,7 @@ impl LinuxSandboxExecutor {
             &request.capabilities.sensitive_read_paths,
             &pinned_executables,
         )?;
+        request.capabilities.external_workspace_roots = workspace.external_workspace_roots()?;
         let worker = VerifiedWorker::current_executable()?;
         let bwrap = tokio::time::timeout_at(deadline, self.bubblewrap())
             .await
@@ -576,6 +577,7 @@ impl LinuxSandboxExecutor {
                 capabilities: CapabilityManifest {
                     workspace: WorkspaceAccess::TargetWrite,
                     workspace_origin: Some(workspace_root.clone()),
+                    external_workspace_roots: Vec::new(),
                     sensitive_read_paths: Vec::new(),
                     allow_hardlink_writes: false,
                     egress: Vec::new(),
@@ -861,6 +863,7 @@ impl LinuxSandboxExecutor {
             &request.capabilities.sensitive_read_paths,
             &pinned_executables,
         )?;
+        request.capabilities.external_workspace_roots = workspace.external_workspace_roots()?;
         let worker = VerifiedWorker::current_executable()?;
         let bwrap = self.bubblewrap().await?;
         let plan = bubblewrap_shell_job_arguments(bwrap, &worker, &workspace, &broker)?;
@@ -1973,6 +1976,7 @@ mod tests {
             capabilities: CapabilityManifest {
                 workspace: WorkspaceAccess::ReadWrite,
                 workspace_origin: None,
+                external_workspace_roots: Vec::new(),
                 sensitive_read_paths: Vec::new(),
                 allow_hardlink_writes: false,
                 egress: Vec::new(),
@@ -2047,6 +2051,7 @@ mod tests {
             capabilities: CapabilityManifest {
                 workspace: WorkspaceAccess::TargetWrite,
                 workspace_origin: Some(workspace.path().to_path_buf()),
+                external_workspace_roots: Vec::new(),
                 sensitive_read_paths: Vec::new(),
                 allow_hardlink_writes: false,
                 egress: Vec::new(),
