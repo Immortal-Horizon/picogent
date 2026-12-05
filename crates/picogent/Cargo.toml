@@ -16,6 +16,10 @@ path = "src/lib.rs"
 name = "picogent"
 path = "src/main.rs"
 
+[[bin]]
+name = "picogent-sandbox-proxy"
+path = "src/bin/sandbox_proxy.rs"
+
 [dependencies]
 neurust.workspace = true
 neurust-store.workspace = true

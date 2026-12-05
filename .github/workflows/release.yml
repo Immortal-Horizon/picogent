@@ -157,7 +157,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
       - name: Build
-        run: cargo build --release --locked --bin picogent --target ${{ matrix.target }}
+        run: cargo build --release --locked --bins --target ${{ matrix.target }}
 
       - name: It is the binary we think it is
         shell: bash
@@ -179,6 +179,10 @@ jobs:
         run: |
           mkdir -p staging
           cp "target/${{ matrix.target }}/release/${{ matrix.binary }}" staging/
+          if [[ "${{ matrix.target }}" == "x86_64-unknown-linux-gnu" ]]; then
+            cp "target/${{ matrix.target }}/release/picogent-sandbox-proxy" staging/
+            chmod 755 staging/picogent-sandbox-proxy
+          fi
           cp README.md LICENSE staging/
 
       - name: Archive ZIP

@@ -18,6 +18,8 @@ pub mod checkpoints;
 pub mod cli;
 pub mod commands;
 #[cfg(target_os = "linux")]
+mod container_proxy;
+#[cfg(target_os = "linux")]
 mod container_sandbox;
 // Windows atomic config replacement uses the documented OS ABI.
 #[allow(unsafe_code)]
@@ -42,6 +44,12 @@ mod worker_sandbox;
 
 use cli::Cli;
 use runtime::FrontEnd;
+
+/// Entry point used only by the daemon-owned container proxy mount.
+#[cfg(target_os = "linux")]
+pub async fn run_container_proxy_stdio() -> Result<i32, String> {
+    container_proxy::run_stdio().await
+}
 
 /// Routes CLI requests to the per-user daemon or starts a UI client.
 ///

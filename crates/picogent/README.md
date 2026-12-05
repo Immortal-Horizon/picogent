@@ -14,7 +14,7 @@ This is the product crate. It uses the [`neurust`](https://crates.io/crates/neur
 From a Picogent checkout:
 
 ```sh
-cargo install --path crates/picogent
+cargo install --path crates/picogent --bins
 ```
 
 Set the API key for your provider (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, or
