@@ -748,8 +748,8 @@ async fn wait_for_interrupt(interrupt: Option<&std::sync::atomic::AtomicBool>) {
 
 #[cfg(target_os = "linux")]
 fn verify_hardlink_approval(
-    current: &[PathBuf],
-    approved: &[PathBuf],
+    current: &[neurust::tool::worker::HardlinkWriteApproval],
+    approved: &[neurust::tool::worker::HardlinkWriteApproval],
     allow_hardlink_writes: bool,
 ) -> Result<(), String> {
     if current != approved {
@@ -761,7 +761,11 @@ fn verify_hardlink_approval(
     if !current.is_empty() && !allow_hardlink_writes {
         return Err(format!(
             "sandbox workspace writes are blocked by hard-linked files: {}",
-            current.iter().map(|path| path.display().to_string()).collect::<Vec<_>>().join(", ")
+            current
+                .iter()
+                .map(|target| target.path.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
         ));
     }
     Ok(())
@@ -777,7 +781,8 @@ pub(crate) async fn execute(
     registry: Arc<ContainerRegistry>,
 ) -> Result<ToolOutput, String> {
     if request.read_write_workspace {
-        let hardlinks = neurust::tool::worker::hardlinked_write_targets(tool, context, input)?;
+        let hardlinks =
+            neurust::tool::worker::hardlinked_write_approval_snapshot(tool, context, input, &[])?;
         verify_hardlink_approval(
             &hardlinks,
             &capabilities.approved_hardlink_paths,
@@ -980,11 +985,21 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn hardlink_approval_must_match_the_fresh_workspace_scan() {
-        let approved = vec![Path::new("/workspace/shared.txt").to_path_buf()];
+        use neurust::tool::worker::{HardlinkFileIdentity, HardlinkWriteApproval};
+
+        let approved = vec![HardlinkWriteApproval {
+            path: Path::new("/workspace/shared.txt").to_path_buf(),
+            identity: HardlinkFileIdentity { device: 1, inode: 2, link_count: 2 },
+        }];
+        let replaced = vec![HardlinkWriteApproval {
+            path: Path::new("/workspace/shared.txt").to_path_buf(),
+            identity: HardlinkFileIdentity { device: 1, inode: 3, link_count: 2 },
+        }];
         assert!(verify_hardlink_approval(&approved, &approved, true).is_ok());
         assert!(verify_hardlink_approval(&approved, &approved, false).is_err());
         assert!(verify_hardlink_approval(&[], &approved, true).is_err());
         assert!(verify_hardlink_approval(&approved, &[], true).is_err());
+        assert!(verify_hardlink_approval(&replaced, &approved, true).is_err());
         assert!(verify_hardlink_approval(&[], &[], false).is_ok());
     }
 
