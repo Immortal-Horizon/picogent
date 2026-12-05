@@ -262,10 +262,9 @@ impl WorkspaceGrant {
                 .source
                 .metadata()
                 .map_err(|error| format!("cannot inspect pinned external root: {error}"))?;
-            let alias = grant
-                .mount_path
-                .strip_prefix("/workspace")
-                .map_err(|_| "external workspace root is outside /workspace".to_owned())?;
+            let Ok(alias) = grant.mount_path.strip_prefix("/workspace") else {
+                continue;
+            };
             roots.push(neurust::tool::worker::ExternalWorkspaceRoot {
                 origin: grant.source_path.clone(),
                 alias: alias.to_path_buf(),
