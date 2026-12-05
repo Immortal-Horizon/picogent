@@ -357,6 +357,14 @@ impl LinuxSandboxExecutor {
                 call_id: context.call_id.clone(),
             },
         )?;
+        if request.capabilities.workspace != WorkspaceAccess::None {
+            request.capabilities.workspace_origin = Some(
+                context
+                    .workspace_root
+                    .canonicalize()
+                    .map_err(|error| format!("cannot resolve worker workspace: {error}"))?,
+            );
+        }
         let formatter_config = match &request.tool {
             neurust::tool::worker::WorkerTool::Write { formatter }
             | neurust::tool::worker::WorkerTool::Edit { formatter }
@@ -567,6 +575,7 @@ impl LinuxSandboxExecutor {
                 policy_generation: request.policy_generation,
                 capabilities: CapabilityManifest {
                     workspace: WorkspaceAccess::TargetWrite,
+                    workspace_origin: Some(workspace_root.clone()),
                     sensitive_read_paths: Vec::new(),
                     allow_hardlink_writes: false,
                     egress: Vec::new(),
@@ -823,6 +832,9 @@ impl LinuxSandboxExecutor {
             .workspace_root
             .canonicalize()
             .map_err(|error| format!("cannot resolve shell workspace: {error}"))?;
+        if request.capabilities.workspace != WorkspaceAccess::None {
+            request.capabilities.workspace_origin = Some(workspace_root.clone());
+        }
         let workdir = tool
             .boundary_path(context, &input)
             .ok_or_else(|| "background shell has no admitted working directory".to_owned())?
@@ -1960,6 +1972,7 @@ mod tests {
             policy_generation: 1,
             capabilities: CapabilityManifest {
                 workspace: WorkspaceAccess::ReadWrite,
+                workspace_origin: None,
                 sensitive_read_paths: Vec::new(),
                 allow_hardlink_writes: false,
                 egress: Vec::new(),
@@ -2033,6 +2046,7 @@ mod tests {
             policy_generation: 1,
             capabilities: CapabilityManifest {
                 workspace: WorkspaceAccess::TargetWrite,
+                workspace_origin: Some(workspace.path().to_path_buf()),
                 sensitive_read_paths: Vec::new(),
                 allow_hardlink_writes: false,
                 egress: Vec::new(),
