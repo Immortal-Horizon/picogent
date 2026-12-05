@@ -6,6 +6,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
+const MIN_SANDBOX_MEMORY_BYTES: u64 = 64 * 1024 * 1024;
 const VERIFIED_SCHEDULED_TOOLS: &[&str] = &[
     "read",
     "glob",
@@ -301,6 +302,12 @@ pub fn validate(file: &TaskFile) -> Result<(), String> {
                 return Err(format!(
                     "task {:?} tool {:?} memory_bytes must be between 16 MiB and 16 GiB",
                     task.id, grant.name
+                ));
+            }
+            if grant.name == "sandbox" && grant.memory_bytes < MIN_SANDBOX_MEMORY_BYTES {
+                return Err(format!(
+                    "task {:?} sandbox memory_bytes must be at least 64 MiB",
+                    task.id
                 ));
             }
             if !(1..=256).contains(&grant.process_count) {
@@ -835,6 +842,21 @@ overdue = "within_grace"
 
         task_file.tasks[0].policy.tools[1].process_count = 2;
         validate(&task_file).expect("two processes cover proxy and command");
+    }
+
+    #[test]
+    fn scheduled_sandbox_memory_floor_is_validated_on_reload() {
+        let directory = tempfile::tempdir().expect("temporary workspace");
+        let source = valid_in_workspace(directory.path())
+            .replace("name = \"webfetch\"", "name = \"sandbox\"");
+        let mut task_file = parse(&source).expect("sandbox grant parses");
+        task_file.tasks[0].policy.tools[1].process_count = 2;
+        task_file.tasks[0].policy.tools[1].memory_bytes = MIN_SANDBOX_MEMORY_BYTES - 1;
+        let error = validate(&task_file).expect_err("sandbox rejects less than 64 MiB");
+        assert!(error.contains("sandbox memory_bytes must be at least 64 MiB"));
+
+        task_file.tasks[0].policy.tools[1].memory_bytes = MIN_SANDBOX_MEMORY_BYTES;
+        validate(&task_file).expect("64 MiB sandbox grant is accepted");
     }
 
     #[test]
