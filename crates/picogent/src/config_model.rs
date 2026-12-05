@@ -1487,6 +1487,8 @@ fn is_secret_header(name: &str) -> bool {
 pub(crate) const MAX_CONFIG_SNAPSHOT_BYTES: usize = 1024 * 1024;
 
 pub(crate) fn checked_config_snapshot(snapshot: ConfigSnapshot) -> Result<ConfigSnapshot, String> {
+    let assets = validate_config_assets(&snapshot.assets)?;
+    let snapshot = ConfigSnapshot { assets, ..snapshot };
     let size = serde_json::to_vec(&snapshot).map_err(|error| error.to_string())?.len();
     if size > MAX_CONFIG_SNAPSHOT_BYTES {
         return Err(format!(
@@ -1717,13 +1719,27 @@ mod tests {
     fn client_config_asset_validation_rejects_traversal_and_oversized_assets() {
         let traversal =
             ConfigSnapshotAsset { path: PathBuf::from("../outside.md"), contents: String::new() };
-        assert!(validate_config_assets(&[traversal]).is_err());
+        assert!(
+            checked_config_snapshot(ConfigSnapshot {
+                tree: Value::Object(Map::new()),
+                layers: vec![],
+                assets: vec![traversal],
+            })
+            .is_err()
+        );
 
         let oversized = ConfigSnapshotAsset {
             path: PathBuf::from("agents/large.md"),
             contents: "x".repeat(MAX_CONFIG_ASSET_BYTES + 1),
         };
-        assert!(validate_config_assets(&[oversized]).is_err());
+        assert!(
+            checked_config_snapshot(ConfigSnapshot {
+                tree: Value::Object(Map::new()),
+                layers: vec![],
+                assets: vec![oversized],
+            })
+            .is_err()
+        );
     }
 
     #[test]
