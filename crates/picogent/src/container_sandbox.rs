@@ -30,6 +30,10 @@ const MIN_MEMORY_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_MEMORY_BYTES: u64 = 16 * 1024 * 1024 * 1024;
 const MAX_PROCESS_COUNT: u32 = 256;
 #[cfg(target_os = "linux")]
+const CONTAINER_PROXY_PATH: &str = "/run/picogent/sandbox-proxy";
+#[cfg(target_os = "linux")]
+const CONTAINER_BROKER_PATH: &str = "/run/picogent/egress.sock";
+#[cfg(target_os = "linux")]
 const MAX_OUTPUT_BYTES: usize = 64 * 1024;
 #[cfg(target_os = "linux")]
 const MAX_INSPECT_BYTES: usize = 1024 * 1024;
@@ -49,9 +53,6 @@ fn resource_limits(
     capabilities: &ToolExecutionCapabilities,
     request: &ContainerRunRequest,
 ) -> Result<ResourceLimits, String> {
-    if request.network {
-        return Err("sandbox network access requires a destination-scoped broker grant".into());
-    }
     let (memory_bytes, process_count) = match &capabilities.task_policy {
         Some(policy) => {
             let grant =
@@ -73,6 +74,24 @@ fn resource_limits(
     Ok(ResourceLimits { memory_bytes, process_count, timeout: Duration::from_millis(timeout_ms) })
 }
 
+#[cfg(target_os = "linux")]
+fn container_egress_policy(
+    capabilities: &ToolExecutionCapabilities,
+    requested: bool,
+) -> Result<Option<neurust::permission::ToolAccessPolicy>, String> {
+    if !requested {
+        return Ok(None);
+    }
+    let mut policy = capabilities.egress_policy("sandbox");
+    policy.egress.retain(|grant| grant.tool == "sandbox" && !grant.ports.is_empty());
+    if policy.egress.is_empty() {
+        return Err(
+            "sandbox network access requires an admitted session or task host/port grant".into()
+        );
+    }
+    Ok(Some(policy))
+}
+
 fn podman_name(runtime: Option<&str>) -> Result<&'static str, String> {
     match runtime {
         None | Some("podman") => Ok("podman"),
@@ -92,6 +111,43 @@ fn container_name() -> String {
     format!("picogent-sandbox-{}", neurust::id::ascending())
 }
 
+#[cfg(target_os = "linux")]
+struct ContainerEgress {
+    helper_path: PathBuf,
+    broker_socket: PathBuf,
+    execution_id: String,
+    fence_generation: u64,
+}
+
+#[cfg(target_os = "linux")]
+#[allow(unsafe_code)]
+fn verified_proxy_helper() -> Result<PathBuf, String> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let executable = std::env::current_exe()
+        .map_err(|error| format!("cannot locate Picogent executable: {error}"))?;
+    let parent = executable
+        .parent()
+        .ok_or_else(|| "Picogent executable has no parent directory".to_owned())?;
+    let path = parent
+        .join("picogent-sandbox-proxy")
+        .canonicalize()
+        .map_err(|error| format!("cannot locate sandbox proxy helper: {error}"))?;
+    let metadata = std::fs::metadata(&path)
+        .map_err(|error| format!("cannot inspect sandbox proxy helper: {error}"))?;
+    let mode = metadata.permissions().mode();
+    // SAFETY: geteuid has no preconditions and returns the caller's effective UID.
+    let effective_uid = unsafe { libc::geteuid() };
+    if !metadata.is_file()
+        || (metadata.uid() != 0 && metadata.uid() != effective_uid)
+        || mode & 0o111 == 0
+        || mode & 0o022 != 0
+    {
+        return Err("sandbox proxy helper is not a trusted executable".into());
+    }
+    Ok(path)
+}
+
 fn create_args(
     image_id: &str,
     workspace: &ContainerWorkspacePlan,
@@ -99,6 +155,7 @@ fn create_args(
     limits: ResourceLimits,
     language: &str,
     argv: &[String],
+    egress: Option<&ContainerEgress>,
 ) -> Result<Vec<String>, String> {
     if !valid_image_id(image_id) {
         return Err("container runtime did not return an immutable image ID".into());
@@ -123,6 +180,7 @@ fn create_args(
         return Err("sandbox memory ceiling rounds below one MiB".into());
     }
 
+    let entrypoint = egress.map_or(argv[0].as_str(), |_| CONTAINER_PROXY_PATH);
     let mut args = vec![
         "--remote=false".into(),
         "create".into(),
@@ -151,8 +209,7 @@ fn create_args(
         "--workdir".into(),
         "/workspace".into(),
         "--entrypoint".into(),
-        argv[0].clone(),
-        image_id.into(),
+        entrypoint.into(),
     ];
     for (source, destination) in &workspace.external_mounts {
         args.push("--volume".into());
@@ -173,7 +230,27 @@ fn create_args(
         args.push("--volume".into());
         args.push(mount_source(Path::new("/dev/null"), destination, false)?);
     }
-    args.extend(argv.iter().skip(1).cloned());
+    if let Some(egress) = egress {
+        args.push("--volume".into());
+        args.push(mount_source(&egress.helper_path, CONTAINER_PROXY_PATH, false)?);
+        args.push("--volume".into());
+        args.push(mount_source(&egress.broker_socket, CONTAINER_BROKER_PATH, false)?);
+    }
+    args.push(image_id.into());
+    if let Some(egress) = egress {
+        args.extend([
+            "--broker".into(),
+            CONTAINER_BROKER_PATH.into(),
+            "--execution-id".into(),
+            egress.execution_id.clone(),
+            "--fence-generation".into(),
+            egress.fence_generation.to_string(),
+            "--".into(),
+        ]);
+        args.extend(argv.iter().cloned());
+    } else {
+        args.extend(argv.iter().skip(1).cloned());
+    }
     Ok(args)
 }
 
@@ -198,6 +275,7 @@ fn verify_inspect(
     value: &Value,
     name: &str,
     workspace: &ContainerWorkspacePlan,
+    egress: Option<&ContainerEgress>,
     limits: ResourceLimits,
 ) -> Result<(), String> {
     let container = value
@@ -268,6 +346,18 @@ fn verify_inspect(
             .iter()
             .map(|destination| (Path::new("/dev/null"), destination.as_path(), false)),
     );
+    if let Some(egress) = egress {
+        expected_mounts.push((
+            egress.helper_path.as_path(),
+            Path::new(CONTAINER_PROXY_PATH),
+            false,
+        ));
+        expected_mounts.push((
+            egress.broker_socket.as_path(),
+            Path::new(CONTAINER_BROKER_PATH),
+            false,
+        ));
+    }
 
     let mut seen_mounts = std::collections::HashSet::new();
     for mount in mounts {
@@ -406,6 +496,61 @@ impl Drop for ContainerLease {
                 let _ = cleanup_container(&active).await;
                 registry.remove(&active.name).await;
             });
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+struct ContainerBrokerLease {
+    stop: Option<tokio::sync::oneshot::Sender<()>>,
+    task: Option<tokio::task::JoinHandle<Result<(), String>>>,
+}
+
+#[cfg(target_os = "linux")]
+impl ContainerBrokerLease {
+    fn start(
+        endpoint: &mut crate::worker_executor::BrokerEndpoint,
+        policy: neurust::permission::ToolAccessPolicy,
+        execution_id: String,
+        fence_generation: u64,
+    ) -> Result<Self, String> {
+        let listener = endpoint
+            .listener
+            .take()
+            .ok_or_else(|| "container egress broker was already started".to_owned())?;
+        let (stop, stopped) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(crate::worker_executor::serve_broker(
+            listener,
+            policy,
+            "sandbox".to_owned(),
+            execution_id,
+            fence_generation,
+            stopped,
+        ));
+        Ok(Self { stop: Some(stop), task: Some(task) })
+    }
+
+    async fn stop(&mut self) -> Result<(), String> {
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(());
+        }
+        if let Some(task) = self.task.take() {
+            task.await.map_err(|error| {
+                format!("container egress broker stopped unexpectedly: {error}")
+            })??;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for ContainerBrokerLease {
+    fn drop(&mut self) {
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(());
+        }
+        if let Some(task) = self.task.take() {
+            task.abort();
         }
     }
 }
@@ -575,6 +720,7 @@ async fn cleanup_container(active: &ActiveContainer) -> Result<(), String> {
 async fn inspect_container(
     active: &ActiveContainer,
     workspace: &ContainerWorkspacePlan,
+    egress: Option<&ContainerEgress>,
     limits: ResourceLimits,
 ) -> Result<(), String> {
     let args = vec![
@@ -591,7 +737,7 @@ async fn inspect_container(
     }
     let value: Value = serde_json::from_slice(&output.stdout)
         .map_err(|_| "Podman returned invalid container inspection data".to_owned())?;
-    verify_inspect(&value, &active.name, workspace, limits)
+    verify_inspect(&value, &active.name, workspace, egress, limits)
 }
 
 #[cfg(target_os = "linux")]
@@ -716,6 +862,23 @@ pub(crate) async fn execute(
     registry: Arc<ContainerRegistry>,
 ) -> Result<ToolOutput, String> {
     let limits = resource_limits(&capabilities, &request)?;
+    let broker_policy = container_egress_policy(&capabilities, request.network)?;
+    let execution_id = format!("exec_{}", neurust::id::ascending());
+    let mut broker_endpoint = if broker_policy.is_some() {
+        Some(crate::worker_executor::create_broker_listener(&execution_id)?)
+    } else {
+        None
+    };
+    let egress = if let Some(endpoint) = broker_endpoint.as_ref() {
+        Some(ContainerEgress {
+            helper_path: verified_proxy_helper()?,
+            broker_socket: endpoint.socket_path.clone(),
+            execution_id: execution_id.clone(),
+            fence_generation: capabilities.policy_generation.max(1),
+        })
+    } else {
+        None
+    };
     let home = context.identity.paths().home.clone();
     let runtime = verified_runtime(&request, &home).await?;
     let image_id = local_image_id(&runtime, &home, &request.image).await?;
@@ -738,8 +901,15 @@ pub(crate) async fn execute(
     registry.insert(active.clone()).await;
     let mut lease = ContainerLease { registry, active, armed: true };
 
-    let create =
-        create_args(&image_id, &workspace, &name, limits, &request.language, &request.argv)?;
+    let create = create_args(
+        &image_id,
+        &workspace,
+        &name,
+        limits,
+        &request.language,
+        &request.argv,
+        egress.as_ref(),
+    )?;
     if request.read_write_workspace {
         let external_paths = capabilities
             .approved_external_paths
@@ -769,7 +939,8 @@ pub(crate) async fn execute(
             None => format!("Podman could not create the sandbox container: {detail}"),
         });
     }
-    if let Err(error) = inspect_container(&lease.active, &workspace, limits).await {
+    if let Err(error) = inspect_container(&lease.active, &workspace, egress.as_ref(), limits).await
+    {
         let cleanup = lease.cleanup().await.err();
         return Err(match cleanup {
             Some(cleanup) => format!("{error}; container cleanup also failed: {cleanup}"),
@@ -777,14 +948,39 @@ pub(crate) async fn execute(
         });
     }
 
+    let mut broker = match (broker_endpoint.as_mut(), broker_policy) {
+        (Some(endpoint), Some(policy)) => Some(ContainerBrokerLease::start(
+            endpoint,
+            policy,
+            execution_id,
+            capabilities.policy_generation.max(1),
+        )?),
+        (None, None) => None,
+        _ => return Err("container egress broker state is inconsistent".into()),
+    };
+
     let args = vec!["--remote=false".into(), "start".into(), "--attach".into(), name.clone()];
-    let mut child = podman_command(&runtime, &home)
+    let mut child = match podman_command(&runtime, &home)
         .args(args)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .spawn()
-        .map_err(|error| format!("cannot start the admitted Podman container: {error}"))?;
+    {
+        Ok(child) => child,
+        Err(error) => {
+            if let Some(broker) = broker.as_mut() {
+                let _ = broker.stop().await;
+            }
+            let cleanup = lease.cleanup().await.err();
+            return Err(match cleanup {
+                Some(cleanup) => format!(
+                    "cannot start the admitted Podman container: {error}; cleanup also failed: {cleanup}"
+                ),
+                None => format!("cannot start the admitted Podman container: {error}"),
+            });
+        }
+    };
     let stdout = child.stdout.take().ok_or("Podman stdout was not piped")?;
     let stderr = child.stderr.take().ok_or("Podman stderr was not piped")?;
     let stdout_task = tokio::spawn(read_capped(stdout, MAX_OUTPUT_BYTES));
@@ -794,6 +990,9 @@ pub(crate) async fn execute(
         _ = tokio::time::sleep(limits.timeout) => {
             let _ = child.kill().await;
             let _ = child.wait().await;
+            if let Some(broker) = broker.as_mut() {
+                let _ = broker.stop().await;
+            }
             let cleanup = lease.cleanup().await;
             return Err(match cleanup {
                 Ok(()) => "sandbox execution timed out and its container was stopped".into(),
@@ -807,6 +1006,9 @@ pub(crate) async fn execute(
             if interrupted {
                 let _ = child.kill().await;
                 let _ = child.wait().await;
+                if let Some(broker) = broker.as_mut() {
+                    let _ = broker.stop().await;
+                }
                 let cleanup = lease.cleanup().await;
                 return Err(match cleanup {
                     Ok(()) => "sandbox execution was interrupted and its container was stopped".into(),
@@ -818,6 +1020,8 @@ pub(crate) async fn execute(
     };
     let (stdout, stdout_truncated) = stdout_task.await.map_err(|error| error.to_string())?;
     let (stderr, stderr_truncated) = stderr_task.await.map_err(|error| error.to_string())?;
+    let broker_cleanup =
+        if let Some(broker) = broker.as_mut() { broker.stop().await } else { Ok(()) };
     let cleanup = lease.cleanup().await;
     let mut text = String::new();
     if !stdout.trim().is_empty() {
@@ -836,6 +1040,10 @@ pub(crate) async fn execute(
         "\n[exit code {}]\n",
         code.map_or_else(|| "unknown".into(), |code| code.to_string())
     ));
+    if let Err(error) = broker_cleanup {
+        text.push_str(&format!("\n# egress broker cleanup failed\n{error}\n"));
+        return Err(text);
+    }
     if let Err(error) = cleanup {
         text.push_str(&format!("\n# cleanup failed\n{error}\n"));
         return Err(text);
@@ -925,16 +1133,59 @@ mod tests {
     }
 
     #[test]
-    fn sandbox_admission_rejects_unbrokered_network_but_allows_admitted_workspace_writes() {
+    fn sandbox_network_requires_destination_grants_and_workspace_writes_remain_admitted() {
         let capabilities = ToolExecutionCapabilities::default();
         let mut network = request();
         network.network = true;
-        assert!(
-            resource_limits(&capabilities, &network).unwrap_err().contains("destination-scoped")
-        );
+        assert!(container_egress_policy(&capabilities, network.network).is_err());
+        network.network = false;
+        assert!(container_egress_policy(&capabilities, network.network).unwrap().is_none());
         let mut writable = request();
         writable.read_write_workspace = true;
         assert!(resource_limits(&capabilities, &writable).is_ok());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn sandbox_egress_is_limited_to_its_admitted_destinations() {
+        use neurust::permission::{EgressGrant, ToolAccessPolicy};
+
+        let mut capabilities = ToolExecutionCapabilities {
+            session_shell_egress: vec![neurust::tool::NetworkDestination {
+                host: "example.test".into(),
+                port: 443,
+            }],
+            ..Default::default()
+        };
+        let policy = container_egress_policy(&capabilities, true)
+            .expect("session destination is admitted")
+            .expect("network request has a policy");
+        assert_eq!(policy.egress.len(), 1);
+        assert_eq!(policy.egress[0].tool, "sandbox");
+        assert_eq!(policy.egress[0].host, "example.test");
+        assert_eq!(policy.egress[0].ports, [443]);
+
+        capabilities.task_policy = Some(Arc::new(ToolAccessPolicy {
+            egress: vec![
+                EgressGrant {
+                    tool: "sandbox".into(),
+                    host: "task.example".into(),
+                    ports: vec![8443],
+                },
+                EgressGrant {
+                    tool: "browser".into(),
+                    host: "browser.example".into(),
+                    ports: vec![443],
+                },
+            ],
+            ..Default::default()
+        }));
+        let policy = container_egress_policy(&capabilities, true)
+            .expect("task destination is admitted")
+            .expect("network request has a policy");
+        assert_eq!(policy.egress.len(), 1);
+        assert_eq!(policy.egress[0].host, "task.example");
+        assert_eq!(policy.egress[0].ports, [8443]);
     }
 
     #[cfg(target_os = "linux")]
@@ -978,6 +1229,7 @@ mod tests {
             limits,
             "sh",
             &["/bin/sh".into(), "-c".into(), "echo one; echo two".into()],
+            None,
         )
         .expect("safe create args");
         assert!(args.contains(&"--network=none".into()));
@@ -1000,6 +1252,7 @@ mod tests {
                 limits,
                 "sh",
                 &["/bin/bash".into(), "-c".into(), "echo unsafe".into()],
+                None,
             )
             .is_err()
         );
@@ -1012,9 +1265,77 @@ mod tests {
             limits,
             "sh",
             &["/bin/sh".into(), "-c".into(), "printf ok".into()],
+            None,
         )
         .expect("admitted writable mount");
         assert!(writable_args.contains(&"/tmp/private-workspace:/workspace:rw".into()));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn networked_container_uses_only_the_fixed_proxy_and_broker_mounts() {
+        let runtime = tempfile::tempdir().expect("runtime directory");
+        let helper = runtime.path().join("picogent-sandbox-proxy");
+        let socket = runtime.path().join("broker.sock");
+        std::fs::write(&helper, b"helper").expect("helper placeholder");
+        std::fs::write(&socket, b"socket placeholder").expect("socket placeholder");
+        let egress = ContainerEgress {
+            helper_path: helper,
+            broker_socket: socket,
+            execution_id: "exec_123".into(),
+            fence_generation: 4,
+        };
+        let plan = ContainerWorkspacePlan {
+            root: PathBuf::from("/tmp/private-workspace"),
+            writable: false,
+            external_mounts: Vec::new(),
+            secret_masks: Vec::new(),
+        };
+        let args = create_args(
+            &format!("sha256:{}", "a".repeat(64)),
+            &plan,
+            "picogent-sandbox-test",
+            ResourceLimits {
+                memory_bytes: 512 * 1024 * 1024,
+                process_count: 16,
+                timeout: Duration::from_secs(30),
+            },
+            "sh",
+            &["/bin/sh".into(), "-c".into(), "echo one; echo two".into()],
+            Some(&egress),
+        )
+        .expect("brokered create args");
+        assert!(args.contains(&"--network=none".into()));
+        assert!(args.contains(&format!(
+            "{}:{}:ro",
+            egress.helper_path.display(),
+            CONTAINER_PROXY_PATH
+        )));
+        assert!(args.contains(&format!(
+            "{}:{}:ro",
+            egress.broker_socket.display(),
+            CONTAINER_BROKER_PATH
+        )));
+        assert!(args.windows(2).any(|pair| pair == ["--entrypoint", CONTAINER_PROXY_PATH]));
+        assert!(args.windows(2).any(|pair| pair == ["--execution-id", "exec_123"]));
+        assert!(args.windows(2).any(|pair| pair == ["--fence-generation", "4"]));
+        let image_position =
+            args.iter().position(|argument| argument.starts_with("sha256:")).unwrap();
+        assert!(args[..image_position].iter().any(|argument| argument == "--volume"));
+        let command_tail = [
+            "--broker",
+            CONTAINER_BROKER_PATH,
+            "--execution-id",
+            "exec_123",
+            "--fence-generation",
+            "4",
+            "--",
+            "/bin/sh",
+            "-c",
+            "echo one; echo two",
+        ]
+        .map(str::to_owned);
+        assert_eq!(&args[image_position + 1..], command_tail);
     }
 
     #[test]
@@ -1125,9 +1446,9 @@ mod tests {
         };
         let writable = ContainerWorkspacePlan { writable: true, ..readonly };
 
-        verify_inspect(&container(false), "picogent-sandbox-test", &writable, limits)
+        verify_inspect(&container(false), "picogent-sandbox-test", &writable, None, limits)
             .expect_err("a read-only mount cannot satisfy an admitted write grant");
-        verify_inspect(&container(true), "picogent-sandbox-test", &writable, limits)
+        verify_inspect(&container(true), "picogent-sandbox-test", &writable, None, limits)
             .expect("an admitted writable mount is accepted");
 
         let mut extra_mount = container(true);
@@ -1137,13 +1458,13 @@ mod tests {
             "RW": false,
             "Source": "/home/user/private"
         }));
-        verify_inspect(&extra_mount, "picogent-sandbox-test", &writable, limits)
+        verify_inspect(&extra_mount, "picogent-sandbox-test", &writable, None, limits)
             .expect_err("unexpected mounts are denied");
 
         let mut executable_tmpfs = container(true);
         executable_tmpfs["HostConfig"]["Tmpfs"]["/tmp"] =
             serde_json::Value::String("rw,exec,nosuid,nodev,size=64m".into());
-        verify_inspect(&executable_tmpfs, "picogent-sandbox-test", &writable, limits)
+        verify_inspect(&executable_tmpfs, "picogent-sandbox-test", &writable, None, limits)
             .expect_err("an executable temporary filesystem is denied");
     }
 }

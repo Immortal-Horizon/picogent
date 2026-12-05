@@ -1304,9 +1304,9 @@ impl ToolExecutor for LinuxSandboxExecutor {
     }
 }
 
-struct BrokerEndpoint {
-    socket_path: PathBuf,
-    listener: Option<UnixListener>,
+pub(crate) struct BrokerEndpoint {
+    pub(crate) socket_path: PathBuf,
+    pub(crate) listener: Option<UnixListener>,
 }
 
 impl Drop for BrokerEndpoint {
@@ -1385,7 +1385,7 @@ impl neurust::shell::BackgroundProcess for SandboxedShellJob {
     }
 }
 
-fn create_broker_listener(execution_id: &str) -> Result<BrokerEndpoint, String> {
+pub(crate) fn create_broker_listener(execution_id: &str) -> Result<BrokerEndpoint, String> {
     use std::os::unix::fs::PermissionsExt;
 
     let directory = crate::paths::state_dir().join("runtime").join("workers").join(execution_id);
@@ -1406,7 +1406,7 @@ fn create_broker_listener(execution_id: &str) -> Result<BrokerEndpoint, String> 
     Ok(BrokerEndpoint { socket_path, listener: Some(listener) })
 }
 
-async fn serve_broker(
+pub(crate) async fn serve_broker(
     listener: UnixListener,
     policy: neurust::permission::ToolAccessPolicy,
     tool: String,
