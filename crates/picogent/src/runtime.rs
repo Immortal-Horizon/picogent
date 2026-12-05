@@ -209,8 +209,8 @@ impl UiRuntime {
     /// workspace metadata cannot be read.
     pub async fn new(cwd: PathBuf) -> Result<Self, String> {
         let identity = Arc::new(crate::identity::identity());
-        let snapshot = crate::daemon::workspace_config_snapshot(&cwd).await?;
-        let config_walk = ConfigWalk::from_snapshot(snapshot, &identity, &cwd)?;
+        let _snapshot = crate::daemon::workspace_config_snapshot(&cwd).await?;
+        let config_walk = ConfigWalk::load_client(&identity, &cwd)?;
         let config = config_walk.structured.clone();
         let (settings, settings_problems) = Settings::from_config(&config);
         let skills = discover_skills(&cwd, &cwd, &identity);
@@ -259,8 +259,8 @@ impl UiRuntime {
     ///
     /// Returns an error if the daemon snapshot or local metadata cannot be read.
     pub async fn refresh(&self) -> Result<Settings, String> {
-        let snapshot = crate::daemon::workspace_config_snapshot(&self.cwd).await?;
-        let walk = ConfigWalk::from_snapshot(snapshot, &self.identity, &self.cwd)?;
+        let _snapshot = crate::daemon::workspace_config_snapshot(&self.cwd).await?;
+        let walk = ConfigWalk::load_client(&self.identity, &self.cwd)?;
         let config = walk.structured.clone();
         let settings = Settings::from_config(&config).0;
         let skills = discover_skills(&self.cwd, &self.cwd, &self.identity);

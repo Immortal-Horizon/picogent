@@ -170,12 +170,21 @@ impl ConfigWalk {
         identity: &neurust::Identity,
         cwd: &Path,
     ) -> Result<ConfigSnapshot, String> {
+        let walk = Self::load_client(identity, cwd)?;
+        if walk.layers.iter().any(|layer| layer.area == ConfigArea::System) {
+            return Err("client config snapshot unexpectedly contains a system layer".into());
+        }
+        checked_config_snapshot(walk.redacted_snapshot())
+    }
+
+    /// Loads user and project config with source text for client-owned edits.
+    pub fn load_client(identity: &neurust::Identity, cwd: &Path) -> Result<Self, String> {
         let config = neurust::config::Config::load_with_global(identity, cwd)?;
         let walk = Self::from_config(&config, identity, cwd)?;
         if walk.layers.iter().any(|layer| layer.area == ConfigArea::System) {
             return Err("client config snapshot unexpectedly contains a system layer".into());
         }
-        checked_config_snapshot(walk.redacted_snapshot())
+        Ok(walk)
     }
 
     /// Rebuilds an operational config view from a client snapshot and the

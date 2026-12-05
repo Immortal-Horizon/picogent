@@ -1099,8 +1099,9 @@ fn persist_config_setting(
         result.get("snapshot").cloned().ok_or("daemon omitted config snapshot")?,
     )
     .map_err(|error| error.to_string())?;
+    let _snapshot = snapshot;
     let config_walk =
-        crate::config_model::ConfigWalk::from_snapshot(snapshot, &runtime.identity, &runtime.cwd)?;
+        crate::config_model::ConfigWalk::load_client(&runtime.identity, &runtime.cwd)?;
     app.settings = crate::settings::Settings::from_config(&config_walk.structured).0;
     app.theme = app.settings.theme;
     *runtime.config_walk.lock().map_err(|_| "config lock is unavailable".to_string())? =
@@ -1125,8 +1126,9 @@ fn persist_provider_secrets(
         result.get("snapshot").cloned().ok_or("daemon omitted config snapshot")?,
     )
     .map_err(|error| error.to_string())?;
+    let _snapshot = snapshot;
     let config_walk =
-        crate::config_model::ConfigWalk::from_snapshot(snapshot, &runtime.identity, &runtime.cwd)?;
+        crate::config_model::ConfigWalk::load_client(&runtime.identity, &runtime.cwd)?;
     app.settings = crate::settings::Settings::from_config(&config_walk.structured).0;
     app.theme = app.settings.theme;
     *runtime.config_walk.lock().map_err(|_| "config lock is unavailable".to_string())? =

@@ -1893,10 +1893,30 @@ where
                     Err(error) => ("error", serde_json::json!({"error": error})),
                 }
             }
+            "workspace.config.activate" => {
+                let result = match (
+                    request.workspace.as_deref(),
+                    request.mode.as_deref(),
+                    request.client_config.clone(),
+                ) {
+                    (Some(workspace), Some(mode), Some(snapshot)) => {
+                        activate_workspace_config(&state, workspace, mode, snapshot).await
+                    }
+                    _ => Err("workspace.config.activate requires a client snapshot".to_string()),
+                };
+                match result {
+                    Ok(data) => ("ok", data),
+                    Err(error) => ("error", serde_json::json!({"error": error})),
+                }
+            }
             "workspace.config.set" => {
                 let result = match (request.workspace.as_deref(), request.mode.as_deref()) {
                     (Some(workspace), Some(mode)) => {
-                        apply_workspace_config_set(&state, workspace, mode, request.data).await
+                        if state.owner_uid.is_some() {
+                            Err("configuration writes must be performed by the authenticated client".into())
+                        } else {
+                            apply_workspace_config_set(&state, workspace, mode, request.data).await
+                        }
                     }
                     _ => Err("workspace.config.set requires workspace and mode".to_string()),
                 };
@@ -1908,7 +1928,12 @@ where
             "workspace.config.restore" => {
                 let result = match (request.workspace.as_deref(), request.mode.as_deref()) {
                     (Some(workspace), Some(mode)) => {
-                        apply_workspace_config_restore(&state, workspace, mode, request.data).await
+                        if state.owner_uid.is_some() {
+                            Err("configuration writes must be performed by the authenticated client".into())
+                        } else {
+                            apply_workspace_config_restore(&state, workspace, mode, request.data)
+                                .await
+                        }
                     }
                     _ => Err("workspace.config.restore requires workspace and mode".to_string()),
                 };
@@ -1920,7 +1945,12 @@ where
             "workspace.config.set_many" => {
                 let result = match (request.workspace.as_deref(), request.mode.as_deref()) {
                     (Some(workspace), Some(mode)) => {
-                        apply_workspace_config_set_many(&state, workspace, mode, request.data).await
+                        if state.owner_uid.is_some() {
+                            Err("configuration writes must be performed by the authenticated client".into())
+                        } else {
+                            apply_workspace_config_set_many(&state, workspace, mode, request.data)
+                                .await
+                        }
                     }
                     _ => Err("workspace.config.set_many requires workspace and mode".to_string()),
                 };
@@ -1944,7 +1974,12 @@ where
             "workspace.config.remove" => {
                 let result = match (request.workspace.as_deref(), request.mode.as_deref()) {
                     (Some(workspace), Some(mode)) => {
-                        apply_workspace_config_remove(&state, workspace, mode, request.data).await
+                        if state.owner_uid.is_some() {
+                            Err("configuration writes must be performed by the authenticated client".into())
+                        } else {
+                            apply_workspace_config_remove(&state, workspace, mode, request.data)
+                                .await
+                        }
                     }
                     _ => Err("workspace.config.remove requires workspace and mode".to_string()),
                 };
@@ -2539,6 +2574,28 @@ where
     Ok(())
 }
 
+async fn activate_workspace_config(
+    state: &DaemonState,
+    workspace: &str,
+    mode: &str,
+    snapshot: crate::config_model::ConfigSnapshot,
+) -> Result<serde_json::Value, String> {
+    let runtime = state.runtime(workspace, mode).await?;
+    let reload = if state.owner_uid.is_some() {
+        runtime.reload_with_client_snapshot(snapshot).await?
+    } else {
+        runtime.reload().await?
+    };
+    let snapshot = runtime_config_snapshot(&runtime)?;
+    Ok(serde_json::json!({
+        "snapshot": snapshot,
+        "reconnected": reload.reconnected,
+        "removed": reload.removed,
+        "failed": reload.failed,
+        "tools": reload.tools,
+    }))
+}
+
 async fn apply_workspace_config_set(
     state: &DaemonState,
     workspace: &str,
@@ -2688,6 +2745,12 @@ async fn apply_provider_secrets(
     mode: &str,
     data: serde_json::Value,
 ) -> Result<serde_json::Value, String> {
+    if state.owner_uid.is_some() {
+        return Err(
+            "provider credential operations require the per-user credential broker in system mode"
+                .to_owned(),
+        );
+    }
     let area: crate::config_model::ConfigArea =
         serde_json::from_value(data.get("area").cloned().ok_or("secret update requires an area")?)
             .map_err(|error| format!("invalid config area: {error}"))?;
@@ -5537,27 +5600,17 @@ pub async fn workspace_config_set(
     key: &str,
     value: serde_json::Value,
 ) -> Result<serde_json::Value, String> {
-    let response = request(
-        "workspace.config.set",
-        Some(&workspace.to_string_lossy()),
-        Some("terminal"),
-        None,
-        None,
-        None,
-        serde_json::json!({ "area": area, "key": key, "value": value }),
-    )
-    .await?;
-    if response.status != "ok" {
-        return Err(response
-            .data
-            .get("error")
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_string)
-            .unwrap_or_else(|| {
-                format!("daemon rejected workspace.config.set: {}", response.status)
-            }));
+    let mut walk =
+        crate::config_model::ConfigWalk::load_client(&crate::identity::identity(), workspace)?;
+    if let Some(provider_id) = key.strip_prefix("provider.") {
+        if provider_id.is_empty() || provider_id.contains('.') {
+            return Err("provider config update requires a provider id".into());
+        }
+        walk.set_provider(area, provider_id, value).map_err(|error| error.to_string())?;
+    } else {
+        walk.set(area, key, value).map_err(|error| error.to_string())?;
     }
-    Ok(response.data)
+    activate_client_config(workspace).await
 }
 
 #[cfg(any(unix, windows))]
@@ -5567,28 +5620,14 @@ pub async fn workspace_config_restore(
     key: &str,
     value: Option<serde_json::Value>,
 ) -> Result<serde_json::Value, String> {
-    let remove = value.is_none();
-    let response = request(
-        "workspace.config.restore",
-        Some(&workspace.to_string_lossy()),
-        Some("terminal"),
-        None,
-        None,
-        None,
-        serde_json::json!({ "area": area, "key": key, "value": value, "remove": remove }),
-    )
-    .await?;
-    if response.status != "ok" {
-        return Err(response
-            .data
-            .get("error")
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_string)
-            .unwrap_or_else(|| {
-                format!("daemon rejected workspace.config.restore: {}", response.status)
-            }));
+    let identity = crate::identity::identity();
+    let mut walk = crate::config_model::ConfigWalk::load_client(&identity, workspace)?;
+    if let Some(value) = value {
+        walk.set(area, key, value).map_err(|error| error.to_string())?;
+    } else {
+        walk.remove(area, key).map_err(|error| error.to_string())?;
     }
-    Ok(response.data)
+    activate_client_config(workspace).await
 }
 
 #[cfg(any(unix, windows))]
@@ -5597,22 +5636,24 @@ pub async fn workspace_config_set_many(
     area: crate::config_model::ConfigArea,
     updates: Vec<(String, serde_json::Value)>,
 ) -> Result<serde_json::Value, String> {
-    let workspace = workspace.to_string_lossy();
-    let updates = updates
-        .into_iter()
-        .map(|(key, value)| serde_json::json!({"key": key, "value": value}))
-        .collect::<Vec<_>>();
+    let mut walk =
+        crate::config_model::ConfigWalk::load_client(&crate::identity::identity(), workspace)?;
+    walk.set_many(area, &updates).map_err(|error| error.to_string())?;
+    activate_client_config(workspace).await
+}
+
+async fn activate_client_config(workspace: &std::path::Path) -> Result<serde_json::Value, String> {
     let response = request(
-        "workspace.config.set_many",
-        Some(&workspace),
+        "workspace.config.activate",
+        Some(&workspace.to_string_lossy()),
         Some("terminal"),
         None,
         None,
         None,
-        serde_json::json!({"area": area, "updates": updates}),
+        serde_json::Value::Null,
     )
     .await?;
-    successful_data(response, "workspace.config.set_many")
+    successful_data(response, "workspace.config.activate")
 }
 
 #[cfg(any(unix, windows))]
@@ -5747,27 +5788,10 @@ pub async fn workspace_config_remove(
     area: crate::config_model::ConfigArea,
     key: &str,
 ) -> Result<serde_json::Value, String> {
-    let response = request(
-        "workspace.config.remove",
-        Some(&workspace.to_string_lossy()),
-        Some("terminal"),
-        None,
-        None,
-        None,
-        serde_json::json!({ "area": area, "key": key }),
-    )
-    .await?;
-    if response.status != "ok" {
-        return Err(response
-            .data
-            .get("error")
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_string)
-            .unwrap_or_else(|| {
-                format!("daemon rejected workspace.config.remove: {}", response.status)
-            }));
-    }
-    Ok(response.data)
+    let mut walk =
+        crate::config_model::ConfigWalk::load_client(&crate::identity::identity(), workspace)?;
+    walk.remove(area, key).map_err(|error| error.to_string())?;
+    activate_client_config(workspace).await
 }
 
 #[cfg(any(unix, windows))]

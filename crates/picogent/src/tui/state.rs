@@ -3340,11 +3340,10 @@ impl App {
                 let result = tokio
                     .block_on(crate::daemon::workspace_config_remove(&runtime.cwd, *area, &key))
                     .and_then(|response| {
-                        let snapshot: crate::config_model::ConfigSnapshot =
+                        let _snapshot: crate::config_model::ConfigSnapshot =
                             serde_json::from_value(response["snapshot"].clone())
                                 .map_err(|error| error.to_string())?;
-                        let walk = crate::config_model::ConfigWalk::from_snapshot(
-                            snapshot,
+                        let walk = crate::config_model::ConfigWalk::load_client(
                             &runtime.identity,
                             &runtime.cwd,
                         )?;
