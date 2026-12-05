@@ -38,6 +38,30 @@ pub fn config_dir() -> PathBuf {
     })
 }
 
+/// The administrator-owned configuration directory shared by Picogent users.
+#[must_use]
+pub fn system_config_dir() -> PathBuf {
+    #[cfg(target_os = "freebsd")]
+    {
+        PathBuf::from("/usr/local/etc/picogent")
+    }
+    #[cfg(target_os = "macos")]
+    {
+        PathBuf::from("/Library/Application Support/picogent")
+    }
+    #[cfg(windows)]
+    {
+        std::env::var_os("PROGRAMDATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"))
+            .join("picogent")
+    }
+    #[cfg(all(unix, not(any(target_os = "freebsd", target_os = "macos"))))]
+    {
+        PathBuf::from("/etc/picogent")
+    }
+}
+
 /// `~/.local/share/picogent` (`%LOCALAPPDATA%\picogent` on Windows).
 #[must_use]
 pub fn data_dir() -> PathBuf {
@@ -115,5 +139,12 @@ mod tests {
         for dir in [config_dir(), data_dir(), state_dir(), cache_dir()] {
             assert!(!dir.as_os_str().is_empty());
         }
+        assert!(!system_config_dir().as_os_str().is_empty());
+    }
+
+    #[cfg(target_os = "freebsd")]
+    #[test]
+    fn freebsd_system_config_uses_local_etc() {
+        assert_eq!(system_config_dir(), PathBuf::from("/usr/local/etc/picogent"));
     }
 }
