@@ -176,6 +176,7 @@ mod tests {
     fn missing_fields_do_not_add_ceilings_but_empty_tool_list_denies_all() {
         let open = SystemSecurityPolicy::from_config(&json!({})).unwrap();
         assert!(open.allows_tool("shell"));
+        assert!(!open.neurust_ceiling().require_strong_sandbox);
         let deny = SystemSecurityPolicy::from_config(&json!({
             "security": {"allowedTools": []}
         }))
@@ -195,6 +196,7 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(policy.minimum_sandbox, MinimumSandbox::Strong);
+        assert!(policy.neurust_ceiling().require_strong_sandbox);
         assert_eq!(policy.resource_limits(512 * 1024 * 1024, 8), (268435456, 4));
         assert_eq!(
             policy.intersect_egress(
