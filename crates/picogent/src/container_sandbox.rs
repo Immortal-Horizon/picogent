@@ -1752,6 +1752,43 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn container_argv_mirrors_external_mounts_and_secret_masks_at_workspace_origin() {
+        let external = tempfile::tempdir().expect("external mount source");
+        let plan = ContainerWorkspacePlan {
+            root: PathBuf::from("/tmp/private-workspace"),
+            writable: true,
+            external_mounts: vec![(
+                external.path().to_path_buf(),
+                PathBuf::from("/workspace/external"),
+            )],
+            secret_masks: vec![PathBuf::from("/workspace/.env")],
+        };
+        let args = create_args(
+            &format!("sha256:{}", "a".repeat(64)),
+            &plan,
+            "picogent-sandbox-test",
+            ResourceLimits {
+                memory_bytes: 512 * 1024 * 1024,
+                process_count: 16,
+                timeout: Duration::from_secs(30),
+            },
+            "sh",
+            &["/bin/sh".into(), "-c".into(), "true".into()],
+            None,
+        )
+        .expect("safe alias mounts");
+
+        assert!(args.contains(&format!("{}:/workspace/external:rw", external.path().display())));
+        assert!(args.contains(&format!(
+            "{}:/tmp/private-workspace/external:rw",
+            external.path().display()
+        )));
+        assert!(args.contains(&"/dev/null:/workspace/.env:ro".into()));
+        assert!(args.contains(&"/dev/null:/tmp/private-workspace/.env:ro".into()));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn networked_container_uses_only_the_fixed_proxy_and_broker_mounts() {
         let runtime = tempfile::tempdir().expect("runtime directory");
         let helper = runtime.path().join("picogent-sandbox-proxy");
