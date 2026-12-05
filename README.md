@@ -13,10 +13,12 @@ A small, fast, local coding agent written in Rust. Picogent runs in your
 terminal, talks to the model provider you choose, edits files in the workspace
 you point it at, and keeps a durable record of every session.
 
-It is one binary with two front ends: an interactive terminal interface and a
-set of headless commands for scripts, CI and automation. Both are views of the
-same runtime, built the same way, sharing one configuration, one database, one
-tool registry and one event bus.
+It is one binary with two client interfaces: an interactive terminal and
+headless commands for scripts, CI and automation. In per-user mode, both
+connect to a background daemon that owns the runtime and session event stream.
+On Unix, an administrator can instead install the system daemon for users in
+an allowed OS group. The service keeps separate state for each authenticated
+UID and runs scheduled tasks without an attached terminal.
 
 Picogent is also the first consumer of **neurust**, a set of Rust crates that
 carry the agent engine, the built-in toolbox and the SQLite store.
@@ -53,20 +55,21 @@ agentic software today! See more at: neurust
 
 ## What Picogent is
 
-Picogent is a single-user, local agent harness. You run it, you watch it work,
-and when it finishes you have a transcript on disk that you can inspect, replay,
-fork or revert.
+Picogent is a local agent harness. In the default per-user mode, you run it as
+your OS account and work in the workspace you select. An optional Unix system
+daemon can serve multiple approved OS accounts over a local socket.
 
 The product surface is deliberately small:
 
 - **One binary.** `picogent` with no arguments opens the terminal interface.
   `picogent run "..."` is headless. There is no second program to install.
-- **One workspace at a time.** The `--directory` flag chooses the workspace.
+- **A workspace per session.** The `--directory` flag chooses the workspace.
   Sessions are grouped by project, and the project is derived from the
   workspace path.
-- **One user.** There is no authentication layer, no multi-user mode and no
-  remote access. Provider API keys come from the environment.
-    (We are working on a more convenient method!)
+- **Local identity boundaries.** The system daemon authenticates peers with
+  OS credentials and separates databases, schedules and runtimes by UID.
+  Provider credentials can use the user's config files or OS keyring; keyring
+  access in system mode goes through a per-user credential broker.
 - **One durable record.** Every session is an append-only event log projected
   into SQLite. The transcript, token usage and replay views are all derived
   from that log.
@@ -763,15 +766,8 @@ Our 1.0 release is lacking a few major features you might expect:
 - **No plugin system.** Currently in design phase, does not exist in 1.0.
 - **No LSP.** Diagnostics would be the single largest quality win available
   and they are not here.
-- **One user model.** Local, single-process. No sharing, no sync.
-- **No server or remote API.** Picogent is a program you run, not a service
-  you deploy.
-  A local server for picogent would allow, for example, multi-device session
-  monitoring and session migration, on a user's own home network. However,
-  that is reserved as a feature sketch and no implementation is currently
-  planned.
-  It would also provide better error resilience, by process isolating the local
-  backend into it's own process, as well as better sandboxing.
+- **No remote API or cross-device service.** The optional system daemon uses
+  local IPC; it does not expose sessions over the network.
 
 ## Contributing
 
