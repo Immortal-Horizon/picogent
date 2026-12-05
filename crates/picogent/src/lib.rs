@@ -33,6 +33,7 @@ pub mod identity;
 pub mod paths;
 pub mod runtime;
 pub mod scheduled_tasks;
+pub mod security_policy;
 pub mod settings;
 pub mod theme;
 pub mod tui;

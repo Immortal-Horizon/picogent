@@ -57,7 +57,7 @@ fn resource_limits(
     capabilities: &ToolExecutionCapabilities,
     request: &ContainerRunRequest,
 ) -> Result<ResourceLimits, String> {
-    let (memory_bytes, process_count) = match &capabilities.task_policy {
+    let (mut memory_bytes, mut process_count) = match &capabilities.task_policy {
         Some(policy) => {
             let grant =
                 policy.tools.iter().find(|grant| grant.name == "sandbox").ok_or_else(|| {
@@ -67,6 +67,12 @@ fn resource_limits(
         }
         None => (INTERACTIVE_MEMORY_BYTES, INTERACTIVE_PROCESS_COUNT),
     };
+    if let Some(maximum) = capabilities.system_tool_ceiling.max_memory_bytes {
+        memory_bytes = memory_bytes.min(maximum);
+    }
+    if let Some(maximum) = capabilities.system_tool_ceiling.max_process_count {
+        process_count = process_count.min(maximum);
+    }
     if !(MIN_MEMORY_BYTES..=MAX_MEMORY_BYTES).contains(&memory_bytes) {
         return Err("sandbox memory limit is outside 64 MiB to 16 GiB".into());
     }

@@ -87,6 +87,8 @@ pub struct ConfigWalk {
     pub values: BTreeMap<String, Value>,
     /// Typed projection of `tree` for code that consumes structured settings.
     pub structured: neurust::config::Config,
+    /// Administrator policy parsed only from system-owned config layers.
+    pub system_security_policy: crate::security_policy::SystemSecurityPolicy,
     global_dir: PathBuf,
     project_dir: PathBuf,
 }
@@ -140,7 +142,16 @@ impl ConfigWalk {
             serde_json::from_value(snapshot.tree.clone()).map_err(|error| error.to_string())?;
         structured.document = snapshot.tree.clone();
         structured.sources = layers.iter().map(|layer| layer.path.clone()).collect();
-        Ok(Self { layers, tree: snapshot.tree, values, structured, global_dir, project_dir })
+        let system_security_policy = system_security_policy(&layers)?;
+        Ok(Self {
+            layers,
+            tree: snapshot.tree,
+            values,
+            structured,
+            system_security_policy,
+            global_dir,
+            project_dir,
+        })
     }
 
     pub fn from_config(
@@ -198,9 +209,18 @@ impl ConfigWalk {
         if tree != config.document {
             return Err("config walk does not match the runtime's merged config document".into());
         }
+        let system_security_policy = system_security_policy(&layers)?;
         let mut values = BTreeMap::new();
         flatten("", &tree, &mut values);
-        Ok(Self { layers, tree, values, structured: config.clone(), global_dir, project_dir })
+        Ok(Self {
+            layers,
+            tree,
+            values,
+            structured: config.clone(),
+            system_security_policy,
+            global_dir,
+            project_dir,
+        })
     }
 
     pub fn source_for(&self, key: &str) -> Option<&Path> {
@@ -782,6 +802,16 @@ fn contains_provider_secret(config: &Value) -> bool {
     })
 }
 
+fn system_security_policy(
+    layers: &[ConfigLayer],
+) -> Result<crate::security_policy::SystemSecurityPolicy, String> {
+    let mut system = Map::new();
+    for layer in layers.iter().filter(|layer| layer.area == ConfigArea::System) {
+        neurust::config::merge_into(&mut system, layer.values.clone());
+    }
+    crate::security_policy::SystemSecurityPolicy::from_config(&Value::Object(system))
+}
+
 fn provider_secret_presence(provider: &Value) -> Value {
     let key_configured =
         ["apiKey", "api_key", "key", "token"].iter().any(|name| {
@@ -903,6 +933,7 @@ mod tests {
             tree: config.clone(),
             values: BTreeMap::new(),
             structured: neurust::config::Config::default(),
+            system_security_policy: crate::security_policy::SystemSecurityPolicy::default(),
             global_dir: PathBuf::new(),
             project_dir: PathBuf::new(),
         };
@@ -993,6 +1024,7 @@ mod tests {
             tree: walk_config,
             values: BTreeMap::new(),
             structured: neurust::config::Config::default(),
+            system_security_policy: crate::security_policy::SystemSecurityPolicy::default(),
             global_dir: root.path().to_path_buf(),
             project_dir: root.path().to_path_buf(),
         };
@@ -1055,6 +1087,7 @@ mod tests {
             tree: values,
             values: BTreeMap::new(),
             structured: neurust::config::Config::default(),
+            system_security_policy: crate::security_policy::SystemSecurityPolicy::default(),
             global_dir: root.path().join("user"),
             project_dir: root.path().join("project"),
         };
@@ -1078,6 +1111,29 @@ mod tests {
 
         assert!(contains_provider_secret(&config));
         assert!(!contains_provider_secret(&json!({"provider":{"example":{"name":"Shared"}}})));
+    }
+
+    #[test]
+    fn security_policy_is_read_from_system_layer_only() {
+        let layers = vec![
+            ConfigLayer {
+                area: ConfigArea::System,
+                path: PathBuf::from("/etc/picogent/picogent.json"),
+                values: json!({"security":{"allowedTools":["read"]}}),
+                contents: String::new(),
+            },
+            ConfigLayer {
+                area: ConfigArea::Global,
+                path: PathBuf::from("/home/user/.config/picogent/picogent.json"),
+                values: json!({"security":{"allowedTools":["read", "shell"]}}),
+                contents: String::new(),
+            },
+        ];
+
+        let policy = system_security_policy(&layers).unwrap();
+
+        assert!(policy.allows_tool("read"));
+        assert!(!policy.allows_tool("shell"));
     }
 }
 

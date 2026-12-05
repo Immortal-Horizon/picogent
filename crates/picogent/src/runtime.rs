@@ -405,6 +405,18 @@ impl Runtime {
         tool_access: Option<neurust::permission::ToolAccessPolicy>,
         connect_mcp: bool,
     ) -> Result<Self, String> {
+        for server in config.mcp.values_mut() {
+            if let Some(maximum) = config_walk.system_security_policy.max_memory_bytes {
+                let configured =
+                    server.memory_bytes.unwrap_or(neurust::config::DEFAULT_MCP_MEMORY_BYTES);
+                server.memory_bytes = Some(configured.min(maximum));
+            }
+            if let Some(maximum) = config_walk.system_security_policy.max_process_count {
+                let configured =
+                    server.process_count.unwrap_or(neurust::config::DEFAULT_MCP_PROCESS_COUNT);
+                server.process_count = Some(configured.min(maximum));
+            }
+        }
         if connect_mcp {
             let backend = crate::credential_store::backend(&identity.paths().config_dir)?;
             config = crate::credential_store::resolve_provider_secrets(
@@ -498,6 +510,7 @@ impl Runtime {
             storage.state().clone(),
             tool_access,
         ));
+        permissions.set_system_tool_ceiling(config_walk.system_security_policy.neurust_ceiling());
 
         let manager = SessionManager::new(
             Arc::new(config.clone()),
@@ -648,8 +661,21 @@ impl Runtime {
     ) -> Result<ReloadReport, String> {
         let backend = crate::credential_store::backend(&self.identity.paths().config_dir)?;
         let config_walk = ConfigWalk::from_config(config, &self.identity, &self.cwd)?;
+        let mut config = config.clone();
+        for server in config.mcp.values_mut() {
+            if let Some(maximum) = config_walk.system_security_policy.max_memory_bytes {
+                let configured =
+                    server.memory_bytes.unwrap_or(neurust::config::DEFAULT_MCP_MEMORY_BYTES);
+                server.memory_bytes = Some(configured.min(maximum));
+            }
+            if let Some(maximum) = config_walk.system_security_policy.max_process_count {
+                let configured =
+                    server.process_count.unwrap_or(neurust::config::DEFAULT_MCP_PROCESS_COUNT);
+                server.process_count = Some(configured.min(maximum));
+            }
+        }
         let config = crate::credential_store::resolve_provider_secrets(
-            config.clone(),
+            config,
             backend,
             &config_walk,
             &self.cwd,
@@ -719,6 +745,8 @@ impl Runtime {
         let after = neurust::registry::tool_names(&self.tools.scope());
         report.removed = before.iter().filter(|name| !after.contains(name)).cloned().collect();
         report.tools = after;
+        self.permissions
+            .set_system_tool_ceiling(config_walk.system_security_policy.neurust_ceiling());
         *self.config_walk.lock().map_err(|_| "workspace config is unavailable".to_string())? =
             config_walk;
         self.manager.reload_configuration(Arc::new(config), providers);
