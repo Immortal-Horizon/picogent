@@ -154,9 +154,10 @@ jobs:
           rustup toolchain install stable --profile minimal
           rustup default stable
           rustup target add ${{ matrix.target }}
-          if [[ "${{ matrix.target }}" == "x86_64-unknown-linux-gnu" ]]; then
-            rustup target add x86_64-unknown-linux-musl
-          fi
+      - name: Install musl target
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        shell: bash
+        run: rustup target add x86_64-unknown-linux-musl
       - uses: Swatinem/rust-cache@v2
 
       - name: Build
