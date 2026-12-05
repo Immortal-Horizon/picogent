@@ -498,6 +498,7 @@ impl Runtime {
             {
                 let executor = Arc::clone(&sandbox_executor);
                 let workspace = cwd.clone();
+                let system_ceiling = config_walk.system_security_policy.clone();
                 McpRegistry::connect_all_with_transport_factory(
                     &config.mcp,
                     &identity,
@@ -508,6 +509,7 @@ impl Runtime {
                             Arc::clone(&executor),
                             workspace.clone(),
                             false,
+                            system_ceiling.clone(),
                         )
                     },
                 )
@@ -738,6 +740,7 @@ impl Runtime {
         let reconnected = {
             let executor = Arc::clone(&self.mcp_executor);
             let workspace = self.cwd.clone();
+            let system_ceiling = config_walk.system_security_policy.clone();
             McpRegistry::connect_all_with_transport_factory(
                 &config.mcp,
                 &self.identity,
@@ -748,6 +751,7 @@ impl Runtime {
                         Arc::clone(&executor),
                         workspace.clone(),
                         true,
+                        system_ceiling.clone(),
                     )
                 },
             )
@@ -833,6 +837,32 @@ fn apply_system_tool_filter(set: &mut neurust::registry::ToolSet, allowed: Optio
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
+fn mcp_bootstrap_policy(
+    destination: &neurust::tool::NetworkDestination,
+    system_ceiling: &crate::security_policy::SystemSecurityPolicy,
+) -> Result<neurust::permission::ToolAccessPolicy, String> {
+    let admitted_destinations =
+        system_ceiling.intersect_egress("mcp-bootstrap", std::slice::from_ref(destination));
+    if admitted_destinations.is_empty() {
+        return Err(format!(
+            "system egress policy denies remote MCP bootstrap to {}:{}",
+            destination.host, destination.port
+        ));
+    }
+    Ok(neurust::permission::ToolAccessPolicy {
+        egress: admitted_destinations
+            .into_iter()
+            .map(|destination| neurust::permission::EgressGrant {
+                tool: "mcp-bootstrap".to_owned(),
+                host: destination.host,
+                ports: vec![destination.port],
+            })
+            .collect(),
+        ..Default::default()
+    })
+}
+
 #[cfg(target_os = "linux")]
 fn mcp_transport_factory(
     config: neurust::config::McpServerConfig,
@@ -840,6 +870,7 @@ fn mcp_transport_factory(
     executor: Arc<crate::worker_executor::LinuxSandboxExecutor>,
     workspace: PathBuf,
     bootstrap_allowed: bool,
+    system_ceiling: crate::security_policy::SystemSecurityPolicy,
 ) -> Result<neurust::mcp::transport::TransportFuture, String> {
     if let Some(url) = config.server_url.as_deref() {
         if !bootstrap_allowed {
@@ -848,15 +879,8 @@ fn mcp_transport_factory(
             );
         }
         let destination = neurust::mcp::transport::http_destination(url)?;
+        let policy = mcp_bootstrap_policy(&destination, &system_ceiling)?;
         return Ok(Box::pin(async move {
-            let policy = neurust::permission::ToolAccessPolicy {
-                egress: vec![neurust::permission::EgressGrant {
-                    tool: "mcp-bootstrap".to_owned(),
-                    host: destination.host.clone(),
-                    ports: vec![destination.port],
-                }],
-                ..Default::default()
-            };
             let bootstrap =
                 crate::egress_broker::admit(&policy, "mcp-bootstrap", &destination).await?;
             neurust::mcp::transport::transport_for_http_with_egress(
@@ -892,6 +916,7 @@ mod remote_mcp_bootstrap_tests {
             Arc::new(crate::worker_executor::LinuxSandboxExecutor::new()),
             PathBuf::from("/workspace"),
             false,
+            crate::security_policy::SystemSecurityPolicy::default(),
         );
         assert!(denied.err().unwrap().contains("explicit workspace config reload"));
 
@@ -901,6 +926,7 @@ mod remote_mcp_bootstrap_tests {
             Arc::new(crate::worker_executor::LinuxSandboxExecutor::new()),
             PathBuf::from("/workspace"),
             true,
+            crate::security_policy::SystemSecurityPolicy::default(),
         );
         assert!(admitted.is_ok(), "reload-authorized bootstrap must create a transport future");
     }
@@ -1026,5 +1052,41 @@ mod system_tool_filter_tests {
         apply_system_tool_filter(&mut tools, None);
 
         assert_eq!(tools.names(), before);
+    }
+}
+
+#[cfg(test)]
+mod mcp_bootstrap_policy_tests {
+    use super::mcp_bootstrap_policy;
+
+    #[test]
+    fn remote_mcp_bootstrap_intersects_the_system_egress_ceiling() {
+        let destination =
+            neurust::tool::NetworkDestination { host: "mcp.example.test".to_owned(), port: 443 };
+        let ceiling = crate::security_policy::SystemSecurityPolicy::from_config(
+            &serde_json::json!({"security": {"egress": {}}}),
+        )
+        .expect("valid empty egress ceiling");
+
+        let result = mcp_bootstrap_policy(&destination, &ceiling);
+
+        assert!(result.err().unwrap().contains("system egress policy denies"));
+    }
+
+    #[test]
+    fn remote_mcp_bootstrap_is_allowed_when_no_system_egress_ceiling_exists() {
+        let destination =
+            neurust::tool::NetworkDestination { host: "mcp.example.test".to_owned(), port: 443 };
+
+        let policy = mcp_bootstrap_policy(
+            &destination,
+            &crate::security_policy::SystemSecurityPolicy::default(),
+        )
+        .expect("missing ceiling does not narrow user policy");
+
+        assert_eq!(policy.egress.len(), 1);
+        assert_eq!(policy.egress[0].tool, "mcp-bootstrap");
+        assert_eq!(policy.egress[0].host, "mcp.example.test");
+        assert_eq!(policy.egress[0].ports, vec![443]);
     }
 }
