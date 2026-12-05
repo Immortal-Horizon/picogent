@@ -3150,6 +3150,21 @@ where
 mod tests {
     use super::*;
 
+    async fn read_response<R>(reader: &mut R) -> Response
+    where
+        R: tokio::io::AsyncRead + Unpin,
+    {
+        use tokio::io::AsyncReadExt;
+
+        let mut length = [0_u8; 4];
+        reader.read_exact(&mut length).await.expect("response length");
+        let length = u32::from_be_bytes(length) as usize;
+        assert!(length <= MAX_RESPONSE_BYTES, "test response is bounded");
+        let mut bytes = vec![0; length];
+        reader.read_exact(&mut bytes).await.expect("response body");
+        serde_json::from_slice(&bytes).expect("valid daemon response")
+    }
+
     #[test]
     fn daemon_file_lock_is_exclusive_and_released_with_its_handle() {
         let directory = tempfile::tempdir().expect("temporary lock directory");
@@ -3805,6 +3820,118 @@ mod tests {
         assert_eq!(seen.len(), 3);
         assert_eq!(seen[1].1["seq"], 7);
         assert_eq!(seen[2].1["seq"], 8);
+    }
+
+    #[tokio::test]
+    async fn every_attached_follower_sees_and_can_answer_the_pending_question() {
+        let workspace = tempfile::tempdir().expect("temporary workspace");
+        let state = Arc::new(DaemonState {
+            store: Arc::new(neurust_store::Store::memory().expect("shared store")),
+            buses: tokio::sync::Mutex::default(),
+            runtimes: tokio::sync::Mutex::default(),
+            tasks: tokio::sync::RwLock::new(TaskSnapshot {
+                generation: 0,
+                config: crate::scheduled_tasks::TaskFile::default(),
+                last_error: None,
+            }),
+        });
+        let workspace_path = workspace.path().to_string_lossy().into_owned();
+        let runtime = state.runtime(&workspace_path, "terminal").await.expect("workspace runtime");
+        let session = runtime
+            .manager
+            .create(neurust::session::CreateOptions::default())
+            .await
+            .expect("session");
+        let interaction = runtime.manager.interaction.clone();
+        interaction.set_answerable(true);
+        let asker = {
+            let interaction = interaction.clone();
+            let session_id = session.id.clone();
+            tokio::spawn(async move {
+                interaction
+                    .ask(
+                        neurust::interaction::Asked {
+                            id: "question_shared".into(),
+                            session_id,
+                            call_id: "call_shared".into(),
+                            message_id: "message_shared".into(),
+                            questions: vec![neurust::interaction::Prompt {
+                                question: "Choose a deployment target".into(),
+                                header: None,
+                                options: Vec::new(),
+                                multiple: false,
+                            }],
+                            metadata: None,
+                        },
+                        None,
+                    )
+                    .await
+            })
+        };
+        for _ in 0..50 {
+            if !interaction.list().await.is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert_eq!(interaction.list().await.len(), 1, "question should be pending");
+
+        let mut followers = Vec::new();
+        for _ in 0..2 {
+            let (mut client, server) = tokio::io::duplex(64 * 1024);
+            let request = Request {
+                protocol: PROTOCOL_VERSION,
+                operation: "session.follow".into(),
+                workspace: Some(workspace_path.clone()),
+                mode: Some("terminal".into()),
+                limit: None,
+                session: Some(session.id.clone()),
+                after: Some(0),
+                data: serde_json::Value::Null,
+            };
+            let follower =
+                tokio::spawn(handle_follow_connection(server, request, Arc::clone(&state)));
+            let attached = read_response(&mut client).await;
+            assert_eq!(attached.status, "attached");
+            assert!(
+                attached.data["questions"]
+                    .as_array()
+                    .expect("attached question list")
+                    .iter()
+                    .any(|question| question["id"] == "question_shared")
+            );
+            followers.push(follower);
+        }
+        for follower in followers {
+            follower.abort();
+        }
+
+        let (first, second) = tokio::join!(
+            interaction_answer(
+                &state,
+                &workspace_path,
+                serde_json::json!({
+                    "id": "question_shared",
+                    "outcome": { "kind": "answered", "answers": ["first UI"] }
+                }),
+            ),
+            interaction_answer(
+                &state,
+                &workspace_path,
+                serde_json::json!({
+                    "id": "question_shared",
+                    "outcome": { "kind": "answered", "answers": ["second UI"] }
+                }),
+            ),
+        );
+        let first = first.expect("first UI answer");
+        let second = second.expect("second UI answer");
+        assert_ne!(first, second, "exactly one UI answer is accepted");
+        let winning_answer = if first { "first UI" } else { "second UI" };
+        assert_eq!(
+            asker.await.expect("waiting question"),
+            neurust::interaction::Outcome::Answered(vec![winning_answer.into()]),
+        );
     }
 
     #[test]
