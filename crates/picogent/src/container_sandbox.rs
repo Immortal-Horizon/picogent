@@ -294,6 +294,16 @@ fn verify_inspect(
     let host = container
         .get("HostConfig")
         .ok_or_else(|| "Podman inspect omitted HostConfig".to_owned())?;
+    let empty_or_null_array = |field: &str| match host.get(field) {
+        None | Some(Value::Null) => true,
+        Some(Value::Array(values)) => values.is_empty(),
+        Some(_) => false,
+    };
+    let namespace_is_private = |field: &str| match host.get(field) {
+        None | Some(Value::Null) => true,
+        Some(Value::String(mode)) => mode.is_empty() || mode == "private",
+        Some(_) => false,
+    };
     let memory = host.get("Memory").and_then(Value::as_u64);
     let pids = host.get("PidsLimit").and_then(Value::as_i64);
     let network = host.get("NetworkMode").and_then(Value::as_str);
@@ -320,14 +330,21 @@ fn verify_inspect(
         || pids != Some(i64::from(limits.process_count))
         || network != Some("none")
         || readonly != Some(true)
+        || host.get("Privileged").and_then(Value::as_bool) != Some(false)
+        || !empty_or_null_array("CapAdd")
+        || !empty_or_null_array("Devices")
+        || !empty_or_null_array("DeviceRequests")
+        || !empty_or_null_array("DeviceCgroupRules")
+        || !namespace_is_private("PidMode")
+        || !namespace_is_private("IpcMode")
+        || !namespace_is_private("UTSMode")
+        || !namespace_is_private("CgroupnsMode")
         || user_namespace != Some("keep-id:uid=65534,gid=65534")
         || shm_size != Some(64 * 1024 * 1024)
         || !tmpfs_policy
         || !cap_drop.is_some_and(|values| values.iter().any(|value| value.as_str() == Some("ALL")))
         || !security.is_some_and(|values| {
-            values.iter().any(|value| {
-                value.as_str().is_some_and(|value| value.contains("no-new-privileges"))
-            })
+            values.len() == 1 && values[0].as_str() == Some("no-new-privileges")
         })
     {
         return Err(
@@ -1746,6 +1763,7 @@ mod tests {
                     "NetworkMode": "none",
                     "ReadonlyRootfs": true,
                     "UsernsMode": "keep-id:uid=65534,gid=65534",
+                    "Privileged": false,
                     "ShmSize": 64 * 1024 * 1024,
                     "Tmpfs": {"/tmp": "rw,noexec,nosuid,nodev,size=64m"},
                     "CapDrop": ["ALL"],
@@ -1786,5 +1804,24 @@ mod tests {
             serde_json::Value::String("rw,exec,nosuid,nodev,size=64m".into());
         verify_inspect(&executable_tmpfs, "picogent-sandbox-test", &writable, None, limits)
             .expect_err("an executable temporary filesystem is denied");
+
+        for (field, unsafe_value) in [
+            ("Privileged", serde_json::json!(true)),
+            ("CapAdd", serde_json::json!(["SYS_ADMIN"])),
+            ("Devices", serde_json::json!([{"PathOnHost": "/dev/kvm"}])),
+            ("DeviceRequests", serde_json::json!([{"Count": -1}])),
+            ("DeviceCgroupRules", serde_json::json!(["c 10:200 rwm"])),
+            ("PidMode", serde_json::json!("host")),
+            ("PidMode", serde_json::json!("container:untrusted")),
+            ("IpcMode", serde_json::json!("host")),
+            ("UTSMode", serde_json::json!("host")),
+            ("CgroupnsMode", serde_json::json!("host")),
+            ("SecurityOpt", serde_json::json!(["no-new-privileges", "seccomp=unconfined"])),
+        ] {
+            let mut weakened = container(true);
+            weakened["HostConfig"][field] = unsafe_value;
+            verify_inspect(&weakened, "picogent-sandbox-test", &writable, None, limits)
+                .unwrap_err();
+        }
     }
 }
