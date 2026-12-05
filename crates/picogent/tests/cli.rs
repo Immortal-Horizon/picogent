@@ -121,18 +121,18 @@ fn run_without_a_prompt_explains_itself() {
     );
 }
 
-/// There is one binary, and it is this one.
+/// There is one user-facing binary; the proxy is an internal sidecar.
 ///
 /// The terminal interface was a separate executable, so a release shipped two
-/// programs and the command tree pointed at the second one. A message naming a
-/// binary that does not exist sends the user looking for it.
+/// user-facing programs and the command tree pointed at the second one. The
+/// sandbox proxy is launched internally and is not another command-line app.
 ///
 /// The check is against the workspace's manifests rather than the build
 /// directory: a build directory keeps stale artifacts, so the check would fail
 /// for as long as somebody's `target/` held the old binary and pass for as long
 /// as they did not — a test whose answer depends on what was built last.
 #[test]
-fn there_is_only_one_binary() {
+fn workspace_declares_the_cli_and_sandbox_proxy_binaries() {
     let root = workspace_root();
     let mut binaries = Vec::new();
     for entry in std::fs::read_dir(root.join("crates")).expect("crates directory") {
@@ -150,10 +150,11 @@ fn there_is_only_one_binary() {
             binaries.push(name);
         }
     }
+    binaries.sort();
     assert_eq!(
         binaries,
-        vec!["picogent".to_string()],
-        "the workspace declares more than one binary"
+        vec!["picogent".to_string(), "picogent-sandbox-proxy".to_string()],
+        "the workspace should declare only the CLI and its internal sandbox proxy"
     );
 }
 
