@@ -2053,6 +2053,18 @@ where
                 },
                 None => ("error", serde_json::json!({"error": "backend is required"})),
             },
+            "credentials.migrate.store" => {
+                let result = match request.workspace.as_deref() {
+                    Some(workspace) => {
+                        store_migration_secret(&state, workspace, request.data).await
+                    }
+                    None => Err("credentials.migrate.store requires workspace".into()),
+                };
+                match result {
+                    Ok(()) => ("ok", serde_json::json!({"stored": true})),
+                    Err(error) => ("error", serde_json::json!({"error": error})),
+                }
+            }
             "credentials.migrate" => {
                 let result = match (request.workspace.as_deref(), request.mode.as_deref()) {
                     (Some(workspace), Some(mode)) => {
@@ -3185,6 +3197,111 @@ async fn validate_credential_backend(
     } else {
         crate::credential_store::Keyring::probe()
     }
+}
+
+async fn store_migration_secret(
+    state: &DaemonState,
+    workspace: &str,
+    data: serde_json::Value,
+) -> Result<(), String> {
+    let workspace = canonical_workspace_path(workspace)?;
+    let snapshot = state
+        .client_config_snapshot(&workspace)
+        .await?
+        .ok_or_else(|| "client config snapshot is required for credential migration".to_string())?;
+    let source = data
+        .get("source")
+        .and_then(serde_json::Value::as_str)
+        .map(std::path::PathBuf::from)
+        .ok_or_else(|| "credential migration requires a source config path".to_string())?;
+    let provider = data
+        .get("provider")
+        .and_then(serde_json::Value::as_str)
+        .filter(|provider| {
+            !provider.is_empty()
+                && provider
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+        })
+        .ok_or("credential migration requires a valid provider id")?;
+    let field = data
+        .get("field")
+        .and_then(serde_json::Value::as_str)
+        .ok_or("credential migration is missing its field")?;
+    let value = data
+        .get("value")
+        .and_then(serde_json::Value::as_str)
+        .filter(|value| !value.is_empty())
+        .ok_or("credential migration secret cannot be empty")?;
+    if value.len() > crate::credential_broker::MAX_BROKER_SECRET_BYTES {
+        return Err("credential migration secret exceeds its size limit".into());
+    }
+
+    let layer = snapshot
+        .layers
+        .iter()
+        .find(|layer| layer.path == source && layer.area != crate::config_model::ConfigArea::System)
+        .ok_or_else(|| {
+            "credential migration source is outside the client config snapshot".to_string()
+        })?;
+    let marker =
+        layer.values["provider"][provider]["_picogentSecretPresence"].as_object().ok_or_else(
+            || "credential migration provider is not in the client config snapshot".to_string(),
+        )?;
+    let broker_field = match field {
+        "api_key" if marker.get("apiKey").and_then(serde_json::Value::as_bool) == Some(true) => {
+            crate::credential_broker::BrokerField::ApiKey
+        }
+        header if header.starts_with("header:") => {
+            let name = &header[7..];
+            crate::config_model::validate_provider_secret_header(name)?;
+            let listed = marker
+                .get("headers")
+                .and_then(serde_json::Value::as_array)
+                .is_some_and(|headers| headers.iter().any(|value| value.as_str() == Some(name)));
+            if !listed {
+                return Err(
+                    "credential migration header is not marked secret in the source layer".into()
+                );
+            }
+            crate::credential_broker::BrokerField::Header(name.to_string())
+        }
+        "api_key" => {
+            return Err(
+                "credential migration API key is not marked secret in the source layer".into()
+            );
+        }
+        _ => return Err("unsupported provider credential migration field".into()),
+    };
+
+    if state.owner_uid.is_some() {
+        let broker = state
+            .credential_broker
+            .lock()
+            .await
+            .clone()
+            .ok_or_else(|| "per-user credential broker is unavailable".to_string())?;
+        broker
+            .call(
+                crate::credential_broker::BrokerOperation::Set,
+                provider,
+                &source,
+                broker_field,
+                Some(value.to_string()),
+            )
+            .await?;
+    } else {
+        let field = match broker_field {
+            crate::credential_broker::BrokerField::ApiKey => {
+                crate::credential_store::SecretField::ApiKey
+            }
+            crate::credential_broker::BrokerField::Header(name) => {
+                crate::credential_store::SecretField::Header(name)
+            }
+        };
+        crate::credential_store::Keyring::set(provider, &source, &field, value)?;
+    }
+    Ok(())
 }
 
 async fn migrate_provider_secrets(
@@ -6033,12 +6150,6 @@ pub async fn provider_secrets_set(
         return activate_client_config(workspace).await;
     }
 
-    // Keep empty field markers in the client-owned config. The daemon uses
-    // them to recover keyring field names and source scopes after restart;
-    // secret values travel only to the authenticated broker request below.
-    for (field, _) in secrets {
-        walk.set_provider_secret(area, provider, field, "").map_err(|error| error.to_string())?;
-    }
     let response = request(
         "provider.secrets.set",
         Some(&workspace.to_string_lossy()),
@@ -6066,7 +6177,12 @@ pub async fn provider_secrets_set(
                 format!("daemon rejected provider.secrets.set: {}", response.status)
             }));
     }
-    Ok(response.data)
+    // Store an empty marker only after the helper confirms the keyring write.
+    // The marker preserves field/source identity in future redacted snapshots.
+    for (field, _) in secrets {
+        walk.set_provider_secret(area, provider, field, "").map_err(|error| error.to_string())?;
+    }
+    activate_client_config(workspace).await
 }
 
 #[cfg(any(unix, windows))]
@@ -6161,30 +6277,46 @@ pub async fn credential_backend_set(
 
 #[cfg(any(unix, windows))]
 pub async fn credential_migrate(workspace: &std::path::Path) -> Result<(), String> {
-    let response = request(
-        "credentials.migrate",
-        Some(&workspace.to_string_lossy()),
-        Some("terminal"),
-        None,
-        None,
-        None,
-        serde_json::Value::Null,
-    )
-    .await?;
-    if response.status != "ok" {
-        return Err(response
-            .data
-            .get("error")
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_string)
-            .unwrap_or_else(|| {
-                format!("daemon rejected credential migration: {}", response.status)
-            }));
+    let identity = crate::identity::identity();
+    let mut walk = crate::config_model::ConfigWalk::load_client(&identity, workspace)?;
+    let secrets = walk.provider_secrets();
+    for (source, provider, field, value) in &secrets {
+        let response = request(
+            "credentials.migrate.store",
+            Some(&workspace.to_string_lossy()),
+            Some("terminal"),
+            None,
+            None,
+            None,
+            serde_json::json!({
+                "source": source,
+                "provider": provider,
+                "field": field,
+                "value": value,
+            }),
+        )
+        .await?;
+        if response.status != "ok" {
+            return Err(response
+                .data
+                .get("error")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string)
+                .unwrap_or_else(|| {
+                    format!("daemon rejected credential migration: {}", response.status)
+                }));
+        }
     }
-    println!(
-        "migrated {} provider credential(s) to the OS keyring",
-        response.data["migrated"].as_u64().unwrap_or_default()
-    );
+
+    // Select the keyring only after every source value has a verified keyring
+    // copy. The config files remain intact if any store operation fails.
+    credential_backend_set(crate::credential_store::Backend::Keyring).await?;
+    for (source, provider, field, _) in &secrets {
+        walk.remove_provider_secret_at(source, provider, field)
+            .map_err(|error| error.to_string())?;
+    }
+    activate_client_config(workspace).await?;
+    println!("migrated {} provider credential(s) to the OS keyring", secrets.len());
     Ok(())
 }
 

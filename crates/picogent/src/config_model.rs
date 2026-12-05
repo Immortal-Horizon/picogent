@@ -576,7 +576,14 @@ impl ConfigWalk {
                 header if header.starts_with("header:") => {
                     provider.get("headers").and_then(Value::as_object).is_some_and(|headers| {
                         headers.keys().any(|name| name.eq_ignore_ascii_case(&header[7..]))
-                    })
+                    }) || provider["_picogentSecretPresence"]["headers"].as_array().is_some_and(
+                        |headers| {
+                            headers.iter().any(|name| {
+                                name.as_str()
+                                    .is_some_and(|name| name.eq_ignore_ascii_case(&header[7..]))
+                            })
+                        },
+                    )
                 }
                 _ => false,
             };
@@ -1843,6 +1850,13 @@ mod tests {
             Some(path.as_path())
         );
         assert!(walk.provider_secrets().is_empty());
+        let snapshot = walk.redacted_snapshot();
+        let identity = crate::identity::identity();
+        let restored = ConfigWalk::from_snapshot(snapshot, &identity, root.path()).unwrap();
+        assert_eq!(
+            restored.provider_secret_source("example", "header:x-api-key"),
+            Some(path.as_path())
+        );
     }
 
     #[test]
