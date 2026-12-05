@@ -16,7 +16,10 @@ use crate::worker_sandbox::{
 };
 use futures_util::future::BoxFuture;
 use neurust::error::Error;
-use neurust::tool::worker::{WorkerOutcome, read_response, write_request};
+use neurust::tool::worker::{
+    CapabilityManifest, PROTOCOL_VERSION, WorkerOutcome, WorkerRequest, WorkspaceAccess,
+    read_response, write_request,
+};
 use neurust::tool::{Tool, ToolContext, ToolExecutionCapabilities, ToolExecutor, ToolOutput};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -354,6 +357,27 @@ impl LinuxSandboxExecutor {
                 call_id: context.call_id.clone(),
             },
         )?;
+        let formatter_config = match &request.tool {
+            neurust::tool::worker::WorkerTool::Write { formatter }
+            | neurust::tool::worker::WorkerTool::Edit { formatter }
+            | neurust::tool::worker::WorkerTool::Patch { formatter }
+                if !formatter.is_off() =>
+            {
+                Some(formatter.clone())
+            }
+            _ => None,
+        };
+        if formatter_config.is_some() {
+            match &mut request.tool {
+                neurust::tool::worker::WorkerTool::Write { formatter }
+                | neurust::tool::worker::WorkerTool::Edit { formatter }
+                | neurust::tool::worker::WorkerTool::Patch { formatter } => {
+                    *formatter = neurust::config::FormatterConfig::Disabled;
+                }
+                _ => unreachable!("formatter config came from a writing tool"),
+            }
+        }
+        let original_input = request.input.clone();
         let pinned_executables = pin_shell_executables(&mut request)?;
         let limits = WorkerLimits {
             memory_bytes: request.capabilities.memory_bytes,
@@ -451,11 +475,325 @@ impl LinuxSandboxExecutor {
         if !status.success() {
             return Err(format!("sandbox worker exited with status {status}"));
         }
+        let output = match response.outcome {
+            WorkerOutcome::Completed { output } => Ok(output),
+            WorkerOutcome::Failed { kind, message } => Err(format!("{kind:?}: {message}")),
+        }
+        .and_then(|output| broker_result.map(|()| output))?;
+        let Some(formatter_config) = formatter_config else { return Ok(output) };
+        self.format_after_write(
+            &tool,
+            context,
+            &original_input,
+            &request,
+            &capabilities,
+            formatter_config,
+            output,
+            deadline,
+        )
+        .await
+    }
+
+    async fn format_after_write(
+        &self,
+        tool: &Arc<dyn Tool>,
+        context: &ToolContext,
+        input: &Value,
+        request: &WorkerRequest,
+        capabilities: &ToolExecutionCapabilities,
+        config: neurust::config::FormatterConfig,
+        mut output: ToolOutput,
+        deadline: tokio::time::Instant,
+    ) -> Result<ToolOutput, String> {
+        let workspace_root = context
+            .workspace_root
+            .canonicalize()
+            .map_err(|error| format!("cannot resolve formatter workspace: {error}"))?;
+        let mut changed = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for candidate in tool.boundary_paths(context, input) {
+            let target = match candidate.canonicalize() {
+                Ok(target) if target.starts_with(&workspace_root) && target.is_file() => target,
+                _ => continue,
+            };
+            if !seen.insert(target.clone())
+                || neurust_tools::tool::formatter::for_path(&config, &target).is_none()
+            {
+                continue;
+            }
+            use std::io::{Read, Seek, SeekFrom};
+            use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+            let mut target_file = match std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW)
+                .open(&target)
+            {
+                Ok(file) => file,
+                Err(error) => {
+                    tracing::warn!(target: "picogent::sandbox", %error, "cannot pin formatter target");
+                    continue;
+                }
+            };
+            let target_metadata = match target_file.metadata() {
+                Ok(metadata) if metadata.is_file() => metadata,
+                _ => continue,
+            };
+            if target_metadata.nlink() > 1 && !request.capabilities.allow_hardlink_writes {
+                tracing::warn!(target: "picogent::sandbox", "formatter target acquired a hard link without an admitted override");
+                continue;
+            }
+            let mut before = Vec::new();
+            if let Err(error) = target_file.read_to_end(&mut before) {
+                tracing::warn!(target: "picogent::sandbox", %error, "cannot snapshot formatter target");
+                continue;
+            }
+            let relative = match target.strip_prefix(&workspace_root) {
+                Ok(relative) => relative.to_path_buf(),
+                Err(_) => continue,
+            };
+            let bom = before.starts_with(&neurust::util::bom::BYTES);
+            let mut formatter_request = WorkerRequest {
+                protocol: PROTOCOL_VERSION,
+                execution_id: format!("fmt_{}", neurust::id::ascending()),
+                fence_generation: request.fence_generation,
+                session_id: request.session_id.clone(),
+                call_id: request.call_id.clone(),
+                tool: neurust::tool::worker::WorkerTool::Formatter { config: config.clone() },
+                input: serde_json::json!({
+                    "path": relative,
+                    "bom": bom,
+                }),
+                policy_generation: request.policy_generation,
+                capabilities: CapabilityManifest {
+                    workspace: WorkspaceAccess::TargetWrite,
+                    sensitive_read_paths: Vec::new(),
+                    allow_hardlink_writes: false,
+                    egress: Vec::new(),
+                    timeout_ms: request.capabilities.timeout_ms,
+                    memory_bytes: request.capabilities.memory_bytes,
+                    process_count: request.capabilities.process_count,
+                    output_bytes: request.capabilities.output_bytes,
+                },
+            };
+            let pinned_executables = match pin_formatter_executable(
+                &mut formatter_request,
+                &workspace_root,
+            ) {
+                Ok(pinned) => pinned,
+                Err(error) => {
+                    tracing::warn!(target: "picogent::sandbox", %error, "formatter executable could not be pinned");
+                    continue;
+                }
+            };
+            let (scratch, relative, bom, scratch_target) = match WorkspaceGrant::formatter_scratch(
+                &workspace_root,
+                &target,
+                &pinned_executables,
+            ) {
+                Ok(grant) => grant,
+                Err(error) => {
+                    tracing::warn!(target: "picogent::sandbox", %error, "formatter scratch setup failed");
+                    continue;
+                }
+            };
+            if scratch_target != before {
+                tracing::warn!(target: "picogent::sandbox", "formatter target changed while its scratch copy was prepared");
+                continue;
+            }
+            formatter_request.input["path"] =
+                serde_json::Value::String(relative.to_string_lossy().into_owned());
+            formatter_request.input["bom"] = serde_json::Value::Bool(bom);
+            let formatter_output = match self
+                .run_formatter_worker(formatter_request, &scratch, context, deadline)
+                .await
+            {
+                Ok(output) => output,
+                Err(error) => {
+                    tracing::warn!(target: "picogent::sandbox", %error, "formatter worker failed");
+                    continue;
+                }
+            };
+            let Some(name) = formatter_output.metadata.get("formatted").and_then(Value::as_str)
+            else {
+                continue;
+            };
+            let Some(content) = formatter_output.metadata.get("content").and_then(Value::as_str)
+            else {
+                continue;
+            };
+            let path_metadata = match std::fs::metadata(&target) {
+                Ok(metadata) => metadata,
+                Err(error) => {
+                    tracing::warn!(target: "picogent::sandbox", %error, "cannot verify formatter target path");
+                    continue;
+                }
+            };
+            let current_metadata = match target_file.metadata() {
+                Ok(metadata) => metadata,
+                Err(error) => {
+                    tracing::warn!(target: "picogent::sandbox", %error, "cannot verify pinned formatter target");
+                    continue;
+                }
+            };
+            let mut current = Vec::new();
+            if target_file.seek(SeekFrom::Start(0)).is_err()
+                || target_file.read_to_end(&mut current).is_err()
+            {
+                continue;
+            }
+            if current != before
+                || path_metadata.dev() != target_metadata.dev()
+                || path_metadata.ino() != target_metadata.ino()
+                || current_metadata.dev() != target_metadata.dev()
+                || current_metadata.ino() != target_metadata.ino()
+                || !target.starts_with(&workspace_root)
+            {
+                tracing::warn!(target: "picogent::sandbox", "formatter target changed during the isolated formatting call");
+                continue;
+            }
+            let bytes = content.as_bytes();
+            if current.is_empty() && bytes.is_empty() {
+                continue;
+            }
+            if let Err(error) = target_file
+                .set_len(0)
+                .and_then(|()| target_file.seek(SeekFrom::Start(0)).map(|_| ()))
+                .and_then(|()| std::io::Write::write_all(&mut target_file, bytes))
+            {
+                tracing::warn!(target: "picogent::sandbox", %error, "cannot apply formatter output");
+                continue;
+            }
+            changed.push((target, name.to_owned(), content.to_owned()));
+        }
+
+        if changed.is_empty() {
+            return Ok(output);
+        }
+        Self::apply_formatter_metadata(&mut output, &changed);
+        Ok(output)
+    }
+
+    fn apply_formatter_metadata(output: &mut ToolOutput, changed: &[(PathBuf, String, String)]) {
+        let mut names = std::collections::BTreeSet::new();
+        for (path, name, content) in changed {
+            names.insert(name.as_str());
+            let normalized = std::fs::canonicalize(path).unwrap_or_else(|_| path.clone());
+            if output
+                .metadata
+                .get("absolutePath")
+                .and_then(Value::as_str)
+                .map(PathBuf::from)
+                .is_some_and(|candidate| {
+                    std::fs::canonicalize(&candidate).unwrap_or(candidate) == normalized
+                })
+            {
+                output.metadata["after"] = Value::String(neurust::util::bom::split(content).text);
+                output.metadata["formatted"] = Value::String(name.clone());
+            }
+            if let Some(files) = output.metadata.get_mut("files").and_then(Value::as_array_mut) {
+                for file in files {
+                    let Some(candidate) = file.get("absolutePath").and_then(Value::as_str) else {
+                        continue;
+                    };
+                    let candidate = PathBuf::from(candidate);
+                    if std::fs::canonicalize(&candidate).unwrap_or(candidate) == normalized {
+                        file["after"] = Value::String(neurust::util::bom::split(content).text);
+                        file["formatted"] = Value::String(name.clone());
+                    }
+                }
+            }
+        }
+        if changed.len() == 1
+            && output
+                .metadata
+                .get("files")
+                .and_then(Value::as_array)
+                .is_some_and(|files| files.len() == 1)
+        {
+            output.metadata["after"] = Value::String(neurust::util::bom::split(&changed[0].2).text);
+            output.metadata["formatted"] = Value::String(changed[0].1.clone());
+        }
+        output.text.push_str(&format!(
+            "\nReformatted by {} in an isolated worker.",
+            names.into_iter().collect::<Vec<_>>().join(", ")
+        ));
+    }
+
+    async fn run_formatter_worker(
+        &self,
+        request: WorkerRequest,
+        workspace: &WorkspaceGrant,
+        context: &ToolContext,
+        deadline: tokio::time::Instant,
+    ) -> Result<ToolOutput, String> {
+        let limits = WorkerLimits {
+            memory_bytes: request.capabilities.memory_bytes,
+            process_count: request.capabilities.process_count,
+            timeout: Duration::from_millis(request.capabilities.timeout_ms),
+            output_bytes: request.capabilities.output_bytes as usize,
+        }
+        .validate()?;
+        let execution_id = request.execution_id.clone();
+        let endpoint = create_broker_listener(&execution_id)?;
+        let broker = BrokerSocket::verify(&endpoint.socket_path)?;
+        let worker = VerifiedWorker::current_executable()?;
+        let bwrap = tokio::time::timeout_at(deadline, self.bubblewrap())
+            .await
+            .map_err(|_| "formatter sandbox verification timed out".to_owned())??;
+        let plan = bubblewrap_arguments(bwrap, &worker, workspace, &broker)?;
+        let cgroup = CgroupLease::create(limits)?;
+        let mut process = tokio::time::timeout_at(deadline, spawn_gated(plan, cgroup))
+            .await
+            .map_err(|_| "formatter worker startup timed out".to_owned())??;
+        let stdin = process
+            .take_stdin()
+            .ok_or_else(|| "formatter worker stdin was not created".to_owned())?;
+        let stdout = process
+            .take_stdout()
+            .ok_or_else(|| "formatter worker stdout was not created".to_owned())?;
+        let stderr = process.take_stderr();
+        let stderr_task = stderr.map(|stream| tokio::spawn(drain_capped(stream, 64 * 1024)));
+        let exchange = async {
+            let mut stdin = stdin;
+            let mut stdout = stdout;
+            write_request(&mut stdin, &request).await?;
+            drop(stdin);
+            read_response(&mut stdout, &request).await
+        };
+        tokio::pin!(exchange);
+        let result = tokio::select! {
+            response = &mut exchange => response,
+            () = tokio::time::sleep_until(deadline) => Err("formatter worker timed out".to_owned()),
+            () = wait_interrupt(context.interrupt.as_deref()) => Err("formatter worker was cancelled".to_owned()),
+        };
+        let response = match result {
+            Ok(response) => response,
+            Err(mut error) => {
+                error = append_cleanup_failure(
+                    error,
+                    process.terminate_and_reap().await,
+                    "formatter worker cleanup failed",
+                );
+                if let Some(task) = stderr_task {
+                    let _ = task.await;
+                }
+                return Err(error);
+            }
+        };
+        let status = process
+            .wait_and_reap(deadline.saturating_duration_since(tokio::time::Instant::now()))
+            .await?;
+        if let Some(task) = stderr_task {
+            let _ = task.await;
+        }
+        if !status.success() {
+            return Err(format!("formatter worker exited with status {status}"));
+        }
         match response.outcome {
             WorkerOutcome::Completed { output } => Ok(output),
             WorkerOutcome::Failed { kind, message } => Err(format!("{kind:?}: {message}")),
         }
-        .and_then(|output| broker_result.map(|()| output))
     }
 
     async fn start_background_shell(
@@ -1097,6 +1435,67 @@ fn pin_shell_executables(
     Ok(pinned)
 }
 
+fn pin_formatter_executable(
+    request: &mut WorkerRequest,
+    workspace_root: &Path,
+) -> Result<Vec<PathBuf>, String> {
+    let neurust::tool::worker::WorkerTool::Formatter { config } = &mut request.tool else {
+        return Err("formatter executable pinning requires a formatter worker".to_owned());
+    };
+    let relative = request
+        .input
+        .get("path")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "formatter worker target is missing".to_owned())?;
+    let target = workspace_root.join(relative);
+    let Some(plan) = neurust_tools::tool::formatter::for_path(config, &target) else {
+        return Ok(Vec::new());
+    };
+    let Some(entry) = config.entry(plan.name) else { return Ok(Vec::new()) };
+    let Some(command) = entry.command.as_ref() else { return Ok(Vec::new()) };
+    let Some(program) = command.first() else {
+        return Err("configured formatter command is empty".to_owned());
+    };
+    let program_path = Path::new(program);
+    let candidate = if program_path.is_absolute() {
+        program_path.to_path_buf()
+    } else if program_path.components().count() > 1 {
+        workspace_root.join(program_path)
+    } else {
+        let search_path = entry
+            .environment
+            .get("PATH")
+            .cloned()
+            .or_else(|| std::env::var("PATH").ok())
+            .ok_or_else(|| "configured formatter PATH is unavailable".to_owned())?;
+        std::env::split_paths(&search_path)
+            .map(|directory| directory.join(program_path))
+            .find(|candidate| candidate.is_file())
+            .ok_or_else(|| format!("cannot find configured formatter executable {program}"))?
+    };
+    let canonical = candidate
+        .canonicalize()
+        .map_err(|error| format!("cannot resolve configured formatter executable: {error}"))?;
+    if !program_path.is_absolute()
+        && program_path.components().count() > 1
+        && !canonical.starts_with(workspace_root)
+    {
+        return Err("relative formatter executable resolves outside the workspace".to_owned());
+    }
+    let mount = Path::new("/run/agent/executables/0");
+    if let neurust::config::FormatterConfig::Named(entries) = config {
+        let command = entries
+            .get_mut(plan.name)
+            .and_then(|entry| entry.command.as_mut())
+            .ok_or_else(|| "configured formatter command disappeared".to_owned())?;
+        let program = command
+            .first_mut()
+            .ok_or_else(|| "configured formatter command is empty".to_owned())?;
+        *program = mount.to_string_lossy().into_owned();
+    }
+    Ok(vec![canonical])
+}
+
 #[derive(Default)]
 struct BrowserWorkerSlot {
     closed: std::sync::atomic::AtomicBool,
@@ -1605,5 +2004,76 @@ mod tests {
             None,
         );
         assert!(pin_shell_executables(&mut request).unwrap_err().contains("canonical"));
+    }
+
+    #[test]
+    fn configured_formatter_executables_are_pinned_and_rewritten() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        std::fs::write(workspace.path().join("rustfmt.toml"), "").expect("formatter marker");
+        std::fs::write(workspace.path().join("main.rs"), "fn main() {}\n").expect("source");
+        let executable = std::env::current_exe()
+            .expect("test executable")
+            .canonicalize()
+            .expect("canonical executable");
+        let config = neurust::config::FormatterConfig::Named(std::collections::BTreeMap::from([(
+            "rustfmt".to_owned(),
+            neurust::config::FormatterEntry {
+                command: Some(vec![executable.to_string_lossy().into_owned(), "$FILE".into()]),
+                ..Default::default()
+            },
+        )]));
+        let mut request = WorkerRequest {
+            protocol: PROTOCOL_VERSION,
+            execution_id: "fmt_pin".into(),
+            fence_generation: 1,
+            session_id: "session".into(),
+            call_id: "call".into(),
+            tool: neurust::tool::worker::WorkerTool::Formatter { config },
+            input: serde_json::json!({"path": "main.rs", "bom": false}),
+            policy_generation: 1,
+            capabilities: CapabilityManifest {
+                workspace: WorkspaceAccess::TargetWrite,
+                sensitive_read_paths: Vec::new(),
+                allow_hardlink_writes: false,
+                egress: Vec::new(),
+                timeout_ms: 30_000,
+                memory_bytes: 512 * 1024 * 1024,
+                process_count: 16,
+                output_bytes: 2 * 1024 * 1024,
+            },
+        };
+
+        assert_eq!(pin_formatter_executable(&mut request, workspace.path()).unwrap(), [executable]);
+        let neurust::tool::worker::WorkerTool::Formatter { config } = request.tool else {
+            panic!("formatter tool variant retained");
+        };
+        let neurust::config::FormatterConfig::Named(entries) = config else {
+            panic!("named formatter config retained");
+        };
+        assert_eq!(entries["rustfmt"].command.as_ref().unwrap()[0], "/run/agent/executables/0");
+    }
+
+    #[test]
+    fn formatter_metadata_replaces_the_diff_after_with_formatted_text() {
+        let directory = tempfile::tempdir().expect("workspace");
+        let target = directory.path().join("main.rs");
+        std::fs::write(&target, "fn main(){}\n").expect("target");
+        let mut output = ToolOutput {
+            metadata: serde_json::json!({
+                "absolutePath": target.to_string_lossy(),
+                "after": "fn main(){}\n",
+                "formatted": null,
+            }),
+            ..ToolOutput::default()
+        };
+
+        LinuxSandboxExecutor::apply_formatter_metadata(
+            &mut output,
+            &[(target, "rustfmt".into(), "\u{feff}fn main() {}\n".into())],
+        );
+
+        assert_eq!(output.metadata["after"], "fn main() {}\n");
+        assert_eq!(output.metadata["formatted"], "rustfmt");
+        assert!(output.text.contains("Reformatted by rustfmt"));
     }
 }
