@@ -383,11 +383,17 @@ impl ConfigWalk {
         let system_security_policy = system_security_policy(&layers)?;
         let mut values = BTreeMap::new();
         flatten("", &tree, &mut values);
+        let mut structured = config.clone();
+        structured.dirs = bounded_config_dirs(
+            &structured.dirs,
+            &[system_dir.to_path_buf(), global_dir.clone()],
+            cwd,
+        );
         Ok(Self {
             layers,
             tree,
             values,
-            structured: config.clone(),
+            structured,
             system_security_policy,
             credential_backend: crate::credential_store::backend(&global_dir)?,
             global_dir,
@@ -1193,13 +1199,42 @@ fn runtime_config_dirs(
     cwd: &Path,
     user_asset_dir: &Path,
 ) -> Vec<PathBuf> {
-    let mut dirs = vec![crate::paths::system_config_dir(), user_asset_dir.to_path_buf()];
+    let system_dir = crate::paths::system_config_dir();
+    let mut candidates = vec![system_dir.clone(), user_asset_dir.to_path_buf()];
     for directory in neurust::config::project_dirs(cwd) {
-        let mut candidates = vec![directory.join(identity.project_dir())];
-        candidates.extend(identity.config_dirs().iter().map(|name| directory.join(name)));
-        dirs.push(candidates.into_iter().find(|path| path.is_dir()).unwrap_or(directory));
+        let mut project_candidates = vec![directory.join(identity.project_dir())];
+        project_candidates.extend(identity.config_dirs().iter().map(|name| directory.join(name)));
+        if let Some(path) = project_candidates.into_iter().find(|path| path.is_dir()) {
+            candidates.push(path);
+        } else {
+            candidates.push(directory);
+        }
     }
-    dirs
+    bounded_config_dirs(&candidates, &[system_dir, user_asset_dir.to_path_buf()], cwd)
+}
+
+fn bounded_config_dirs(
+    candidates: &[PathBuf],
+    trusted_roots: &[PathBuf],
+    workspace: &Path,
+) -> Vec<PathBuf> {
+    let workspace = workspace.canonicalize().ok();
+    let trusted_roots =
+        trusted_roots.iter().map(|root| (root, root.canonicalize().ok())).collect::<Vec<_>>();
+    candidates
+        .iter()
+        .filter_map(|candidate| {
+            let canonical = candidate.canonicalize().ok();
+            let trusted = trusted_roots.iter().any(|(root, canonical_root)| {
+                candidate == *root || canonical.is_some() && canonical == *canonical_root
+            });
+            let inside_workspace = workspace
+                .as_ref()
+                .zip(canonical.as_ref())
+                .is_some_and(|(workspace, candidate)| candidate.starts_with(workspace));
+            (trusted || inside_workspace).then(|| canonical.unwrap_or_else(|| candidate.clone()))
+        })
+        .collect()
 }
 
 fn normalize_absolute_path(path: &Path) -> Option<PathBuf> {
@@ -1773,6 +1808,53 @@ mod tests {
             instruction.content == "Follow the absolute guide."
                 && instruction.path.starts_with(user_assets.canonicalize().unwrap())
         }));
+    }
+
+    #[test]
+    fn configured_project_instruction_assets_stop_at_the_session_workspace() {
+        let root = tempfile::tempdir().unwrap();
+        let repository = root.path().join("repository");
+        let workspace = repository.join("sessions/workspace");
+        let system = root.path().join("system-config");
+        let user = root.path().join("user-config");
+        let identity = neurust::identity::Identity::new(
+            "picogent",
+            env!("CARGO_PKG_VERSION"),
+            neurust::identity::Paths {
+                home: root.path().to_path_buf(),
+                config_dir: user.clone(),
+                data_dir: root.path().join("data"),
+                state_dir: root.path().join("state"),
+                cache_dir: root.path().join("cache"),
+                database: root.path().join("data/picogent.db"),
+            },
+        );
+        let repository_assets = repository.join(identity.project_dir());
+        let workspace_assets = workspace.join(identity.project_dir());
+        for directory in [&repository_assets, &workspace_assets, &system, &user] {
+            std::fs::create_dir_all(directory).unwrap();
+        }
+        std::fs::create_dir_all(repository.join(".git")).unwrap();
+        std::fs::write(repository_assets.join("outside.md"), "outside the session").unwrap();
+        std::fs::write(workspace_assets.join("inside.md"), "inside the session").unwrap();
+
+        let dirs = runtime_config_dirs(&identity, &workspace, &user);
+        let mut config = neurust::config::Config {
+            instructions: vec![
+                repository_assets.join("outside.md").to_string_lossy().into_owned(),
+                "inside.md".into(),
+            ],
+            dirs,
+            ..neurust::config::Config::default()
+        };
+
+        let instructions = neurust::instructions::from_config(&config);
+
+        assert_eq!(instructions.len(), 1);
+        assert_eq!(instructions[0].content, "inside the session");
+        assert!(instructions[0].path.starts_with(workspace_assets.canonicalize().unwrap()));
+        config.dirs.push(repository_assets);
+        assert_eq!(neurust::instructions::from_config(&config).len(), 2);
     }
 
     #[test]
