@@ -1771,7 +1771,7 @@ mod tests {
         );
         assert!(instructions.iter().any(|instruction| {
             instruction.content == "Follow the absolute guide."
-                && instruction.path.starts_with(user_assets)
+                && instruction.path.starts_with(user_assets.canonicalize().unwrap())
         }));
     }
 
