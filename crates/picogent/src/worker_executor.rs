@@ -17,14 +17,18 @@ use crate::worker_sandbox::{
 use futures_util::future::BoxFuture;
 use neurust::error::Error;
 use neurust::sandbox::{
-    SandboxAttestation, SandboxCallAttestation, SandboxCallRequirements, SandboxControl,
-    SandboxLeaseRequirements, SandboxRequirements,
+    SandboxAttestation, SandboxBackend, SandboxCallAttestation, SandboxCallRequirements,
+    SandboxControl, SandboxLaunchSpec, SandboxLeaseRequirements, SandboxRequirements,
+    SandboxWorkerLease, SandboxedWorker,
 };
 use neurust::tool::worker::{
-    CapabilityManifest, NetworkDestination, PROTOCOL_VERSION, WorkerOutcome, WorkerRequest,
-    WorkspaceAccess, read_response, write_request,
+    CapabilityManifest, PROTOCOL_VERSION, WorkerOutcome, WorkerRequest, WorkspaceAccess,
+    read_response, write_request,
 };
-use neurust::tool::{Tool, ToolContext, ToolExecutionCapabilities, ToolExecutor, ToolOutput};
+use neurust::tool::{
+    ApprovedExternalPath, NetworkDestination, Tool, ToolContext, ToolExecutionCapabilities,
+    ToolExecutor, ToolOutput,
+};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -38,6 +42,33 @@ pub(crate) struct LinuxSandboxExecutor {
     bubblewrap: tokio::sync::OnceCell<VerifiedBubblewrap>,
     browser_workers: tokio::sync::Mutex<HashMap<String, Arc<BrowserWorkerSlot>>>,
     containers: Arc<crate::container_sandbox::ContainerRegistry>,
+}
+
+/// Picogent's Linux backend binds the generic SDK lease to the daemon-owned
+/// permission snapshot and the verified Bubblewrap/cgroup implementation.
+struct LinuxSandboxBackend<'a> {
+    executor: &'a LinuxSandboxExecutor,
+    tool: String,
+    policy: neurust::permission::ToolAccessPolicy,
+    execution_id: String,
+    fence_generation: u64,
+}
+
+struct LinuxSandboxedWorker {
+    attestation: SandboxAttestation,
+    worker_id: String,
+    session_id: String,
+    tool: String,
+    policy: neurust::permission::ToolAccessPolicy,
+    execution_id: String,
+    fence_generation: u64,
+    process: Option<GatedWorker>,
+    stdin: tokio::process::ChildStdin,
+    stdout: tokio::process::ChildStdout,
+    broker_control: BrokerControl,
+    broker_task: Option<tokio::task::JoinHandle<Result<(), String>>>,
+    broker_endpoint: Option<BrokerEndpoint>,
+    stderr_task: Option<tokio::task::JoinHandle<()>>,
 }
 
 fn require_checkpoint_hardlink_approval(
@@ -409,9 +440,6 @@ impl LinuxSandboxExecutor {
         .validate()?;
         let deadline = tokio::time::Instant::now() + limits.timeout;
         let policy = capabilities.egress_policy(tool.name());
-        let broker_egress = broker_destinations(&policy, tool.name());
-        let mut endpoint = create_broker_listener(&execution_id)?;
-        let broker = BrokerSocket::verify(&endpoint.socket_path)?;
         let workspace = WorkspaceGrant::from_admitted_path_with_executables(
             &context.workspace_root,
             request.capabilities.workspace,
@@ -420,111 +448,77 @@ impl LinuxSandboxExecutor {
             &pinned_executables,
         )?;
         request.capabilities.external_workspace_roots = workspace.external_workspace_roots()?;
-        let worker = VerifiedWorker::current_executable()?;
-        let bwrap = tokio::time::timeout_at(deadline, self.bubblewrap())
-            .await
-            .map_err(|_| "sandbox worker timed out during sandbox verification".to_owned())??;
-        let plan = bubblewrap_arguments(bwrap, &worker, &workspace, &broker)?;
         if let Some(output) = tool.prepare_worker(context, &request.input, &capabilities).await? {
             return Ok(output);
         }
-        let cgroup = CgroupLease::create(limits)?;
+        drop(workspace);
         crate::worker_sandbox::verify_hardlink_write_snapshot(
             tool.as_ref(),
             context,
             &request.input,
             &capabilities,
         )?;
-        let mut process = tokio::time::timeout_at(deadline, spawn_gated(plan, cgroup))
+
+        let spec = SandboxLaunchSpec {
+            session_id: request.session_id.clone(),
+            worker: request.tool.clone(),
+            capabilities: request.capabilities.clone(),
+            executable: std::env::current_exe()
+                .map_err(|error| format!("cannot resolve Picogent executable: {error}"))?,
+            arguments: vec!["__worker".to_owned()],
+            environment: Vec::new(),
+            executable_paths: pinned_executables,
+            working_directory: None,
+        };
+        let backend = LinuxSandboxBackend {
+            executor: self,
+            tool: tool.name().to_owned(),
+            policy,
+            execution_id: request.execution_id.clone(),
+            fence_generation: request.fence_generation,
+        };
+        let requirements = SandboxRequirements::for_worker(&request);
+        tokio::time::timeout_at(deadline, backend.verify_backend(&requirements))
+            .await
+            .map_err(|_| "sandbox worker timed out during sandbox verification".to_owned())??;
+        let mut lease = tokio::time::timeout_at(deadline, backend.launch(spec))
             .await
             .map_err(|_| "sandbox worker timed out during startup".to_owned())??;
-        let (stop_broker, broker_stop) = tokio::sync::oneshot::channel();
-        let broker_task = tokio::spawn(serve_broker(
-            endpoint.listener.take().expect("broker listener is present"),
-            policy,
-            tool.name().to_owned(),
-            execution_id,
-            request.fence_generation,
-            broker_stop,
-        ));
-        if let Err(error) = attest_linux_worker(&request, limits, &broker_egress) {
-            let _ = stop_broker.send(());
-            let cleanup = process.terminate_and_reap().await;
-            let cleanup = append_cleanup_failure(
-                error,
-                cleanup,
-                "sandbox worker cleanup failed after attestation rejection",
-            );
-            let broker_cleanup =
-                broker_task.await.map_err(|error| error.to_string()).and_then(|result| result);
-            return Err(append_cleanup_failure(
-                cleanup,
-                broker_cleanup,
-                "egress broker cleanup failed after attestation rejection",
-            ));
-        }
-
-        let stdin = process
-            .take_stdin()
-            .ok_or_else(|| "sandbox worker stdin was not created".to_owned())?;
-        let stdout = process
-            .take_stdout()
-            .ok_or_else(|| "sandbox worker stdout was not created".to_owned())?;
-        let stderr = process.take_stderr();
-        let stderr_task = stderr.map(|stream| tokio::spawn(drain_capped(stream, 64 * 1024)));
-
-        let exchange = async {
-            let mut stdin = stdin;
-            let mut stdout = stdout;
-            write_request(&mut stdin, &request).await?;
-            drop(stdin);
-            let response = read_response(&mut stdout, &request).await?;
-            Ok::<_, String>(response)
-        };
-        tokio::pin!(exchange);
-
-        let outcome = tokio::select! {
-            response = &mut exchange => response,
-            () = tokio::time::sleep_until(deadline) => Err("sandbox worker timed out".to_owned()),
-            () = wait_interrupt(context.interrupt.as_deref()) => Err("sandbox worker was cancelled".to_owned()),
-        };
-
-        let response = match outcome {
-            Ok(response) => response,
-            Err(mut error) => {
-                let _ = stop_broker.send(());
-                error = append_cleanup_failure(
-                    error,
-                    process.terminate_and_reap().await,
-                    "sandbox worker cleanup failed",
-                );
-                let broker_cleanup =
-                    broker_task.await.map_err(|error| error.to_string()).and_then(|result| result);
-                error =
-                    append_cleanup_failure(error, broker_cleanup, "egress broker cleanup failed");
-                if let Some(stderr_task) = stderr_task {
-                    let _ = stderr_task.await;
-                }
-                return Err(error);
+        let backend_id = backend.backend_id();
+        let verify_call = move |attestation: &SandboxCallAttestation| {
+            if attestation.backend_id == backend_id {
+                Ok(())
+            } else {
+                Err("sandbox call attests an unexpected backend".to_owned())
             }
         };
-
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        let status = process.wait_and_reap(remaining).await;
-        let _ = stop_broker.send(());
-        let broker_result = broker_task.await.map_err(|error| error.to_string())?;
-        if let Some(stderr_task) = stderr_task {
-            let _ = stderr_task.await;
-        }
-        let status = status?;
-        if !status.success() {
-            return Err(format!("sandbox worker exited with status {status}"));
-        }
+        let outcome = {
+            let exchange = lease.execute(&request, &verify_call);
+            tokio::pin!(exchange);
+            tokio::select! {
+                response = &mut exchange => response,
+                () = tokio::time::sleep_until(deadline) => Err("sandbox worker timed out".to_owned()),
+                () = wait_interrupt(context.interrupt.as_deref()) => Err("sandbox worker was cancelled".to_owned()),
+            }
+        };
+        let cleanup = lease.stop().await;
+        let response = match outcome {
+            Ok(response) => {
+                cleanup?;
+                response
+            }
+            Err(error) => {
+                return Err(append_cleanup_failure(
+                    error,
+                    cleanup,
+                    "sandbox worker cleanup failed",
+                ));
+            }
+        };
         let output = match response.outcome {
             WorkerOutcome::Completed { output } => Ok(output),
             WorkerOutcome::Failed { kind, message } => Err(format!("{kind:?}: {message}")),
-        }
-        .and_then(|output| broker_result.map(|()| output))?;
+        }?;
         let Some(formatter_config) = formatter_config else { return Ok(output) };
         self.format_after_write(
             &tool,
@@ -1145,6 +1139,15 @@ fn attest_linux_worker(
     limits: WorkerLimits,
     broker_egress: &[NetworkDestination],
 ) -> Result<(), String> {
+    let attestation = linux_lifetime_attestation(&request.capabilities, limits);
+    SandboxRequirements::for_worker(request).verify(&attestation)?;
+    attest_linux_call(request, broker_egress)
+}
+
+fn linux_lifetime_attestation(
+    capabilities: &CapabilityManifest,
+    limits: WorkerLimits,
+) -> SandboxAttestation {
     let mut controls = vec![
         SandboxControl::WorkspaceBoundary,
         SandboxControl::NoDirectNetwork,
@@ -1154,30 +1157,26 @@ fn attest_linux_worker(
         SandboxControl::ProcessTreeTermination,
         SandboxControl::OutputLimit,
     ];
-    if request.capabilities.workspace != WorkspaceAccess::None {
+    if capabilities.workspace != WorkspaceAccess::None {
         controls.push(SandboxControl::SecretMasking);
     }
-    if !request.capabilities.egress.is_empty() {
+    if !capabilities.egress.is_empty() {
         controls.push(SandboxControl::BrokeredEgress);
     }
-    if matches!(
-        request.capabilities.workspace,
-        WorkspaceAccess::ReadWrite | WorkspaceAccess::TargetWrite
-    ) && !request.capabilities.allow_hardlink_writes
+    if matches!(capabilities.workspace, WorkspaceAccess::ReadWrite | WorkspaceAccess::TargetWrite)
+        && !capabilities.allow_hardlink_writes
     {
         controls.push(SandboxControl::HardlinkWriteGuard);
     }
-    let attestation = SandboxAttestation::new(
+    SandboxAttestation::new(
         "linux.bubblewrap-cgroup-v2",
         controls,
-        request.capabilities.workspace,
+        capabilities.workspace,
         limits.memory_bytes,
         limits.process_count,
         limits.timeout.as_millis().try_into().unwrap_or(u64::MAX),
         limits.output_bytes.try_into().unwrap_or(u32::MAX),
-    );
-    SandboxRequirements::for_worker(request).verify(&attestation)?;
-    attest_linux_call(request, broker_egress)
+    )
 }
 
 /// Verify the exact call fence after broker activation and before dispatch.
@@ -1185,22 +1184,8 @@ fn attest_linux_call(
     request: &WorkerRequest,
     broker_egress: &[NetworkDestination],
 ) -> Result<(), String> {
-    let mut controls =
-        vec![SandboxControl::NoDirectNetwork, SandboxControl::Timeout, SandboxControl::OutputLimit];
-    if !request.capabilities.egress.is_empty() {
-        controls.push(SandboxControl::BrokeredEgress);
-    }
-    let attestation = SandboxCallAttestation {
-        backend_id: "linux.bubblewrap-cgroup-v2".to_owned(),
-        execution_id: request.execution_id.clone(),
-        fence_generation: request.fence_generation,
-        call_id: request.call_id.clone(),
-        controls,
-        egress: broker_egress.to_vec(),
-        timeout_ms: request.capabilities.timeout_ms,
-        output_bytes: request.capabilities.output_bytes,
-    };
-    SandboxCallRequirements::for_worker(request).verify(&attestation)
+    SandboxCallRequirements::for_worker(request)
+        .verify(&linux_call_attestation(request, broker_egress))
 }
 
 fn broker_destinations(
@@ -1661,7 +1646,7 @@ fn pin_formatter_executable(
         .and_then(Value::as_str)
         .ok_or_else(|| "formatter worker target is missing".to_owned())?;
     let target = workspace_root.join(relative);
-    let Some(plan) = neurust_tools::tool::formatter::for_path(config, &target) else {
+    let Some(plan) = neurust_tools::tool::formatter::for_path(&config, &target) else {
         return Ok(Vec::new());
     };
     let Some(entry) = config.entry(plan.name) else { return Ok(Vec::new()) };
@@ -1696,7 +1681,7 @@ fn pin_formatter_executable(
         return Err("relative formatter executable resolves outside the workspace".to_owned());
     }
     let mount = Path::new("/run/agent/executables/0");
-    if let neurust::config::FormatterConfig::Named(entries) = config {
+    if let neurust::config::FormatterConfig::Named(ref mut entries) = config {
         let command = entries
             .get_mut(plan.name)
             .and_then(|entry| entry.command.as_mut())
@@ -1801,6 +1786,270 @@ impl PersistentBrowserWorker {
     }
 }
 
+impl SandboxBackend for LinuxSandboxBackend<'_> {
+    fn backend_id(&self) -> &'static str {
+        "linux.bubblewrap-cgroup-v2"
+    }
+
+    fn verify_backend<'a>(
+        &'a self,
+        requirements: &'a SandboxRequirements,
+    ) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(async move {
+            let _ = self.executor.bubblewrap().await?;
+            let limits = WorkerLimits {
+                memory_bytes: requirements.memory_bytes,
+                process_count: requirements.process_count,
+                timeout: Duration::from_millis(requirements.timeout_ms),
+                output_bytes: requirements.output_bytes as usize,
+            }
+            .validate()?;
+            CgroupLease::create(limits)?.kill_and_remove().await?;
+            Ok(())
+        })
+    }
+
+    fn launch<'a>(
+        &'a self,
+        spec: SandboxLaunchSpec,
+    ) -> BoxFuture<'a, Result<SandboxWorkerLease, String>> {
+        Box::pin(async move { self.launch_worker(spec).await })
+    }
+}
+
+impl LinuxSandboxBackend<'_> {
+    async fn launch_worker(&self, spec: SandboxLaunchSpec) -> Result<SandboxWorkerLease, String> {
+        if spec.session_id.is_empty() || spec.worker.id.is_empty() {
+            return Err("sandbox launch identity is empty".to_owned());
+        }
+        if spec.arguments != ["__worker"]
+            || !spec.environment.is_empty()
+            || spec.working_directory.is_some()
+        {
+            return Err("Picogent worker launch contains unsupported host settings".to_owned());
+        }
+        let expected_executable = spec
+            .executable
+            .canonicalize()
+            .map_err(|error| format!("cannot resolve selected worker executable: {error}"))?;
+        let running_executable = std::env::current_exe()
+            .and_then(|path| path.canonicalize())
+            .map_err(|error| format!("cannot resolve Picogent executable: {error}"))?;
+        if expected_executable != running_executable {
+            return Err("Picogent backend only launches its verified worker executable".to_owned());
+        }
+
+        let limits = WorkerLimits {
+            memory_bytes: spec.capabilities.memory_bytes,
+            process_count: spec.capabilities.process_count,
+            timeout: Duration::from_millis(spec.capabilities.timeout_ms),
+            output_bytes: spec.capabilities.output_bytes as usize,
+        }
+        .validate()?;
+        let workspace_root =
+            spec.capabilities.workspace_origin.as_deref().unwrap_or_else(|| Path::new("/"));
+        let external_paths = spec
+            .capabilities
+            .external_workspace_roots
+            .iter()
+            .map(|root| ApprovedExternalPath {
+                host_path: root.origin.clone(),
+                tool_path: root.alias.clone(),
+            })
+            .collect::<Vec<_>>();
+        let workspace = WorkspaceGrant::from_admitted_path_with_executables(
+            workspace_root,
+            spec.capabilities.workspace,
+            &external_paths,
+            &spec.capabilities.sensitive_read_paths,
+            &spec.executable_paths,
+        )?;
+        if workspace.external_workspace_roots()? != spec.capabilities.external_workspace_roots {
+            return Err("sandbox workspace roots changed after launch admission".to_owned());
+        }
+        let attestation = linux_lifetime_attestation(&spec.capabilities, limits);
+        SandboxRequirements::for_capabilities(&spec.capabilities).verify(&attestation)?;
+        let mut endpoint = create_broker_listener(&self.execution_id)?;
+        let broker = BrokerSocket::verify(&endpoint.socket_path)?;
+        let worker = VerifiedWorker::current_executable()?;
+        let bwrap = self.executor.bubblewrap().await?;
+        let plan = bubblewrap_arguments(bwrap, &worker, &workspace, &broker)?;
+        let cgroup = CgroupLease::create(limits)?;
+        let process = spawn_gated(plan, cgroup).await?;
+        let (broker_control, broker_task) =
+            start_dynamic_broker(endpoint.listener.take().expect("broker listener is present"));
+        let mut process = process;
+        let Some(stdin) = process.take_stdin() else {
+            let cleanup = process.terminate_and_reap().await;
+            let broker_cleanup = broker_control.shutdown().await;
+            let broker_task_cleanup =
+                broker_task.await.map_err(|error| error.to_string()).and_then(|result| result);
+            let error = append_cleanup_failure(
+                "sandbox worker stdin was not created".to_owned(),
+                cleanup,
+                "sandbox worker cleanup failed",
+            );
+            let error = append_cleanup_failure(error, broker_cleanup, "broker shutdown failed");
+            return Err(append_cleanup_failure(
+                error,
+                broker_task_cleanup,
+                "broker task cleanup failed",
+            ));
+        };
+        let Some(stdout) = process.take_stdout() else {
+            let cleanup = process.terminate_and_reap().await;
+            let broker_cleanup = broker_control.shutdown().await;
+            let broker_task_cleanup =
+                broker_task.await.map_err(|error| error.to_string()).and_then(|result| result);
+            let error = append_cleanup_failure(
+                "sandbox worker stdout was not created".to_owned(),
+                cleanup,
+                "sandbox worker cleanup failed",
+            );
+            let error = append_cleanup_failure(error, broker_cleanup, "broker shutdown failed");
+            return Err(append_cleanup_failure(
+                error,
+                broker_task_cleanup,
+                "broker task cleanup failed",
+            ));
+        };
+        let stderr_task =
+            process.take_stderr().map(|stream| tokio::spawn(drain_capped(stream, 64 * 1024)));
+        let worker = LinuxSandboxedWorker {
+            attestation,
+            worker_id: spec.worker.id.clone(),
+            session_id: spec.session_id.clone(),
+            tool: self.tool.clone(),
+            policy: self.policy.clone(),
+            execution_id: self.execution_id.clone(),
+            fence_generation: self.fence_generation,
+            process: Some(process),
+            stdin,
+            stdout,
+            broker_control,
+            broker_task: Some(broker_task),
+            broker_endpoint: Some(endpoint),
+            stderr_task,
+        };
+        SandboxWorkerLease::establish(&spec, self.backend_id(), Box::new(worker)).await
+    }
+}
+
+impl SandboxedWorker for LinuxSandboxedWorker {
+    fn attestation(&self) -> &SandboxAttestation {
+        &self.attestation
+    }
+
+    fn execute<'a>(
+        &'a mut self,
+        request: &'a WorkerRequest,
+        verify_call: &'a (dyn Fn(&SandboxCallAttestation) -> Result<(), String> + Send + Sync),
+    ) -> BoxFuture<'a, Result<neurust::tool::worker::WorkerResponse, String>> {
+        Box::pin(async move {
+            if request.tool.id != self.worker_id || request.session_id != self.session_id {
+                return Err("sandbox request does not match the launched worker".to_owned());
+            }
+            if request.execution_id != self.execution_id
+                || request.fence_generation != self.fence_generation
+            {
+                return Err("sandbox request does not match the execution fence".to_owned());
+            }
+            let grant = OwnedExecutionGrant {
+                policy: self.policy.clone(),
+                tool: self.tool.clone(),
+                execution_id: request.execution_id.clone(),
+                fence_generation: request.fence_generation,
+            };
+            self.broker_control.set_grant(Some(grant)).await?;
+            let broker_egress = broker_destinations(&self.policy, &self.tool);
+            let call_attestation = linux_call_attestation(request, &broker_egress);
+            let outcome = async {
+                verify_call(&call_attestation)?;
+                if self.process.is_none() {
+                    return Err("sandbox worker lease has already stopped".to_owned());
+                }
+                tokio::time::timeout(
+                    Duration::from_millis(request.capabilities.timeout_ms),
+                    async {
+                        write_request(&mut self.stdin, request).await?;
+                        read_response(&mut self.stdout, request).await
+                    },
+                )
+                .await
+                .map_err(|_| "sandbox worker timed out".to_owned())?
+            }
+            .await;
+            let revoke = self.broker_control.set_grant(None).await;
+            match (outcome, revoke) {
+                (Ok(response), Ok(())) => Ok(response),
+                (Err(error), Ok(())) => Err(error),
+                (Ok(_), Err(error)) => Err(format!("sandbox egress grant revoke failed: {error}")),
+                (Err(error), Err(revoke)) => {
+                    Err(format!("{error}; sandbox egress grant revoke failed: {revoke}"))
+                }
+            }
+        })
+    }
+
+    fn stop<'a>(&'a mut self) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(async move {
+            let mut errors = Vec::new();
+            let revoke = self.broker_control.set_grant(None).await;
+            let shutdown = self.broker_control.shutdown().await;
+            let process = match self.process.take() {
+                Some(process) => process.terminate_and_reap().await,
+                None => Ok(()),
+            };
+            if let Some(stderr_task) = self.stderr_task.take()
+                && let Err(error) = stderr_task.await
+            {
+                errors.push(format!("stderr drain task failed: {error}"));
+            }
+            let broker_task = match self.broker_task.take() {
+                Some(task) => {
+                    task.await.map_err(|error| error.to_string()).and_then(|result| result)
+                }
+                None => Ok(()),
+            };
+            self.broker_endpoint.take();
+            if let Err(error) = revoke {
+                errors.push(format!("egress grant revoke failed: {error}"));
+            }
+            if let Err(error) = shutdown {
+                errors.push(format!("broker shutdown failed: {error}"));
+            }
+            if let Err(error) = process {
+                errors.push(format!("worker cleanup failed: {error}"));
+            }
+            if let Err(error) = broker_task {
+                errors.push(format!("broker task cleanup failed: {error}"));
+            }
+            if errors.is_empty() { Ok(()) } else { Err(errors.join("; ")) }
+        })
+    }
+}
+
+fn linux_call_attestation(
+    request: &WorkerRequest,
+    broker_egress: &[NetworkDestination],
+) -> SandboxCallAttestation {
+    let mut controls =
+        vec![SandboxControl::NoDirectNetwork, SandboxControl::Timeout, SandboxControl::OutputLimit];
+    if !broker_egress.is_empty() {
+        controls.push(SandboxControl::BrokeredEgress);
+    }
+    SandboxCallAttestation {
+        backend_id: "linux.bubblewrap-cgroup-v2".to_owned(),
+        execution_id: request.execution_id.clone(),
+        fence_generation: request.fence_generation,
+        call_id: request.call_id.clone(),
+        controls: controls.into_iter().collect(),
+        egress: broker_egress.to_vec(),
+        timeout_ms: request.capabilities.timeout_ms,
+        output_bytes: request.capabilities.output_bytes,
+    }
+}
+
 #[derive(Clone)]
 struct OwnedExecutionGrant {
     policy: neurust::permission::ToolAccessPolicy,
@@ -1825,8 +2074,8 @@ impl BrokerControl {
         self.commands
             .send(BrokerCommand::SetGrant(grant, acknowledged))
             .await
-            .map_err(|_| "browser egress broker stopped".to_owned())?;
-        wait.await.map_err(|_| "browser egress broker stopped before grant change".to_owned())
+            .map_err(|_| "sandbox egress broker stopped".to_owned())?;
+        wait.await.map_err(|_| "sandbox egress broker stopped before grant change".to_owned())
     }
 
     async fn shutdown(&self) -> Result<(), String> {
@@ -1834,8 +2083,8 @@ impl BrokerControl {
         self.commands
             .send(BrokerCommand::Shutdown(acknowledged))
             .await
-            .map_err(|_| "browser egress broker stopped".to_owned())?;
-        wait.await.map_err(|_| "browser egress broker stopped before shutdown".to_owned())
+            .map_err(|_| "sandbox egress broker stopped".to_owned())?;
+        wait.await.map_err(|_| "sandbox egress broker stopped before shutdown".to_owned())
     }
 }
 
@@ -1891,7 +2140,7 @@ fn start_dynamic_broker(
                 }
                 Some(result) = connections.join_next(), if !connections.is_empty() => {
                     if let Err(error) = result {
-                        tracing::debug!(target: "picogent::worker", %error, "browser broker connection task failed");
+                        tracing::debug!(target: "picogent::worker", %error, "egress broker connection task failed");
                     }
                 }
             }
