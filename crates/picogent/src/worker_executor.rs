@@ -12,17 +12,20 @@ use crate::worker_sandbox::execution_route;
 use crate::worker_sandbox::{
     BrokerSocket, CgroupLease, GatedWorker, VerifiedBubblewrap, VerifiedWorker, WorkerLimits,
     WorkspaceGrant, bubblewrap_arguments, bubblewrap_checkpoint_arguments,
-    bubblewrap_git_status_arguments, bubblewrap_shell_job_arguments, spawn_gated,
+    bubblewrap_git_status_arguments, bubblewrap_mcp_arguments, bubblewrap_shell_job_arguments,
+    spawn_gated,
 };
 use futures_util::future::BoxFuture;
 use neurust::error::Error;
 use neurust::sandbox::{
     SandboxAttestation, SandboxBackend, SandboxCallAttestation, SandboxCallRequirements,
-    SandboxControl, SandboxLaunchSpec, SandboxRequirements, SandboxWorkerLease, SandboxedWorker,
+    SandboxControl, SandboxLaunchSpec, SandboxRequirements, SandboxWorkerKind, SandboxWorkerLease,
+    SandboxedWorker,
 };
 use neurust::tool::worker::{
-    CapabilityManifest, PROTOCOL_VERSION, WorkerOutcome, WorkerRequest, WorkspaceAccess,
-    read_response, write_request,
+    CapabilityManifest, McpCallScope, McpServerSpec, PROTOCOL_VERSION, WorkerOutcome,
+    WorkerRequest, WorkspaceAccess, read_mcp_response, read_response, write_mcp_request,
+    write_request,
 };
 use neurust::tool::{
     ApprovedExternalPath, NetworkDestination, Tool, ToolContext, ToolExecutionCapabilities,
@@ -52,6 +55,7 @@ struct LinuxSandboxBackend<'a> {
 
 struct LinuxSandboxedWorker {
     attestation: SandboxAttestation,
+    kind: SandboxWorkerKind,
     worker_id: String,
     session_id: String,
     tool: String,
@@ -454,8 +458,10 @@ impl LinuxSandboxExecutor {
         )?;
 
         let spec = SandboxLaunchSpec {
-            session_id: request.session_id.clone(),
-            worker: request.tool.clone(),
+            kind: SandboxWorkerKind::Tool {
+                session_id: request.session_id.clone(),
+                worker: request.tool.clone(),
+            },
             capabilities: request.capabilities.clone(),
             executable: std::env::current_exe()
                 .map_err(|error| format!("cannot resolve Picogent executable: {error}"))?,
@@ -1054,8 +1060,10 @@ impl LinuxSandboxExecutor {
             |_| "sandbox browser worker timed out during sandbox verification".to_owned(),
         )??;
         let spec = SandboxLaunchSpec {
-            session_id: request.session_id.clone(),
-            worker: request.tool.clone(),
+            kind: SandboxWorkerKind::Tool {
+                session_id: request.session_id.clone(),
+                worker: request.tool.clone(),
+            },
             capabilities: request.capabilities.clone(),
             executable: std::env::current_exe()
                 .map_err(|error| format!("cannot resolve Picogent executable: {error}"))?,
@@ -1171,8 +1179,6 @@ async fn start_mcp_transport(
     workspace_root: &Path,
     default_timeout: Duration,
 ) -> Result<Box<dyn neurust::mcp::transport::Transport>, String> {
-    use neurust::tool::worker::{McpServerSpec, WorkspaceAccess};
-
     if config.server_url.is_some() {
         return Err(
             "remote HTTP MCP bootstrap is not enabled by the sandboxed stdio transport".into()
@@ -1240,120 +1246,76 @@ async fn start_mcp_transport(
         process_count: config.process_count.unwrap_or(neurust::config::DEFAULT_MCP_PROCESS_COUNT),
         timeout_ms,
     };
-    let limits = WorkerLimits {
+    let capabilities = CapabilityManifest {
+        workspace: WorkspaceAccess::ReadWrite,
+        workspace_origin: Some(workspace_root.clone()),
+        external_workspace_roots: Vec::new(),
+        sensitive_read_paths: Vec::new(),
+        allow_hardlink_writes,
+        egress: Vec::new(),
+        timeout_ms: Duration::from_secs(86_400).as_millis() as u64,
         memory_bytes: spec.memory_bytes,
         process_count: spec.process_count,
-        timeout: Duration::from_secs(86_400),
-        output_bytes: 16 * 1024 * 1024,
-    }
-    .validate()?;
-    let execution_id = format!("mcp_host_{}", neurust::id::ascending());
-    let mut endpoint = create_broker_listener(&execution_id)?;
-    let broker_socket = BrokerSocket::verify(&endpoint.socket_path)?;
-    let workspace = WorkspaceGrant::from_admitted_path_with_executables(
-        &workspace_root,
-        WorkspaceAccess::ReadWrite,
-        &[],
-        &[],
-        &[program],
-    )?;
-    let worker = VerifiedWorker::current_executable()?;
-    let bwrap = executor.bubblewrap().await?;
-    let plan = crate::worker_sandbox::bubblewrap_mcp_arguments(
-        bwrap,
-        &worker,
-        &workspace,
-        &broker_socket,
-    )?;
-    let cgroup = CgroupLease::create(limits)?;
-    let mut process = spawn_gated(plan, cgroup).await?;
-    let stdin = process.take_stdin().ok_or("MCP worker stdin is missing")?;
-    let stdout = process.take_stdout().ok_or("MCP worker stdout is missing")?;
-    let stderr_task =
-        process.take_stderr().map(|stream| tokio::spawn(drain_capped(stream, 64 * 1024)));
-    let (broker_control, broker_task) =
-        start_dynamic_broker(endpoint.listener.take().expect("broker listener is present"));
+        output_bytes: 4 * 1024 * 1024,
+    };
+    let executable = std::env::current_exe()
+        .map_err(|error| format!("cannot resolve Picogent executable: {error}"))?;
+    let backend = LinuxSandboxBackend { executor, tool: "mcp".to_owned() };
+    let requirements = SandboxRequirements::for_capabilities(&capabilities);
+    backend.verify_backend(&requirements).await?;
+    let launch = SandboxLaunchSpec {
+        kind: SandboxWorkerKind::McpServer { server: spec.clone() },
+        capabilities,
+        executable,
+        arguments: vec!["__mcp_worker".to_owned()],
+        environment: Vec::new(),
+        executable_paths: vec![program],
+        working_directory: None,
+    };
+    let lease = backend.launch(launch).await?;
     Ok(Box::new(SandboxedMcpTransport {
         spec,
-        state: tokio::sync::Mutex::new(Some(McpWorkerSession {
-            process: Some(process),
-            stdin,
-            stdout,
-            broker_control,
-            broker_task: Some(broker_task),
-            endpoint: Some(endpoint),
-            stderr_task,
-        })),
+        lease: Arc::new(tokio::sync::Mutex::new(Some(lease))),
+        closed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         next_fence: std::sync::atomic::AtomicU64::new(1),
         next_notification_id: std::sync::atomic::AtomicU64::new(1),
     }))
 }
 
 #[cfg(target_os = "linux")]
-struct McpWorkerSession {
-    process: Option<GatedWorker>,
-    stdin: tokio::process::ChildStdin,
-    stdout: tokio::process::ChildStdout,
-    broker_control: BrokerControl,
-    broker_task: Option<tokio::task::JoinHandle<Result<(), String>>>,
-    endpoint: Option<BrokerEndpoint>,
-    stderr_task: Option<tokio::task::JoinHandle<()>>,
-}
-
-#[cfg(target_os = "linux")]
-impl McpWorkerSession {
-    async fn shutdown(mut self) -> Result<(), String> {
-        use tokio::io::AsyncWriteExt;
-
-        let mut cleanup_errors = Vec::new();
-        if let Err(error) = self.broker_control.set_grant(None).await {
-            cleanup_errors.push(format!("MCP egress grant revocation failed: {error}"));
-        }
-        let broker_shutdown = self.broker_control.shutdown().await;
-        if let Err(error) = broker_shutdown {
-            cleanup_errors.push(format!("MCP egress broker shutdown failed: {error}"));
-        }
-        self.endpoint.take();
-        let process_result = match self.process.take() {
-            Some(process) => match self.stdin.shutdown().await {
-                Ok(()) => process.wait_and_reap(Duration::from_secs(3)).await.map(|_| ()),
-                Err(error) => Err(append_cleanup_failure(
-                    format!("cannot close MCP worker stdin: {error}"),
-                    process.terminate_and_reap().await,
-                    "MCP worker cleanup failed",
-                )),
-            },
-            None => Ok(()),
-        };
-        if let Some(task) = self.broker_task.take() {
-            match task.await {
-                Ok(Ok(())) => {}
-                Ok(Err(error)) => {
-                    cleanup_errors.push(format!("MCP egress broker task failed: {error}"));
-                }
-                Err(error) => {
-                    cleanup_errors.push(format!("MCP egress broker join failed: {error}"))
-                }
-            }
-        }
-        if let Err(error) = process_result {
-            cleanup_errors.push(format!("MCP worker cleanup failed: {error}"));
-        }
-        if let Some(task) = self.stderr_task.take()
-            && let Err(error) = task.await
-        {
-            cleanup_errors.push(format!("MCP worker stderr task failed: {error}"));
-        }
-        if cleanup_errors.is_empty() { Ok(()) } else { Err(cleanup_errors.join("; ")) }
-    }
-}
-
-#[cfg(target_os = "linux")]
 struct SandboxedMcpTransport {
-    spec: neurust::tool::worker::McpServerSpec,
-    state: tokio::sync::Mutex<Option<McpWorkerSession>>,
+    spec: McpServerSpec,
+    lease: Arc<tokio::sync::Mutex<Option<SandboxWorkerLease>>>,
+    closed: Arc<std::sync::atomic::AtomicBool>,
     next_fence: std::sync::atomic::AtomicU64,
     next_notification_id: std::sync::atomic::AtomicU64,
+}
+
+#[cfg(target_os = "linux")]
+struct McpLeaseCallGuard {
+    lease: Arc<tokio::sync::Mutex<Option<SandboxWorkerLease>>>,
+    closed: Arc<std::sync::atomic::AtomicBool>,
+    completed: bool,
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for McpLeaseCallGuard {
+    fn drop(&mut self) {
+        if self.completed {
+            return;
+        }
+        self.closed.store(true, std::sync::atomic::Ordering::Release);
+        let lease = Arc::clone(&self.lease);
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(async move {
+                if let Some(mut worker) = lease.lock().await.take()
+                    && let Err(error) = worker.stop().await
+                {
+                    tracing::error!(target: "picogent::sandbox", %error, "MCP worker cleanup failed after call cancellation");
+                }
+            });
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -1365,10 +1327,11 @@ impl SandboxedMcpTransport {
         params: Option<Value>,
         context: Option<&neurust::mcp::transport::CallContext>,
     ) -> Result<Value, String> {
-        use neurust::tool::worker::{
-            McpCallScope, McpWorkerOutcome, McpWorkerRequest, read_mcp_response, write_mcp_request,
-        };
+        use neurust::tool::worker::{McpWorkerOutcome, McpWorkerRequest};
 
+        if self.closed.load(std::sync::atomic::Ordering::Acquire) {
+            return Err("MCP worker is closed".to_owned());
+        }
         if id == 0 {
             return Err("MCP request id must be nonzero".into());
         }
@@ -1380,95 +1343,109 @@ impl SandboxedMcpTransport {
             (_, Some(_)) => return Err("only MCP tools/call may receive egress authority".into()),
             _ => {}
         }
-        if let Some(context) = context
-            && !context.egress_policy.tools.is_empty()
-        {
-            let grant = context
-                .egress_policy
-                .tools
-                .iter()
-                .find(|grant| grant.name == context.tool)
-                .ok_or_else(|| "scheduled MCP call has no exact tool resource grant".to_owned())?;
-            if self.spec.memory_bytes > grant.memory_bytes
-                || self.spec.process_count > grant.process_count
-            {
-                return Err(format!(
-                    "scheduled MCP grant for `{}` is below its persistent server ceiling; lower that server's memoryBytes/processCount or raise the task grant",
-                    context.tool
-                ));
+        let mut broker_egress = Vec::new();
+        if let Some(context) = context {
+            broker_egress = broker_destinations(&context.egress_policy, &context.tool);
+            if !context.egress_policy.tools.is_empty() {
+                let grant = context
+                    .egress_policy
+                    .tools
+                    .iter()
+                    .find(|grant| grant.name == context.tool)
+                    .ok_or_else(|| {
+                        "scheduled MCP call has no exact tool resource grant".to_owned()
+                    })?;
+                if self.spec.memory_bytes > grant.memory_bytes
+                    || self.spec.process_count > grant.process_count
+                {
+                    return Err(format!(
+                        "scheduled MCP grant for `{}` is below its persistent server ceiling; lower that server's memoryBytes/processCount or raise the task grant",
+                        context.tool
+                    ));
+                }
             }
         }
-        let mut session_guard = self.state.lock().await;
-        let session = session_guard.as_mut().ok_or_else(|| "MCP worker is closed".to_owned())?;
-        let (scope, grant) = if let Some(context) = context {
-            let fence_generation = self
-                .next_fence
-                .try_update(
-                    std::sync::atomic::Ordering::AcqRel,
-                    std::sync::atomic::Ordering::Acquire,
-                    |current| current.checked_add(1),
-                )
-                .map_err(|_| "MCP worker call fence exhausted".to_owned())?;
-            let execution_id = format!("mcp_call_{}", neurust::id::ascending());
-            (
-                Some(McpCallScope {
-                    execution_id: execution_id.clone(),
-                    fence_generation,
-                    timeout_ms: self.spec.timeout_ms,
-                }),
-                Some(OwnedExecutionGrant {
-                    policy: context.egress_policy.clone(),
-                    tool: context.tool.clone(),
-                    execution_id,
-                    fence_generation,
-                }),
+        let fence_generation = self
+            .next_fence
+            .try_update(
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+                |current| current.checked_add(1),
             )
-        } else {
-            (None, None)
+            .map_err(|_| "MCP worker call fence exhausted".to_owned())?;
+        let execution_id = format!("mcp_call_{}", neurust::id::ascending());
+        let (session_id, call_id, tool) = match context {
+            Some(context) => {
+                (context.session_id.clone(), context.call_id.clone(), context.tool.clone())
+            }
+            None => (
+                format!("mcp_{}", self.spec.server_id),
+                format!("mcp_internal_{id}"),
+                "mcp.bootstrap".to_owned(),
+            ),
         };
-        if let Err(error) = session.broker_control.set_grant(grant).await {
-            let cleanup = match session_guard.take() {
-                Some(session) => session.shutdown().await,
-                None => Ok(()),
-            };
-            return Err(append_cleanup_failure(error, cleanup, "MCP worker shutdown failed"));
-        }
         let request = McpWorkerRequest {
             protocol: neurust::tool::worker::PROTOCOL_VERSION,
             request_id: id,
             method: method.to_owned(),
             params,
             server: self.spec.clone(),
-            call: scope,
+            call: McpCallScope {
+                session_id,
+                execution_id: execution_id.clone(),
+                fence_generation,
+                call_id,
+                tool: tool.clone(),
+                egress: broker_egress.clone(),
+                timeout_ms: self.spec.timeout_ms,
+                output_bytes: 4 * 1024 * 1024,
+            },
         };
-        let exchange = async {
-            write_mcp_request(&mut session.stdin, &request).await?;
-            let response = read_mcp_response(&mut session.stdout, &request).await?;
-            match response.outcome {
+        let call_requirements = SandboxCallRequirements::for_mcp(&request, broker_egress);
+        let backend_id = "linux.bubblewrap-cgroup-v2";
+        let verify_call = move |attestation: &SandboxCallAttestation| {
+            if attestation.backend_id == backend_id {
+                Ok(())
+            } else {
+                Err("sandbox MCP call attests an unexpected backend".to_owned())
+            }
+        };
+        let mut lease_guard = self.lease.lock().await;
+        if self.closed.load(std::sync::atomic::Ordering::Acquire) {
+            return Err("MCP worker is closed".to_owned());
+        }
+        let mut call_guard = McpLeaseCallGuard {
+            lease: Arc::clone(&self.lease),
+            closed: Arc::clone(&self.closed),
+            completed: false,
+        };
+        let lease = lease_guard.as_mut().ok_or_else(|| "MCP worker is closed".to_owned())?;
+        let timeout = Duration::from_millis(self.spec.timeout_ms);
+        let result = match tokio::time::timeout(
+            timeout,
+            lease.execute_mcp(&request, &call_requirements, &verify_call),
+        )
+        .await
+        {
+            Ok(Ok(response)) => match response.outcome {
                 McpWorkerOutcome::Completed { result } => Ok(result),
                 McpWorkerOutcome::Failed { message } => Err(message),
-            }
-        };
-        let result = tokio::time::timeout(Duration::from_millis(self.spec.timeout_ms), exchange)
-            .await
-            .map_err(|_| "sandboxed MCP request timed out".to_owned())
-            .and_then(|result| result);
-        let revoke = session.broker_control.set_grant(None).await;
-        let result = match (result, revoke) {
-            (Ok(value), Ok(())) => Ok(value),
-            (Err(error), Err(revoke_error)) => {
-                Err(format!("{error}; MCP egress grant revocation failed: {revoke_error}"))
-            }
-            (Err(error), Ok(())) => Err(error),
-            (_, Err(error)) => Err(error),
+            },
+            Ok(Err(error)) => Err(error),
+            Err(_) => Err("sandboxed MCP request timed out".to_owned()),
         };
         match result {
-            Ok(value) => Ok(value),
+            Ok(value) => {
+                call_guard.completed = true;
+                Ok(value)
+            }
             Err(error) => {
-                let cleanup = match session_guard.take() {
-                    Some(session) => session.shutdown().await,
+                self.closed.store(true, std::sync::atomic::Ordering::Release);
+                let cleanup = match lease_guard.take() {
+                    Some(mut lease) => lease.stop().await,
                     None => Ok(()),
                 };
+                call_guard.completed = true;
                 Err(append_cleanup_failure(error, cleanup, "MCP worker shutdown failed"))
             }
         }
@@ -1508,8 +1485,9 @@ impl neurust::mcp::transport::Transport for SandboxedMcpTransport {
 
     fn close<'a>(&'a self) -> BoxFuture<'a, ()> {
         Box::pin(async move {
-            if let Some(session) = self.state.lock().await.take() {
-                if let Err(error) = session.shutdown().await {
+            self.closed.store(true, std::sync::atomic::Ordering::Release);
+            if let Some(mut lease) = self.lease.lock().await.take() {
+                if let Err(error) = lease.stop().await {
                     tracing::error!(target: "picogent::sandbox", %error, "MCP worker cleanup failed during close");
                 }
             }
@@ -1742,13 +1720,33 @@ impl SandboxBackend for LinuxSandboxBackend<'_> {
 
 impl LinuxSandboxBackend<'_> {
     async fn launch_worker(&self, spec: SandboxLaunchSpec) -> Result<SandboxWorkerLease, String> {
-        if spec.session_id.is_empty() || spec.worker.id.is_empty() {
-            return Err("sandbox launch identity is empty".to_owned());
-        }
-        if spec.arguments != ["__worker"]
-            || !spec.environment.is_empty()
-            || spec.working_directory.is_some()
-        {
+        let (worker_id, session_id) = match &spec.kind {
+            SandboxWorkerKind::Tool { session_id, worker } => {
+                if session_id.is_empty() || worker.id.is_empty() || spec.arguments != ["__worker"] {
+                    return Err(
+                        "sandbox worker launch identity or entrypoint is invalid".to_owned()
+                    );
+                }
+                (worker.id.clone(), session_id.clone())
+            }
+            SandboxWorkerKind::McpServer { server } => {
+                if server.server_id.is_empty()
+                    || server.workspace != spec.capabilities.workspace
+                    || server.memory_bytes > spec.capabilities.memory_bytes
+                    || server.process_count > spec.capabilities.process_count
+                    || server.timeout_ms > spec.capabilities.timeout_ms
+                    || server.command.first().map(String::as_str)
+                        != Some("/run/agent/executables/0")
+                    || spec.executable_paths.len() != 1
+                    || spec.arguments != ["__mcp_worker"]
+                {
+                    return Err("sandbox MCP launch identity, resources, or entrypoint is invalid"
+                        .to_owned());
+                }
+                (server.server_id.clone(), format!("mcp_{}", server.server_id))
+            }
+        };
+        if !spec.environment.is_empty() || spec.working_directory.is_some() {
             return Err("Picogent worker launch contains unsupported host settings".to_owned());
         }
         let expected_executable = spec
@@ -1797,7 +1795,14 @@ impl LinuxSandboxBackend<'_> {
         let broker = BrokerSocket::verify(&endpoint.socket_path)?;
         let worker = VerifiedWorker::current_executable()?;
         let bwrap = self.executor.bubblewrap().await?;
-        let plan = bubblewrap_arguments(bwrap, &worker, &workspace, &broker)?;
+        let plan = match &spec.kind {
+            SandboxWorkerKind::Tool { .. } => {
+                bubblewrap_arguments(bwrap, &worker, &workspace, &broker)?
+            }
+            SandboxWorkerKind::McpServer { .. } => {
+                bubblewrap_mcp_arguments(bwrap, &worker, &workspace, &broker)?
+            }
+        };
         let cgroup = CgroupLease::create(limits)?;
         let process = spawn_gated(plan, cgroup).await?;
         let (broker_control, broker_task) =
@@ -1841,8 +1846,9 @@ impl LinuxSandboxBackend<'_> {
             process.take_stderr().map(|stream| tokio::spawn(drain_capped(stream, 64 * 1024)));
         let worker = LinuxSandboxedWorker {
             attestation,
-            worker_id: spec.worker.id.clone(),
-            session_id: spec.session_id.clone(),
+            kind: spec.kind.clone(),
+            worker_id,
+            session_id,
             tool: self.tool.clone(),
             process: Some(process),
             stdin,
@@ -1868,6 +1874,9 @@ impl SandboxedWorker for LinuxSandboxedWorker {
         verify_call: &'a (dyn Fn(&SandboxCallAttestation) -> Result<(), String> + Send + Sync),
     ) -> BoxFuture<'a, Result<neurust::tool::worker::WorkerResponse, String>> {
         Box::pin(async move {
+            if !matches!(self.kind, SandboxWorkerKind::Tool { .. }) {
+                return Err("sandbox lease requires typed MCP calls".to_owned());
+            }
             if request.tool.id != self.worker_id || request.session_id != self.session_id {
                 return Err("sandbox request does not match the launched worker".to_owned());
             }
@@ -1905,6 +1914,54 @@ impl SandboxedWorker for LinuxSandboxedWorker {
                 (Ok(_), Err(error)) => Err(format!("sandbox egress grant revoke failed: {error}")),
                 (Err(error), Err(revoke)) => {
                     Err(format!("{error}; sandbox egress grant revoke failed: {revoke}"))
+                }
+            }
+        })
+    }
+
+    fn execute_mcp<'a>(
+        &'a mut self,
+        request: &'a neurust::tool::worker::McpWorkerRequest,
+        requirements: &'a SandboxCallRequirements,
+        verify_call: &'a (dyn Fn(&SandboxCallAttestation) -> Result<(), String> + Send + Sync),
+    ) -> BoxFuture<'a, Result<neurust::tool::worker::McpWorkerResponse, String>> {
+        Box::pin(async move {
+            if !matches!(self.kind, SandboxWorkerKind::McpServer { .. }) {
+                return Err("sandbox lease requires typed tool calls".to_owned());
+            }
+            requirements.verify_mcp_request(request)?;
+            let broker_egress = requirements.egress.clone();
+            let policy = policy_for_destinations(&request.call.tool, &broker_egress);
+            let grant = OwnedExecutionGrant {
+                policy,
+                tool: request.call.tool.clone(),
+                execution_id: request.call.execution_id.clone(),
+                fence_generation: request.call.fence_generation,
+            };
+            self.broker_control.set_grant(Some(grant)).await?;
+            let call_attestation = linux_mcp_call_attestation(&request.call, &broker_egress);
+            let outcome = async {
+                verify_call(&call_attestation)?;
+                if self.process.is_none() {
+                    return Err("sandbox MCP worker lease has already stopped".to_owned());
+                }
+                tokio::time::timeout(Duration::from_millis(requirements.timeout_ms), async {
+                    write_mcp_request(&mut self.stdin, request).await?;
+                    read_mcp_response(&mut self.stdout, request).await
+                })
+                .await
+                .map_err(|_| "sandbox MCP worker request timed out".to_owned())?
+            }
+            .await;
+            let revoke = self.broker_control.set_grant(None).await;
+            match (outcome, revoke) {
+                (Ok(response), Ok(())) => Ok(response),
+                (Err(error), Ok(())) => Err(error),
+                (Ok(_), Err(error)) => {
+                    Err(format!("sandbox MCP egress grant revoke failed: {error}"))
+                }
+                (Err(error), Err(revoke)) => {
+                    Err(format!("{error}; sandbox MCP egress grant revoke failed: {revoke}"))
                 }
             }
         })
@@ -1959,13 +2016,38 @@ fn linux_call_attestation(
     }
     SandboxCallAttestation {
         backend_id: "linux.bubblewrap-cgroup-v2".to_owned(),
+        session_id: request.session_id.clone(),
         execution_id: request.execution_id.clone(),
         fence_generation: request.fence_generation,
         call_id: request.call_id.clone(),
+        tool: request.tool.id.clone(),
         controls: controls.into_iter().collect(),
         egress: broker_egress.to_vec(),
         timeout_ms: request.capabilities.timeout_ms,
         output_bytes: request.capabilities.output_bytes,
+    }
+}
+
+fn linux_mcp_call_attestation(
+    call: &McpCallScope,
+    broker_egress: &[NetworkDestination],
+) -> SandboxCallAttestation {
+    let mut controls =
+        vec![SandboxControl::NoDirectNetwork, SandboxControl::Timeout, SandboxControl::OutputLimit];
+    if !broker_egress.is_empty() {
+        controls.push(SandboxControl::BrokeredEgress);
+    }
+    SandboxCallAttestation {
+        backend_id: "linux.bubblewrap-cgroup-v2".to_owned(),
+        session_id: call.session_id.clone(),
+        execution_id: call.execution_id.clone(),
+        fence_generation: call.fence_generation,
+        call_id: call.call_id.clone(),
+        tool: call.tool.clone(),
+        controls: controls.into_iter().collect(),
+        egress: broker_egress.to_vec(),
+        timeout_ms: call.timeout_ms,
+        output_bytes: call.output_bytes,
     }
 }
 
