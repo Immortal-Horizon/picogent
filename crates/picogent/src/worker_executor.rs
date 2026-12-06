@@ -1148,6 +1148,7 @@ fn linux_lifetime_attestation(
     capabilities: &CapabilityManifest,
     limits: WorkerLimits,
 ) -> SandboxAttestation {
+    let requirements = SandboxRequirements::for_capabilities(capabilities);
     let mut controls = vec![
         SandboxControl::WorkspaceBoundary,
         SandboxControl::NoDirectNetwork,
@@ -1171,7 +1172,7 @@ fn linux_lifetime_attestation(
     SandboxAttestation::new(
         "linux.bubblewrap-cgroup-v2",
         controls,
-        capabilities.workspace,
+        &requirements,
         limits.memory_bytes,
         limits.process_count,
         limits.timeout.as_millis().try_into().unwrap_or(u64::MAX),
