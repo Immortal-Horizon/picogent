@@ -867,7 +867,7 @@ fn validated_external_mount_path(path: &Path) -> Result<PathBuf, String> {
 }
 
 fn fixed_runtime_directory(path: &Path) -> bool {
-    ["/etc", "/etc/ssl", "/opt", "/workspace", "/run", "/run/picogent", "/tmp", "/proc", "/dev"]
+    ["/etc", "/etc/ssl", "/opt", "/workspace", "/run", "/run/agent", "/tmp", "/proc", "/dev"]
         .iter()
         .any(|directory| path == Path::new(directory))
 }
@@ -1946,9 +1946,7 @@ pub(crate) fn bubblewrap_git_status_arguments(
         "--dir",
         "/run",
         "--dir",
-        "/run/picogent",
-        "--dir",
-        "/run/agent",
+        neurust::tool::worker::linux_runtime::DIRECTORY,
     ]
     .into_iter()
     .map(Into::into)
@@ -1960,7 +1958,7 @@ pub(crate) fn bubblewrap_git_status_arguments(
         root.as_os_str().to_owned(),
         "/workspace".into(),
         "--dir".into(),
-        "/run/agent/executables".into(),
+        neurust::tool::worker::linux_runtime::EXECUTABLES_DIRECTORY.into(),
         "--ro-bind-fd".into(),
         workspace.executable_files[0].source.as_raw_fd().to_string().into(),
         workspace.executable_files[0].mount_path.as_os_str().to_owned(),
@@ -2036,16 +2034,18 @@ fn bubblewrap_arguments_with_entrypoint(
         "--dir",
         "/run",
         "--dir",
-        "/run/picogent",
-        "--dir",
-        "/run/agent",
+        neurust::tool::worker::linux_runtime::DIRECTORY,
     ]
     .into_iter()
     .map(Into::into)
     .collect();
 
     append_runtime_mounts(&mut args);
-    args.extend(["--ro-bind".into(), worker.0.as_os_str().into(), "/run/picogent/worker".into()]);
+    args.extend([
+        "--ro-bind".into(),
+        worker.0.as_os_str().into(),
+        neurust::tool::worker::linux_runtime::WORKER_EXECUTABLE.into(),
+    ]);
     match (workspace.access, workspace.root.as_ref()) {
         (WorkspaceAccess::ReadOnly, Some(root)) => {
             args.extend(["--ro-bind".into(), root.as_os_str().into(), "/workspace".into()])
@@ -2182,7 +2182,7 @@ fn bubblewrap_arguments_with_entrypoint(
         args.extend([
             "--bind".into(),
             broker.0.as_os_str().into(),
-            "/run/picogent/broker.sock".into(),
+            neurust::tool::worker::linux_runtime::EGRESS_BROKER_SOCKET.into(),
         ]);
     }
     args.extend([
@@ -2198,7 +2198,7 @@ fn bubblewrap_arguments_with_entrypoint(
         "--chdir".into(),
         if workspace.access == WorkspaceAccess::None { "/tmp" } else { "/workspace" }.into(),
         "--".into(),
-        "/run/picogent/worker".into(),
+        neurust::tool::worker::linux_runtime::WORKER_EXECUTABLE.into(),
         entrypoint.into(),
     ]);
     #[cfg(target_os = "linux")]
@@ -2847,7 +2847,7 @@ mod tests {
             Path::new("workspace/file.txt"),
             Path::new("/workspace/../../etc/passwd"),
             Path::new("/tmp/worker-file"),
-            Path::new("/run/picogent/broker.sock"),
+            Path::new(neurust::tool::worker::linux_runtime::EGRESS_BROKER_SOCKET),
         ] {
             assert!(
                 validated_external_mount_path(invalid).is_err(),
@@ -2944,7 +2944,10 @@ mod tests {
                 .any(|triple| triple == ["--bind", workspace.to_str().unwrap(), "/workspace"]),
             "a read-only capability must never create a writable workspace bind"
         );
-        assert!(args.ends_with(&["/run/picogent/worker".to_owned(), "__worker".to_owned()]));
+        assert!(args.ends_with(&[
+            neurust::tool::worker::linux_runtime::WORKER_EXECUTABLE.to_owned(),
+            "__worker".to_owned()
+        ]));
 
         let job_plan = bubblewrap_shell_job_arguments(
             &VerifiedBubblewrap(directory.path().join("bwrap")),
@@ -2955,7 +2958,10 @@ mod tests {
         .expect("fixed shell-job command plan");
         let job_args =
             job_plan.args.iter().map(|arg| arg.to_string_lossy().into_owned()).collect::<Vec<_>>();
-        assert!(job_args.ends_with(&["/run/picogent/worker".to_owned(), "__shell_job".to_owned()]));
+        assert!(job_args.ends_with(&[
+            neurust::tool::worker::linux_runtime::WORKER_EXECUTABLE.to_owned(),
+            "__shell_job".to_owned()
+        ]));
 
         #[cfg(target_os = "linux")]
         {
@@ -2993,13 +2999,15 @@ mod tests {
             assert!(checkpoint_args.windows(3).any(|triple| {
                 triple == ["--bind", workspace.to_str().unwrap(), workspace.to_str().unwrap()]
             }));
-            assert!(!checkpoint_args.iter().any(|arg| arg == "/run/picogent/broker.sock"));
             assert!(
-                checkpoint_args.ends_with(&[
-                    "/run/picogent/worker".to_owned(),
-                    "__checkpoint_worker".to_owned(),
-                ])
+                !checkpoint_args.iter().any(|arg| {
+                    arg == neurust::tool::worker::linux_runtime::EGRESS_BROKER_SOCKET
+                })
             );
+            assert!(checkpoint_args.ends_with(&[
+                neurust::tool::worker::linux_runtime::WORKER_EXECUTABLE.to_owned(),
+                "__checkpoint_worker".to_owned(),
+            ]));
         }
     }
 
