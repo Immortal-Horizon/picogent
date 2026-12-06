@@ -114,9 +114,35 @@ pub struct TaskPolicy {
     /// This weakens the workspace-only damage boundary and is off by default.
     #[serde(default)]
     pub allow_hardlink_writes: bool,
+    /// Canonical absolute Markdown files whose contents are snapshotted by
+    /// the client when this task configuration is explicitly reloaded.
+    #[serde(default)]
+    pub instruction_files: Vec<String>,
     #[serde(default)]
     pub tools: Vec<ToolGrant>,
 }
+
+/// Client-read instruction bytes bound to one task configuration generation.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct InstructionFileSnapshot {
+    pub task_id: String,
+    pub path: String,
+    pub contents: String,
+}
+
+/// Durable task generation entry, including its immutable instruction inputs.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct StoredTask {
+    pub task: TaskDefinition,
+    #[serde(default)]
+    pub instruction_files: Vec<InstructionFileSnapshot>,
+}
+
+pub const MAX_TASK_INSTRUCTION_FILES: usize = 16;
+pub const MAX_TASK_INSTRUCTION_BYTES: usize = 256 * 1024;
+pub const MAX_TASK_INSTRUCTION_FILE_BYTES: usize = 64 * 1024;
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -244,6 +270,7 @@ pub fn validate(file: &TaskFile) -> Result<(), String> {
         if !ids.insert(task.id.as_str()) {
             return Err(format!("duplicate task id {:?}", task.id));
         }
+        validate_instruction_file_grants(task)?;
         if task.prompt.trim().is_empty() {
             return Err(format!("task {:?} has an empty prompt", task.id));
         }
@@ -373,6 +400,34 @@ pub fn validate(file: &TaskFile) -> Result<(), String> {
             .map_err(|error| format!("task {:?} workspace is inaccessible: {error}", task.id))?;
         if !canonical.is_dir() {
             return Err(format!("task {:?} workspace is not a directory", task.id));
+        }
+    }
+    Ok(())
+}
+
+fn validate_instruction_file_grants(task: &TaskDefinition) -> Result<(), String> {
+    if task.policy.instruction_files.len() > MAX_TASK_INSTRUCTION_FILES {
+        return Err(format!(
+            "task {:?} cannot grant more than {MAX_TASK_INSTRUCTION_FILES} instruction files",
+            task.id
+        ));
+    }
+    let mut paths = HashSet::with_capacity(task.policy.instruction_files.len());
+    for path in &task.policy.instruction_files {
+        let parsed = Path::new(path);
+        if path.len() > 4096
+            || !parsed.is_absolute()
+            || parsed.extension().is_none_or(|extension| extension != "md")
+            || path.chars().any(char::is_control)
+            || path.contains(['*', '?', '[', ']'])
+        {
+            return Err(format!(
+                "task {:?} instruction file {:?} must be a canonical absolute Markdown file path without patterns",
+                task.id, path
+            ));
+        }
+        if !paths.insert(path) {
+            return Err(format!("task {:?} repeats instruction file {:?}", task.id, path));
         }
     }
     Ok(())

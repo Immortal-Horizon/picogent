@@ -227,7 +227,9 @@ struct TaskSnapshot {
 fn task_definitions(
     config: &crate::scheduled_tasks::TaskFile,
     after_utc_ms: i64,
+    instruction_files: &[crate::scheduled_tasks::InstructionFileSnapshot],
 ) -> Result<Vec<neurust_store::scheduled_tasks::Definition>, String> {
+    let instruction_files = validate_task_instruction_snapshots(config, instruction_files)?;
     config
         .tasks
         .iter()
@@ -235,11 +237,91 @@ fn task_definitions(
             Ok(neurust_store::scheduled_tasks::Definition {
                 id: task.id.clone(),
                 enabled: task.enabled,
-                config_json: serde_json::to_string(task).map_err(|err| err.to_string())?,
+                config_json: serde_json::to_string(&crate::scheduled_tasks::StoredTask {
+                    task: task.clone(),
+                    instruction_files: instruction_files.get(&task.id).cloned().unwrap_or_default(),
+                })
+                .map_err(|err| err.to_string())?,
                 next_fire_utc: crate::scheduled_tasks::next_fire_utc(task, after_utc_ms)?,
             })
         })
         .collect()
+}
+
+fn validate_task_instruction_snapshots(
+    config: &crate::scheduled_tasks::TaskFile,
+    snapshots: &[crate::scheduled_tasks::InstructionFileSnapshot],
+) -> Result<
+    std::collections::HashMap<String, Vec<crate::scheduled_tasks::InstructionFileSnapshot>>,
+    String,
+> {
+    use crate::scheduled_tasks::{MAX_TASK_INSTRUCTION_BYTES, MAX_TASK_INSTRUCTION_FILE_BYTES};
+
+    let mut total = 0_usize;
+    let mut by_task = std::collections::HashMap::<
+        String,
+        Vec<crate::scheduled_tasks::InstructionFileSnapshot>,
+    >::new();
+    let mut unique = std::collections::HashSet::new();
+    for snapshot in snapshots {
+        if !unique.insert((snapshot.task_id.as_str(), snapshot.path.as_str())) {
+            return Err(format!(
+                "task {:?} repeats instruction snapshot {:?}",
+                snapshot.task_id, snapshot.path
+            ));
+        }
+        let Some(task) = config.tasks.iter().find(|task| task.id == snapshot.task_id) else {
+            return Err(format!("instruction snapshot names unknown task {:?}", snapshot.task_id));
+        };
+        if !task.enabled || !task.policy.instruction_files.contains(&snapshot.path) {
+            return Err(format!(
+                "task {:?} did not grant instruction file {:?}",
+                snapshot.task_id, snapshot.path
+            ));
+        }
+        let bytes = snapshot.contents.len();
+        if bytes > MAX_TASK_INSTRUCTION_FILE_BYTES {
+            return Err(format!(
+                "task {:?} instruction file {:?} exceeds the {} byte limit",
+                snapshot.task_id, snapshot.path, MAX_TASK_INSTRUCTION_FILE_BYTES
+            ));
+        }
+        total = total.saturating_add(bytes);
+        if total > MAX_TASK_INSTRUCTION_BYTES {
+            return Err(format!(
+                "task instruction snapshots exceed the {} byte total limit",
+                MAX_TASK_INSTRUCTION_BYTES
+            ));
+        }
+        by_task.entry(snapshot.task_id.clone()).or_default().push(snapshot.clone());
+    }
+
+    for task in config.tasks.iter().filter(|task| task.enabled) {
+        let supplied = by_task.get(&task.id).map(Vec::as_slice).unwrap_or_default();
+        if supplied.len() != task.policy.instruction_files.len()
+            || task
+                .policy
+                .instruction_files
+                .iter()
+                .any(|path| !supplied.iter().any(|snapshot| snapshot.path == *path))
+        {
+            return Err(format!(
+                "task {:?} requires a client snapshot for each granted instruction file",
+                task.id
+            ));
+        }
+    }
+    Ok(by_task)
+}
+
+fn stored_task_from_json(source: &str) -> Result<crate::scheduled_tasks::StoredTask, String> {
+    serde_json::from_str(source)
+        .or_else(|_| {
+            serde_json::from_str::<crate::scheduled_tasks::TaskDefinition>(source).map(|task| {
+                crate::scheduled_tasks::StoredTask { task, instruction_files: Vec::new() }
+            })
+        })
+        .map_err(|error| error.to_string())
 }
 
 fn task_config_from_definitions(
@@ -248,7 +330,8 @@ fn task_config_from_definitions(
     let tasks = definitions
         .into_iter()
         .map(|definition| {
-            serde_json::from_str(&definition.config_json)
+            stored_task_from_json(&definition.config_json)
+                .map(|stored| stored.task)
                 .map_err(|err| format!("stored task {:?} is invalid: {err}", definition.id))
         })
         .collect::<Result<Vec<_>, _>>()?;
@@ -261,10 +344,9 @@ fn task_status_rows(
     definitions
         .iter()
         .map(|definition| {
-            let task: crate::scheduled_tasks::TaskDefinition =
-                serde_json::from_str(&definition.config_json).map_err(|error| {
-                    format!("stored task {:?} is invalid: {error}", definition.id)
-                })?;
+            let task = stored_task_from_json(&definition.config_json)
+                .map_err(|error| format!("stored task {:?} is invalid: {error}", definition.id))?
+                .task;
             Ok(serde_json::json!({
                 "id": definition.id,
                 "enabled": definition.enabled,
@@ -361,9 +443,9 @@ fn record_due_task_occurrences(
         if !definition.enabled || !definition.next_fire_utc.is_some_and(|fire| fire <= now_utc_ms) {
             continue;
         }
-        let task: crate::scheduled_tasks::TaskDefinition =
-            serde_json::from_str(&definition.config_json)
-                .map_err(|error| format!("stored task {:?} is invalid: {error}", definition.id))?;
+        let task = stored_task_from_json(&definition.config_json)
+            .map_err(|error| format!("stored task {:?} is invalid: {error}", definition.id))?
+            .task;
         let scheduled = definition
             .next_fire_utc
             .ok_or_else(|| format!("enabled task {:?} has no schedule cursor", definition.id))?;
@@ -540,13 +622,13 @@ async fn execute_claimed_task(
             claim.run.task_id, claim.run.generation
         ));
     };
-    let task: crate::scheduled_tasks::TaskDefinition =
-        match serde_json::from_str(&definition.config_json) {
-            Ok(task) => task,
-            Err(error) => {
-                return fail(format!("stored task {:?} is invalid: {error}", definition.id));
-            }
-        };
+    let stored_task = match stored_task_from_json(&definition.config_json) {
+        Ok(task) => task,
+        Err(error) => {
+            return fail(format!("stored task {:?} is invalid: {error}", definition.id));
+        }
+    };
+    let task = stored_task.task;
     if task
         .policy
         .tools
@@ -628,6 +710,24 @@ async fn execute_claimed_task(
         runtime.manager.set_session_tool_access_policy(&session.id, Some(policy.clone())).await
     {
         return fail(format!("cannot install task policy: {error}"));
+    }
+    let instruction_overrides = stored_task
+        .instruction_files
+        .iter()
+        .map(|snapshot| neurust::instructions::Instruction {
+            path: PathBuf::from(&snapshot.path),
+            name: PathBuf::from(&snapshot.path)
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("instruction.md")
+                .to_owned(),
+            content: snapshot.contents.clone(),
+        })
+        .collect();
+    if let Err(error) =
+        runtime.manager.set_session_instruction_overrides(&session.id, instruction_overrides).await
+    {
+        return fail(format!("cannot install task instruction snapshot: {error}"));
     }
     let policy_json = match serde_json::to_string(&policy) {
         Ok(json) => json,
@@ -954,7 +1054,11 @@ impl DaemonState {
         Ok(Some(stored.snapshot))
     }
 
-    async fn reload_tasks(&self, source: &str) -> Result<(u64, usize, Vec<String>), String> {
+    async fn reload_tasks(
+        &self,
+        source: &str,
+        instruction_files: &[crate::scheduled_tasks::InstructionFileSnapshot],
+    ) -> Result<(u64, usize, Vec<String>), String> {
         let path = self.identity.paths().config_dir.join("tasks.toml");
         let candidate = match crate::scheduled_tasks::from_source(path, source) {
             Ok(candidate) => candidate,
@@ -968,7 +1072,8 @@ impl DaemonState {
         let generation = active_generation
             .checked_add(1)
             .ok_or_else(|| "task configuration generation exhausted".to_string())?;
-        let definitions = task_definitions(&candidate.config, neurust_store::store::now_ms())?;
+        let definitions =
+            task_definitions(&candidate.config, neurust_store::store::now_ms(), instruction_files)?;
         self.store
             .activate_task_generation(generation, definitions, neurust_store::store::now_ms())
             .map_err(|err| err.to_string())?;
@@ -987,7 +1092,11 @@ impl DaemonState {
         Ok((generation, enabled, hardlink_override_tasks))
     }
 
-    async fn task_status(&self, source: &str) -> serde_json::Value {
+    async fn task_status(
+        &self,
+        source: &str,
+        instruction_files: &[crate::scheduled_tasks::InstructionFileSnapshot],
+    ) -> serde_json::Value {
         let worker_backend = verified_worker_backend_status().await;
         let (worker_backend_available, worker_backend_error) = match worker_backend {
             Ok(()) => (true, None),
@@ -1016,7 +1125,11 @@ impl DaemonState {
             source,
         ) {
             Ok(candidate) => {
-                match task_definitions(&candidate.config, neurust_store::store::now_ms()) {
+                match task_definitions(
+                    &candidate.config,
+                    neurust_store::store::now_ms(),
+                    instruction_files,
+                ) {
                     Ok(candidate_definitions) => {
                         (!same_task_configuration(&definitions, &candidate_definitions), None)
                     }
@@ -1977,7 +2090,10 @@ where
             ),
             "schedule.status" => {
                 match request.data.get("source").and_then(|value| value.as_str()) {
-                    Some(source) => ("ok", state.task_status(source).await),
+                    Some(source) => match task_instruction_snapshots_from_data(&request.data) {
+                        Ok(files) => ("ok", state.task_status(source, &files).await),
+                        Err(error) => ("error", serde_json::json!({"error": error})),
+                    },
                     None => (
                         "error",
                         serde_json::json!({"error": "schedule.status requires a client config snapshot"}),
@@ -1986,16 +2102,19 @@ where
             }
             "schedule.reload" => {
                 match request.data.get("source").and_then(|value| value.as_str()) {
-                    Some(source) => match state.reload_tasks(source).await {
-                        Ok((generation, enabled, hardlink_override_tasks)) => (
-                            "ok",
-                            serde_json::json!({
-                                "generation": generation,
-                                "enabled_tasks": enabled,
-                                "hardlink_override_tasks": hardlink_override_tasks,
-                            }),
-                        ),
-                        Err(error) => ("error", serde_json::json!({ "error": error })),
+                    Some(source) => match task_instruction_snapshots_from_data(&request.data) {
+                        Ok(files) => match state.reload_tasks(source, &files).await {
+                            Ok((generation, enabled, hardlink_override_tasks)) => (
+                                "ok",
+                                serde_json::json!({
+                                    "generation": generation,
+                                    "enabled_tasks": enabled,
+                                    "hardlink_override_tasks": hardlink_override_tasks,
+                                }),
+                            ),
+                            Err(error) => ("error", serde_json::json!({ "error": error })),
+                        },
+                        Err(error) => ("error", serde_json::json!({"error": error})),
                     },
                     None => (
                         "error",
@@ -2837,6 +2956,16 @@ where
         let _ = shutdown.send(true);
     }
     Ok(())
+}
+
+fn task_instruction_snapshots_from_data(
+    data: &serde_json::Value,
+) -> Result<Vec<crate::scheduled_tasks::InstructionFileSnapshot>, String> {
+    match data.get("instruction_files") {
+        Some(value) => serde_json::from_value(value.clone())
+            .map_err(|error| format!("invalid task instruction snapshots: {error}")),
+        None => Ok(Vec::new()),
+    }
 }
 
 fn verify_broker_principal(owner_uid: Option<u32>, peer_uid: Option<u32>) -> Result<(), String> {
@@ -4473,7 +4602,7 @@ mod tests {
         ));
         let state = DaemonState::new_with_identity(identity).expect("daemon state");
 
-        let (generation, enabled, _) = state.reload_tasks("").await.expect("empty snapshot");
+        let (generation, enabled, _) = state.reload_tasks("", &[]).await.expect("empty snapshot");
 
         assert_eq!(generation, 1);
         assert_eq!(enabled, 0);
@@ -5263,6 +5392,93 @@ mod tests {
     }
 
     #[test]
+    fn task_generation_persists_exact_instruction_snapshot_bytes() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let file = tempfile::NamedTempFile::new().expect("instruction file");
+        let path = file.path().canonicalize().expect("canonical path");
+        let path_text = path.to_string_lossy().into_owned();
+        let task = crate::scheduled_tasks::TaskDefinition {
+            id: "daily".into(),
+            enabled: true,
+            workspace: workspace.path().to_string_lossy().into_owned(),
+            prompt: "Summarize changes".into(),
+            agent: None,
+            model: None,
+            session: crate::scheduled_tasks::SessionMode::NewPerRun,
+            overlap: crate::scheduled_tasks::OverlapPolicy::Skip,
+            timeout_seconds: 60,
+            sandbox: crate::scheduled_tasks::SandboxProfile::Strong,
+            schedule: crate::scheduled_tasks::Schedule {
+                cron: "0 9 * * *".into(),
+                timezone: "UTC".into(),
+            },
+            policy: crate::scheduled_tasks::TaskPolicy {
+                default: crate::scheduled_tasks::DefaultPolicy::Deny,
+                network_default: crate::scheduled_tasks::DefaultPolicy::Deny,
+                allow_hardlink_writes: false,
+                instruction_files: vec![path_text.clone()],
+                tools: Vec::new(),
+            },
+            misfire: crate::scheduled_tasks::MisfirePolicy {
+                policy: crate::scheduled_tasks::MisfireMode::RunOnce,
+                grace_seconds: 60,
+                overdue: crate::scheduled_tasks::SkipOverduePolicy::WithinGrace,
+            },
+        };
+        let config = crate::scheduled_tasks::TaskFile { tasks: vec![task] };
+        let snapshot = crate::scheduled_tasks::InstructionFileSnapshot {
+            task_id: "daily".into(),
+            path: path_text,
+            contents: "Use the task-specific review rules.".into(),
+        };
+
+        let definitions =
+            task_definitions(&config, 0, std::slice::from_ref(&snapshot)).expect("definitions");
+        let stored = stored_task_from_json(&definitions[0].config_json).expect("stored task");
+        assert_eq!(stored.instruction_files, vec![snapshot]);
+        assert!(task_definitions(&config, 0, &[]).is_err());
+    }
+
+    #[test]
+    fn client_task_instruction_snapshot_reads_only_canonical_grants() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let instructions = tempfile::tempdir().expect("instructions");
+        let file = instructions.path().join("rules.md");
+        std::fs::write(&file, "Task rules from reload.").expect("write file");
+        let canonical = canonical_workspace_path(&file.to_string_lossy()).expect("canonical file");
+        let path = canonical.to_string_lossy().replace('\\', "/");
+        let task_source = r#"
+[[tasks]]
+id = "daily"
+enabled = true
+workspace = "WORKSPACE"
+prompt = "Summarize changes"
+session = "new_per_run"
+overlap = "skip"
+timeout_seconds = 60
+sandbox = "strong"
+[tasks.schedule]
+cron = "0 9 * * *"
+timezone = "UTC"
+[tasks.policy]
+default = "deny"
+network_default = "deny"
+instruction_files = ["INSTRUCTION_FILE"]
+[tasks.misfire]
+policy = "run_once"
+grace_seconds = 60
+"#
+        .replace("WORKSPACE", &workspace.path().to_string_lossy().replace('\\', "/"))
+        .replace("INSTRUCTION_FILE", &path);
+
+        let snapshots = client_task_instruction_files(&serde_json::json!({"source": task_source}))
+            .expect("client snapshot");
+        assert_eq!(snapshots.len(), 1);
+        assert_eq!(snapshots[0].contents, "Task rules from reload.");
+        assert_eq!(snapshots[0].path, canonical.to_string_lossy().replace('\\', "/"));
+    }
+
+    #[test]
     fn task_run_status_rows_omit_session_and_policy_details() {
         let rows = task_run_status_rows(vec![neurust_store::scheduled_tasks::Run {
             id: "task_daily_g1_100".into(),
@@ -5749,6 +5965,11 @@ async fn request(
         _ => None,
     };
     let client_configs = client_workspace_configs(operation, &data)?;
+    let mut data = data;
+    if matches!(operation, "schedule.reload" | "schedule.status") {
+        data["instruction_files"] = serde_json::to_value(client_task_instruction_files(&data)?)
+            .map_err(|error| error.to_string())?;
+    }
     let bytes = encode_request(Request {
         protocol: PROTOCOL_VERSION,
         operation: operation.to_string(),
@@ -5790,7 +6011,7 @@ fn client_workspace_configs(
     operation: &str,
     data: &serde_json::Value,
 ) -> Result<Vec<ClientWorkspaceConfig>, String> {
-    if operation != "schedule.reload" {
+    if !matches!(operation, "schedule.reload" | "schedule.status") {
         return Ok(Vec::new());
     }
     let source = data
@@ -5813,6 +6034,80 @@ fn client_workspace_configs(
             Ok(ClientWorkspaceConfig { workspace, snapshot })
         })
         .collect()
+}
+
+fn client_task_instruction_files(
+    data: &serde_json::Value,
+) -> Result<Vec<crate::scheduled_tasks::InstructionFileSnapshot>, String> {
+    use crate::scheduled_tasks::{MAX_TASK_INSTRUCTION_BYTES, MAX_TASK_INSTRUCTION_FILE_BYTES};
+    use std::io::Read;
+
+    let source = data
+        .get("source")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| "schedule operation requires a client tasks.toml snapshot".to_owned())?;
+    let tasks = crate::scheduled_tasks::from_source(
+        crate::identity::identity().paths().config_dir.join("tasks.toml"),
+        source,
+    )?
+    .config;
+    let mut total = 0_usize;
+    let mut snapshots = Vec::new();
+    for task in tasks.tasks.iter().filter(|task| task.enabled) {
+        for path in &task.policy.instruction_files {
+            let canonical = canonical_workspace_path(path)?;
+            if canonical.to_string_lossy().replace('\\', "/") != *path {
+                return Err(format!(
+                    "task {:?} instruction path {:?} must be canonical",
+                    task.id, path
+                ));
+            }
+            let metadata = std::fs::symlink_metadata(&canonical).map_err(|error| {
+                format!("cannot inspect task {:?} instruction file {:?}: {error}", task.id, path)
+            })?;
+            if !metadata.file_type().is_file() {
+                return Err(format!(
+                    "task {:?} instruction path {:?} must be a regular file, not a symlink",
+                    task.id, path
+                ));
+            }
+            if metadata.len() as usize > MAX_TASK_INSTRUCTION_FILE_BYTES {
+                return Err(format!(
+                    "task {:?} instruction file {:?} exceeds the {} byte limit",
+                    task.id, path, MAX_TASK_INSTRUCTION_FILE_BYTES
+                ));
+            }
+            let mut file = std::fs::File::open(&canonical).map_err(|error| {
+                format!("cannot open task {:?} instruction file {:?}: {error}", task.id, path)
+            })?;
+            let mut contents = String::new();
+            file.by_ref()
+                .take((MAX_TASK_INSTRUCTION_FILE_BYTES + 1) as u64)
+                .read_to_string(&mut contents)
+                .map_err(|error| {
+                    format!("cannot read task {:?} instruction file {:?}: {error}", task.id, path)
+                })?;
+            if contents.len() > MAX_TASK_INSTRUCTION_FILE_BYTES {
+                return Err(format!(
+                    "task {:?} instruction file {:?} exceeds the {} byte limit",
+                    task.id, path, MAX_TASK_INSTRUCTION_FILE_BYTES
+                ));
+            }
+            total = total.saturating_add(contents.len());
+            if total > MAX_TASK_INSTRUCTION_BYTES {
+                return Err(format!(
+                    "task instruction snapshots exceed the {} byte total limit",
+                    MAX_TASK_INSTRUCTION_BYTES
+                ));
+            }
+            snapshots.push(crate::scheduled_tasks::InstructionFileSnapshot {
+                task_id: task.id.clone(),
+                path: path.clone(),
+                contents,
+            });
+        }
+    }
+    Ok(snapshots)
 }
 
 #[cfg(windows)]
@@ -5992,6 +6287,11 @@ async fn request(
         _ => None,
     };
     let client_configs = client_workspace_configs(operation, &data)?;
+    let mut data = data;
+    if matches!(operation, "schedule.reload" | "schedule.status") {
+        data["instruction_files"] = serde_json::to_value(client_task_instruction_files(&data)?)
+            .map_err(|error| error.to_string())?;
+    }
     let bytes = encode_request(Request {
         protocol: PROTOCOL_VERSION,
         operation: operation.to_string(),
