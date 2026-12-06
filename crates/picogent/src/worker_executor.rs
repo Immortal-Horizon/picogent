@@ -16,7 +16,10 @@ use crate::worker_sandbox::{
 };
 use futures_util::future::BoxFuture;
 use neurust::error::Error;
-use neurust::sandbox::{SandboxAttestation, SandboxControl, SandboxRequirements};
+use neurust::sandbox::{
+    SandboxAttestation, SandboxCallAttestation, SandboxCallRequirements, SandboxControl,
+    SandboxRequirements,
+};
 use neurust::tool::worker::{
     CapabilityManifest, PROTOCOL_VERSION, WorkerOutcome, WorkerRequest, WorkspaceAccess,
     read_response, write_request,
@@ -1162,7 +1165,28 @@ fn attest_linux_worker(request: &WorkerRequest, limits: WorkerLimits) -> Result<
         limits.timeout.as_millis().try_into().unwrap_or(u64::MAX),
         limits.output_bytes.try_into().unwrap_or(u32::MAX),
     );
-    SandboxRequirements::for_worker(request).verify(&attestation)
+    SandboxRequirements::for_worker(request).verify(&attestation)?;
+    attest_linux_call(request)
+}
+
+/// Verify the exact call fence after broker activation and before dispatch.
+fn attest_linux_call(request: &WorkerRequest) -> Result<(), String> {
+    let mut controls =
+        vec![SandboxControl::NoDirectNetwork, SandboxControl::Timeout, SandboxControl::OutputLimit];
+    if !request.capabilities.egress.is_empty() {
+        controls.push(SandboxControl::BrokeredEgress);
+    }
+    let attestation = SandboxCallAttestation {
+        backend_id: "linux.bubblewrap-cgroup-v2".to_owned(),
+        execution_id: request.execution_id.clone(),
+        fence_generation: request.fence_generation,
+        call_id: request.call_id.clone(),
+        controls,
+        egress: request.capabilities.egress.clone(),
+        timeout_ms: request.capabilities.timeout_ms,
+        output_bytes: request.capabilities.output_bytes,
+    };
+    SandboxCallRequirements::for_worker(request).verify(&attestation)
 }
 
 #[cfg(target_os = "linux")]
@@ -1693,6 +1717,14 @@ impl PersistentBrowserWorker {
                 fence_generation: request.fence_generation,
             }))
             .await?;
+        if let Err(error) = attest_linux_call(&request) {
+            let revoke = self.broker_control.set_grant(None).await;
+            return Err(append_cleanup_failure(
+                error,
+                revoke,
+                "browser egress grant cleanup failed after call attestation rejection",
+            ));
+        }
 
         let deadline =
             tokio::time::Instant::now() + Duration::from_millis(request.capabilities.timeout_ms);
