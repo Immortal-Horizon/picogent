@@ -183,7 +183,7 @@ impl Settings {
             .document
             .get("tui")
             .and_then(|value| value.get("thinkingExpanded"))
-            .and_then(serde_json::Value::as_bool)
+            .and_then(toml::Value::as_bool)
             .unwrap_or(false);
         (settings, problems)
     }

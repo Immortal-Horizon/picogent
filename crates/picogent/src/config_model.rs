@@ -139,7 +139,7 @@ impl ConfigWalk {
         let document = redact_provider_secrets(&self.tree);
         let mut structured: neurust::config::Config =
             serde_json::from_value(document.clone()).map_err(|error| error.to_string())?;
-        structured.document = document;
+        structured.document = config_document(&document)?;
         structured.sources = self.structured.sources.clone();
         structured.dirs = self.structured.dirs.clone();
         self.structured = structured;
@@ -173,7 +173,7 @@ impl ConfigWalk {
         flatten("", &snapshot.tree, &mut values);
         let mut structured: neurust::config::Config =
             serde_json::from_value(snapshot.tree.clone()).map_err(|error| error.to_string())?;
-        structured.document = snapshot.tree.clone();
+        structured.document = config_document(&snapshot.tree)?;
         structured.sources = layers.iter().map(|layer| layer.path.clone()).collect();
         let system_security_policy = system_security_policy(&layers)?;
         Ok(Self {
@@ -231,7 +231,7 @@ impl ConfigWalk {
         let dirs = self.structured.dirs.clone();
         let mut structured: neurust::config::Config =
             serde_json::from_value(tree.clone()).map_err(|error| error.to_string())?;
-        structured.document = tree.clone();
+        structured.document = config_document(&tree)?;
         structured.sources = layers.iter().map(|layer| layer.path.clone()).collect();
         structured.dirs = dirs;
         self.system_security_policy = system_security_policy(&layers)?;
@@ -390,7 +390,9 @@ impl ConfigWalk {
             layers.push(ConfigLayer { area, path: path.clone(), values, contents: text });
         }
         let tree = Value::Object(tree);
-        if tree != config.document {
+        if tree != serde_json::to_value(&config.document)
+            .map_err(|error| format!("cannot encode TOML config document: {error}"))?
+        {
             return Err("config walk does not match the runtime's merged config document".into());
         }
         let system_security_policy = system_security_policy(&layers)?;
@@ -819,7 +821,7 @@ impl ConfigWalk {
         let tree = Value::Object(merged);
         let mut structured: neurust::config::Config = serde_json::from_value(tree.clone())
             .map_err(|e| format!("updated config is invalid: {e}"))?;
-        structured.document = tree.clone();
+        structured.document = config_document(&tree)?;
         structured.sources = layers.iter().map(|layer| layer.path.clone()).collect();
         let mut values = BTreeMap::new();
         flatten("", &tree, &mut values);
@@ -1522,6 +1524,14 @@ fn flatten(prefix: &str, value: &Value, out: &mut BTreeMap<String, Value>) {
 }
 fn get_path<'a>(root: &'a Value, key: &str) -> Option<&'a Value> {
     key.split('.').try_fold(root, |v, part| v.get(part))
+}
+fn config_document(value: &Value) -> Result<toml::Value, String> {
+    let document = toml::Value::try_from(value.clone())
+        .map_err(|error| format!("cannot convert JSON config snapshot to TOML values: {error}"))?;
+    if !document.is_table() {
+        return Err("configuration snapshot must contain a TOML table".into());
+    }
+    Ok(document)
 }
 fn parse_toml_config(source: &str) -> Result<Value, String> {
     let parsed: toml::Value = toml::from_str(source).map_err(|error| error.to_string())?;
