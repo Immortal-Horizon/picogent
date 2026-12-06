@@ -16,6 +16,7 @@ use crate::worker_sandbox::{
 };
 use futures_util::future::BoxFuture;
 use neurust::error::Error;
+use neurust::sandbox::{SandboxAttestation, SandboxControl, SandboxRequirements};
 use neurust::tool::worker::{
     CapabilityManifest, PROTOCOL_VERSION, WorkerOutcome, WorkerRequest, WorkspaceAccess,
     read_response, write_request,
@@ -334,6 +335,12 @@ impl LinuxSandboxExecutor {
         input: Value,
         capabilities: ToolExecutionCapabilities,
     ) -> Result<ToolOutput, String> {
+        crate::worker_sandbox::verify_hardlink_write_snapshot(
+            tool.as_ref(),
+            context,
+            &input,
+            &capabilities,
+        )?;
         if tool.worker_spec().is_some_and(|spec| spec.id == neurust_tools::worker::SHELL)
             && input.get("background").and_then(Value::as_bool).unwrap_or(false)
         {
@@ -367,23 +374,26 @@ impl LinuxSandboxExecutor {
         }
         let formatter_config = if matches!(
             request.tool.id.as_str(),
-            neurust_tools::worker::WRITE | neurust_tools::worker::EDIT | neurust_tools::worker::PATCH
+            neurust_tools::worker::WRITE
+                | neurust_tools::worker::EDIT
+                | neurust_tools::worker::PATCH
         ) {
             request
                 .tool
                 .config
                 .get("formatter")
                 .cloned()
-                .and_then(|value| serde_json::from_value::<neurust::config::FormatterConfig>(value).ok())
+                .and_then(|value| {
+                    serde_json::from_value::<neurust::config::FormatterConfig>(value).ok()
+                })
                 .filter(|formatter| !formatter.is_off())
         } else {
             None
         };
         if formatter_config.is_some() {
-            request.tool.config["formatter"] = serde_json::to_value(
-                neurust::config::FormatterConfig::Disabled,
-            )
-            .expect("formatter settings serialize");
+            request.tool.config["formatter"] =
+                serde_json::to_value(neurust::config::FormatterConfig::Disabled)
+                    .expect("formatter settings serialize");
         }
         let original_input = request.input.clone();
         let pinned_executables = pin_shell_executables(&mut request)?;
@@ -415,18 +425,15 @@ impl LinuxSandboxExecutor {
             return Ok(output);
         }
         let cgroup = CgroupLease::create(limits)?;
+        crate::worker_sandbox::verify_hardlink_write_snapshot(
+            tool.as_ref(),
+            context,
+            &request.input,
+            &capabilities,
+        )?;
         let mut process = tokio::time::timeout_at(deadline, spawn_gated(plan, cgroup))
             .await
             .map_err(|_| "sandbox worker timed out during startup".to_owned())??;
-
-        let stdin = process
-            .take_stdin()
-            .ok_or_else(|| "sandbox worker stdin was not created".to_owned())?;
-        let stdout = process
-            .take_stdout()
-            .ok_or_else(|| "sandbox worker stdout was not created".to_owned())?;
-        let stderr = process.take_stderr();
-        let stderr_task = stderr.map(|stream| tokio::spawn(drain_capped(stream, 64 * 1024)));
         let (stop_broker, broker_stop) = tokio::sync::oneshot::channel();
         let broker_task = tokio::spawn(serve_broker(
             endpoint.listener.take().expect("broker listener is present"),
@@ -436,6 +443,31 @@ impl LinuxSandboxExecutor {
             request.fence_generation,
             broker_stop,
         ));
+        if let Err(error) = attest_linux_worker(&request, limits) {
+            let _ = stop_broker.send(());
+            let cleanup = process.terminate_and_reap().await;
+            let cleanup = append_cleanup_failure(
+                error,
+                cleanup,
+                "sandbox worker cleanup failed after attestation rejection",
+            );
+            let broker_cleanup =
+                broker_task.await.map_err(|error| error.to_string()).and_then(|result| result);
+            return Err(append_cleanup_failure(
+                cleanup,
+                broker_cleanup,
+                "egress broker cleanup failed after attestation rejection",
+            ));
+        }
+
+        let stdin = process
+            .take_stdin()
+            .ok_or_else(|| "sandbox worker stdin was not created".to_owned())?;
+        let stdout = process
+            .take_stdout()
+            .ok_or_else(|| "sandbox worker stdout was not created".to_owned())?;
+        let stderr = process.take_stderr();
+        let stderr_task = stderr.map(|stream| tokio::spawn(drain_capped(stream, 64 * 1024)));
 
         let exchange = async {
             let mut stdin = stdin;
@@ -766,6 +798,13 @@ impl LinuxSandboxExecutor {
         let mut process = tokio::time::timeout_at(deadline, spawn_gated(plan, cgroup))
             .await
             .map_err(|_| "formatter worker startup timed out".to_owned())??;
+        if let Err(error) = attest_linux_worker(&request, limits) {
+            return Err(append_cleanup_failure(
+                error,
+                process.terminate_and_reap().await,
+                "formatter worker cleanup failed after attestation rejection",
+            ));
+        }
         let stdin = process
             .take_stdin()
             .ok_or_else(|| "formatter worker stdin was not created".to_owned())?;
@@ -877,13 +916,13 @@ impl LinuxSandboxExecutor {
         let bwrap = self.bubblewrap().await?;
         let plan = bubblewrap_shell_job_arguments(bwrap, &worker, &workspace, &broker)?;
         let cgroup = CgroupLease::create(limits)?;
+        crate::worker_sandbox::verify_hardlink_write_snapshot(
+            tool.as_ref(),
+            context,
+            &input,
+            &capabilities,
+        )?;
         let mut process = spawn_gated(plan, cgroup).await?;
-        let mut stdin = process
-            .take_stdin()
-            .ok_or_else(|| "sandbox shell-job stdin was not created".to_owned())?;
-        write_request(&mut stdin, &request).await?;
-        drop(stdin);
-
         let (stop_broker, broker_stop) = tokio::sync::oneshot::channel();
         let broker_task = tokio::spawn(serve_broker(
             endpoint.listener.take().expect("broker listener is present"),
@@ -893,6 +932,26 @@ impl LinuxSandboxExecutor {
             request.fence_generation,
             broker_stop,
         ));
+        if let Err(error) = attest_linux_worker(&request, limits) {
+            let _ = stop_broker.send(());
+            let error = append_cleanup_failure(
+                error,
+                process.terminate_and_reap().await,
+                "sandbox shell-job cleanup failed after attestation rejection",
+            );
+            let broker_cleanup =
+                broker_task.await.map_err(|error| error.to_string()).and_then(|result| result);
+            return Err(append_cleanup_failure(
+                error,
+                broker_cleanup,
+                "shell-job broker cleanup failed after attestation rejection",
+            ));
+        }
+        let mut stdin = process
+            .take_stdin()
+            .ok_or_else(|| "sandbox shell-job stdin was not created".to_owned())?;
+        write_request(&mut stdin, &request).await?;
+        drop(stdin);
         let process = SandboxedShellJob {
             process: Some(process),
             stop_broker: Some(stop_broker),
@@ -1027,6 +1086,34 @@ impl LinuxSandboxExecutor {
             process.take_stderr().map(|stream| tokio::spawn(drain_capped(stream, 64 * 1024)));
         let (broker_control, broker_task) =
             start_dynamic_broker(endpoint.listener.take().expect("broker listener is present"));
+        if let Err(error) = attest_linux_worker(request, limits) {
+            let broker_cleanup = broker_control.shutdown().await;
+            let error = append_cleanup_failure(
+                error,
+                broker_cleanup,
+                "browser egress broker cleanup failed after attestation rejection",
+            );
+            let process_cleanup = match process.terminate_and_reap().await {
+                Ok(()) => Ok(()),
+                Err(error) => Err(error),
+            };
+            let error = append_cleanup_failure(
+                error,
+                process_cleanup,
+                "browser worker cleanup failed after attestation rejection",
+            );
+            let broker_task_cleanup =
+                broker_task.await.map_err(|error| error.to_string()).and_then(|result| result);
+            let error = append_cleanup_failure(
+                error,
+                broker_task_cleanup,
+                "browser egress broker task cleanup failed after attestation rejection",
+            );
+            if let Some(stderr_task) = stderr_task {
+                let _ = stderr_task.await;
+            }
+            return Err(error);
+        }
         Ok(PersistentBrowserWorker {
             process: Some(process),
             stdin,
@@ -1038,6 +1125,44 @@ impl LinuxSandboxExecutor {
             next_fence: 1,
         })
     }
+}
+
+/// Verify the controls established by the verified Bubblewrap/cgroup launch
+/// before any worker request bytes are sent. Call this only after WorkspaceGrant,
+/// the namespace plan, cgroup lease, gated process, and broker path are ready.
+fn attest_linux_worker(request: &WorkerRequest, limits: WorkerLimits) -> Result<(), String> {
+    let mut controls = vec![
+        SandboxControl::WorkspaceBoundary,
+        SandboxControl::NoDirectNetwork,
+        SandboxControl::MemoryLimit,
+        SandboxControl::ProcessLimit,
+        SandboxControl::Timeout,
+        SandboxControl::ProcessTreeTermination,
+        SandboxControl::OutputLimit,
+    ];
+    if request.capabilities.workspace != WorkspaceAccess::None {
+        controls.push(SandboxControl::SecretMasking);
+    }
+    if !request.capabilities.egress.is_empty() {
+        controls.push(SandboxControl::BrokeredEgress);
+    }
+    if matches!(
+        request.capabilities.workspace,
+        WorkspaceAccess::ReadWrite | WorkspaceAccess::TargetWrite
+    ) && !request.capabilities.allow_hardlink_writes
+    {
+        controls.push(SandboxControl::HardlinkWriteGuard);
+    }
+    let attestation = SandboxAttestation::new(
+        "linux.bubblewrap-cgroup-v2",
+        controls,
+        request.capabilities.workspace,
+        limits.memory_bytes,
+        limits.process_count,
+        limits.timeout.as_millis().try_into().unwrap_or(u64::MAX),
+        limits.output_bytes.try_into().unwrap_or(u32::MAX),
+    );
+    SandboxRequirements::for_worker(request).verify(&attestation)
 }
 
 #[cfg(target_os = "linux")]
@@ -1979,8 +2104,8 @@ mod tests {
 
     fn shell_request(input: Value, path: Option<String>) -> neurust::tool::worker::WorkerRequest {
         use neurust::tool::worker::{
-            CapabilityManifest, DefaultResourceLimits, PROTOCOL_VERSION, WorkerRequest,
-            WorkerSpec, WorkspaceAccess,
+            CapabilityManifest, DefaultResourceLimits, PROTOCOL_VERSION, WorkerRequest, WorkerSpec,
+            WorkspaceAccess,
         };
         WorkerRequest {
             protocol: PROTOCOL_VERSION,
@@ -2103,10 +2228,9 @@ mod tests {
         };
 
         assert_eq!(pin_formatter_executable(&mut request, workspace.path()).unwrap(), [executable]);
-        let config: neurust::config::FormatterConfig = serde_json::from_value(
-            request.tool.config["config"].clone(),
-        )
-        .expect("formatter config retained");
+        let config: neurust::config::FormatterConfig =
+            serde_json::from_value(request.tool.config["config"].clone())
+                .expect("formatter config retained");
         let neurust::config::FormatterConfig::Named(entries) = config else {
             panic!("named formatter config retained");
         };

@@ -6,7 +6,10 @@
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
 use neurust::tool::worker::WorkspaceAccess;
-use neurust::tool::{ApprovedExternalPath, Tool};
+use neurust::tool::{
+    ApprovedExternalPath, Tool, ToolContext, ToolExecutionCapabilities,
+    worker::HardlinkWriteApproval,
+};
 #[cfg(target_os = "linux")]
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
@@ -80,6 +83,49 @@ pub(crate) struct ContainerWorkspacePlan {
     pub writable: bool,
     pub external_mounts: Vec<(PathBuf, PathBuf)>,
     pub secret_masks: Vec<PathBuf>,
+}
+
+/// Rescan every admitted write root before a worker starts and require the
+/// exact file identities captured during permission admission.
+pub(crate) fn verify_hardlink_write_snapshot(
+    tool: &dyn Tool,
+    context: &ToolContext,
+    input: &serde_json::Value,
+    capabilities: &ToolExecutionCapabilities,
+) -> Result<(), String> {
+    let external_roots = capabilities
+        .approved_external_paths
+        .iter()
+        .map(|path| path.host_path.clone())
+        .collect::<Vec<_>>();
+    let current = neurust::tool::worker::hardlinked_write_approval_snapshot(
+        tool,
+        context,
+        input,
+        &external_roots,
+    )?;
+    validate_hardlink_write_snapshot(
+        &current,
+        &capabilities.approved_hardlink_paths,
+        capabilities.allow_hardlink_writes,
+    )
+}
+
+fn validate_hardlink_write_snapshot(
+    current: &[HardlinkWriteApproval],
+    admitted: &[HardlinkWriteApproval],
+    allow_hardlink_writes: bool,
+) -> Result<(), String> {
+    if current != admitted {
+        return Err(
+            "workspace hard-link state changed after permission admission; retry the tool call"
+                .to_owned(),
+        );
+    }
+    if !current.is_empty() && !allow_hardlink_writes {
+        return Err("hard-linked writes have not been approved for this execution".to_owned());
+    }
+    Ok(())
 }
 
 /// Find one pre-existing regular file with another hard link. A writable bind
@@ -2343,6 +2389,32 @@ mod tests {
             wait_cleanup_error(&wait_error, Err("cgroup is still populated".into())),
             "cannot wait for sandbox worker: wait failed; cannot confirm sandbox cleanup: cgroup is still populated"
         );
+    }
+
+    #[test]
+    fn write_capability_requires_the_admitted_hardlink_snapshot() {
+        let admitted = HardlinkWriteApproval {
+            path: PathBuf::from("src/data.txt"),
+            identity: neurust::tool::worker::HardlinkFileIdentity {
+                device: 1,
+                inode: 2,
+                link_count: 2,
+            },
+        };
+        let replaced = HardlinkWriteApproval {
+            identity: neurust::tool::worker::HardlinkFileIdentity {
+                inode: 3,
+                ..admitted.identity.clone()
+            },
+            ..admitted.clone()
+        };
+        let admitted_slice = std::slice::from_ref(&admitted);
+
+        assert!(validate_hardlink_write_snapshot(admitted_slice, admitted_slice, true).is_ok());
+        assert!(validate_hardlink_write_snapshot(admitted_slice, admitted_slice, false).is_err());
+        assert!(validate_hardlink_write_snapshot(&[replaced], admitted_slice, true).is_err());
+        assert!(validate_hardlink_write_snapshot(&[], admitted_slice, true).is_err());
+        assert!(validate_hardlink_write_snapshot(&[], &[], false).is_ok());
     }
 
     #[cfg(target_os = "linux")]
