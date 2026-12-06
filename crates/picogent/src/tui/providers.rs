@@ -175,13 +175,6 @@ impl ProviderDraft {
             .and_then(Value::as_object)
             .cloned()
             .unwrap_or_default();
-        if let Some(options_headers) = entry
-            .and_then(|value| value.get("options"))
-            .and_then(|value| value.get("headers"))
-            .and_then(Value::as_object)
-        {
-            headers.extend(options_headers.clone());
-        }
         let authorization = headers
             .keys()
             .find(|key| key.eq_ignore_ascii_case("authorization"))
@@ -190,16 +183,7 @@ impl ProviderDraft {
             .and_then(|value| value.as_str().map(str::to_owned));
         let other_secret_headers_configured = headers.keys().any(|name| is_secret_header(name));
         headers.retain(|name, _| !is_secret_header(name));
-        let api_key = entry
-            .and_then(|value| value.get("apiKey").or_else(|| value.get("api_key")))
-            .or_else(|| {
-                entry.and_then(|value| {
-                    ["apiKey", "api_key", "key", "token"]
-                        .iter()
-                        .find_map(|key| value.get("options")?.get(*key))
-                })
-            })
-            .and_then(Value::as_str);
+        let api_key = entry.and_then(|value| value.get("apiKey")).and_then(Value::as_str);
         let secret_presence = entry.and_then(|value| value.get("_picogentSecretPresence"));
         Self {
             id: id.into(),
@@ -213,16 +197,8 @@ impl ProviderDraft {
                 }
             },
             base_url: entry
-                .and_then(|value| value.get("baseURL").or_else(|| value.get("baseUrl")))
-                .or_else(|| entry.and_then(|value| value.get("base_url")))
+                .and_then(|value| value.get("baseUrl"))
                 .and_then(Value::as_str)
-                .or_else(|| {
-                    entry.and_then(|value| {
-                        ["baseURL", "base_url", "endpoint", "baseUrl"]
-                            .iter()
-                            .find_map(|key| value.get("options")?.get(*key)?.as_str())
-                    })
-                })
                 .or_else(|| template.map(|template| template.base_url))
                 .unwrap_or_default()
                 .to_string(),
@@ -315,7 +291,7 @@ impl ProviderDraft {
         }
         let mut provider = Map::new();
         provider.insert("api".into(), Value::String(api.into()));
-        provider.insert("baseURL".into(), Value::String(self.base_url.trim().into()));
+        provider.insert("baseUrl".into(), Value::String(self.base_url.trim().into()));
         provider.insert(
             "name".into(),
             if self.name.trim().is_empty() {
@@ -426,7 +402,7 @@ mod tests {
             "model": "example/model",
             "provider": { "example": {
                 "api": "openai-compatible",
-                "baseURL": "https://example.invalid/v1",
+                "baseUrl": "https://example.invalid/v1",
                 "apiKey": "provider-secret",
                 "headers": {
                     "Authorization": "Bearer header-secret",
@@ -481,7 +457,7 @@ mod tests {
             let config = json!({
                 "provider": { "example": {
                     "api": "openai-compatible",
-                    "baseURL": "https://example.invalid/v1",
+                    "baseUrl": "https://example.invalid/v1",
                     "headers": { name: "secret-value" }
                 }}
             });

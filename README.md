@@ -108,12 +108,10 @@ You only need the key for the provider you intend to use.
 
 ### 3. Choose a model
 
-The simplest path is to set a model in `picogent.json`:
+The simplest path is to set a model in `picogent.toml`:
 
-```json
-{
-  "model": "anthropic/claude-sonnet-4-6"
-}
+```toml
+model = "anthropic/claude-sonnet-4-6"
 ```
 
 A model reference has the shape `provider/model` and may carry a variant after
@@ -216,7 +214,7 @@ delegation you cannot inspect is a delegation you have to trust.
 
 ## Configuration
 
-Picogent reads JSON, with comments allowed. Files are merged from lowest to
+Picogent reads TOML configuration. Files are merged from lowest to
 highest precedence:
 
 1. The global configuration directory.
@@ -225,30 +223,31 @@ highest precedence:
 
 The global directory is `~/.config/picogent` on Unix and
 `%APPDATA%\picogent` on Windows. The project's own dot-directory,
-`.picogent/`, is searched before the project root. For compatibility,
-`opencode.json`, `opencode.jsonc` and `.opencode/` are also read.
+`.picogent/`, is searched before the project root.
 
-The file name is `picogent.json` or `picogent.jsonc`. The repository's
-[`picogent.json`](./picogent.json) shows the full shape; a smaller file is
+The file name is `picogent.toml`. The repository's
+[`picogent.toml`](./picogent.toml) shows the full shape; a smaller file is
 usually enough:
 
-```json
-{
-  "model": "anthropic/claude-sonnet-4-6",
-  "smallModel": "openai/gpt-3.5-turbo",
-  "defaultAgent": "build",
-  "formatter": true,
-  "permissions": {
-    "rules": [
-      { "action": "read", "resource": "*", "effect": "allow" },
-      { "action": "shell", "resource": "cargo *", "effect": "allow" }
-    ]
-  },
-  "limits": {
-    "maxSteps": 100,
-    "compactionThreshold": 0.8
-  }
-}
+```toml
+model = "anthropic/claude-sonnet-4-6"
+smallModel = "openai/gpt-3.5-turbo"
+defaultAgent = "build"
+formatter = true
+
+[[permissions.rules]]
+action = "read"
+resource = "*"
+effect = "allow"
+
+[[permissions.rules]]
+action = "shell"
+resource = "cargo *"
+effect = "allow"
+
+[limits]
+maxSteps = 100
+compactionThreshold = 0.8
 ```
 
 `picogent config` prints the global configuration file and can update it:
@@ -262,6 +261,8 @@ picogent config --agent plan
 Unknown keys are reported rather than ignored. A key that was removed before
 1.0.0 gets a different message from a key that never existed, because "this
 was removed" and "this is a typo" send the reader to different places.
+Config edits write normalized TOML, so comments and original formatting are not
+preserved.
 
 ### Environment variables
 
@@ -298,12 +299,9 @@ names such as `ayu` and `gruvbox` select their dark variants. A non-`auto`
 `tui.themeMode` takes precedence for compatibility; the interactive settings
 editor writes the selected palette there. For example:
 
-```json
-{
-  "tui": {
-    "themeMode": "gruvbox-dark"
-  }
-}
+```toml
+[tui]
+themeMode = "gruvbox-dark"
 ```
 
 ## Providers and models
@@ -321,16 +319,12 @@ model produced each message.
 
 Provider entries can be configured explicitly:
 
-```json
-{
-  "provider": {
-    "anthropic": {
-      "apiKey": "${ANTHROPIC_API_KEY}",
-      "timeoutMs": 60000
-    }
-  },
-  "disabledProviders": []
-}
+```toml
+disabledProviders = []
+
+[provider.anthropic]
+apiKey = "${ANTHROPIC_API_KEY}"
+timeoutMs = 60000
 ```
 
 The model catalog is an embedded snapshot of models.dev, so model resolution,
@@ -347,8 +341,11 @@ do not understand.
 Every tool call, and every access outside the workspace, is checked against an
 ordered ruleset. A rule has three parts:
 
-```json
-{ "action": "write", "resource": "src/**", "effect": "allow" }
+```toml
+[[permissions.rules]]
+action = "write"
+resource = "src/**"
+effect = "allow"
 ```
 
 - `action` names the operation: `read`, `write`, `edit`, `shell`,
@@ -487,7 +484,6 @@ Skills are discovered in:
 
 - `skills/` in the workspace.
 - `.picogent/skills/` in the workspace.
-- `.opencode/skills/` in the workspace.
 - The same paths in ancestors of the workspace.
 
 Picogent presents a skill catalog and loads a skill's instructions only when
@@ -521,33 +517,30 @@ temperature, reasoning effort, tool allow-list and permission rules.
 
 ### Instruction files
 
-`AGENTS.md` files are discovered from the workspace and its ancestors, and
-from configured instruction references. Their contents are part of the system
-prompt. In each directory the first file found wins, in the order `AGENTS.md`,
-`PICOGENT.md`, `CLAUDE.md`, so a project that already has agent instructions
-is not given two competing sets.
+`AGENTS.md`, `PICOGENT.md`, and `CLAUDE.md` are discovered at the workspace
+root, in that order, plus configured instruction references allowed by the
+active policy. Their contents are part of the system prompt.
 
 ## MCP servers
 
 Model Context Protocol servers can contribute tools. A server is configured
 under `mcp`:
 
-```json
-{
-  "mcp": {
-    "example": {
-      "type": "stdio",
-      "command": ["example-mcp-server"],
-      "environment": { "TOKEN": "${EXAMPLE_TOKEN}" },
-      "timeoutMs": 5000
-    },
-    "remote": {
-      "type": "http",
-      "serverUrl": "https://example.com/mcp",
-      "headers": { "Authorization": "Bearer ${TOKEN}" }
-    }
-  }
-}
+```toml
+[mcp.example]
+type = "stdio"
+command = ["example-mcp-server"]
+timeoutMs = 5000
+
+[mcp.example.environment]
+TOKEN = "${EXAMPLE_TOKEN}"
+
+[mcp.remote]
+type = "http"
+serverUrl = "https://example.com/mcp"
+
+[mcp.remote.headers]
+Authorization = "Bearer ${TOKEN}"
 ```
 
 A server that fails to start is reported before any turn begins, and again by
@@ -846,7 +839,7 @@ there, with its own tests and its own changelog entry.
 **"none configured (set `model` or export a provider API key)"**
 
 No model was chosen and no provider key was found. Set `model` in
-`picogent.json`, pass `--model`, or export the key for a provider you want to
+`picogent.toml`, pass `--model`, or export the key for a provider you want to
 use.
 
 **A headless run refuses to use a tool.**

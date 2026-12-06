@@ -13,7 +13,7 @@ use std::sync::Arc;
 /// A runtime over a temporary workspace, with exactly this configuration.
 async fn runtime_for(front_end: FrontEnd, config: &str) -> Runtime {
     let dir = tempfile::tempdir().expect("tempdir");
-    std::fs::write(dir.path().join("picogent.json"), config).expect("config");
+    std::fs::write(dir.path().join("picogent.toml"), config).expect("config");
     let store = Store::memory().expect("store");
     // The directory has to outlive the runtime, so it is leaked rather than
     // dropped: the runtime holds paths under it.
@@ -53,13 +53,20 @@ fn with_tool<T: 'static, R>(
 /// This is the whole of the guard, and the rest of the file is its detail.
 #[tokio::test]
 async fn both_front_ends_are_offered_the_same_tools() {
-    let config = r#"{
-        "model": "anthropic/claude-sonnet-4-6",
-        "sandbox": { "runtime": "podman", "image": "python:3.12-slim" },
-        "shell": { "path": "bash", "args": ["-c"] },
-        "tools": { "webfetchTimeoutMs": 5000, "browserTimeoutMs": 6000 },
-        "formatter": true
-    }"#;
+    let config = r#"model = "anthropic/claude-sonnet-4-6"
+formatter = true
+
+[sandbox]
+runtime = "podman"
+image = "python:3.12-slim"
+
+[shell]
+path = "bash"
+args = ["-c"]
+
+[tools]
+webfetchTimeoutMs = 5000
+browserTimeoutMs = 6000"#;
 
     let terminal = runtime_for(FrontEnd::Terminal, config).await;
     let headless =
@@ -77,7 +84,9 @@ async fn both_front_ends_are_offered_the_same_tools() {
 async fn the_container_sandbox_is_not_offered_without_a_verified_route() {
     let runtime = runtime_for(
         FrontEnd::Terminal,
-        r#"{ "sandbox": { "runtime": "podman", "image": "python:3.12-slim" } }"#,
+        r#"[sandbox]
+runtime = "podman"
+image = "python:3.12-slim""#,
     )
     .await;
 
@@ -96,8 +105,7 @@ async fn the_container_sandbox_is_not_offered_without_a_verified_route() {
 /// arguments and returned platform constants.
 #[tokio::test]
 async fn the_shell_tool_is_built_from_the_configuration() {
-    let runtime =
-        runtime_for(FrontEnd::Terminal, r#"{ "shell": { "path": "bash", "args": ["-c"] } }"#).await;
+    let runtime = runtime_for(FrontEnd::Terminal, "[shell]\npath = 'bash'\nargs = ['-c']").await;
 
     let read = with_tool::<neurust_tools::tool::shell::ShellTool, _>(&runtime, "shell", |shell| {
         (shell.config().path.clone(), shell.config().args.clone())
@@ -112,7 +120,7 @@ async fn the_shell_tool_is_built_from_the_configuration() {
 async fn the_tools_section_reaches_the_tools_it_names() {
     let runtime = runtime_for(
         FrontEnd::Terminal,
-        r#"{ "tools": { "webfetchTimeoutMs": 5000, "browserTimeoutMs": 6000 } }"#,
+        "[tools]\nwebfetchTimeoutMs = 5000\nbrowserTimeoutMs = 6000",
     )
     .await;
 
@@ -137,7 +145,7 @@ async fn the_tools_section_reaches_the_tools_it_names() {
 /// because the tool was built with the default — which is off.
 #[tokio::test]
 async fn the_formatter_section_reaches_the_tools_that_format() {
-    let runtime = runtime_for(FrontEnd::Terminal, r#"{ "formatter": true }"#).await;
+    let runtime = runtime_for(FrontEnd::Terminal, "formatter = true").await;
 
     let write = with_tool::<neurust_tools::tool::write::WriteTool, _>(&runtime, "write", |tool| {
         tool.formatter().is_off()
@@ -152,7 +160,7 @@ async fn the_formatter_section_reaches_the_tools_that_format() {
 /// tool is offered only when there is somewhere to search.
 #[tokio::test]
 async fn websearch_is_offered_when_there_is_an_instance_to_search() {
-    let without = runtime_for(FrontEnd::Terminal, r#"{}"#).await;
+    let without = runtime_for(FrontEnd::Terminal, "").await;
     assert!(
         !tool_names(&without).contains(&"websearch".to_string()),
         "search was offered with nowhere to search"
@@ -160,7 +168,8 @@ async fn websearch_is_offered_when_there_is_an_instance_to_search() {
 
     let with = runtime_for(
         FrontEnd::Terminal,
-        r#"{ "websearch": { "providers": { "local": { "url": "http://127.0.0.1:8080" } } } }"#,
+        r#"[websearch.providers.local]
+url = "http://127.0.0.1:8080""#,
     )
     .await;
     assert!(
@@ -176,9 +185,8 @@ async fn websearch_is_offered_when_there_is_an_instance_to_search() {
 /// front end.
 #[tokio::test]
 async fn the_configured_sections_are_offered_to_both_front_ends() {
-    let config = r#"{
-        "websearch": { "providers": { "local": { "url": "http://127.0.0.1:8080" } } }
-    }"#;
+    let config = r#"[websearch.providers.local]
+url = "http://127.0.0.1:8080""#;
 
     let terminal = runtime_for(FrontEnd::Terminal, config).await;
     let headless =
@@ -194,7 +202,7 @@ async fn the_configured_sections_are_offered_to_both_front_ends() {
 /// about the snapshot agreeing with the registry rather than about the config.
 #[tokio::test]
 async fn a_scope_agrees_with_the_registry() {
-    let runtime = runtime_for(FrontEnd::Terminal, r#"{}"#).await;
+    let runtime = runtime_for(FrontEnd::Terminal, "").await;
     let scope = runtime.tools.scope();
     assert!(scope.get("read").is_some());
     assert!(scope.get("no-such-tool").is_none());

@@ -4641,8 +4641,8 @@ mod tests {
         let config_dir = home.path().join(".config/picogent");
         std::fs::create_dir_all(config_dir.join("agents")).expect("user config directory");
         std::fs::write(
-            config_dir.join("picogent.json"),
-            r#"{"model":"provider/model","instructions":["notes.md"]}"#,
+            config_dir.join("picogent.toml"),
+            "model = 'provider/model'\ninstructions = ['notes.md']",
         )
         .expect("user config");
         std::fs::write(config_dir.join("agents/reviewer.md"), "---\nname: Reviewer\n---\nReview.")
@@ -4656,7 +4656,7 @@ mod tests {
         let submitted =
             crate::config_model::ConfigWalk::client_snapshot(&identity, workspace.path())
                 .expect("client snapshot");
-        std::fs::remove_file(config_dir.join("picogent.json"))
+        std::fs::remove_file(config_dir.join("picogent.toml"))
             .expect("daemon must not need the user's config file");
         std::fs::remove_dir_all(config_dir.join("agents"))
             .expect("daemon must not need the user's agent files");

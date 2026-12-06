@@ -277,7 +277,7 @@ mod tests {
             id: 1,
             operation,
             provider: "provider-a".into(),
-            scope: PathBuf::from("/workspace/config.json"),
+            scope: PathBuf::from("/workspace/config.toml"),
             field: BrokerField::Header("X-Api-Key".into()),
             secret,
         }
@@ -333,7 +333,7 @@ mod tests {
                 .call(
                     BrokerOperation::Get,
                     "provider-a",
-                    std::path::Path::new("/workspace/config.json"),
+                    std::path::Path::new("/workspace/config.toml"),
                     BrokerField::ApiKey,
                     None,
                 )
@@ -370,7 +370,7 @@ mod tests {
                 .call(
                     BrokerOperation::Get,
                     "provider-a",
-                    std::path::Path::new("/workspace/config.json"),
+                    std::path::Path::new("/workspace/config.toml"),
                     BrokerField::ApiKey,
                     None,
                 )

@@ -33,22 +33,16 @@ async fn ui_runtime_uses_only_the_redacted_daemon_config_snapshot() {
         std::env::set_var("PICOGENT_DB", &database);
     }
     std::fs::write(
-        workspace.join("picogent.json"),
-        r#"{
-            "model": "original/model",
-            "provider": {
-                "original": {
-                    "api": "openai-compatible",
-                    "baseURL": "https://example.invalid/v1",
-                    "apiKey": "never-send-this-secret"
-                }
-            },
-            "mcp": {
-                "must-stay-in-daemon": {
-                    "command": ["picogent-command-that-must-not-start"]
-                }
-            }
-        }"#,
+        workspace.join("picogent.toml"),
+        r#"model = "original/model"
+
+[provider.original]
+api = "openai-compatible"
+baseUrl = "https://example.invalid/v1"
+apiKey = "never-send-this-secret"
+
+[mcp.must-stay-in-daemon]
+command = ["picogent-command-that-must-not-start"]"#,
     )
     .expect("workspace config");
 
@@ -72,11 +66,12 @@ async fn ui_runtime_uses_only_the_redacted_daemon_config_snapshot() {
     };
     assert!(!serde_json::to_string(&snapshot).unwrap().contains("never-send-this-secret"));
 
-    // Change the source after the daemon loaded it. A client-side config load
-    // would observe this new value instead of the daemon's cached generation.
+    // The client owns its config files and submits a fresh, redacted snapshot
+    // when it opens the UI. The daemon remains the only process that owns the
+    // durable database and runtime state.
     std::fs::write(
-        workspace.join("picogent.json"),
-        r#"{"model":"client-read/model","provider":{"new":{"apiKey":"client-secret"}}}"#,
+        workspace.join("picogent.toml"),
+        "model = 'client-read/model'\n\n[provider.new]\napiKey = 'client-secret'",
     )
     .expect("replace source config");
     let database_before_ui = std::fs::read(&database).expect("daemon database should exist");
@@ -88,10 +83,15 @@ async fn ui_runtime_uses_only_the_redacted_daemon_config_snapshot() {
         "the UI changed the daemon's durable database"
     );
     let ui_config = runtime.config().expect("latest daemon UI config");
-    assert_eq!(ui_config.model.as_deref(), Some("original/model"));
+    assert_eq!(ui_config.model.as_deref(), Some("client-read/model"));
     assert!(!ui_config.document.to_string().contains("client-secret"));
-    let provider =
-        picogent::tui::providers::ProviderDraft::from_config("original", &ui_config.document);
+    assert!(ui_config.provider["new"].api_key.is_none());
+    assert!(
+        ui_config.document["provider"]["new"]["_picogentSecretPresence"]["apiKey"]
+            .as_bool()
+            .unwrap()
+    );
+    let provider = picogent::tui::providers::ProviderDraft::from_config("new", &ui_config.document);
     assert!(provider.api_key_configured, "redacted UI should know a key exists");
     assert!(provider.api_key.is_empty(), "redacted UI config must not contain the key");
 
@@ -104,7 +104,7 @@ async fn ui_runtime_uses_only_the_redacted_daemon_config_snapshot() {
     .await
     .expect("persist config through daemon");
     assert_eq!(edit["snapshot"]["tree"]["tui"]["themeMode"], "light");
-    let source = std::fs::read_to_string(workspace.join("picogent.json"))
+    let source = std::fs::read_to_string(workspace.join("picogent.toml"))
         .expect("source config should remain available");
     assert!(
         source.contains("client-secret"),

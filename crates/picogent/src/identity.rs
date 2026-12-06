@@ -67,11 +67,6 @@ pub fn system_user_identity_at(home: std::path::PathBuf, data_dir: std::path::Pa
 
 fn identity_with_paths(paths: Paths) -> Identity {
     Identity::new("picogent", env!("CARGO_PKG_VERSION"), paths)
-        // `opencode.json` is read as well, so a configuration written for the
-        // reference keeps working. The names live here rather than in the engine
-        // because they are this product's choice to make.
-        .with_config_files(["opencode.json", "opencode.jsonc"])
-        .with_config_dirs([".opencode"])
 }
 
 #[cfg(test)]

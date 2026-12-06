@@ -131,7 +131,7 @@ impl Harness {
 }
 
 pub fn harness() -> Harness {
-    harness_with_config(r#"{"model":"anthropic/claude-sonnet-4-6"}"#)
+    harness_with_config("model = 'anthropic/claude-sonnet-4-6'")
 }
 
 pub fn harness_with_config(config: &str) -> Harness {
@@ -154,7 +154,7 @@ pub fn harness_configured<F: FnOnce(&std::path::Path)>(config: &str, seed: F) ->
     let daemon = acquire_daemon();
     let dir = tempfile::tempdir().expect("tempdir");
     let root = dir.path().to_path_buf();
-    std::fs::write(root.join("picogent.json"), config).expect("config");
+    std::fs::write(root.join("picogent.toml"), config).expect("config");
     seed(&root);
     let store = neurust_store::Store::open(
         std::env::var_os("PICOGENT_DB").expect("test daemon database path"),

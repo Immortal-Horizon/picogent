@@ -344,7 +344,7 @@ fn queue_lists_only_what_is_still_pending() {
 /// situations, and the second is the one worth knowing about.
 #[test]
 fn mcp_reports_an_empty_registry_rather_than_saying_nothing() {
-    let harness = harness_with_config(r#"{"model":"anthropic/claude-sonnet-4-6"}"#);
+    let harness = harness_with_config(r#"model = 'anthropic/claude-sonnet-4-6'"#);
     let mut app = harness.app();
     run(&harness, &mut app, "/mcp");
     assert!(notice(&app).contains("no MCP servers"), "{}", last_notice(&app));

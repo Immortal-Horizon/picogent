@@ -40,7 +40,7 @@ fn write_skill(root: &std::path::Path, name: &str, description: &str, body: &str
 /// startup — a test that wrote one afterwards would be asserting against a list
 /// the runtime had already taken.
 fn seeded() -> support::Harness {
-    harness_configured(r#"{"model":"anthropic/claude-sonnet-4-6"}"#, |root| {
+    harness_configured(r#"model = 'anthropic/claude-sonnet-4-6'"#, |root| {
         write_skill(root, "release", "Cut a release", "Bump the version before tagging.");
         write_skill(root, "audit", "Audit a diff", "Read the diff before judging.");
     })

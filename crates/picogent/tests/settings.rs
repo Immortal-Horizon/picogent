@@ -3,7 +3,7 @@
 //! Every `tui.*` field was parsed, validated, serialised and then dropped: the
 //! runtime loaded the config, wired the store and the MCP servers from it, and
 //! let it go. A test that set `app.settings` directly would have kept passing if
-//! that were undone, so every test here writes a `picogent.json` and lets the
+//! that were undone, so every test here writes a `picogent.toml` and lets the
 //! runtime read it — the same path a user's setting takes.
 //!
 //! `include!`d into every suite, so each binary gets its own copy and most of
@@ -41,8 +41,12 @@ fn event(kind: &str, data: serde_json::Value) -> neurust::bus::Event {
 
 #[test]
 fn a_configured_theme_reaches_the_app() {
-    let harness =
-        harness_with_config(r#"{"model":"anthropic/claude-sonnet-4-6","tui":{"theme":"light"}}"#);
+    let harness = harness_with_config(
+        r#"model = 'anthropic/claude-sonnet-4-6'
+
+[tui]
+theme = 'light'"#,
+    );
     let app = harness.app();
     assert_eq!(app.theme, Theme::Light);
     assert_eq!(app.settings.theme, Theme::Light);
@@ -51,7 +55,11 @@ fn a_configured_theme_reaches_the_app() {
 #[test]
 fn theme_mode_overrides_theme() {
     let harness = harness_with_config(
-        r#"{"model":"anthropic/claude-sonnet-4-6","tui":{"theme":"dark","themeMode":"light"}}"#,
+        r#"model = 'anthropic/claude-sonnet-4-6'
+
+[tui]
+theme = 'dark'
+themeMode = 'light'"#,
     );
     assert_eq!(harness.app().theme, Theme::Light);
 }
@@ -59,7 +67,11 @@ fn theme_mode_overrides_theme() {
 #[test]
 fn the_top_level_theme_is_honoured() {
     let harness = harness_with_config(
-        r#"{"model":"anthropic/claude-sonnet-4-6","theme":"light","tui":{"sidebar":"auto"}}"#,
+        r#"model = 'anthropic/claude-sonnet-4-6'
+theme = 'light'
+
+[tui]
+sidebar = 'auto'"#,
     );
     assert_eq!(harness.app().theme, Theme::Light);
 }
@@ -67,7 +79,7 @@ fn the_top_level_theme_is_honoured() {
 /// The default is unchanged: nothing configured, dark, as before.
 #[test]
 fn the_default_is_unchanged() {
-    let harness = harness_with_config(r#"{"model":"anthropic/claude-sonnet-4-6"}"#);
+    let harness = harness_with_config(r#"model = 'anthropic/claude-sonnet-4-6'"#);
     let app = harness.app();
     assert_eq!(app.theme, Theme::Dark);
     assert_eq!(app.settings.sidebar, Sidebar::Auto);
@@ -81,7 +93,11 @@ fn the_default_is_unchanged() {
 #[test]
 fn a_bad_value_is_reported_rather_than_swallowed() {
     let harness = harness_with_config(
-        r#"{"model":"anthropic/claude-sonnet-4-6","tui":{"theme":"neon","sidebar":"narrow"}}"#,
+        r#"model = 'anthropic/claude-sonnet-4-6'
+
+[tui]
+theme = 'neon'
+sidebar = 'narrow'"#,
     );
     let problems = &harness.runtime.settings_problems;
     assert_eq!(problems.len(), 2, "both bad values must be named: {problems:?}");
@@ -96,7 +112,10 @@ fn a_bad_value_is_reported_rather_than_swallowed() {
 #[test]
 fn reasoning_is_omitted_when_thinking_is_off() {
     let harness = harness_with_config(
-        r#"{"model":"anthropic/claude-sonnet-4-6","tui":{"showThinking":false}}"#,
+        r#"model = 'anthropic/claude-sonnet-4-6'
+
+[tui]
+showThinking = false"#,
     );
     let mut app = harness.app();
     app.session_id = Some("ses_test".into());
@@ -117,7 +136,10 @@ fn reasoning_is_omitted_when_thinking_is_off() {
 #[test]
 fn reasoning_appears_when_thinking_is_on() {
     let harness = harness_with_config(
-        r#"{"model":"anthropic/claude-sonnet-4-6","tui":{"showThinking":true}}"#,
+        r#"model = 'anthropic/claude-sonnet-4-6'
+
+[tui]
+showThinking = true"#,
     );
     let mut app = harness.app();
     app.session_id = Some("ses_test".into());
@@ -136,7 +158,10 @@ fn reasoning_appears_when_thinking_is_on() {
 #[test]
 fn a_hidden_sidebar_does_not_open() {
     let harness = harness_with_config(
-        r#"{"model":"anthropic/claude-sonnet-4-6","tui":{"sidebar":"hidden"}}"#,
+        r#"model = 'anthropic/claude-sonnet-4-6'
+
+[tui]
+sidebar = 'hidden'"#,
     );
     let mut app = harness.app();
     assert_eq!(app.settings.sidebar, Sidebar::Hidden);
@@ -151,8 +176,12 @@ fn a_hidden_sidebar_does_not_open() {
 
 #[test]
 fn an_auto_sidebar_still_opens() {
-    let harness =
-        harness_with_config(r#"{"model":"anthropic/claude-sonnet-4-6","tui":{"sidebar":"auto"}}"#);
+    let harness = harness_with_config(
+        r#"model = 'anthropic/claude-sonnet-4-6'
+
+[tui]
+sidebar = 'auto'"#,
+    );
     let mut app = harness.app();
     app.show_sessions();
     assert!(app.in_mode(ModeKind::Sessions), "the session panel must still open by default");
@@ -160,18 +189,31 @@ fn an_auto_sidebar_still_opens() {
 
 #[test]
 fn the_session_count_is_configurable() {
-    let harness =
-        harness_with_config(r#"{"model":"anthropic/claude-sonnet-4-6","tui":{"sessions":3}}"#);
+    let harness = harness_with_config(
+        r#"model = 'anthropic/claude-sonnet-4-6'
+
+[tui]
+sessions = 3"#,
+    );
     assert_eq!(harness.app().settings.sessions, 3);
     assert!(harness.app().sessions.len() <= 3, "more sessions were loaded than configured");
 }
 
 #[test]
 fn mouse_capture_is_configurable() {
-    let off =
-        harness_with_config(r#"{"model":"anthropic/claude-sonnet-4-6","tui":{"mouse":false}}"#);
+    let off = harness_with_config(
+        r#"model = 'anthropic/claude-sonnet-4-6'
+
+[tui]
+mouse = false"#,
+    );
     assert!(!off.app().settings.mouse);
-    let on = harness_with_config(r#"{"model":"anthropic/claude-sonnet-4-6","tui":{"mouse":true}}"#);
+    let on = harness_with_config(
+        r#"model = 'anthropic/claude-sonnet-4-6'
+
+[tui]
+mouse = true"#,
+    );
     assert!(on.app().settings.mouse);
 }
 
@@ -183,7 +225,7 @@ fn mouse_capture_is_configurable() {
 /// nothing about what changed.
 #[test]
 fn an_edit_rows_change_is_available_to_the_diff_view() {
-    let harness = harness_with_config(r#"{"model":"anthropic/claude-sonnet-4-6"}"#);
+    let harness = harness_with_config(r#"model = 'anthropic/claude-sonnet-4-6'"#);
     let mut app = harness.app();
     app.session_id = Some("ses_test".into());
     app.upsert_tool_public(
@@ -223,7 +265,7 @@ fn an_edit_rows_change_is_available_to_the_diff_view() {
 /// Showing one would read as "nothing changed", which is a different claim.
 #[test]
 fn a_tool_without_a_recorded_change_gets_no_diff() {
-    let harness = harness_with_config(r#"{"model":"anthropic/claude-sonnet-4-6"}"#);
+    let harness = harness_with_config(r#"model = 'anthropic/claude-sonnet-4-6'"#);
     let mut app = harness.app();
     app.session_id = Some("ses_test".into());
     app.upsert_tool_public("call_1", "read", "completed", "file contents", false, None);
@@ -239,7 +281,10 @@ fn the_configured_diff_view_is_honoured() {
     // where a width is named. Here, the two explicit choices.
     for (configured, expect_split) in [("unified", false), ("split", true)] {
         let harness = harness_with_config(&format!(
-            r#"{{"model":"anthropic/claude-sonnet-4-6","tui":{{"diffView":"{configured}"}}}}"#
+            r#"model = 'anthropic/claude-sonnet-4-6'
+
+[tui]
+diffView = '{configured}'"#
         ));
         assert_eq!(
             harness.app().settings.diff_view.resolve(120).is_split(),
@@ -248,7 +293,7 @@ fn the_configured_diff_view_is_honoured() {
         );
     }
     // Auto follows the terminal: a split view needs room for two columns.
-    let harness = harness_with_config(r#"{"model":"anthropic/claude-sonnet-4-6"}"#);
+    let harness = harness_with_config(r#"model = 'anthropic/claude-sonnet-4-6'"#);
     let view = harness.app().settings.diff_view;
     assert!(!view.resolve(60).is_split(), "a narrow terminal should get a unified diff");
     assert!(view.resolve(140).is_split(), "a wide terminal should get a split diff");
@@ -257,7 +302,10 @@ fn the_configured_diff_view_is_honoured() {
 #[test]
 fn an_unknown_diff_view_is_reported() {
     let harness = harness_with_config(
-        r#"{"model":"anthropic/claude-sonnet-4-6","tui":{"diffView":"sideways"}}"#,
+        r#"model = 'anthropic/claude-sonnet-4-6'
+
+[tui]
+diffView = 'sideways'"#,
     );
     assert!(
         harness.runtime.settings_problems.iter().any(|p| p.contains("sideways")),
@@ -284,7 +332,7 @@ fn an_unknown_diff_view_is_reported() {
 /// called `on_resize` directly and so never covered the arm that was broken.
 #[test]
 fn resizing_the_terminal_rerenders_the_open_diff() {
-    let harness = harness_with_config(r#"{"model":"anthropic/claude-sonnet-4-6"}"#);
+    let harness = harness_with_config(r#"model = 'anthropic/claude-sonnet-4-6'"#);
     let mut app = harness.app();
     app.session_id = Some("ses_test".into());
     app.upsert_tool_public(
@@ -337,7 +385,7 @@ fn resizing_the_terminal_rerenders_the_open_diff() {
 /// mode into whatever used to be there.
 #[test]
 fn resizing_with_no_diff_open_is_harmless() {
-    let harness = harness_with_config(r#"{"model":"anthropic/claude-sonnet-4-6"}"#);
+    let harness = harness_with_config(r#"model = 'anthropic/claude-sonnet-4-6'"#);
     let mut app = harness.app();
     app.rows.push(Row::Notice { text: "hello".into() });
     for width in [40, 200] {

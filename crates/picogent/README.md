@@ -25,7 +25,7 @@ cargo install --path crates/picogent --bin picogent-sandbox-proxy --target x86_6
 ```
 
 Set the API key for your provider (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, or
-`GEMINI_API_KEY`), configure a model in `picogent.json`, then start the terminal
+`GEMINI_API_KEY`), configure a model in `picogent.toml`, then start the terminal
 interface with:
 
 ```sh

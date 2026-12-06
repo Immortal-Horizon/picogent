@@ -26,12 +26,17 @@ use support::harness_with_config;
 
 /// Motion off, which is the half of the behaviour nobody looks at.
 fn still() -> support::Harness {
-    harness_with_config(r#"{"model":"anthropic/claude-sonnet-4-6","tui":{"animations":false}}"#)
+    harness_with_config(
+        r#"model = 'anthropic/claude-sonnet-4-6'
+
+[tui]
+animations = false"#,
+    )
 }
 
 /// Motion on — the default.
 fn moving() -> support::Harness {
-    harness_with_config(r#"{"model":"anthropic/claude-sonnet-4-6"}"#)
+    harness_with_config(r#"model = 'anthropic/claude-sonnet-4-6'"#)
 }
 
 fn render(app: &mut App, width: u16, height: u16) -> ratatui::buffer::Buffer {

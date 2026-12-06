@@ -12,7 +12,7 @@ use std::path::Path;
 use std::path::PathBuf;
 
 const SERVICE: &str = "picogent.provider-credentials.v1";
-const SETTINGS_FILE: &str = "credential-store.json";
+const SETTINGS_FILE: &str = "credential-store.toml";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -42,14 +42,14 @@ impl Default for Settings {
 /// provider storage.
 pub fn backend(config_dir: &Path) -> Result<Backend, String> {
     let path = config_dir.join(SETTINGS_FILE);
-    let bytes = match fs::read(&path) {
-        Ok(bytes) => bytes,
+    let contents = match fs::read_to_string(&path) {
+        Ok(contents) => contents,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             return Ok(Backend::Config);
         }
         Err(error) => return Err(format!("cannot read {}: {error}", path.display())),
     };
-    let settings: Settings = serde_json::from_slice(&bytes)
+    let settings: Settings = toml::from_str(&contents)
         .map_err(|error| format!("invalid credential store settings: {error}"))?;
     if settings.version != 1 {
         return Err(format!("unsupported credential store settings version {}", settings.version));
@@ -64,7 +64,7 @@ pub fn set_backend(config_dir: &Path, backend: Backend) -> Result<(), String> {
         .map_err(|error| format!("cannot create {}: {error}", config_dir.display()))?;
     let path = config_dir.join(SETTINGS_FILE);
     let temporary = config_dir.join(format!("{SETTINGS_FILE}.{}.tmp", std::process::id()));
-    let contents = serde_json::to_vec_pretty(&Settings { version: 1, backend })
+    let contents = toml::to_string_pretty(&Settings { version: 1, backend })
         .map_err(|error| error.to_string())?;
     fs::write(&temporary, contents)
         .map_err(|error| format!("cannot write {}: {error}", temporary.display()))?;
@@ -100,18 +100,11 @@ pub fn resolve_provider_secrets(
             .provider_secret_source(provider_id, "api_key")
             .or_else(|| config_walk.source_for(&format!("provider.{provider_id}")))
             .unwrap_or(workspace);
-        let configured_api_key = provider.api_key.clone().or_else(|| {
-            ["apiKey", "api_key", "key", "token"].iter().find_map(|name| {
-                provider.options.get(*name).and_then(serde_json::Value::as_str).map(str::to_owned)
-            })
-        });
+        let configured_api_key = provider.api_key.clone();
         provider.api_key = choose_keyring_secret(
             configured_api_key,
             Keyring::get(provider_id, api_scope, &SecretField::ApiKey)?,
         );
-        for name in ["apiKey", "api_key", "key", "token"] {
-            provider.options.remove(name);
-        }
 
         let secret_headers = provider
             .headers
@@ -160,24 +153,11 @@ pub(crate) async fn resolve_provider_secrets_with_broker(
             .provider_secret_source(provider_id, "api_key")
             .or_else(|| config_walk.source_for(&format!("provider.{provider_id}")))
             .unwrap_or(workspace);
-        let configured_api_key =
-            provider.api_key.clone().filter(|secret| !secret.is_empty()).or_else(|| {
-                ["apiKey", "api_key", "key", "token"].iter().find_map(|name| {
-                    provider
-                        .options
-                        .get(*name)
-                        .and_then(serde_json::Value::as_str)
-                        .filter(|secret| !secret.is_empty())
-                        .map(str::to_owned)
-                })
-            });
+        let configured_api_key = provider.api_key.clone().filter(|secret| !secret.is_empty());
         let keyring_api_key = broker
             .call(BrokerOperation::Get, provider_id, api_scope, BrokerField::ApiKey, None)
             .await?;
         provider.api_key = keyring_api_key.or(configured_api_key);
-        for name in ["apiKey", "api_key", "key", "token"] {
-            provider.options.remove(name);
-        }
 
         let mut secret_headers = provider
             .headers
@@ -332,8 +312,8 @@ mod tests {
 
     #[test]
     fn account_names_are_scoped_by_provider_config_and_field() {
-        let first = PathBuf::from("/work/one/config.json");
-        let second = PathBuf::from("/work/two/config.json");
+        let first = PathBuf::from("/work/one/config.toml");
+        let second = PathBuf::from("/work/two/config.toml");
         let api = account("provider-a", &first, &SecretField::ApiKey);
         assert_ne!(api, account("provider-b", &first, &SecretField::ApiKey));
         assert_ne!(api, account("provider-a", &second, &SecretField::ApiKey));
@@ -347,7 +327,7 @@ mod tests {
 
     #[test]
     fn header_names_are_case_insensitive_for_keyring_identity() {
-        let scope = PathBuf::from("/work/config.json");
+        let scope = PathBuf::from("/work/config.toml");
         assert_eq!(
             account("provider-a", &scope, &SecretField::Header("X-Api-Key".into())),
             account("provider-a", &scope, &SecretField::Header("x-api-key".into())),
@@ -385,7 +365,7 @@ mod tests {
                 database: root.path().join("data/picogent.db"),
             },
         );
-        let path = config_dir.join("picogent.json");
+        let path = config_dir.join("picogent.toml");
         let layer = serde_json::json!({
             "provider": {
                 "sample": {

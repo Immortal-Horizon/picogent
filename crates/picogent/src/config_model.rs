@@ -133,6 +133,19 @@ impl ConfigWalk {
         }
     }
 
+    /// Redacts provider credentials from the typed config exposed to the UI.
+    /// Raw source layers remain client-owned so an edit can preserve secrets.
+    pub fn redact_for_presentation(&mut self) -> Result<(), String> {
+        let document = redact_provider_secrets(&self.tree);
+        let mut structured: neurust::config::Config =
+            serde_json::from_value(document.clone()).map_err(|error| error.to_string())?;
+        structured.document = document;
+        structured.sources = self.structured.sources.clone();
+        structured.dirs = self.structured.dirs.clone();
+        self.structured = structured;
+        Ok(())
+    }
+
     /// Builds a UI-side view from the daemon's redacted snapshot without
     /// reading any config file on the client process.
     pub fn from_snapshot(
@@ -349,7 +362,7 @@ impl ConfigWalk {
         for path in &config.sources {
             let text = fs::read_to_string(path)
                 .map_err(|e| format!("cannot read config {}: {e}", path.display()))?;
-            let values: Value = neurust::jsonc::from_str(&text)
+            let values = parse_toml_config(&text)
                 .map_err(|e| format!("cannot parse config {}: {e}", path.display()))?;
             let is_system = path.parent() == Some(system_dir)
                 && identity.config_files().iter().any(|name| {
@@ -416,9 +429,9 @@ impl ConfigWalk {
             .find(|layer| layer.area == area)
             .map(|l| l.path.clone())
             .unwrap_or_else(|| match area {
-                ConfigArea::System => crate::paths::system_config_dir().join("picogent.json"),
-                ConfigArea::Global => self.global_dir.join("picogent.json"),
-                ConfigArea::Project => self.project_dir.join("picogent.json"),
+                ConfigArea::System => crate::paths::system_config_dir().join("picogent.toml"),
+                ConfigArea::Global => self.global_dir.join("picogent.toml"),
+                ConfigArea::Project => self.project_dir.join("picogent.toml"),
             })
     }
 
@@ -490,14 +503,7 @@ impl ConfigWalk {
         let mut provider = self.target_provider(area, provider_id);
         match field {
             "api_key" => {
-                for alias in ["apiKey", "api_key", "key", "token"] {
-                    provider.remove(alias);
-                }
-                if let Some(options) = provider.get_mut("options").and_then(Value::as_object_mut) {
-                    for alias in ["apiKey", "api_key", "key", "token"] {
-                        options.remove(alias);
-                    }
-                }
+                provider.remove("apiKey");
             }
             header if header.strip_prefix("header:").is_some() => {
                 let name = &header[7..];
@@ -531,18 +537,10 @@ impl ConfigWalk {
             };
             for (provider_id, provider) in providers {
                 let Some(provider) = provider.as_object() else { continue };
-                let api_key = ["apiKey", "api_key", "key", "token"]
-                    .iter()
-                    .find_map(|name| {
-                        provider.get(*name).and_then(Value::as_str).filter(|v| !v.is_empty())
-                    })
-                    .or_else(|| {
-                        provider.get("options").and_then(Value::as_object).and_then(|options| {
-                            ["apiKey", "api_key", "key", "token"].iter().find_map(|name| {
-                                options.get(*name).and_then(Value::as_str).filter(|v| !v.is_empty())
-                            })
-                        })
-                    });
+                let api_key = provider
+                    .get("apiKey")
+                    .and_then(Value::as_str)
+                    .filter(|value| !value.is_empty());
                 if let Some(value) = api_key {
                     secrets.push((
                         layer.path.clone(),
@@ -574,18 +572,7 @@ impl ConfigWalk {
         self.layers.iter().rev().find_map(|layer| {
             let provider = layer.values.get("provider")?.get(provider_id)?.as_object()?;
             let present = match field {
-                "api_key" => {
-                    ["apiKey", "api_key", "key", "token"]
-                        .iter()
-                        .any(|name| provider.contains_key(*name))
-                        || provider.get("options").and_then(Value::as_object).is_some_and(
-                            |options| {
-                                ["apiKey", "api_key", "key", "token"]
-                                    .iter()
-                                    .any(|name| options.contains_key(*name))
-                            },
-                        )
-                }
+                "api_key" => provider.contains_key("apiKey"),
                 header if header.starts_with("header:") => {
                     provider.get("headers").and_then(Value::as_object).is_some_and(|headers| {
                         headers.keys().any(|name| name.eq_ignore_ascii_case(&header[7..]))
@@ -630,16 +617,6 @@ impl ConfigWalk {
         match field {
             "api_key" => {
                 provider.insert("apiKey".into(), Value::String(String::new()));
-                for alias in ["apiKey", "api_key", "key", "token"] {
-                    if alias != "apiKey" {
-                        provider.remove(alias);
-                    }
-                }
-                if let Some(options) = provider.get_mut("options").and_then(Value::as_object_mut) {
-                    for alias in ["apiKey", "api_key", "key", "token"] {
-                        options.remove(alias);
-                    }
-                }
             }
             header if header.starts_with("header:") => {
                 let name = &header[7..];
@@ -663,9 +640,8 @@ impl ConfigWalk {
         .map_err(ConfigEditError::Other)
     }
 
-    /// Persist one setting while retaining comments, formatting, and all other
-    /// bytes in the selected JSONC document. The live KV tree changes only once
-    /// the disk edit succeeds.
+    /// Persist one setting as normalized TOML. The live KV tree changes only
+    /// once the disk edit succeeds.
     pub fn set(
         &mut self,
         area: ConfigArea,
@@ -685,7 +661,7 @@ impl ConfigWalk {
                     value: Some(value),
                 }));
             }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => "{}\n".to_string(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
             Err(error) => {
                 return Err(ConfigEditError::Other(format!(
                     "cannot read {}: {error}",
@@ -719,7 +695,7 @@ impl ConfigWalk {
                     value: Some(value.clone()),
                 }));
             }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => "{}\n".to_string(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
             Err(error) => {
                 return Err(ConfigEditError::Other(format!(
                     "cannot read {}: {error}",
@@ -729,13 +705,12 @@ impl ConfigWalk {
         };
         let updated = updates
             .iter()
-            .try_fold(original, |contents, (key, value)| patch_jsonc(&contents, key, value))
+            .try_fold(original, |contents, (key, value)| patch_toml(&contents, key, value))
             .map_err(ConfigEditError::Other)?;
         self.apply_document(area, &path, updated).map_err(ConfigEditError::Other)
     }
 
-    /// Remove one key from the selected JSONC layer without serializing the
-    /// rest of the document.
+    /// Remove one key from the selected TOML layer and normalize the document.
     pub fn remove(&mut self, area: ConfigArea, key: &str) -> Result<(), ConfigEditError> {
         ensure_writable_area(area)?;
         let path = self.target_for(area);
@@ -763,7 +738,7 @@ impl ConfigWalk {
                 )));
             }
         };
-        let updated = patch_jsonc_remove(&original, key).map_err(ConfigEditError::Other)?;
+        let updated = patch_toml_remove(&original, key).map_err(ConfigEditError::Other)?;
         self.apply_document(area, &path, updated).map_err(ConfigEditError::Other)
     }
 
@@ -789,7 +764,7 @@ impl ConfigWalk {
                 self.apply_edit(edit.area, &edit.path, &edit.key, value.clone(), &original)
             }
             None => {
-                let updated = patch_jsonc_remove(&original, &edit.key)?;
+                let updated = patch_toml_remove(&original, &edit.key)?;
                 self.apply_document(edit.area, &edit.path, updated)
             }
         }
@@ -803,7 +778,7 @@ impl ConfigWalk {
         value: Value,
         original: &str,
     ) -> Result<(), String> {
-        let updated = patch_jsonc(original, key, &value)?;
+        let updated = patch_toml(original, key, &value)?;
         self.apply_document(area, path, updated)
     }
 
@@ -814,8 +789,8 @@ impl ConfigWalk {
         updated: String,
     ) -> Result<(), String> {
         ensure_writable_area(area).map_err(|error| error.to_string())?;
-        let layer_values: Value = neurust::jsonc::from_str(&updated)
-            .map_err(|e| format!("config patch is invalid: {e}"))?;
+        let layer_values =
+            parse_toml_config(&updated).map_err(|e| format!("config patch is invalid: {e}"))?;
         let mut layers = self.layers.clone();
         if let Some(layer) = layers.iter_mut().find(|layer| layer.path == path) {
             layer.values = layer_values;
@@ -1320,11 +1295,8 @@ fn load_system_config_layer(identity: &neurust::Identity) -> Result<Option<Confi
         validate_system_config_source(&path, &directory)?;
         let contents = fs::read_to_string(&path)
             .map_err(|error| format!("cannot read system config {}: {error}", path.display()))?;
-        let values: Value = neurust::jsonc::from_str(&contents)
+        let values = parse_toml_config(&contents)
             .map_err(|error| format!("cannot parse system config {}: {error}", path.display()))?;
-        if !values.is_object() {
-            return Err(format!("system config {} must be a JSON object", path.display()));
-        }
         if contains_provider_secret(&values) {
             return Err(format!(
                 "system config {} cannot contain per-user provider credentials",
@@ -1340,64 +1312,49 @@ fn merge_provider_update(
     mut provider: Map<String, Value>,
     updated: Option<&Map<String, Value>>,
 ) -> Map<String, Value> {
-    let options = provider.get("options").and_then(Value::as_object).cloned();
-
-    if !["apiKey", "api_key", "key", "token"].iter().any(|key| provider.contains_key(*key))
-        && let Some(secret) = options.as_ref().and_then(|options| {
-            ["apiKey", "api_key", "key", "token"].iter().find_map(|key| options.get(*key).cloned())
-        })
-    {
-        provider.insert("apiKey".into(), secret);
-    }
-    for alias in ["api_key", "key", "token"] {
-        if !provider.contains_key("apiKey")
-            && let Some(secret) = provider.get(alias).cloned()
-        {
-            provider.insert("apiKey".into(), secret);
-        }
-    }
-
     let mut headers =
         provider.get("headers").and_then(Value::as_object).cloned().unwrap_or_default();
-    if let Some(legacy_headers) =
-        options.as_ref().and_then(|options| options.get("headers")).and_then(Value::as_object)
-    {
-        headers.extend(legacy_headers.clone());
-    }
     if let Some(updated_headers) =
         updated.and_then(|fields| fields.get("headers")).and_then(Value::as_object)
     {
-        headers.extend(updated_headers.clone());
+        for (name, value) in updated_headers {
+            let prior =
+                headers.keys().find(|existing| existing.eq_ignore_ascii_case(name)).cloned();
+            let preserve_secret = value.as_str() == Some("")
+                && is_secret_header(name)
+                && prior.as_ref().is_some_and(|existing| {
+                    headers
+                        .get(existing)
+                        .and_then(Value::as_str)
+                        .is_some_and(|secret| !secret.is_empty())
+                });
+            if !preserve_secret {
+                if let Some(prior) = prior {
+                    headers.remove(&prior);
+                }
+                headers.insert(name.clone(), value.clone());
+            }
+        }
     }
-    if !headers.is_empty() || provider.contains_key("headers") || options.is_some() {
+    if !headers.is_empty() || provider.contains_key("headers") {
         provider.insert("headers".into(), Value::Object(headers));
     }
 
     if let Some(updated) = updated {
         for (name, value) in updated {
-            if name != "headers" {
+            if name == "headers" || name == "_picogentSecretPresence" {
+                continue;
+            }
+            let preserve_secret = name == "apiKey"
+                && value.as_str() == Some("")
+                && provider
+                    .get(name)
+                    .and_then(Value::as_str)
+                    .is_some_and(|secret| !secret.is_empty());
+            if !preserve_secret {
                 provider.insert(name.clone(), value.clone());
             }
         }
-    }
-
-    let remove_options =
-        if let Some(options) = provider.get_mut("options").and_then(Value::as_object_mut) {
-            for name in [
-                "apiKey", "api_key", "key", "token", "baseURL", "base_url", "baseUrl", "endpoint",
-                "headers",
-            ] {
-                options.remove(name);
-            }
-            options.is_empty()
-        } else {
-            false
-        };
-    if remove_options {
-        provider.remove("options");
-    }
-    for alias in ["api_key", "key", "token"] {
-        provider.remove(alias);
     }
     provider
 }
@@ -1474,26 +1431,12 @@ fn system_security_policy(
 
 fn provider_secret_presence(provider: &Value) -> Value {
     let key_configured =
-        ["apiKey", "api_key", "key", "token"].iter().any(|name| {
-            provider.get(*name).and_then(Value::as_str).is_some_and(|secret| !secret.is_empty())
-        }) || provider.get("options").and_then(Value::as_object).is_some_and(|options| {
-            ["apiKey", "api_key", "key", "token"].iter().any(|name| {
-                options.get(*name).and_then(Value::as_str).is_some_and(|secret| !secret.is_empty())
-            })
-        });
+        provider.get("apiKey").and_then(Value::as_str).is_some_and(|secret| !secret.is_empty());
     let headers = provider
         .get("headers")
         .and_then(Value::as_object)
         .into_iter()
-        .flat_map(|headers| headers.iter())
-        .chain(
-            provider
-                .get("options")
-                .and_then(|options| options.get("headers"))
-                .and_then(Value::as_object)
-                .into_iter()
-                .flat_map(|headers| headers.iter()),
-        );
+        .flat_map(|headers| headers.iter());
     let mut authorization = false;
     let mut other_headers = false;
     let mut secret_headers = std::collections::BTreeSet::new();
@@ -1563,10 +1506,178 @@ pub(crate) fn checked_config_snapshot(snapshot: ConfigSnapshot) -> Result<Config
     Ok(snapshot)
 }
 
+fn flatten(prefix: &str, value: &Value, out: &mut BTreeMap<String, Value>) {
+    match value {
+        Value::Object(map) if !map.is_empty() => {
+            for (key, value) in map {
+                let path = if prefix.is_empty() { key.clone() } else { format!("{prefix}.{key}") };
+                flatten(&path, value, out);
+            }
+        }
+        _ if !prefix.is_empty() => {
+            out.insert(prefix.to_string(), value.clone());
+        }
+        _ => {}
+    }
+}
+fn get_path<'a>(root: &'a Value, key: &str) -> Option<&'a Value> {
+    key.split('.').try_fold(root, |v, part| v.get(part))
+}
+fn parse_toml_config(source: &str) -> Result<Value, String> {
+    let parsed: toml::Value = toml::from_str(source).map_err(|error| error.to_string())?;
+    if !parsed.is_table() {
+        return Err("configuration must be a TOML table".into());
+    }
+    serde_json::to_value(parsed).map_err(|error| format!("cannot represent TOML values: {error}"))
+}
+
+fn patch_toml(source: &str, key: &str, value: &Value) -> Result<String, String> {
+    let mut document = if source.trim().is_empty() {
+        toml::Value::Table(toml::map::Map::new())
+    } else {
+        toml::from_str::<toml::Value>(source).map_err(|error| error.to_string())?
+    };
+    let parts = key.split('.').collect::<Vec<_>>();
+    if parts.iter().any(|part| part.is_empty()) {
+        return Err("config key contains an empty path component".into());
+    }
+    let value = toml::Value::try_from(value.clone())
+        .map_err(|error| format!("value cannot be represented in TOML: {error}"))?;
+    set_toml_path(&mut document, &parts, value)?;
+    toml::to_string_pretty(&document).map_err(|error| error.to_string())
+}
+
+fn set_toml_path(
+    document: &mut toml::Value,
+    path: &[&str],
+    value: toml::Value,
+) -> Result<(), String> {
+    let Some((head, tail)) = path.split_first() else {
+        return Err("config key is empty".into());
+    };
+    let table = document.as_table_mut().ok_or_else(|| {
+        format!("cannot edit {head}: an intermediate config value is not a TOML table")
+    })?;
+    if tail.is_empty() {
+        table.insert((*head).to_owned(), value);
+        return Ok(());
+    }
+    let child = table
+        .entry((*head).to_owned())
+        .or_insert_with(|| toml::Value::Table(toml::map::Map::new()));
+    set_toml_path(child, tail, value)
+}
+
+fn patch_toml_remove(source: &str, key: &str) -> Result<String, String> {
+    let mut document = toml::from_str::<toml::Value>(source).map_err(|error| error.to_string())?;
+    let parts = key.split('.').collect::<Vec<_>>();
+    if parts.iter().any(|part| part.is_empty()) {
+        return Err("config key contains an empty path component".into());
+    }
+    if !remove_toml_path(&mut document, &parts) {
+        return Err(format!("{key} is not configured"));
+    }
+    toml::to_string_pretty(&document).map_err(|error| error.to_string())
+}
+
+fn remove_toml_path(document: &mut toml::Value, path: &[&str]) -> bool {
+    let Some((head, tail)) = path.split_first() else { return false };
+    let Some(table) = document.as_table_mut() else { return false };
+    if tail.is_empty() {
+        return table.remove(*head).is_some();
+    }
+    let Some(child) = table.get_mut(*head) else { return false };
+    if !remove_toml_path(child, tail) {
+        return false;
+    }
+    if child.as_table().is_some_and(toml::map::Map::is_empty) {
+        table.remove(*head);
+    }
+    true
+}
+fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    use std::io::Write;
+    let parent = path.parent().ok_or("config path has no parent")?;
+    let temp = path.with_extension("picogent-tmp");
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temp)
+        .map_err(|e| format!("cannot create config temporary file: {e}"))?;
+    let permissions = fs::metadata(path).ok().map(|metadata| metadata.permissions());
+    file.write_all(bytes).and_then(|_| file.sync_all()).map_err(|e| {
+        let _ = fs::remove_file(&temp);
+        format!("cannot write config: {e}")
+    })?;
+    if let Some(permissions) = permissions {
+        file.set_permissions(permissions).and_then(|()| file.sync_all()).map_err(|e| {
+            let _ = fs::remove_file(&temp);
+            format!("cannot preserve config permissions: {e}")
+        })?;
+    }
+    // `ReplaceFileW` cannot move its replacement file while our own handle is
+    // still open. Reading is already handle-free here; release the temp writer
+    // before asking Windows to install the completed replacement.
+    drop(file);
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW, ReplaceFileW,
+        };
+        let from: Vec<u16> = temp.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+        let to: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+        // SAFETY: both paths are valid, NUL-terminated UTF-16 buffers kept
+        // alive for the call; MoveFileExW does not retain either pointer.
+        let moved = unsafe {
+            if path.exists() {
+                // ReplaceFile retains the destination file's security metadata.
+                ReplaceFileW(
+                    to.as_ptr(),
+                    from.as_ptr(),
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null(),
+                    std::ptr::null_mut(),
+                )
+            } else {
+                MoveFileExW(
+                    from.as_ptr(),
+                    to.as_ptr(),
+                    MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+                )
+            }
+        };
+        if moved == 0 {
+            let _ = fs::remove_file(&temp);
+            return Err(format!(
+                "cannot install config in {}: Windows error {}",
+                parent.display(),
+                std::io::Error::last_os_error()
+            ));
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        fs::rename(&temp, path).map_err(|e| {
+            let _ = fs::remove_file(&temp);
+            format!("cannot install config in {}: {e}", parent.display())
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn repository_configuration_is_valid_toml() {
+        let config = parse_toml_config(include_str!("../../../picogent.toml")).unwrap();
+        assert_eq!(config["model"], "anthropic/claude-sonnet-4-6");
+        assert_eq!(config["agent"]["primary"]["tools"]["read"], true);
+    }
 
     #[test]
     fn snapshot_redacts_provider_secrets_from_tree_and_each_layer() {
@@ -1580,12 +1691,8 @@ mod tests {
                     "headers": {
                         "Authorization": "auth-value",
                         "X-Subscription-Key": "header-key",
+                        "Proxy-Authorization": "proxy-value",
                         "X-Tenant": "tenant-a"
-                    },
-                    "options": {
-                        "token": "legacy-token",
-                        "headers": {"Proxy-Authorization": "proxy-value"},
-                        "model": "model-a"
                     }
                 }
             }
@@ -1593,7 +1700,7 @@ mod tests {
         let walk = ConfigWalk {
             layers: vec![ConfigLayer {
                 area: ConfigArea::Project,
-                path: PathBuf::from("config.json"),
+                path: PathBuf::from("config.toml"),
                 values: config.clone(),
                 contents: "raw secret-bearing source".into(),
             }],
@@ -1616,7 +1723,6 @@ mod tests {
             "password",
             "auth-value",
             "header-key",
-            "legacy-token",
             "proxy-value",
             "raw secret-bearing source",
         ] {
@@ -1632,7 +1738,6 @@ mod tests {
             serde_json::json!(["Authorization", "Proxy-Authorization", "X-Subscription-Key"])
         );
         assert_eq!(snapshot.tree["provider"]["example"]["headers"]["X-Tenant"], "tenant-a");
-        assert_eq!(snapshot.layers[0].values["provider"]["example"]["options"]["model"], "model-a");
     }
 
     #[test]
@@ -1659,8 +1764,8 @@ mod tests {
         std::fs::create_dir_all(&config_dir).unwrap();
         std::fs::create_dir_all(&project_config).unwrap();
         std::fs::write(
-            config_dir.join("picogent.json"),
-            r#"{"model":"provider/global","provider":{"sample":{"apiKey":"user-secret"}}}"#,
+            config_dir.join("picogent.toml"),
+            "model = 'provider/global'\n\n[provider.sample]\napiKey = 'user-secret'",
         )
         .unwrap();
         crate::credential_store::set_backend(
@@ -1668,11 +1773,8 @@ mod tests {
             crate::credential_store::Backend::Keyring,
         )
         .unwrap();
-        std::fs::write(
-            project_config.join("picogent.json"),
-            r#"{"smallModel":"provider/project"}"#,
-        )
-        .unwrap();
+        std::fs::write(project_config.join("picogent.toml"), "smallModel = 'provider/project'")
+            .unwrap();
         let identity = neurust::identity::Identity::new(
             "picogent",
             env!("CARGO_PKG_VERSION"),
@@ -1707,8 +1809,8 @@ mod tests {
         let workspace = root.path().join("workspace");
         std::fs::create_dir_all(&config_dir).unwrap();
         std::fs::create_dir_all(&workspace).unwrap();
-        let global_config = config_dir.join("picogent.json");
-        let text = "{\"model\":\"provider/user\"}";
+        let global_config = config_dir.join("picogent.toml");
+        let text = "model = 'provider/user'";
         std::fs::write(&global_config, text).unwrap();
         let identity = neurust::identity::Identity::new(
             "picogent",
@@ -1755,11 +1857,11 @@ mod tests {
         std::fs::create_dir_all(&workspace).unwrap();
         let absolute_instruction = config_dir.join("guidance/absolute.md");
         std::fs::write(
-            config_dir.join("picogent.json"),
-            serde_json::to_vec(&serde_json::json!({
-                "instructions": ["guidance/guide.md", absolute_instruction]
-            }))
-            .unwrap(),
+            config_dir.join("picogent.toml"),
+            format!(
+                "instructions = ['guidance/guide.md', {:?}]",
+                absolute_instruction.to_string_lossy()
+            ),
         )
         .unwrap();
         std::fs::write(
@@ -1887,16 +1989,12 @@ mod tests {
     }
 
     #[test]
-    fn provider_update_preserves_existing_secrets_and_unrelated_options() {
+    fn provider_update_preserves_existing_secrets_and_unrelated_fields() {
         let existing = json!({
-            "api": "openai-compatible",
-            "options": {
-                "api_key": "existing-key",
-                "headers": {
-                    "Authorization": "Bearer existing-token",
-                    "X-API-Key": "custom-existing-key"
-                },
-                "model": "custom-model"
+            "apiKey": "existing-key",
+            "headers": {
+                "Authorization": "Bearer existing-token",
+                "X-API-Key": "custom-existing-key"
             }
         })
         .as_object()
@@ -1910,19 +2008,16 @@ mod tests {
         assert_eq!(merged["headers"]["Authorization"].as_str(), Some("Bearer existing-token"));
         assert_eq!(merged["headers"]["X-API-Key"].as_str(), Some("custom-existing-key"));
         assert_eq!(merged["headers"]["X-Tenant"].as_str(), Some("tenant-a"));
-        assert_eq!(merged["options"]["model"].as_str(), Some("custom-model"));
-        assert!(merged["options"].get("api_key").is_none());
-        assert!(merged["options"].get("headers").is_none());
+        assert!(merged.get("options").is_none());
     }
 
     #[test]
     fn migration_keeps_secret_source_markers_after_verified_removal() {
         let root = tempfile::tempdir().unwrap();
-        let path = root.path().join("picogent.json");
-        let contents =
-            r#"{"provider":{"example":{"apiKey":"old-key","headers":{"X-API-Key":"old-header"}}}}"#;
+        let path = root.path().join("picogent.toml");
+        let contents = "[provider.example]\napiKey = 'old-key'\n\n[provider.example.headers]\n'X-API-Key' = 'old-header'";
         std::fs::write(&path, contents).unwrap();
-        let values: Value = serde_json::from_str(contents).unwrap();
+        let values = parse_toml_config(contents).unwrap();
         let walk_config = values.clone();
         let mut walk = ConfigWalk {
             layers: vec![ConfigLayer {
@@ -1970,7 +2065,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let workspace = root.path().join("workspace");
         std::fs::create_dir_all(&workspace).unwrap();
-        let missing = workspace.join("does-not-exist.json");
+        let missing = workspace.join("does-not-exist.toml");
         let snapshot = ConfigSnapshot {
             tree: json!({"model": "example/model"}),
             layers: vec![ConfigSnapshotLayer {
@@ -1993,10 +2088,10 @@ mod tests {
     #[test]
     fn system_config_layer_cannot_be_edited_by_a_client() {
         let root = tempfile::tempdir().unwrap();
-        let path = root.path().join("picogent.json");
-        let contents = r#"{"model":"admin/model"}"#;
+        let path = root.path().join("picogent.toml");
+        let contents = "model = 'admin/model'";
         std::fs::write(&path, contents).unwrap();
-        let values: Value = serde_json::from_str(contents).unwrap();
+        let values = parse_toml_config(contents).unwrap();
         let mut walk = ConfigWalk {
             layers: vec![ConfigLayer {
                 area: ConfigArea::System,
@@ -2039,13 +2134,13 @@ mod tests {
         let layers = vec![
             ConfigLayer {
                 area: ConfigArea::System,
-                path: PathBuf::from("/etc/picogent/picogent.json"),
+                path: PathBuf::from("/etc/picogent/picogent.toml"),
                 values: json!({"security":{"allowedTools":["read"]}}),
                 contents: String::new(),
             },
             ConfigLayer {
                 area: ConfigArea::Global,
-                path: PathBuf::from("/home/user/.config/picogent/picogent.json"),
+                path: PathBuf::from("/home/user/.config/picogent/picogent.toml"),
                 values: json!({"security":{"allowedTools":["read", "shell"]}}),
                 contents: String::new(),
             },
@@ -2055,330 +2150,5 @@ mod tests {
 
         assert!(policy.allows_tool("read"));
         assert!(!policy.allows_tool("shell"));
-    }
-}
-
-fn flatten(prefix: &str, value: &Value, out: &mut BTreeMap<String, Value>) {
-    match value {
-        Value::Object(map) if !map.is_empty() => {
-            for (key, value) in map {
-                let path = if prefix.is_empty() { key.clone() } else { format!("{prefix}.{key}") };
-                flatten(&path, value, out);
-            }
-        }
-        _ if !prefix.is_empty() => {
-            out.insert(prefix.to_string(), value.clone());
-        }
-        _ => {}
-    }
-}
-fn get_path<'a>(root: &'a Value, key: &str) -> Option<&'a Value> {
-    key.split('.').try_fold(root, |v, part| v.get(part))
-}
-// JSONC-aware token ranges let us replace an existing value without parsing
-// and serializing the surrounding document (which would erase comments).
-#[derive(Clone)]
-struct Token {
-    kind: u8,
-    start: usize,
-    end: usize,
-    text: String,
-}
-fn tokens(s: &str) -> Result<Vec<Token>, String> {
-    let b = s.as_bytes();
-    let mut i = if b.starts_with(&[0xEF, 0xBB, 0xBF]) { 3 } else { 0 };
-    let mut out = Vec::new();
-    while i < b.len() {
-        if b[i].is_ascii_whitespace() {
-            i += 1;
-            continue;
-        }
-        if b[i] == b'/' && b.get(i + 1) == Some(&b'/') {
-            i += 2;
-            while i < b.len() && b[i] != b'\n' {
-                i += 1;
-            }
-            continue;
-        }
-        if b[i] == b'/' && b.get(i + 1) == Some(&b'*') {
-            i += 2;
-            while i + 1 < b.len() && !(b[i] == b'*' && b[i + 1] == b'/') {
-                i += 1;
-            }
-            i = (i + 2).min(b.len());
-            continue;
-        }
-        let start = i;
-        if b[i] == b'"' {
-            i += 1;
-            let mut escape = false;
-            while i < b.len() {
-                let c = b[i];
-                i += 1;
-                if escape {
-                    escape = false;
-                } else if c == b'\\' {
-                    escape = true;
-                } else if c == b'"' {
-                    break;
-                }
-            }
-            let raw = &s[start..i];
-            let text = serde_json::from_str(raw).map_err(|e| e.to_string())?;
-            out.push(Token { kind: b's', start, end: i, text });
-            continue;
-        }
-        let kind = match b[i] {
-            b'{' => 1,
-            b'}' => 2,
-            b'[' => 3,
-            b']' => 4,
-            b':' => 5,
-            b',' => 6,
-            _ => 7,
-        };
-        if kind <= 6 {
-            i += 1;
-            out.push(Token { kind, start, end: i, text: String::new() });
-        } else {
-            while i < b.len() && !b[i].is_ascii_whitespace() && !b"{}[]:,".contains(&b[i]) {
-                i += 1;
-            }
-            out.push(Token { kind, start, end: i, text: s[start..i].into() });
-        }
-    }
-    Ok(out)
-}
-fn patch_jsonc(source: &str, key: &str, value: &Value) -> Result<String, String> {
-    let toks = tokens(source)?;
-    let path: Vec<&str> = key.split('.').collect();
-    if let Some((start, end)) = find_value(&toks, 0, toks.len(), &path) {
-        let mut out = source.to_string();
-        out.replace_range(start..end, &serde_json::to_string(value).map_err(|e| e.to_string())?);
-        return Ok(out);
-    }
-    // Insert into the nearest existing parent object. If intermediate parents
-    // are absent, insert that small object as one member of the current parent.
-    let (depth, (open, close)) = (0..path.len())
-        .rev()
-        .find_map(|depth| {
-            find_object(&toks, 0, toks.len(), &path[..depth]).map(|object| (depth, object))
-        })
-        .ok_or("config root must be an object")?;
-    if toks.get(open).is_none_or(|t| t.kind != 1) {
-        return Err("config root must be an object".into());
-    }
-    let indent = "  ";
-    let prefix = if close > open + 1 && toks.get(close - 1).is_some_and(|token| token.kind != 6) {
-        ",\n"
-    } else {
-        "\n"
-    };
-    let rendered = serde_json::to_string(value).map_err(|e| e.to_string())?;
-    let mut member = rendered;
-    for segment in path[depth + 1..].iter().rev() {
-        member = format!(
-            "{{\n{indent}  {}: {member}\n{indent}}}",
-            serde_json::to_string(segment).unwrap()
-        );
-    }
-    let entry =
-        format!("{prefix}{indent}{}: {member}\n", serde_json::to_string(path[depth]).unwrap());
-    let insertion = toks[close].start;
-    let mut out = source.to_string();
-    out.insert_str(insertion, &entry);
-    Ok(out)
-}
-
-fn patch_jsonc_remove(source: &str, key: &str) -> Result<String, String> {
-    let toks = tokens(source)?;
-    let path: Vec<&str> = key.split('.').collect();
-    let Some((open, close)) =
-        find_object(&toks, 0, toks.len(), &path[..path.len().saturating_sub(1)])
-    else {
-        return Err(format!("{key} is not configured"));
-    };
-    let Some(name) = path.last() else { return Err("config key is empty".into()) };
-    let mut index = open + 1;
-    while index < close {
-        if toks[index].kind != b's' || toks.get(index + 1).is_none_or(|token| token.kind != 5) {
-            index += 1;
-            continue;
-        }
-        let value_start = index + 2;
-        let value_end_index = value_end(&toks, value_start, close)
-            .ok_or_else(|| format!("cannot locate value for {key}"))?;
-        if toks[index].text == *name {
-            let key_start = toks[index].start;
-            let value_end = toks[value_end_index].end;
-            let mut removals = vec![(key_start, value_end)];
-            if toks.get(value_end_index + 1).is_some_and(|token| token.kind == 6) {
-                let comma = &toks[value_end_index + 1];
-                removals.push((comma.start, comma.end));
-            } else if index > open + 1 && toks[index - 1].kind == 6 {
-                let comma = &toks[index - 1];
-                removals.push((comma.start, comma.end));
-            }
-            let mut out = source.to_string();
-            removals.sort_unstable_by_key(|removal| std::cmp::Reverse(removal.0));
-            for (start, end) in removals {
-                out.replace_range(start..end, "");
-            }
-            return Ok(out);
-        }
-        index = value_end_index + 1;
-    }
-    Err(format!("{key} is not configured"))
-}
-
-fn find_object(t: &[Token], start: usize, end: usize, path: &[&str]) -> Option<(usize, usize)> {
-    if path.is_empty() {
-        return Some((start, value_end(t, start, end)?));
-    }
-    if t.get(start)?.kind != 1 {
-        return None;
-    }
-    let mut i = start + 1;
-    while i < end && t[i].kind != 2 {
-        if t[i].kind != b's' {
-            i += 1;
-            continue;
-        }
-        let name = t[i].text.as_str();
-        let value = i + 2;
-        if t.get(i + 1)?.kind != 5 {
-            i += 1;
-            continue;
-        }
-        if name == path[0] {
-            if path.len() == 1 {
-                let close = value_end(t, value, end)?;
-                return Some((value, close));
-            }
-            return find_object(t, value, end, &path[1..]);
-        }
-        i = value_end(t, value, end)? + 1;
-    }
-    None
-}
-fn find_value(t: &[Token], start: usize, end: usize, path: &[&str]) -> Option<(usize, usize)> {
-    if path.is_empty() || t.get(start)?.kind != 1 {
-        return None;
-    }
-    let mut i = start + 1;
-    while i < end && t[i].kind != 2 {
-        if t[i].kind != b's' {
-            i += 1;
-            continue;
-        }
-        let name = t[i].text.as_str();
-        let colon = i + 1;
-        if t.get(colon)?.kind != 5 {
-            i += 1;
-            continue;
-        }
-        let value = colon + 1;
-        if value >= end {
-            return None;
-        }
-        if name == path[0] {
-            if path.len() == 1 {
-                let finish = value_end(t, value, end)?;
-                return Some((t[value].start, t[finish].end));
-            }
-            return find_value(t, value, end, &path[1..]);
-        }
-        i = value_end(t, value, end)? + 1;
-    }
-    None
-}
-fn value_end(t: &[Token], at: usize, end: usize) -> Option<usize> {
-    let kind = t.get(at)?.kind;
-    if kind != 1 && kind != 3 {
-        return Some(at);
-    }
-    let close = if kind == 1 { 2 } else { 4 };
-    let mut depth = 0;
-    for (i, token) in t.iter().enumerate().take(end).skip(at) {
-        if token.kind == kind {
-            depth += 1;
-        } else if token.kind == close {
-            depth -= 1;
-            if depth == 0 {
-                return Some(i);
-            }
-        }
-    }
-    None
-}
-fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    use std::io::Write;
-    let parent = path.parent().ok_or("config path has no parent")?;
-    let temp = path.with_extension("picogent-tmp");
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&temp)
-        .map_err(|e| format!("cannot create config temporary file: {e}"))?;
-    let permissions = fs::metadata(path).ok().map(|metadata| metadata.permissions());
-    file.write_all(bytes).and_then(|_| file.sync_all()).map_err(|e| {
-        let _ = fs::remove_file(&temp);
-        format!("cannot write config: {e}")
-    })?;
-    if let Some(permissions) = permissions {
-        file.set_permissions(permissions).and_then(|()| file.sync_all()).map_err(|e| {
-            let _ = fs::remove_file(&temp);
-            format!("cannot preserve config permissions: {e}")
-        })?;
-    }
-    // `ReplaceFileW` cannot move its replacement file while our own handle is
-    // still open. Reading is already handle-free here; release the temp writer
-    // before asking Windows to install the completed replacement.
-    drop(file);
-    #[cfg(windows)]
-    {
-        use std::os::windows::ffi::OsStrExt;
-        use windows_sys::Win32::Storage::FileSystem::{
-            MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW, ReplaceFileW,
-        };
-        let from: Vec<u16> = temp.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
-        let to: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
-        // SAFETY: both paths are valid, NUL-terminated UTF-16 buffers kept
-        // alive for the call; MoveFileExW does not retain either pointer.
-        let moved = unsafe {
-            if path.exists() {
-                // ReplaceFile retains the destination file's security metadata.
-                ReplaceFileW(
-                    to.as_ptr(),
-                    from.as_ptr(),
-                    std::ptr::null(),
-                    0,
-                    std::ptr::null(),
-                    std::ptr::null_mut(),
-                )
-            } else {
-                MoveFileExW(
-                    from.as_ptr(),
-                    to.as_ptr(),
-                    MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-                )
-            }
-        };
-        if moved == 0 {
-            let _ = fs::remove_file(&temp);
-            return Err(format!(
-                "cannot install config in {}: Windows error {}",
-                parent.display(),
-                std::io::Error::last_os_error()
-            ));
-        }
-        Ok(())
-    }
-    #[cfg(not(windows))]
-    {
-        fs::rename(&temp, path).map_err(|e| {
-            let _ = fs::remove_file(&temp);
-            format!("cannot install config in {}: {e}", parent.display())
-        })
     }
 }

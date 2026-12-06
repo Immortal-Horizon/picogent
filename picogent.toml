@@ -1,0 +1,131 @@
+"$schema" = "https://picogent.dev/schema/v1.0.0.json"
+model = "anthropic/claude-sonnet-4-6"
+smallModel = "openai/gpt-3.5-turbo"
+defaultAgent = "primary"
+theme = "dark"
+username = "picogent-agent"
+instructions = [
+  "You are a coding agent that writes code in the workspace.",
+  "Record every session to SQLite so it survives process restarts.",
+  "Run the project's formatter after write/edit operations.",
+  "Respect disabled providers and sandbox limits.",
+  "Keep tool calls within the configured budgets."
+]
+disabledProviders = []
+formatter = true
+
+[shell]
+path = "/bin/bash"
+args = ["-e"]
+timeoutMs = 120000
+
+[websearch]
+provider = "searxng"
+consent = false
+
+[websearch.providers.searxng]
+url = "https://searxng.example.com"
+timeoutMs = 10000
+
+[sandbox]
+runtime = "docker"
+image = "alpine:3.20"
+language = "sh"
+timeoutMs = 60000
+memoryMb = 512
+cpus = 1.0
+pids = 128
+
+[provider.anthropic]
+name = "anthropic"
+apiKey = "${ANTHROPIC_API_KEY}"
+timeoutMs = 60000
+disabled = false
+
+[provider.openai]
+name = "openai"
+apiKey = "${OPENAI_API_KEY}"
+timeoutMs = 60000
+disabled = false
+
+[provider.gemini]
+name = "gemini"
+apiKey = "${GEMINI_API_KEY}"
+timeoutMs = 60000
+disabled = false
+
+[agent.primary]
+model = "anthropic/claude-sonnet-4-6"
+description = "Primary coding agent for the picogent workspace."
+mode = "primary"
+hidden = false
+color = "#1a73e8"
+steps = 100
+temperature = 0.7
+topP = 0.9
+reasoningEffort = "medium"
+disabled = false
+system = "You are a coding assistant. Write clean, well-tested code."
+source = "/workspace"
+
+[agent.primary.permissions]
+rules = [{ action = "read", resource = "*", effect = "allow" }, { action = "write", resource = "*", effect = "allow" }]
+
+[agent.primary.tools]
+read = true
+write = true
+edit = true
+patch = true
+glob = true
+grep = true
+shell = true
+webfetch = true
+sandbox = true
+browser = false
+task = true
+question = true
+
+[permissions]
+rules = [{ action = "*", resource = "*", effect = "allow" }]
+
+[limits]
+maxSteps = 100
+compactionThreshold = 0.8
+compactionOutputAllowance = 4096
+defaultMaxOutputTokens = 16384
+maxOutputTokens = 32768
+historyPageSize = 400
+cacheBreakpoints = 4
+
+[retry]
+maxAttempts = 3
+baseBackoffMs = 1000
+maxBackoffMs = 30000
+
+[mcp.searxng]
+serverUrl = "https://searxng.example.com"
+command = ["curl", "-s", "https://searxng.example.com/search"]
+cwd = "/workspace"
+enabled = true
+disabled = false
+timeoutMs = 5000
+type = "http"
+
+[mcp.searxng.environment]
+SEARCH_QUERY = "test"
+
+[mcp.searxng.headers]
+User-Agent = "picogent/1.0.0"
+
+[tui]
+theme = "dark"
+themeMode = "auto"
+mouse = true
+sidebar = "auto"
+diffView = "auto"
+showThinking = true
+animations = true
+sessions = 20
+
+[experimental]
+cacheControl = "max-age=3600"

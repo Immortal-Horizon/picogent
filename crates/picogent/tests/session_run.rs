@@ -121,18 +121,10 @@ impl Fixture {
         let root = dir.path().to_path_buf();
         // The tool runs against the process working directory.
         std::fs::write(root.join("notes.txt"), "hello").expect("fixture file");
-        std::fs::write(
-            root.join("picogent.json"),
-            serde_json::json!({
-                "provider": {
-                    "mock": {"api": "anthropic", "baseUrl": format!("http://127.0.0.1:{port}/v1")}
-                },
-                "model": "mock/test-model",
-                "permissions": [{"action": "*", "resource": "*", "effect": "allow"}],
-            })
-            .to_string(),
-        )
-        .unwrap();
+        let config = format!(
+            "model = 'mock/test-model'\npermissions = [{{ action = '*', resource = '*', effect = 'allow' }}]\n\n[provider.mock]\napi = 'anthropic'\nbaseUrl = 'http://127.0.0.1:{port}/v1'"
+        );
+        std::fs::write(root.join("picogent.toml"), config).unwrap();
         Fixture { _dir: dir, config: root }
     }
 
