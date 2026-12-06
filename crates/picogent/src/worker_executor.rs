@@ -440,6 +440,7 @@ impl LinuxSandboxExecutor {
         .validate()?;
         let deadline = tokio::time::Instant::now() + limits.timeout;
         let policy = capabilities.egress_policy(tool.name());
+        let broker_egress = broker_destinations(&policy, tool.name());
         let workspace = WorkspaceGrant::from_admitted_path_with_executables(
             &context.workspace_root,
             request.capabilities.workspace,
@@ -485,6 +486,7 @@ impl LinuxSandboxExecutor {
             .await
             .map_err(|_| "sandbox worker timed out during startup".to_owned())??;
         let backend_id = backend.backend_id();
+        let call_requirements = SandboxCallRequirements::for_worker(&request, broker_egress);
         let verify_call = move |attestation: &SandboxCallAttestation| {
             if attestation.backend_id == backend_id {
                 Ok(())
@@ -493,7 +495,7 @@ impl LinuxSandboxExecutor {
             }
         };
         let outcome = {
-            let exchange = lease.execute(&request, &verify_call);
+            let exchange = lease.execute(&request, &call_requirements, &verify_call);
             tokio::pin!(exchange);
             tokio::select! {
                 response = &mut exchange => response,
@@ -1185,8 +1187,9 @@ fn attest_linux_call(
     request: &WorkerRequest,
     broker_egress: &[NetworkDestination],
 ) -> Result<(), String> {
-    SandboxCallRequirements::for_worker(request)
-        .verify(&linux_call_attestation(request, broker_egress))
+    let requirements = SandboxCallRequirements::for_worker(request, broker_egress.to_vec());
+    requirements.verify_request(request)?;
+    requirements.verify(&linux_call_attestation(request, broker_egress))
 }
 
 fn broker_destinations(
@@ -1944,6 +1947,7 @@ impl SandboxedWorker for LinuxSandboxedWorker {
     fn execute<'a>(
         &'a mut self,
         request: &'a WorkerRequest,
+        requirements: &'a SandboxCallRequirements,
         verify_call: &'a (dyn Fn(&SandboxCallAttestation) -> Result<(), String> + Send + Sync),
     ) -> BoxFuture<'a, Result<neurust::tool::worker::WorkerResponse, String>> {
         Box::pin(async move {
@@ -1955,6 +1959,11 @@ impl SandboxedWorker for LinuxSandboxedWorker {
             {
                 return Err("sandbox request does not match the execution fence".to_owned());
             }
+            requirements.verify_request(request)?;
+            let broker_egress = broker_destinations(&self.policy, &self.tool);
+            if requirements.egress != broker_egress {
+                return Err("host-admitted egress does not match the active broker policy".into());
+            }
             let grant = OwnedExecutionGrant {
                 policy: self.policy.clone(),
                 tool: self.tool.clone(),
@@ -1962,7 +1971,6 @@ impl SandboxedWorker for LinuxSandboxedWorker {
                 fence_generation: request.fence_generation,
             };
             self.broker_control.set_grant(Some(grant)).await?;
-            let broker_egress = broker_destinations(&self.policy, &self.tool);
             let call_attestation = linux_call_attestation(request, &broker_egress);
             let outcome = async {
                 verify_call(&call_attestation)?;
