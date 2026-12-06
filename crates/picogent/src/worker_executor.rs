@@ -334,12 +334,12 @@ impl LinuxSandboxExecutor {
         input: Value,
         capabilities: ToolExecutionCapabilities,
     ) -> Result<ToolOutput, String> {
-        if matches!(tool.worker_spec(), Some(neurust::tool::worker::WorkerTool::Shell { .. }))
+        if tool.worker_spec().is_some_and(|spec| spec.id == neurust_tools::worker::SHELL)
             && input.get("background").and_then(Value::as_bool).unwrap_or(false)
         {
             return self.start_background_shell(tool, context, input, capabilities).await;
         }
-        if matches!(tool.worker_spec(), Some(neurust::tool::worker::WorkerTool::Browser { .. }))
+        if tool.worker_spec().is_some_and(|spec| spec.id == neurust_tools::worker::BROWSER)
             && capabilities.task_policy.is_none()
         {
             return self.execute_persistent_browser(tool, context, input, capabilities).await;
@@ -365,25 +365,25 @@ impl LinuxSandboxExecutor {
                     .map_err(|error| format!("cannot resolve worker workspace: {error}"))?,
             );
         }
-        let formatter_config = match &request.tool {
-            neurust::tool::worker::WorkerTool::Write { formatter }
-            | neurust::tool::worker::WorkerTool::Edit { formatter }
-            | neurust::tool::worker::WorkerTool::Patch { formatter }
-                if !formatter.is_off() =>
-            {
-                Some(formatter.clone())
-            }
-            _ => None,
+        let formatter_config = if matches!(
+            request.tool.id.as_str(),
+            neurust_tools::worker::WRITE | neurust_tools::worker::EDIT | neurust_tools::worker::PATCH
+        ) {
+            request
+                .tool
+                .config
+                .get("formatter")
+                .cloned()
+                .and_then(|value| serde_json::from_value::<neurust::config::FormatterConfig>(value).ok())
+                .filter(|formatter| !formatter.is_off())
+        } else {
+            None
         };
         if formatter_config.is_some() {
-            match &mut request.tool {
-                neurust::tool::worker::WorkerTool::Write { formatter }
-                | neurust::tool::worker::WorkerTool::Edit { formatter }
-                | neurust::tool::worker::WorkerTool::Patch { formatter } => {
-                    *formatter = neurust::config::FormatterConfig::Disabled;
-                }
-                _ => unreachable!("formatter config came from a writing tool"),
-            }
+            request.tool.config["formatter"] = serde_json::to_value(
+                neurust::config::FormatterConfig::Disabled,
+            )
+            .expect("formatter settings serialize");
         }
         let original_input = request.input.clone();
         let pinned_executables = pin_shell_executables(&mut request)?;
@@ -568,7 +568,16 @@ impl LinuxSandboxExecutor {
                 fence_generation: request.fence_generation,
                 session_id: request.session_id.clone(),
                 call_id: request.call_id.clone(),
-                tool: neurust::tool::worker::WorkerTool::Formatter { config: config.clone() },
+                tool: neurust_tools::worker::spec(
+                    neurust_tools::worker::FORMATTER,
+                    serde_json::json!({"config": config}),
+                    WorkspaceAccess::TargetWrite,
+                    512 * 1024 * 1024,
+                    16,
+                    2 * 1024 * 1024,
+                    30_000,
+                    120_000,
+                ),
                 input: serde_json::json!({
                     "path": relative,
                     "bom": bom,
@@ -1404,9 +1413,13 @@ impl neurust::vcs::RepoStateProvider for LinuxSandboxExecutor {
 fn pin_shell_executables(
     request: &mut neurust::tool::worker::WorkerRequest,
 ) -> Result<Vec<PathBuf>, String> {
-    let neurust::tool::worker::WorkerTool::Shell { config } = &mut request.tool else {
+    if request.tool.id != neurust_tools::worker::SHELL {
         return Ok(Vec::new());
-    };
+    }
+    let mut config = serde_json::from_value::<neurust::config::ShellConfig>(
+        request.tool.config.get("config").cloned().ok_or("shell worker config is missing")?,
+    )
+    .map_err(|error| format!("invalid shell worker config: {error}"))?;
 
     let mut pinned = Vec::new();
     if let Some(value) = request.input.get("executable") {
@@ -1447,6 +1460,7 @@ fn pin_shell_executables(
             );
         }
     }
+    request.tool.config = serde_json::json!({"config": config});
     Ok(pinned)
 }
 
@@ -1454,9 +1468,13 @@ fn pin_formatter_executable(
     request: &mut WorkerRequest,
     workspace_root: &Path,
 ) -> Result<Vec<PathBuf>, String> {
-    let neurust::tool::worker::WorkerTool::Formatter { config } = &mut request.tool else {
+    if request.tool.id != neurust_tools::worker::FORMATTER {
         return Err("formatter executable pinning requires a formatter worker".to_owned());
-    };
+    }
+    let mut config = serde_json::from_value::<neurust::config::FormatterConfig>(
+        request.tool.config.get("config").cloned().ok_or("formatter config is missing")?,
+    )
+    .map_err(|error| format!("invalid formatter worker config: {error}"))?;
     let relative = request
         .input
         .get("path")
@@ -1508,6 +1526,7 @@ fn pin_formatter_executable(
             .ok_or_else(|| "configured formatter command is empty".to_owned())?;
         *program = mount.to_string_lossy().into_owned();
     }
+    request.tool.config = serde_json::json!({"config": config});
     Ok(vec![canonical])
 }
 
@@ -1960,7 +1979,8 @@ mod tests {
 
     fn shell_request(input: Value, path: Option<String>) -> neurust::tool::worker::WorkerRequest {
         use neurust::tool::worker::{
-            CapabilityManifest, PROTOCOL_VERSION, WorkerRequest, WorkerTool, WorkspaceAccess,
+            CapabilityManifest, DefaultResourceLimits, PROTOCOL_VERSION, WorkerRequest,
+            WorkerSpec, WorkspaceAccess,
         };
         WorkerRequest {
             protocol: PROTOCOL_VERSION,
@@ -1968,9 +1988,20 @@ mod tests {
             fence_generation: 1,
             session_id: "ses_pin".into(),
             call_id: "call_pin".into(),
-            tool: WorkerTool::Shell {
-                config: neurust::config::ShellConfig { path, ..Default::default() },
-            },
+            tool: WorkerSpec::new(
+                neurust_tools::worker::SHELL,
+                serde_json::json!({
+                    "config": neurust::config::ShellConfig { path, ..Default::default() }
+                }),
+                WorkspaceAccess::ReadWrite,
+                DefaultResourceLimits {
+                    memory_bytes: 4 * 1024 * 1024 * 1024,
+                    process_count: 128,
+                    output_bytes: 1024 * 1024,
+                },
+                120_000,
+                600_000,
+            ),
             input,
             policy_generation: 1,
             capabilities: CapabilityManifest {
@@ -2045,7 +2076,16 @@ mod tests {
             fence_generation: 1,
             session_id: "session".into(),
             call_id: "call".into(),
-            tool: neurust::tool::worker::WorkerTool::Formatter { config },
+            tool: neurust_tools::worker::spec(
+                neurust_tools::worker::FORMATTER,
+                serde_json::json!({"config": config}),
+                WorkspaceAccess::TargetWrite,
+                512 * 1024 * 1024,
+                16,
+                2 * 1024 * 1024,
+                30_000,
+                120_000,
+            ),
             input: serde_json::json!({"path": "main.rs", "bom": false}),
             policy_generation: 1,
             capabilities: CapabilityManifest {
@@ -2063,9 +2103,10 @@ mod tests {
         };
 
         assert_eq!(pin_formatter_executable(&mut request, workspace.path()).unwrap(), [executable]);
-        let neurust::tool::worker::WorkerTool::Formatter { config } = request.tool else {
-            panic!("formatter tool variant retained");
-        };
+        let config: neurust::config::FormatterConfig = serde_json::from_value(
+            request.tool.config["config"].clone(),
+        )
+        .expect("formatter config retained");
         let neurust::config::FormatterConfig::Named(entries) = config else {
             panic!("named formatter config retained");
         };

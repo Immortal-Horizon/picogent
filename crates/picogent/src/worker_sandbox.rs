@@ -2392,7 +2392,7 @@ mod tests {
     }
 
     struct RouteFixture {
-        worker: Option<neurust::tool::worker::WorkerTool>,
+        worker: Option<neurust::tool::worker::WorkerSpec>,
         container_service: bool,
         daemon_service: bool,
         daemon_for_flagged_input: bool,
@@ -2407,7 +2407,7 @@ mod tests {
             "execution route fixture"
         }
 
-        fn worker_spec(&self) -> Option<neurust::tool::worker::WorkerTool> {
+        fn worker_spec(&self) -> Option<neurust::tool::worker::WorkerSpec> {
             self.worker.clone()
         }
 
@@ -2472,31 +2472,66 @@ mod tests {
             daemon_for_flagged_input: false,
         };
         let worker = RouteFixture {
-            worker: Some(neurust::tool::worker::WorkerTool::Read),
+            worker: Some(neurust_tools::worker::spec(
+                neurust_tools::worker::READ,
+                serde_json::Value::Null,
+                WorkspaceAccess::ReadOnly,
+                256 * 1024 * 1024,
+                1,
+                4 * 1024 * 1024,
+                30_000,
+                120_000,
+            )),
             container_service: false,
             daemon_service: false,
             daemon_for_flagged_input: false,
         };
         let dynamic = RouteFixture {
-            worker: Some(neurust::tool::worker::WorkerTool::Read),
+            worker: Some(neurust_tools::worker::spec(
+                neurust_tools::worker::READ,
+                serde_json::Value::Null,
+                WorkspaceAccess::ReadOnly,
+                256 * 1024 * 1024,
+                1,
+                4 * 1024 * 1024,
+                30_000,
+                120_000,
+            )),
             container_service: false,
             daemon_service: false,
             daemon_for_flagged_input: true,
         };
         let dual_contract = RouteFixture {
-            worker: Some(neurust::tool::worker::WorkerTool::Read),
+            worker: Some(neurust_tools::worker::spec(
+                neurust_tools::worker::READ,
+                serde_json::Value::Null,
+                WorkspaceAccess::ReadOnly,
+                256 * 1024 * 1024,
+                1,
+                4 * 1024 * 1024,
+                30_000,
+                120_000,
+            )),
             container_service: true,
             daemon_service: false,
             daemon_for_flagged_input: true,
         };
         let websearch = RouteFixture {
-            worker: Some(neurust::tool::worker::WorkerTool::WebSearch {
-                config: neurust::tool::worker::WebSearchWorkerConfig {
+            worker: Some(neurust_tools::worker::spec(
+                neurust_tools::worker::WEBSEARCH,
+                serde_json::to_value(neurust_tools::worker::WebSearchWorkerConfig {
                     provider: None,
                     providers: std::collections::HashMap::new(),
                     user_agent: "agent-test/1".into(),
-                },
-            }),
+                })
+                .unwrap(),
+                WorkspaceAccess::None,
+                256 * 1024 * 1024,
+                1,
+                512 * 1024,
+                30_000,
+                120_000,
+            )),
             container_service: false,
             daemon_service: false,
             daemon_for_flagged_input: false,
