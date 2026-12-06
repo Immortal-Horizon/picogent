@@ -18,11 +18,11 @@ use futures_util::future::BoxFuture;
 use neurust::error::Error;
 use neurust::sandbox::{
     SandboxAttestation, SandboxCallAttestation, SandboxCallRequirements, SandboxControl,
-    SandboxRequirements,
+    SandboxLeaseRequirements, SandboxRequirements,
 };
 use neurust::tool::worker::{
-    CapabilityManifest, PROTOCOL_VERSION, WorkerOutcome, WorkerRequest, WorkspaceAccess,
-    read_response, write_request,
+    CapabilityManifest, NetworkDestination, PROTOCOL_VERSION, WorkerOutcome, WorkerRequest,
+    WorkspaceAccess, read_response, write_request,
 };
 use neurust::tool::{Tool, ToolContext, ToolExecutionCapabilities, ToolExecutor, ToolOutput};
 use serde_json::Value;
@@ -409,6 +409,7 @@ impl LinuxSandboxExecutor {
         .validate()?;
         let deadline = tokio::time::Instant::now() + limits.timeout;
         let policy = capabilities.egress_policy(tool.name());
+        let broker_egress = broker_destinations(&policy, tool.name());
         let mut endpoint = create_broker_listener(&execution_id)?;
         let broker = BrokerSocket::verify(&endpoint.socket_path)?;
         let workspace = WorkspaceGrant::from_admitted_path_with_executables(
@@ -446,7 +447,7 @@ impl LinuxSandboxExecutor {
             request.fence_generation,
             broker_stop,
         ));
-        if let Err(error) = attest_linux_worker(&request, limits) {
+        if let Err(error) = attest_linux_worker(&request, limits, &broker_egress) {
             let _ = stop_broker.send(());
             let cleanup = process.terminate_and_reap().await;
             let cleanup = append_cleanup_failure(
@@ -801,7 +802,7 @@ impl LinuxSandboxExecutor {
         let mut process = tokio::time::timeout_at(deadline, spawn_gated(plan, cgroup))
             .await
             .map_err(|_| "formatter worker startup timed out".to_owned())??;
-        if let Err(error) = attest_linux_worker(&request, limits) {
+        if let Err(error) = attest_linux_worker(&request, limits, &[]) {
             return Err(append_cleanup_failure(
                 error,
                 process.terminate_and_reap().await,
@@ -905,6 +906,7 @@ impl LinuxSandboxExecutor {
         }
         .validate()?;
         let policy = capabilities.egress_policy(tool.name());
+        let broker_egress = broker_destinations(&policy, tool.name());
         let mut endpoint = create_broker_listener(&execution_id)?;
         let broker = BrokerSocket::verify(&endpoint.socket_path)?;
         let workspace = WorkspaceGrant::from_admitted_path_with_executables(
@@ -935,7 +937,7 @@ impl LinuxSandboxExecutor {
             request.fence_generation,
             broker_stop,
         ));
-        if let Err(error) = attest_linux_worker(&request, limits) {
+        if let Err(error) = attest_linux_worker(&request, limits, &broker_egress) {
             let _ = stop_broker.send(());
             let error = append_cleanup_failure(
                 error,
@@ -1089,7 +1091,7 @@ impl LinuxSandboxExecutor {
             process.take_stderr().map(|stream| tokio::spawn(drain_capped(stream, 64 * 1024)));
         let (broker_control, broker_task) =
             start_dynamic_broker(endpoint.listener.take().expect("broker listener is present"));
-        if let Err(error) = attest_linux_worker(request, limits) {
+        if let Err(error) = attest_linux_worker(request, limits, &[]) {
             let broker_cleanup = broker_control.shutdown().await;
             let error = append_cleanup_failure(
                 error,
@@ -1126,6 +1128,11 @@ impl LinuxSandboxExecutor {
             _broker_endpoint: Some(endpoint),
             stderr_task,
             next_fence: 1,
+            lease_requirements: SandboxLeaseRequirements {
+                session_id: request.session_id.clone(),
+                worker: request.tool.clone(),
+                capabilities: request.capabilities.clone(),
+            },
         })
     }
 }
@@ -1133,7 +1140,11 @@ impl LinuxSandboxExecutor {
 /// Verify the controls established by the verified Bubblewrap/cgroup launch
 /// before any worker request bytes are sent. Call this only after WorkspaceGrant,
 /// the namespace plan, cgroup lease, gated process, and broker path are ready.
-fn attest_linux_worker(request: &WorkerRequest, limits: WorkerLimits) -> Result<(), String> {
+fn attest_linux_worker(
+    request: &WorkerRequest,
+    limits: WorkerLimits,
+    broker_egress: &[NetworkDestination],
+) -> Result<(), String> {
     let mut controls = vec![
         SandboxControl::WorkspaceBoundary,
         SandboxControl::NoDirectNetwork,
@@ -1166,11 +1177,14 @@ fn attest_linux_worker(request: &WorkerRequest, limits: WorkerLimits) -> Result<
         limits.output_bytes.try_into().unwrap_or(u32::MAX),
     );
     SandboxRequirements::for_worker(request).verify(&attestation)?;
-    attest_linux_call(request)
+    attest_linux_call(request, broker_egress)
 }
 
 /// Verify the exact call fence after broker activation and before dispatch.
-fn attest_linux_call(request: &WorkerRequest) -> Result<(), String> {
+fn attest_linux_call(
+    request: &WorkerRequest,
+    broker_egress: &[NetworkDestination],
+) -> Result<(), String> {
     let mut controls =
         vec![SandboxControl::NoDirectNetwork, SandboxControl::Timeout, SandboxControl::OutputLimit];
     if !request.capabilities.egress.is_empty() {
@@ -1182,11 +1196,28 @@ fn attest_linux_call(request: &WorkerRequest) -> Result<(), String> {
         fence_generation: request.fence_generation,
         call_id: request.call_id.clone(),
         controls,
-        egress: request.capabilities.egress.clone(),
+        egress: broker_egress.to_vec(),
         timeout_ms: request.capabilities.timeout_ms,
         output_bytes: request.capabilities.output_bytes,
     };
     SandboxCallRequirements::for_worker(request).verify(&attestation)
+}
+
+fn broker_destinations(
+    policy: &neurust::permission::ToolAccessPolicy,
+    tool: &str,
+) -> Vec<NetworkDestination> {
+    policy
+        .egress
+        .iter()
+        .filter(|grant| grant.tool == tool)
+        .flat_map(|grant| {
+            grant
+                .ports
+                .iter()
+                .map(|port| NetworkDestination { host: grant.host.clone(), port: *port })
+        })
+        .collect()
 }
 
 #[cfg(target_os = "linux")]
@@ -1695,6 +1726,7 @@ struct PersistentBrowserWorker {
     _broker_endpoint: Option<BrokerEndpoint>,
     stderr_task: Option<tokio::task::JoinHandle<()>>,
     next_fence: u64,
+    lease_requirements: SandboxLeaseRequirements,
 }
 
 impl PersistentBrowserWorker {
@@ -1709,15 +1741,17 @@ impl PersistentBrowserWorker {
             .next_fence
             .checked_add(1)
             .ok_or_else(|| "browser worker call fence exhausted".to_owned())?;
+        self.lease_requirements.verify_call(&request)?;
+        let broker_egress = broker_destinations(&policy, "browser");
         self.broker_control
             .set_grant(Some(OwnedExecutionGrant {
-                policy,
+                policy: policy.clone(),
                 tool: "browser".to_owned(),
                 execution_id: request.execution_id.clone(),
                 fence_generation: request.fence_generation,
             }))
             .await?;
-        if let Err(error) = attest_linux_call(&request) {
+        if let Err(error) = attest_linux_call(&request, &broker_egress) {
             let revoke = self.broker_control.set_grant(None).await;
             return Err(append_cleanup_failure(
                 error,
