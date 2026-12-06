@@ -322,6 +322,13 @@ impl ConfigWalk {
             cwd,
         )?;
         walk.structured.dirs = runtime_config_dirs(identity, cwd, &asset_dir);
+        let user_config_dir = &identity.paths().config_dir;
+        for instruction in &mut walk.structured.instructions {
+            let path = Path::new(instruction);
+            if let Ok(relative) = path.strip_prefix(user_config_dir) {
+                *instruction = asset_dir.join(relative).to_string_lossy().into_owned();
+            }
+        }
         Ok(walk)
     }
 
@@ -1711,9 +1718,13 @@ mod tests {
         std::fs::create_dir_all(config_dir.join("agents")).unwrap();
         std::fs::create_dir_all(config_dir.join("guidance")).unwrap();
         std::fs::create_dir_all(&workspace).unwrap();
+        let absolute_instruction = config_dir.join("guidance/absolute.md");
         std::fs::write(
             config_dir.join("picogent.json"),
-            r#"{"instructions":["guidance/guide.md"]}"#,
+            serde_json::to_vec(&serde_json::json!({
+                "instructions": ["guidance/guide.md", absolute_instruction]
+            }))
+            .unwrap(),
         )
         .unwrap();
         std::fs::write(
@@ -1722,6 +1733,7 @@ mod tests {
         )
         .unwrap();
         std::fs::write(config_dir.join("guidance/guide.md"), "Follow the local guide.").unwrap();
+        std::fs::write(&absolute_instruction, "Follow the absolute guide.").unwrap();
         std::fs::write(config_dir.join("unreferenced.md"), "Do not include this.").unwrap();
         let identity = neurust::identity::Identity::new(
             "picogent",
@@ -1738,9 +1750,12 @@ mod tests {
 
         let snapshot = ConfigWalk::client_snapshot(&identity, &workspace).unwrap();
 
-        assert_eq!(snapshot.assets.len(), 2);
+        assert_eq!(snapshot.assets.len(), 3);
         assert!(snapshot.assets.iter().any(|asset| asset.path == Path::new("agents/reviewer.md")));
         assert!(snapshot.assets.iter().any(|asset| asset.path == Path::new("guidance/guide.md")));
+        assert!(
+            snapshot.assets.iter().any(|asset| asset.path == Path::new("guidance/absolute.md"))
+        );
         assert!(!snapshot.assets.iter().any(|asset| asset.path == Path::new("unreferenced.md")));
         let walk = ConfigWalk::from_client_snapshot(snapshot, &identity, &workspace).unwrap();
         let user_assets = walk.structured.dirs.get(1).unwrap();
@@ -1749,6 +1764,15 @@ mod tests {
             std::fs::read_to_string(user_assets.join("guidance/guide.md")).unwrap(),
             "Follow the local guide."
         );
+        let instructions = neurust::instructions::from_config(&walk.structured);
+        assert_eq!(instructions.len(), 2);
+        assert!(
+            instructions.iter().any(|instruction| instruction.content == "Follow the local guide.")
+        );
+        assert!(instructions.iter().any(|instruction| {
+            instruction.content == "Follow the absolute guide."
+                && instruction.path.starts_with(user_assets)
+        }));
     }
 
     #[test]
