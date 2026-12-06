@@ -91,7 +91,9 @@ command = ["picogent-command-that-must-not-start"]"#,
             .as_bool()
             .unwrap()
     );
-    let provider = picogent::tui::providers::ProviderDraft::from_config("new", &ui_config.document);
+    let provider_config =
+        serde_json::to_value(&ui_config.document).expect("convert TOML config for provider form");
+    let provider = picogent::tui::providers::ProviderDraft::from_config("new", &provider_config);
     assert!(provider.api_key_configured, "redacted UI should know a key exists");
     assert!(provider.api_key.is_empty(), "redacted UI config must not contain the key");
 
