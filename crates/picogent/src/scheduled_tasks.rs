@@ -114,15 +114,16 @@ pub struct TaskPolicy {
     /// This weakens the workspace-only damage boundary and is off by default.
     #[serde(default)]
     pub allow_hardlink_writes: bool,
-    /// Canonical absolute Markdown files whose contents are snapshotted by
-    /// the client when this task configuration is explicitly reloaded.
+    /// Exact canonical absolute Markdown files the daemon may read live for
+    /// this task. The daemon account must have OS-level read access.
     #[serde(default)]
     pub instruction_files: Vec<String>,
     #[serde(default)]
     pub tools: Vec<ToolGrant>,
 }
 
-/// Client-read instruction bytes bound to one task configuration generation.
+/// Legacy task-generation input retained so older database rows still decode.
+/// New generations store no instruction contents; runs read granted paths live.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct InstructionFileSnapshot {
@@ -131,7 +132,7 @@ pub struct InstructionFileSnapshot {
     pub contents: String,
 }
 
-/// Durable task generation entry, including its immutable instruction inputs.
+/// Durable task generation entry. The wrapper preserves decoding of older rows.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct StoredTask {
