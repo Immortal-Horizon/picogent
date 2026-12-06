@@ -606,6 +606,14 @@ impl Runtime {
             cwd.clone(),
             Arc::clone(&identity),
         );
+        #[cfg(unix)]
+        let manager = {
+            let workspace_fs =
+                neurust_tools::tool::open_read_only_workspace_fs(&cwd).map_err(|error| {
+                    format!("cannot open the project instruction capability: {error}")
+                })?;
+            manager.with_instruction_workspace_fs(workspace_fs)
+        };
         #[cfg(target_os = "linux")]
         let manager = manager
             .with_tool_executor(sandbox_executor.clone())
