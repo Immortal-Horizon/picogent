@@ -3,8 +3,12 @@
 use serde_json::Value;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
-use std::process::{Command, Output};
+use std::process::Output;
 use std::sync::atomic::{AtomicUsize, Ordering};
+
+mod test_daemon {
+    include!("support/daemon_process.rs");
+}
 
 static REQUESTS: AtomicUsize = AtomicUsize::new(0);
 
@@ -111,8 +115,8 @@ fn binary() -> std::path::PathBuf {
 }
 
 struct Fixture {
+    daemon: test_daemon::DaemonProcess,
     _dir: tempfile::TempDir,
-    config: std::path::PathBuf,
 }
 
 impl Fixture {
@@ -125,24 +129,20 @@ impl Fixture {
             "model = 'mock/test-model'\npermissions = [{{ action = '*', resource = '*', effect = 'allow' }}]\n\n[provider.mock]\napi = 'anthropic'\nbaseUrl = 'http://127.0.0.1:{port}/v1'"
         );
         std::fs::write(root.join("picogent.toml"), config).unwrap();
-        Fixture { _dir: dir, config: root }
+        let environment = test_daemon::environment([
+            ("PICOGENT_DATA", root.clone().into_os_string()),
+            ("PICOGENT_CONFIG", root.clone().into_os_string()),
+            ("PICOGENT_STATE", root.join("state").into_os_string()),
+            ("PICOGENT_DB", root.join("picogent.db").into_os_string()),
+            ("PICOGENT_LOG", std::ffi::OsString::new()),
+        ]);
+        let daemon = test_daemon::DaemonProcess::start(binary(), &root, environment)
+            .expect("start isolated session test daemon");
+        Fixture { daemon, _dir: dir }
     }
 
     fn invoke(&self, args: &[&str]) -> Output {
-        Command::new(binary())
-            .args(args)
-            .current_dir(&self.config)
-            .env("PICOGENT_DATA", &self.config)
-            .env("PICOGENT_CONFIG", &self.config)
-            // Set explicitly so an ambient value cannot redirect the test at
-            // whatever database the developer happens to have open.
-            .env("PICOGENT_DB", self.config.join("picogent.db"))
-            .env("PICOGENT_LOG", "")
-            .env_remove("ANTHROPIC_API_KEY")
-            .env_remove("OPENAI_API_KEY")
-            .env_remove("GEMINI_API_KEY")
-            .output()
-            .expect("failed to run picogent")
+        self.daemon.command(args).output().expect("failed to run picogent")
     }
 }
 

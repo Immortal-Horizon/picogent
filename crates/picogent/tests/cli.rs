@@ -3,7 +3,11 @@
 //! Each test runs the real binary against an isolated data directory, so the
 //! command tree, the dispatcher and the store wiring are all exercised.
 
-use std::process::{Command, Output};
+use std::process::Output;
+
+mod test_daemon {
+    include!("support/daemon_process.rs");
+}
 
 fn binary() -> std::path::PathBuf {
     // Cargo sets `CARGO_BIN_EXE_picogent` for integration tests, pointing at the
@@ -29,34 +33,16 @@ fn invoke(dir: &tempfile::TempDir, args: &[&str]) -> Output {
     let state = dir.path().join("state");
     std::fs::create_dir_all(&data).unwrap();
     std::fs::create_dir_all(&config).unwrap();
-    let output = Command::new(binary())
-        .args(args)
-        .env("PICOGENT_DATA", &data)
-        .env("PICOGENT_CONFIG", &config)
-        .env("PICOGENT_STATE", &state)
-        .env("PICOGENT_DB", dir.path().join("picogent.db"))
-        .env("PICOGENT_LOG", "")
-        // Never inherit a real provider key: these tests must not call a model.
-        .env_remove("ANTHROPIC_API_KEY")
-        .env_remove("OPENAI_API_KEY")
-        .env_remove("GEMINI_API_KEY")
-        .current_dir(dir.path())
-        .output()
-        .expect("failed to run picogent");
-
-    // Auto-started daemons are intentionally persistent in production. Stop
-    // this test's isolated daemon before its temporary state directory drops.
-    let _ = Command::new(binary())
-        .args(["daemon-stop"])
-        .env("PICOGENT_DATA", &data)
-        .env("PICOGENT_CONFIG", &config)
-        .env("PICOGENT_STATE", &state)
-        .env("PICOGENT_DB", dir.path().join("picogent.db"))
-        .env("PICOGENT_LOG", "")
-        .current_dir(dir.path())
-        .output();
-
-    output
+    let environment = test_daemon::environment([
+        ("PICOGENT_DATA", data.into_os_string()),
+        ("PICOGENT_CONFIG", config.into_os_string()),
+        ("PICOGENT_STATE", state.into_os_string()),
+        ("PICOGENT_DB", dir.path().join("picogent.db").into_os_string()),
+        ("PICOGENT_LOG", std::ffi::OsString::new()),
+    ]);
+    let daemon = test_daemon::DaemonProcess::start(binary(), dir.path(), environment)
+        .expect("start isolated CLI test daemon");
+    daemon.command(args).output().expect("failed to run picogent")
 }
 
 fn stdout(output: &Output) -> String {

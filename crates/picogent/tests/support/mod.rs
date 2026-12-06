@@ -2,23 +2,13 @@ use picogent::runtime::{FrontEnd, Runtime, UiRuntime};
 use picogent::tui::state::App;
 use std::sync::{Mutex, OnceLock};
 
-struct TestDaemon {
-    dir: tempfile::TempDir,
+mod daemon_process {
+    include!("daemon_process.rs");
 }
 
-impl TestDaemon {
-    fn command(&self, args: &[&str]) -> std::process::Command {
-        let root = self.dir.path();
-        let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_picogent"));
-        command
-            .args(args)
-            .env("PICOGENT_DATA", root.join("data"))
-            .env("PICOGENT_CONFIG", root.join("config"))
-            .env("PICOGENT_STATE", root.join("state"))
-            .env("PICOGENT_DB", root.join("picogent.db"))
-            .env("PICOGENT_LOG", "");
-        command
-    }
+struct TestDaemon {
+    _process: daemon_process::DaemonProcess,
+    _dir: tempfile::TempDir,
 }
 
 struct TestDaemonState {
@@ -37,26 +27,6 @@ impl Drop for DaemonLease {
         state.leases -= 1;
         if state.leases != 0 {
             return;
-        }
-        let daemon = state.daemon.as_ref().expect("test daemon exists");
-        let output = daemon
-            .command(&["daemon-stop"])
-            .output();
-        if let Ok(output) = output
-            && !output.status.success()
-        {
-            eprintln!("test daemon did not stop cleanly: {}", String::from_utf8_lossy(&output.stderr));
-        }
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while std::time::Instant::now() < deadline {
-            let stopped = daemon
-                .command(&["daemon-status"])
-                .output()
-                .is_ok_and(|status| !status.status.success());
-            if stopped {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(20));
         }
         state.daemon.take();
     }
@@ -86,16 +56,20 @@ fn acquire_daemon() -> DaemonLease {
             std::env::remove_var("OPENAI_API_KEY");
             std::env::remove_var("GEMINI_API_KEY");
         }
-        let output = std::process::Command::new(env!("CARGO_BIN_EXE_picogent"))
-            .arg("daemon-start")
-            .output()
-            .expect("start test daemon");
-        assert!(
-            output.status.success(),
-            "test daemon failed to start: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        state.daemon = Some(TestDaemon { dir });
+        let environment = daemon_process::environment([
+            ("PICOGENT_DATA", dir.path().join("data").into_os_string()),
+            ("PICOGENT_CONFIG", dir.path().join("config").into_os_string()),
+            ("PICOGENT_STATE", dir.path().join("state").into_os_string()),
+            ("PICOGENT_DB", dir.path().join("picogent.db").into_os_string()),
+            ("PICOGENT_LOG", std::ffi::OsString::new()),
+        ]);
+        let process = daemon_process::DaemonProcess::start(
+            env!("CARGO_BIN_EXE_picogent"),
+            dir.path(),
+            environment,
+        )
+        .expect("start test daemon");
+        state.daemon = Some(TestDaemon { _process: process, _dir: dir });
     }
 
     state.leases += 1;
