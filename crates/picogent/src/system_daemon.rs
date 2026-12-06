@@ -73,6 +73,8 @@ fn verify_system_file(directory: &Path, path: &Path) -> Result<(), String> {
 }
 
 #[cfg(unix)]
+// SAFETY: The NSS records are copied synchronously before another lookup can invalidate them.
+#[allow(unsafe_code)]
 pub fn group_members(name: &str) -> Result<(libc::gid_t, Vec<(u32, PathBuf)>), String> {
     use std::ffi::{CStr, CString};
     use std::os::unix::ffi::OsStrExt;

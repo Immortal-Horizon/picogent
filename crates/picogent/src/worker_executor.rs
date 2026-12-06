@@ -509,7 +509,7 @@ impl LinuxSandboxExecutor {
         context: &ToolContext,
         input: &Value,
         request: &WorkerRequest,
-        capabilities: &ToolExecutionCapabilities,
+        _capabilities: &ToolExecutionCapabilities,
         config: neurust::config::FormatterConfig,
         mut output: ToolOutput,
         deadline: tokio::time::Instant,

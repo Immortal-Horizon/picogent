@@ -74,6 +74,7 @@ pub(crate) struct WorkspaceGrant {
 }
 
 /// Validated paths for the container executor's direct workspace bind.
+#[derive(Clone)]
 pub(crate) struct ContainerWorkspacePlan {
     pub root: PathBuf,
     pub writable: bool,
@@ -1519,7 +1520,7 @@ pub(crate) async fn recover_orphaned_worker_cgroups() -> Result<usize, String> {
         {
             return Err(format!("invalid worker cgroup recovery record name: {name}"));
         }
-        let mut file = std::fs::OpenOptions::new()
+        let file = std::fs::OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
             .open(&record)
@@ -1688,6 +1689,7 @@ fn publish_cgroup_record(record: &Path, root: &Path) -> Result<(), String> {
 
 #[cfg(target_os = "linux")]
 fn path_from_record(bytes: &[u8]) -> Result<PathBuf, String> {
+    use std::ffi::OsString;
     use std::os::unix::ffi::OsStringExt;
 
     validate_worker_cgroup_record_bytes(bytes)?;
