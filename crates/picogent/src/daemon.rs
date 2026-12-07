@@ -467,7 +467,13 @@ async fn verified_worker_backend_status() -> Result<(), String> {
     {
         crate::openbsd_worker::verify_kernel()
     }
-    #[cfg(all(not(target_os = "linux"), not(target_os = "freebsd"), not(target_os = "openbsd")))]
+    #[cfg(windows)]
+    {
+        crate::windows_worker::create_worker_job(256 * 1024 * 1024, 1)
+            .map_err(|error| format!("Windows worker job limits are unavailable: {error}"))?;
+        Err("Windows worker job limits verified; AppContainer launch is unavailable".into())
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "freebsd", target_os = "openbsd")))]
     {
         Err("verified worker sandbox is unavailable on this platform".to_owned())
     }

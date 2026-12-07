@@ -48,6 +48,9 @@ pub mod settings;
 mod system_daemon;
 pub mod theme;
 pub mod tui;
+#[cfg(windows)]
+#[allow(unsafe_code)]
+mod windows_worker;
 #[cfg(target_os = "linux")]
 mod worker_executor;
 // Linux namespace setup uses `pre_exec`; keep that FFI inside this boundary.
