@@ -1535,19 +1535,12 @@ fn config_document(value: &Value) -> Result<toml::Value, String> {
     Ok(document)
 }
 fn parse_toml_config(source: &str) -> Result<Value, String> {
-    let parsed: toml::Value = toml::from_str(source).map_err(|error| error.to_string())?;
-    if !parsed.is_table() {
-        return Err("configuration must be a TOML table".into());
-    }
+    let parsed = neurust::config::parse_document(source)?;
     serde_json::to_value(parsed).map_err(|error| format!("cannot represent TOML values: {error}"))
 }
 
 fn patch_toml(source: &str, key: &str, value: &Value) -> Result<String, String> {
-    let mut document = if source.trim().is_empty() {
-        toml::Value::Table(toml::map::Map::new())
-    } else {
-        toml::from_str::<toml::Value>(source).map_err(|error| error.to_string())?
-    };
+    let mut document = neurust::config::parse_document(source)?;
     let parts = key.split('.').collect::<Vec<_>>();
     if parts.iter().any(|part| part.is_empty()) {
         return Err("config key contains an empty path component".into());
@@ -1580,7 +1573,7 @@ fn set_toml_path(
 }
 
 fn patch_toml_remove(source: &str, key: &str) -> Result<String, String> {
-    let mut document = toml::from_str::<toml::Value>(source).map_err(|error| error.to_string())?;
+    let mut document = neurust::config::parse_document(source)?;
     let parts = key.split('.').collect::<Vec<_>>();
     if parts.iter().any(|part| part.is_empty()) {
         return Err("config key contains an empty path component".into());
