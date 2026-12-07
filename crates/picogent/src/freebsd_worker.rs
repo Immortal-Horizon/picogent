@@ -1,0 +1,728 @@
+//! FreeBSD's first verified worker profile: read-only workspace tools under
+//! Capsicum capability mode.
+//!
+//! The profile deliberately rejects tools that spawn programs, use the
+//! network, write files, or need external roots. Those routes need additional
+//! descriptor and process controls before they can be admitted here.
+
+use capsicum::CapRights;
+use futures_util::future::BoxFuture;
+use neurust::error::Error;
+use neurust::sandbox::{
+    SandboxAttestation, SandboxBackend, SandboxCallAttestation, SandboxCallRequirements,
+    SandboxControl, SandboxLaunchSpec, SandboxRequirements, SandboxWorkerKind, SandboxWorkerLease,
+    SandboxedWorker,
+};
+use neurust::tool::worker::{
+    WorkerRequest, WorkerResponse, WorkspaceAccess, read_response, write_request,
+};
+use neurust::tool::{
+    Tool, ToolContext, ToolExecutionCapabilities, ToolExecutor, ToolOutput, WorkerCallIdentity,
+};
+use std::collections::BTreeSet;
+use std::ffi::CString;
+use std::fs::File;
+use std::io::{self, Write};
+use std::mem::ManuallyDrop;
+use std::os::fd::{AsRawFd, FromRawFd, RawFd};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::process::CommandExt;
+use std::path::{Component, Path};
+use std::process::Stdio;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+use tokio::io::AsyncReadExt;
+use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+
+const BACKEND_ID: &str = "freebsd.capsicum-readonly";
+const WORKSPACE_FD: RawFd = 3;
+const READY_FD: RawFd = 4;
+const SUPPORTED_WORKERS: [&str; 3] =
+    [neurust_tools::worker::READ, neurust_tools::worker::GLOB, neurust_tools::worker::GREP];
+static PID_LIMIT_WARNING_EMITTED: AtomicBool = AtomicBool::new(false);
+
+/// Enter Capsicum before the worker creates its async runtime or reads a
+/// request. The launcher supplies only stdin, stdout, stderr, the workspace
+/// descriptor, and a one-byte readiness pipe.
+pub fn enter_worker_capability_mode() -> Result<(), String> {
+    if std::env::var_os("NEURUST_CAPABILITY_MODE").as_deref()
+        != Some(std::ffi::OsStr::new("capsicum"))
+        || std::env::var_os("NEURUST_WORKSPACE_FD").as_deref() != Some(std::ffi::OsStr::new("3"))
+        || std::env::var_os("NEURUST_EXTERNAL_WORKSPACE_FDS").is_some()
+    {
+        return Err("Capsicum worker launch descriptors are invalid".into());
+    }
+
+    rustix::process::set_reaper_status(true)
+        .map_err(|error| format!("cannot acquire FreeBSD process reaper status: {error}"))?;
+    let reaper_status = rustix::process::get_reaper_status(None)
+        .map_err(|error| format!("cannot verify FreeBSD process reaper status: {error}"))?;
+    if !reaper_status.flags.contains(rustix::process::ReaperStatusFlags::OWNED) {
+        return Err("FreeBSD worker did not acquire process reaper status".into());
+    }
+
+    let workspace = ManuallyDrop::new(unsafe {
+        // SAFETY: only the trusted Picogent launcher selects fd 3, and this
+        // function deliberately leaves it open for Neurust's descriptor adopter.
+        File::from_raw_fd(WORKSPACE_FD)
+    });
+    if !workspace
+        .metadata()
+        .map_err(|error| format!("cannot inspect Capsicum workspace descriptor: {error}"))?
+        .is_dir()
+    {
+        return Err("Capsicum workspace descriptor is not a directory".into());
+    }
+
+    limit_descriptor(WORKSPACE_FD, &workspace_rights())?;
+    limit_descriptor(libc::STDIN_FILENO, &[capsicum::Right::Read])?;
+    limit_descriptor(libc::STDOUT_FILENO, &[capsicum::Right::Write])?;
+    limit_descriptor(libc::STDERR_FILENO, &[capsicum::Right::Write])?;
+    limit_descriptor(READY_FD, &[capsicum::Right::Write])?;
+
+    capsicum::enter().map_err(|error| format!("cannot enter Capsicum capability mode: {error}"))?;
+    if !capsicum::get_mode()
+        .map_err(|error| format!("cannot verify Capsicum capability mode: {error}"))?
+    {
+        return Err("FreeBSD did not enter Capsicum capability mode".into());
+    }
+
+    let mut ready = unsafe {
+        // SAFETY: fd 4 is the dedicated readiness pipe installed by the
+        // Picogent launcher and was rights-limited to writes above.
+        File::from_raw_fd(READY_FD)
+    };
+    ready
+        .write_all(&[1])
+        .map_err(|error| format!("cannot report Capsicum worker readiness: {error}"))?;
+    Ok(())
+}
+
+fn workspace_rights() -> Vec<capsicum::Right> {
+    use capsicum::Right;
+    vec![
+        Right::Lookup,
+        Right::Read,
+        Right::Pread,
+        Right::Seek,
+        Right::Fstat,
+        Right::Fstatat,
+        Right::Fstatfs,
+        Right::Fcntl,
+    ]
+}
+
+fn limit_descriptor(fd: RawFd, allowed: &[capsicum::Right]) -> Result<(), String> {
+    let file = ManuallyDrop::new(unsafe {
+        // SAFETY: the launcher provides each descriptor and this wrapper must
+        // not close it; ownership remains with the process or its later adopter.
+        File::from_raw_fd(fd)
+    });
+    let mut rights = capsicum::FileRights::new();
+    for right in allowed {
+        rights.allow(*right);
+    }
+    rights
+        .limit(&*file)
+        .map_err(|error| format!("cannot limit Capsicum descriptor {fd}: {error}"))?;
+    let actual = capsicum::FileRights::from_file(&*file)
+        .map_err(|error| format!("cannot verify Capsicum descriptor {fd}: {error}"))?;
+    if actual != rights {
+        return Err(format!("Capsicum descriptor {fd} has unexpected rights"));
+    }
+    Ok(())
+}
+
+/// Check that Capsicum is present in the running FreeBSD kernel.
+pub(crate) fn verify_kernel() -> Result<(), String> {
+    if capsicum::get_mode()
+        .map_err(|error| format!("Capsicum capability mode is unavailable: {error}"))?
+    {
+        return Err("the Picogent daemon is already in Capsicum capability mode".into());
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct CapsicumExecutor;
+
+impl CapsicumExecutor {
+    async fn execute_worker(
+        &self,
+        tool: Arc<dyn Tool>,
+        context: &ToolContext,
+        input: serde_json::Value,
+        capabilities: ToolExecutionCapabilities,
+    ) -> Result<ToolOutput, String> {
+        let worker = tool
+            .worker_spec()
+            .ok_or_else(|| format!("tool `{}` has no worker contract", tool.name()))?;
+        if !SUPPORTED_WORKERS.contains(&worker.id.as_str()) {
+            return Err(format!(
+                "FreeBSD Capsicum currently supports only read-only read, glob, and grep workers; `{}` remains unavailable",
+                worker.id
+            ));
+        }
+
+        let execution_id = format!("exec_{}", neurust::id::ascending());
+        let mut request = capabilities.worker_request(
+            tool.as_ref(),
+            input,
+            WorkerCallIdentity {
+                execution_id,
+                fence_generation: 1,
+                session_id: context.session_id.clone(),
+                policy_generation: capabilities.policy_generation,
+                call_id: context.call_id.clone(),
+            },
+        )?;
+        let workspace_origin = context
+            .workspace_root
+            .canonicalize()
+            .map_err(|error| format!("cannot resolve worker workspace: {error}"))?;
+        request.capabilities.workspace_origin = Some(workspace_origin);
+        if request.capabilities.workspace != WorkspaceAccess::ReadOnly
+            || !request.capabilities.external_workspace_roots.is_empty()
+            || !request.capabilities.egress.is_empty()
+            || !capabilities.approved_external_paths.is_empty()
+        {
+            return Err(
+                "FreeBSD Capsicum read-only workers require one workspace root and no network grant"
+                    .into(),
+            );
+        }
+
+        if let Some(output) = tool.prepare_worker(context, &request.input, &capabilities).await? {
+            return Ok(output);
+        }
+
+        let limits = crate::worker_sandbox::WorkerLimits {
+            memory_bytes: request.capabilities.memory_bytes,
+            process_count: request.capabilities.process_count,
+            timeout: Duration::from_millis(request.capabilities.timeout_ms),
+            output_bytes: request.capabilities.output_bytes as usize,
+        }
+        .validate()?;
+        let deadline = tokio::time::Instant::now() + limits.timeout;
+        let spec = SandboxLaunchSpec {
+            kind: SandboxWorkerKind::Tool {
+                session_id: request.session_id.clone(),
+                worker: request.tool.clone(),
+            },
+            capabilities: request.capabilities.clone(),
+            executable: std::env::current_exe()
+                .map_err(|error| format!("cannot resolve Picogent executable: {error}"))?,
+            arguments: vec!["__worker".into()],
+            environment: Vec::new(),
+            executable_paths: Vec::new(),
+            working_directory: None,
+            allow_process_limit_unavailable: true,
+        };
+        let backend = CapsicumBackend;
+        let requirements = SandboxRequirements::for_worker(&request);
+        tokio::time::timeout_at(deadline, backend.verify_backend(&requirements))
+            .await
+            .map_err(|_| "Capsicum worker timed out during verification".to_owned())??;
+        let mut lease = tokio::time::timeout_at(deadline, backend.launch(spec))
+            .await
+            .map_err(|_| "Capsicum worker timed out during startup".to_owned())??;
+        let backend_id = backend.backend_id();
+        let call_requirements = SandboxCallRequirements::for_worker(&request, Vec::new());
+        let verify_call = move |attestation: &SandboxCallAttestation| {
+            if attestation.backend_id == backend_id {
+                Ok(())
+            } else {
+                Err("sandbox call attests an unexpected backend".to_owned())
+            }
+        };
+        let outcome = {
+            let exchange = lease.execute(&request, &call_requirements, &verify_call);
+            tokio::pin!(exchange);
+            tokio::select! {
+                result = &mut exchange => result,
+                () = tokio::time::sleep_until(deadline) => Err("Capsicum worker timed out".to_owned()),
+                () = wait_interrupt(context.interrupt.as_deref()) => Err("Capsicum worker was cancelled".to_owned()),
+            }
+        };
+        let cleanup = lease.stop().await;
+        let response = match outcome {
+            Ok(response) => {
+                cleanup?;
+                response
+            }
+            Err(error) => {
+                return Err(append_cleanup_failure(error, cleanup));
+            }
+        };
+        match response.outcome {
+            neurust::tool::worker::WorkerOutcome::Completed { output } => Ok(output),
+            neurust::tool::worker::WorkerOutcome::Failed { kind, message } => {
+                Err(format!("{kind:?}: {message}"))
+            }
+        }
+    }
+}
+
+impl ToolExecutor for CapsicumExecutor {
+    fn execute<'a>(
+        &'a self,
+        tool: Arc<dyn Tool>,
+        context: &'a ToolContext,
+        input: serde_json::Value,
+        capabilities: ToolExecutionCapabilities,
+    ) -> BoxFuture<'a, neurust::Result<ToolOutput>> {
+        Box::pin(async move {
+            match crate::worker_sandbox::execution_route(tool.as_ref(), &input) {
+                crate::worker_sandbox::ToolExecutionRoute::DaemonService => {
+                    return tool.execute_with_capabilities(context, input, capabilities).await;
+                }
+                crate::worker_sandbox::ToolExecutionRoute::Worker => {}
+                crate::worker_sandbox::ToolExecutionRoute::ContainerService => {
+                    return Err(Error::tool(
+                        tool.name(),
+                        "container-backed execution is unavailable on the FreeBSD Capsicum route",
+                    ));
+                }
+                crate::worker_sandbox::ToolExecutionRoute::Reject => {
+                    return Err(Error::tool(tool.name(), "has no isolated worker contract"));
+                }
+            }
+            self.execute_worker(tool.clone(), context, input, capabilities)
+                .await
+                .map_err(|error| Error::tool(tool.name(), error))
+        })
+    }
+}
+
+struct CapsicumBackend;
+
+impl SandboxBackend for CapsicumBackend {
+    fn backend_id(&self) -> &'static str {
+        BACKEND_ID
+    }
+
+    fn verify_backend<'a>(
+        &'a self,
+        requirements: &'a SandboxRequirements,
+    ) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(async move {
+            verify_kernel()?;
+            crate::worker_sandbox::WorkerLimits {
+                memory_bytes: requirements.memory_bytes,
+                process_count: requirements.process_count,
+                timeout: Duration::from_millis(requirements.timeout_ms),
+                output_bytes: requirements.output_bytes as usize,
+            }
+            .validate()?;
+            if !PID_LIMIT_WARNING_EMITTED.swap(true, Ordering::AcqRel) {
+                tracing::warn!(
+                    target: "picogent::sandbox",
+                    "FreeBSD Capsicum workers enforce RLIMIT_AS; per-worker PID ceilings are unavailable"
+                );
+            }
+            Ok(())
+        })
+    }
+
+    fn launch<'a>(
+        &'a self,
+        spec: SandboxLaunchSpec,
+    ) -> BoxFuture<'a, Result<SandboxWorkerLease, String>> {
+        Box::pin(async move { self.launch_worker(spec).await })
+    }
+}
+
+impl CapsicumBackend {
+    async fn launch_worker(&self, spec: SandboxLaunchSpec) -> Result<SandboxWorkerLease, String> {
+        let (session_id, worker_id) = match &spec.kind {
+            SandboxWorkerKind::Tool { session_id, worker }
+                if !session_id.is_empty()
+                    && SUPPORTED_WORKERS.contains(&worker.id.as_str())
+                    && spec.arguments == ["__worker"] =>
+            {
+                (session_id.clone(), worker.id.clone())
+            }
+            SandboxWorkerKind::Tool { .. } => {
+                return Err("Capsicum worker identity or entrypoint is invalid".into());
+            }
+            SandboxWorkerKind::McpServer { .. } => {
+                return Err("FreeBSD Capsicum does not yet support MCP workers".into());
+            }
+        };
+        if spec.capabilities.workspace != WorkspaceAccess::ReadOnly
+            || spec.capabilities.workspace_origin.is_none()
+            || !spec.capabilities.external_workspace_roots.is_empty()
+            || !spec.capabilities.egress.is_empty()
+            || !spec.environment.is_empty()
+            || !spec.executable_paths.is_empty()
+            || spec.working_directory.is_some()
+            || !spec.allow_process_limit_unavailable
+        {
+            return Err("Capsicum launch exceeds the read-only worker profile".into());
+        }
+        let executable = spec
+            .executable
+            .canonicalize()
+            .map_err(|error| format!("cannot resolve worker executable: {error}"))?;
+        let current = std::env::current_exe()
+            .and_then(|path| path.canonicalize())
+            .map_err(|error| format!("cannot resolve Picogent executable: {error}"))?;
+        if executable != current {
+            return Err("Capsicum backend only launches the Picogent worker executable".into());
+        }
+        let origin = spec
+            .capabilities
+            .workspace_origin
+            .as_deref()
+            .ok_or_else(|| "Capsicum worker is missing its workspace origin".to_owned())?;
+        let canonical_origin = origin
+            .canonicalize()
+            .map_err(|error| format!("cannot resolve Capsicum workspace: {error}"))?;
+        if canonical_origin != origin {
+            return Err("Capsicum workspace identity changed after admission".into());
+        }
+        let root = open_canonical_directory(&canonical_origin)?;
+        let memory_bytes = effective_address_space_limit(spec.capabilities.memory_bytes)?;
+        if memory_bytes == 0 {
+            return Err("FreeBSD process address-space limit is unavailable".into());
+        }
+
+        let (ready_read, ready_write) = readiness_pipe()?;
+        let root_fd = root.as_raw_fd();
+        let ready_write_fd = ready_write.as_raw_fd();
+        if root_fd < 3 || ready_read.as_raw_fd() < 3 || ready_write_fd < 3 {
+            return Err("Capsicum worker inherited descriptor overlaps standard I/O".into());
+        }
+        let memory_limit = memory_bytes;
+        let mut command = Command::new(&executable);
+        command
+            .arg("__worker")
+            .env_clear()
+            .env("NEURUST_CAPABILITY_MODE", "capsicum")
+            .env("NEURUST_WORKSPACE_FD", WORKSPACE_FD.to_string())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        unsafe {
+            // SAFETY: this child setup uses only async-signal-safe libc calls,
+            // touches descriptors opened by this launcher, and returns errors
+            // before exec if any limit or descriptor transfer fails.
+            command.as_std_mut().pre_exec(move || {
+                if libc::setpgid(0, 0) < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                set_child_limit(libc::RLIMIT_AS, memory_limit)?;
+                set_child_limit(libc::RLIMIT_CORE, 0)?;
+                if libc::dup2(root_fd, WORKSPACE_FD) < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                if libc::dup2(ready_write_fd, READY_FD) < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                clear_close_on_exec(WORKSPACE_FD)?;
+                clear_close_on_exec(READY_FD)?;
+                libc::closefrom(5);
+                Ok(())
+            });
+        }
+        let mut child =
+            command.spawn().map_err(|error| format!("cannot launch Capsicum worker: {error}"))?;
+        drop(ready_write);
+        let ready_file = tokio::fs::File::from_std(ready_read);
+        let mut ready = ready_file;
+        let mut signal = [0_u8; 1];
+        match tokio::time::timeout(Duration::from_secs(5), ready.read_exact(&mut signal)).await {
+            Ok(Ok(_)) if signal == [1] => {}
+            Ok(Ok(_)) => {
+                terminate_process_tree(&mut child, false).await?;
+                return Err("Capsicum worker readiness signal is invalid".into());
+            }
+            Ok(Err(error)) => {
+                let cleanup = terminate_process_tree(&mut child, false).await;
+                return Err(append_cleanup_failure(
+                    format!("Capsicum worker did not enter capability mode: {error}"),
+                    cleanup,
+                ));
+            }
+            Err(_) => {
+                let cleanup = terminate_process_tree(&mut child, false).await;
+                return Err(append_cleanup_failure(
+                    "Capsicum worker startup timed out".into(),
+                    cleanup,
+                ));
+            }
+        }
+        drop(ready);
+
+        let Some(stdin) = child.stdin.take() else {
+            terminate_process_tree(&mut child, true).await?;
+            return Err("Capsicum worker stdin was not created".into());
+        };
+        let Some(stdout) = child.stdout.take() else {
+            terminate_process_tree(&mut child, true).await?;
+            return Err("Capsicum worker stdout was not created".into());
+        };
+        let requirements = SandboxRequirements::for_capabilities(&spec.capabilities);
+        let attestation = capsicum_attestation(&requirements, memory_bytes);
+        if let Err(error) =
+            (SandboxRequirements { allow_process_limit_unavailable: true, ..requirements })
+                .verify(&attestation)
+        {
+            let cleanup = terminate_process_tree(&mut child, true).await;
+            return Err(append_cleanup_failure(error, cleanup));
+        }
+        let worker = CapsicumWorker {
+            child: Some(child),
+            stdin,
+            stdout,
+            attestation,
+            session_id,
+            worker_id,
+        };
+        SandboxWorkerLease::establish(&spec, self.backend_id(), Box::new(worker)).await
+    }
+}
+
+struct CapsicumWorker {
+    child: Option<Child>,
+    stdin: ChildStdin,
+    stdout: ChildStdout,
+    attestation: SandboxAttestation,
+    session_id: String,
+    worker_id: String,
+}
+
+impl SandboxedWorker for CapsicumWorker {
+    fn attestation(&self) -> &SandboxAttestation {
+        &self.attestation
+    }
+
+    fn execute<'a>(
+        &'a mut self,
+        request: &'a WorkerRequest,
+        requirements: &'a SandboxCallRequirements,
+        verify_call: &'a (dyn Fn(&SandboxCallAttestation) -> Result<(), String> + Send + Sync),
+    ) -> BoxFuture<'a, Result<WorkerResponse, String>> {
+        Box::pin(async move {
+            if request.session_id != self.session_id || request.tool.id != self.worker_id {
+                return Err("Capsicum request does not match the launched worker".into());
+            }
+            if self.child.is_none() || !requirements.egress.is_empty() {
+                return Err("Capsicum worker lease is stopped or has network access".into());
+            }
+            requirements.verify_request(request)?;
+            let call_attestation = SandboxCallAttestation {
+                backend_id: BACKEND_ID.into(),
+                session_id: request.session_id.clone(),
+                execution_id: request.execution_id.clone(),
+                fence_generation: request.fence_generation,
+                call_id: request.call_id.clone(),
+                tool: request.tool.id.clone(),
+                controls: requirements.controls.clone(),
+                egress: Vec::new(),
+                timeout_ms: requirements.timeout_ms,
+                output_bytes: requirements.output_bytes,
+            };
+            verify_call(&call_attestation)?;
+            tokio::time::timeout(Duration::from_millis(requirements.timeout_ms), async {
+                write_request(&mut self.stdin, request).await?;
+                read_response(&mut self.stdout, request).await
+            })
+            .await
+            .map_err(|_| "Capsicum worker call timed out".to_owned())?
+        })
+    }
+
+    fn stop<'a>(&'a mut self) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(async move {
+            match self.child.take() {
+                Some(mut child) => terminate_process_tree(&mut child, true).await,
+                None => Ok(()),
+            }
+        })
+    }
+}
+
+fn capsicum_attestation(
+    requirements: &SandboxRequirements,
+    memory_bytes: u64,
+) -> SandboxAttestation {
+    let mut controls = requirements.controls.clone();
+    controls.remove(&SandboxControl::ProcessLimit);
+    SandboxAttestation {
+        backend_id: BACKEND_ID.into(),
+        controls,
+        unavailable_controls: BTreeSet::from([SandboxControl::ProcessLimit]),
+        workspace: requirements.workspace,
+        workspace_origin: requirements.workspace_origin.clone(),
+        external_workspace_roots: requirements.external_workspace_roots.clone(),
+        sensitive_read_paths: requirements.sensitive_read_paths.clone(),
+        allow_hardlink_writes: requirements.allow_hardlink_writes,
+        memory_bytes,
+        process_count: None,
+        timeout_ms: requirements.timeout_ms,
+        output_bytes: requirements.output_bytes,
+    }
+}
+
+fn effective_address_space_limit(requested: u64) -> Result<u64, String> {
+    let mut current = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+    // SAFETY: `current` is a valid writable rlimit structure and RLIMIT_AS is
+    // the FreeBSD process address-space resource.
+    if unsafe { libc::getrlimit(libc::RLIMIT_AS, &mut current) } < 0 {
+        return Err(format!(
+            "cannot inspect FreeBSD address-space limit: {}",
+            io::Error::last_os_error()
+        ));
+    }
+    let hard = u64::try_from(current.rlim_max).unwrap_or(u64::MAX);
+    Ok(if current.rlim_max == libc::RLIM_INFINITY { requested } else { requested.min(hard) })
+}
+
+fn set_child_limit(resource: libc::c_int, value: u64) -> io::Result<()> {
+    let limit = libc::rlim_t::try_from(value)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "resource limit is too large"))?;
+    let new_limit = libc::rlimit { rlim_cur: limit, rlim_max: limit };
+    // SAFETY: `new_limit` is initialized and valid for setrlimit.
+    if unsafe { libc::setrlimit(resource, &new_limit) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn clear_close_on_exec(fd: RawFd) -> io::Result<()> {
+    // SAFETY: fcntl only reads or updates flags for the supplied live descriptor.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+    if flags < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: F_SETFD receives the flags just read for this descriptor.
+    if unsafe { libc::fcntl(fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn readiness_pipe() -> Result<(File, File), String> {
+    let mut descriptors = [-1; 2];
+    // SAFETY: `descriptors` is writable storage for the two ends returned by pipe2.
+    if unsafe { libc::pipe2(descriptors.as_mut_ptr(), libc::O_CLOEXEC) } < 0 {
+        return Err(format!("cannot create worker readiness pipe: {}", io::Error::last_os_error()));
+    }
+    // SAFETY: pipe2 returned two distinct open descriptors owned by this call.
+    let read = unsafe { File::from_raw_fd(descriptors[0]) };
+    // SAFETY: pipe2 returned two distinct open descriptors owned by this call.
+    let write = unsafe { File::from_raw_fd(descriptors[1]) };
+    Ok((read, write))
+}
+
+fn open_canonical_directory(path: &Path) -> Result<File, String> {
+    if !path.is_absolute() {
+        return Err("Capsicum workspace origin must be absolute".into());
+    }
+    let root_fd = unsafe {
+        // SAFETY: the path is the static NUL-terminated root directory.
+        libc::open(c"/".as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC)
+    };
+    if root_fd < 0 {
+        return Err(format!("cannot open filesystem root: {}", io::Error::last_os_error()));
+    }
+    // SAFETY: open returned a new descriptor which this function owns.
+    let mut current = unsafe { File::from_raw_fd(root_fd) };
+    for component in path.components() {
+        let Component::Normal(name) = component else {
+            if matches!(component, Component::RootDir | Component::CurDir) {
+                continue;
+            }
+            return Err("Capsicum workspace origin is not normalized".into());
+        };
+        let name = CString::new(name.as_bytes())
+            .map_err(|_| "Capsicum workspace path contains a NUL byte".to_owned())?;
+        // SAFETY: `current` is an open directory and `name` is a single path
+        // component; O_NOFOLLOW prevents a raced symlink from changing roots.
+        let next_fd = unsafe {
+            libc::openat(
+                current.as_raw_fd(),
+                name.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+            )
+        };
+        if next_fd < 0 {
+            return Err(format!(
+                "cannot open Capsicum workspace component: {}",
+                io::Error::last_os_error()
+            ));
+        }
+        // SAFETY: openat returned a new descriptor owned by this function.
+        current = unsafe { File::from_raw_fd(next_fd) };
+    }
+    Ok(current)
+}
+
+async fn terminate_process_tree(child: &mut Child, reaper_active: bool) -> Result<(), String> {
+    let mut errors = Vec::new();
+    if let Some(pid) = child.id() {
+        if reaper_active {
+            let pid = i32::try_from(pid)
+                .ok()
+                .and_then(rustix::process::Pid::from_raw)
+                .ok_or_else(|| "Capsicum worker PID is outside the FreeBSD PID range".to_owned())?;
+            match rustix::process::reaper_kill(
+                Some((rustix::process::IdType::Pid, pid)),
+                rustix::process::Signal::KILL,
+                false,
+                None,
+            ) {
+                Ok(result) => {
+                    if let Some(failed_pid) = result.first_failed {
+                        errors.push(format!(
+                            "FreeBSD process reaper could not stop descendant {}",
+                            failed_pid.as_raw_pid()
+                        ));
+                    }
+                }
+                Err(error) if error.raw_os_error() == libc::ESRCH => {}
+                Err(error) => {
+                    errors.push(format!("cannot stop Capsicum worker descendants: {error}"));
+                }
+            }
+        }
+        // Reaper kill stops descendants even if a runtime child changes
+        // process groups; the private group also catches the worker itself.
+        // SAFETY: a negative PID targets the process group created in pre_exec.
+        if unsafe { libc::kill(-(pid as libc::pid_t), libc::SIGKILL) } < 0 {
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() != Some(libc::ESRCH) {
+                errors.push(format!("cannot stop Capsicum worker process group: {error}"));
+            }
+        }
+        if let Err(error) = child.start_kill()
+            && error.kind() != io::ErrorKind::InvalidInput
+        {
+            errors.push(format!("cannot stop Capsicum worker: {error}"));
+        }
+    }
+    if let Err(error) = child.wait().await {
+        errors.push(format!("cannot reap Capsicum worker: {error}"));
+    }
+    if errors.is_empty() { Ok(()) } else { Err(errors.join("; ")) }
+}
+
+fn append_cleanup_failure(error: String, cleanup: Result<(), String>) -> String {
+    match cleanup {
+        Ok(()) => error,
+        Err(cleanup) => format!("{error}; Capsicum worker cleanup failed: {cleanup}"),
+    }
+}
+
+async fn wait_interrupt(interrupt: Option<&std::sync::atomic::AtomicBool>) {
+    let Some(interrupt) = interrupt else {
+        std::future::pending::<()>().await;
+        return;
+    };
+    while !interrupt.load(Ordering::Acquire) {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}

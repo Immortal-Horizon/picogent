@@ -457,11 +457,15 @@ const MAX_CONCURRENT_TASK_RUNS: usize = 2;
 async fn verified_worker_backend_status() -> Result<(), String> {
     #[cfg(target_os = "linux")]
     {
-        return crate::worker_executor::LinuxSandboxExecutor::new().verify_backend().await;
+        crate::worker_executor::LinuxSandboxExecutor::new().verify_backend().await
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "freebsd")]
     {
-        Err("verified worker sandbox is available only on Linux".to_owned())
+        crate::freebsd_worker::verify_kernel()
+    }
+    #[cfg(all(not(target_os = "linux"), not(target_os = "freebsd")))]
+    {
+        Err("verified worker sandbox is unavailable on this platform".to_owned())
     }
 }
 
@@ -2102,6 +2106,7 @@ where
                 serde_json::json!({
                     "system_service": state.owner_uid.is_some(),
                     "worker_sandbox_available": verified_worker_backend_status().await.is_ok(),
+                    "worker_sandbox_warning": worker_sandbox_warning(),
                 }),
             ),
             "schedule.status" => {
@@ -6256,8 +6261,27 @@ fn print_capability_notice(response: &Response) {
             );
         }
     }
+    #[cfg(target_os = "freebsd")]
+    if let Some(warning) =
+        response.data.get("worker_sandbox_warning").and_then(serde_json::Value::as_str)
+    {
+        eprintln!("warning: {warning}");
+    }
     #[cfg(not(target_os = "freebsd"))]
     let _ = response;
+}
+
+fn worker_sandbox_warning() -> Option<&'static str> {
+    #[cfg(target_os = "freebsd")]
+    {
+        Some(
+            "FreeBSD Capsicum workers enforce RLIMIT_AS but cannot enforce per-worker PID ceilings; this profile currently supports read-only read, glob, and grep tools.",
+        )
+    }
+    #[cfg(not(target_os = "freebsd"))]
+    {
+        None
+    }
 }
 
 fn print_status(response: Response) {

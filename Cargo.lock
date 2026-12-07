@@ -390,6 +390,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
 
 [[package]]
+name = "capsicum"
+version = "0.4.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "dbcb0b33b28417c9dc8af6170cf93184f18668e41008c0cf04196958fa866e82"
+dependencies = [
+ "ctor",
+ "libc",
+ "version_check",
+]
+
+[[package]]
 name = "cassowary"
 version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -708,6 +719,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ce6e4c961d6cd6c9a86db418387425e8bdeaf05b3c8bc1411e6dca4c252f1453"
 dependencies = [
  "hybrid-array",
+]
+
+[[package]]
+name = "ctor"
+version = "0.2.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "32a2785755761f3ddc1492979ce1e48d2c00d09311c39e4466429188f3dd6501"
+dependencies = [
+ "quote",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -1974,6 +1995,7 @@ dependencies = [
  "anyhow",
  "arboard",
  "base64 0.22.1",
+ "capsicum",
  "chrono",
  "chrono-tz",
  "clap",
@@ -1988,6 +2010,7 @@ dependencies = [
  "neurust-tools",
  "png 0.17.16",
  "ratatui",
+ "rustix",
  "serde",
  "serde_json",
  "sha2 0.10.9",

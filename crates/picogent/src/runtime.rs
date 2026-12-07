@@ -10,15 +10,15 @@
 
 use crate::config_model::ConfigWalk;
 use crate::settings::Settings;
-#[cfg(not(target_os = "linux"))]
+#[cfg(all(not(target_os = "linux"), not(target_os = "freebsd")))]
 use crate::worker_sandbox::{ToolExecutionRoute, execution_route};
-#[cfg(not(target_os = "linux"))]
+#[cfg(all(not(target_os = "linux"), not(target_os = "freebsd")))]
 use futures_util::future::BoxFuture;
 use neurust::bus::Bus;
 use neurust::catalog::Catalog;
 use neurust::command::Command;
 use neurust::config::Config;
-#[cfg(not(target_os = "linux"))]
+#[cfg(all(not(target_os = "linux"), not(target_os = "freebsd")))]
 use neurust::error::Error;
 use neurust::mcp::McpRegistry;
 use neurust::permission::{Mode, Permissions};
@@ -27,11 +27,11 @@ use neurust::registry::{ReloadReport, ToolEdit};
 use neurust::session::{Recovery, SessionManager, discover_commands, discover_skills};
 use neurust::skill::Skill;
 use neurust::tool::ToolRegistry;
-#[cfg(not(target_os = "linux"))]
+#[cfg(all(not(target_os = "linux"), not(target_os = "freebsd")))]
 use neurust::tool::{Tool, ToolContext, ToolExecutionCapabilities, ToolExecutor, ToolOutput};
 use neurust_store::Store;
 use neurust_tools::search::consent::ConsentGate;
-#[cfg(not(target_os = "linux"))]
+#[cfg(all(not(target_os = "linux"), not(target_os = "freebsd")))]
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -527,6 +527,8 @@ impl Runtime {
 
         #[cfg(target_os = "linux")]
         let sandbox_executor = Arc::new(crate::worker_executor::LinuxSandboxExecutor::new());
+        #[cfg(target_os = "freebsd")]
+        let sandbox_executor = Arc::new(crate::freebsd_worker::CapsicumExecutor);
 
         let mcp_registry = if connect_mcp {
             #[cfg(target_os = "linux")]
@@ -551,14 +553,12 @@ impl Runtime {
                 .await
             }
             #[cfg(not(target_os = "linux"))]
-            {
-                McpRegistry::connect_all_with_transport_factory(
-                    &config.mcp,
-                    &identity,
-                    mcp_transport_factory,
-                )
-                .await
-            }
+            McpRegistry::connect_all_with_transport_factory(
+                &config.mcp,
+                &identity,
+                unavailable_mcp_transport_factory,
+            )
+            .await
         } else {
             McpRegistry::new()
         };
@@ -620,7 +620,11 @@ impl Runtime {
         let manager = manager
             .with_tool_executor(sandbox_executor.clone())
             .with_repo_state_provider(sandbox_executor.clone());
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(target_os = "freebsd")]
+        let manager = manager
+            .with_tool_executor(sandbox_executor)
+            .with_repo_state_provider(Arc::new(neurust::vcs::UnavailableRepoStateProvider));
+        #[cfg(all(not(target_os = "linux"), not(target_os = "freebsd")))]
         let manager = manager
             .with_tool_executor(Arc::new(UnsupportedSandboxExecutor))
             .with_repo_state_provider(Arc::new(neurust::vcs::UnavailableRepoStateProvider));
@@ -865,7 +869,7 @@ impl Runtime {
         let reconnected = McpRegistry::connect_all_with_transport_factory(
             &config.mcp,
             &self.identity,
-            mcp_transport_factory,
+            unavailable_mcp_transport_factory,
         )
         .await;
         let mut report = ReloadReport {
@@ -1040,17 +1044,12 @@ mod remote_mcp_bootstrap_tests {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn mcp_transport_factory(
-    config: neurust::config::McpServerConfig,
-    timeout: std::time::Duration,
+fn unavailable_mcp_transport_factory(
+    _config: neurust::config::McpServerConfig,
+    _timeout: std::time::Duration,
 ) -> Result<neurust::mcp::transport::TransportFuture, String> {
-    if config.server_url.is_some() {
-        return Err("HTTP MCP requires the verified Linux egress broker".to_owned());
-    }
-    if config.command.is_some() {
-        return Err("stdio MCP requires a verified sandbox transport".to_owned());
-    }
-    neurust::mcp::transport::transport_for(&config, timeout)
+    Err("MCP servers are unavailable because this platform has no verified MCP worker transport"
+        .to_owned())
 }
 
 #[cfg(target_os = "linux")]
@@ -1072,10 +1071,10 @@ impl neurust::mcp::transport::HttpEgressAuthorizer for PicogentMcpEgressAuthoriz
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(all(not(target_os = "linux"), not(target_os = "freebsd")))]
 struct UnsupportedSandboxExecutor;
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(all(not(target_os = "linux"), not(target_os = "freebsd")))]
 impl ToolExecutor for UnsupportedSandboxExecutor {
     fn execute<'a>(
         &'a self,
@@ -1256,6 +1255,36 @@ mod system_tool_filter_tests {
         apply_system_tool_filter(&mut tools, None);
 
         assert_eq!(tools.names(), before);
+    }
+}
+
+#[cfg(all(test, not(target_os = "linux")))]
+mod unavailable_mcp_transport_tests {
+    use super::unavailable_mcp_transport_factory;
+    use neurust::config::McpServerConfig;
+    use neurust::mcp::McpRegistry;
+    use std::collections::HashMap;
+
+    #[tokio::test]
+    async fn configured_servers_are_reported_without_starting_processes() {
+        let config = HashMap::from([(
+            "fixture".to_owned(),
+            McpServerConfig {
+                command: Some(vec!["must-not-run".to_owned()]),
+                ..Default::default()
+            },
+        )]);
+        let registry = McpRegistry::connect_all_with_transport_factory(
+            &config,
+            &neurust::Identity::anonymous(),
+            unavailable_mcp_transport_factory,
+        )
+        .await;
+
+        assert_eq!(registry.server_count(), 0);
+        assert!(registry.tools().is_empty());
+        assert_eq!(registry.failures().len(), 1);
+        assert!(registry.failures()[0].reason.contains("no verified MCP worker transport"));
     }
 }
 

@@ -30,6 +30,10 @@ pub mod credential_store;
 #[allow(unsafe_code, clippy::items_after_test_module)]
 pub mod daemon;
 pub mod egress_broker;
+#[cfg(target_os = "freebsd")]
+#[allow(unsafe_code)]
+#[doc(hidden)]
+pub mod freebsd_worker;
 pub mod identity;
 pub mod paths;
 pub mod runtime;
