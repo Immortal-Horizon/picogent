@@ -18,9 +18,9 @@ impl DaemonProcess {
         environment: Vec<(OsString, OsString)>,
     ) -> Result<Self, String> {
         let mut process = Self { binary: binary.into(), cwd: cwd.into(), environment, child: None };
-        let mut command = process.command(&["__daemon"]);
+        let mut command = process.command(&["__daemon", "--exit-on-stdin-close"]);
         isolate_process_tree(&mut command);
-        command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        command.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null());
         process.child =
             Some(command.spawn().map_err(|error| format!("cannot start test daemon: {error}"))?);
         process.wait_until_ready()?;
@@ -83,14 +83,7 @@ impl DaemonProcess {
             return;
         }
 
-        match self.control_command(&["daemon-stop"], Duration::from_secs(1)) {
-            Ok(Some(status)) if !status.success() => {
-                eprintln!("test daemon refused shutdown: {status}");
-            }
-            Ok(None) => eprintln!("test daemon stop request timed out"),
-            Err(error) => eprintln!("cannot request test daemon shutdown: {error}"),
-            Ok(Some(_)) => {}
-        }
+        drop(self.child.as_mut().expect("owned daemon").stdin.take());
 
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {

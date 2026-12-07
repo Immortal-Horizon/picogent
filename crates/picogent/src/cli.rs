@@ -165,7 +165,10 @@ pub enum Commands {
     DaemonStatus {},
     /// Internal daemon process entry point
     #[command(name = "__daemon", hide = true)]
-    InternalDaemon {},
+    InternalDaemon {
+        #[arg(long)]
+        exit_on_stdin_close: bool,
+    },
     /// Show version
     Version {},
 }

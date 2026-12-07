@@ -108,7 +108,9 @@ pub fn dispatch(args: Cli) -> Result<(), String> {
         Some(cli::Commands::Schedule { command: cli::ScheduleCommands::Status {} }) => {
             return tokio.block_on(daemon::schedule_status());
         }
-        Some(cli::Commands::InternalDaemon {}) => return tokio.block_on(daemon::serve()),
+        Some(cli::Commands::InternalDaemon { exit_on_stdin_close }) => {
+            return tokio.block_on(daemon::serve_owned(*exit_on_stdin_close));
+        }
         _ => {}
     }
 

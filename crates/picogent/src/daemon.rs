@@ -1499,8 +1499,24 @@ fn acquire_daemon_lock(directory: &std::path::Path) -> Result<std::fs::File, Str
     Ok(file)
 }
 
-#[cfg(unix)]
 pub async fn serve() -> Result<(), String> {
+    serve_owned(false).await
+}
+
+#[cfg(any(unix, windows))]
+fn watch_owner_pipe(shutdown: tokio::sync::watch::Sender<bool>) -> Result<(), String> {
+    std::thread::Builder::new()
+        .name("daemon-owner".into())
+        .spawn(move || {
+            let _ = std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink());
+            let _ = shutdown.send(true);
+        })
+        .map(|_| ())
+        .map_err(|error| format!("cannot watch daemon owner: {error}"))
+}
+
+#[cfg(unix)]
+pub(crate) async fn serve_owned(exit_on_stdin_close: bool) -> Result<(), String> {
     use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
     use tokio::net::UnixListener;
 
@@ -1591,6 +1607,9 @@ pub async fn serve() -> Result<(), String> {
     let global_slots = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_TASK_RUNS));
     let scheduler =
         tokio::spawn(scheduler_loop(Arc::clone(&state), shutdown.subscribe(), global_slots));
+    if exit_on_stdin_close {
+        watch_owner_pipe(shutdown.clone())?;
+    }
     let mut terminate =
         tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
             .map_err(|error| format!("cannot listen for service-manager shutdown: {error}"))?;
@@ -6049,7 +6068,7 @@ fn pipe_name() -> String {
 }
 
 #[cfg(windows)]
-pub async fn serve() -> Result<(), String> {
+pub(crate) async fn serve_owned(exit_on_stdin_close: bool) -> Result<(), String> {
     let name = pipe_name();
     let state = Arc::new(DaemonState::new()?);
     let mut server = create_user_pipe(&name, true)?;
@@ -6058,6 +6077,9 @@ pub async fn serve() -> Result<(), String> {
     let global_slots = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_TASK_RUNS));
     let scheduler =
         tokio::spawn(scheduler_loop(Arc::clone(&state), shutdown.subscribe(), global_slots));
+    if exit_on_stdin_close {
+        watch_owner_pipe(shutdown.clone())?;
+    }
     loop {
         tokio::select! {
             changed = stopped.changed() => {
@@ -8032,7 +8054,7 @@ fn render_remote_transcript(
 }
 
 #[cfg(not(any(unix, windows)))]
-pub async fn serve() -> Result<(), String> {
+pub(crate) async fn serve_owned(_exit_on_stdin_close: bool) -> Result<(), String> {
     Err("the daemon server is not implemented for this platform yet".to_string())
 }
 
