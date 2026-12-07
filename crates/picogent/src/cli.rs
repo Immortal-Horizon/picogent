@@ -170,7 +170,7 @@ pub enum Commands {
         #[arg(long)]
         verify_launch: bool,
     },
-    /// Register this user's AppContainer profile for the selected workspace
+    /// Register this user's AppContainer profile for the selected workspace without changing ACLs
     #[cfg(windows)]
     WorkerRegister {},
     /// Internal daemon process entry point
