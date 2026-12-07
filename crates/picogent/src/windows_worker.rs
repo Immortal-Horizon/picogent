@@ -75,6 +75,33 @@ pub(crate) fn workspace_sid(workspace: &std::path::Path) -> io::Result<String> {
     value.map_err(io::Error::other)
 }
 
+pub(crate) fn register_profile(workspace: &std::path::Path) -> io::Result<String> {
+    use windows_sys::Win32::Security::{FreeSid, Isolation::CreateAppContainerProfile};
+    let name = profile_name(workspace)?;
+    let mut profile_sid = ptr::null_mut();
+    let result = unsafe {
+        CreateAppContainerProfile(
+            name.as_ptr(),
+            name.as_ptr(),
+            name.as_ptr(),
+            ptr::null(),
+            0,
+            &mut profile_sid,
+        )
+    };
+    if !profile_sid.is_null() {
+        unsafe { FreeSid(profile_sid) };
+    }
+    // HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS): this profile was registered
+    // earlier. Registration is per-user and does not alter workspace ACLs.
+    if result < 0 && result as u32 != 0x8007_00b7 {
+        return Err(io::Error::other(format!(
+            "cannot register AppContainer profile: HRESULT {result:#x}"
+        )));
+    }
+    workspace_sid(workspace)
+}
+
 pub(crate) fn create_worker_job(memory_bytes: u64, process_count: u32) -> io::Result<OwnedHandle> {
     let memory = usize::try_from(memory_bytes)
         .map_err(|_| io::Error::other("worker memory limit exceeds addressable memory"))?;
@@ -142,6 +169,16 @@ fn probe_suspended_image(
     sid: &str,
     image: &std::path::Path,
     workspace: &std::path::Path,
+) -> io::Result<()> {
+    with_verified_image(sid, image, workspace, None, |_, _| Ok(()))
+}
+
+fn with_verified_image(
+    sid: &str,
+    image: &std::path::Path,
+    workspace: &std::path::Path,
+    mut command_line: Option<&mut [u16]>,
+    verified: impl FnOnce(&OwnedHandle, &OwnedHandle) -> io::Result<()>,
 ) -> io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Foundation::{LocalFree, WAIT_OBJECT_0};
@@ -222,7 +259,7 @@ fn probe_suspended_image(
             if unsafe {
                 CreateProcessW(
                     executable.as_ptr(),
-                    ptr::null_mut(),
+                    command_line.as_mut().map_or(ptr::null_mut(), |line| line.as_mut_ptr()),
                     ptr::null(),
                     ptr::null(),
                     0,
@@ -243,9 +280,9 @@ fn probe_suspended_image(
                 )));
             }
             let child = unsafe { OwnedHandle::from_raw_handle(process.hProcess) };
-            let _thread = unsafe { OwnedHandle::from_raw_handle(process.hThread) };
+            let thread = unsafe { OwnedHandle::from_raw_handle(process.hThread) };
             let mut assigned = 0;
-            let verified =
+            let verification =
                 if unsafe { IsProcessInJob(child.as_raw_handle(), job_handle, &mut assigned) } == 0
                 {
                     Err(io::Error::last_os_error())
@@ -254,13 +291,16 @@ fn probe_suspended_image(
                 } else {
                     verify_container_token(&child, container, sid, workspace)
                 };
-            if unsafe { TerminateProcess(child.as_raw_handle(), 0) } == 0 {
+            let outcome = verification.and_then(|()| verified(&child, &thread));
+            if unsafe { WaitForSingleObject(child.as_raw_handle(), 0) } != WAIT_OBJECT_0
+                && unsafe { TerminateProcess(child.as_raw_handle(), 0) } == 0
+            {
                 return Err(io::Error::last_os_error());
             }
             if unsafe { WaitForSingleObject(child.as_raw_handle(), 5000) } != WAIT_OBJECT_0 {
                 return Err(io::Error::other("worker probe did not terminate"));
             }
-            verified
+            outcome
         })();
         unsafe { DeleteProcThreadAttributeList(list) };
         launched
@@ -493,6 +533,47 @@ mod tests {
     use windows_sys::Win32::System::Threading::WaitForSingleObject;
 
     #[test]
+    #[ignore = "invoked inside the verified AppContainer with a live listener"]
+    fn loopback_probe_child() {
+        let port: u16 =
+            std::env::args().find_map(|arg| arg.strip_prefix("probe_port_")?.parse().ok()).unwrap();
+        let endpoint = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+        match std::net::TcpStream::connect_timeout(&endpoint, std::time::Duration::from_secs(2)) {
+            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => std::process::exit(91),
+            Ok(_) => std::process::exit(92),
+            Err(_) => std::process::exit(93),
+        }
+    }
+
+    fn verify_loopback_probe(sid: &str, workspace: &std::path::Path) -> io::Result<()> {
+        use windows_sys::Win32::System::Threading::{GetExitCodeProcess, ResumeThread};
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0))?;
+        let port = listener.local_addr()?.port();
+        let image = workspace.join("worker-probe.exe");
+        std::fs::copy(std::env::current_exe()?, &image)?;
+        let mut command: Vec<_> = format!("worker-probe --ignored --exact windows_worker::tests::loopback_probe_child -- probe_port_{port}")
+            .encode_utf16().chain(Some(0)).collect();
+        with_verified_image(sid, &image, workspace, Some(&mut command), |child, thread| {
+            if unsafe { ResumeThread(thread.as_raw_handle()) } != 1 {
+                return Err(io::Error::other("could not resume loopback probe"));
+            }
+            if unsafe { WaitForSingleObject(child.as_raw_handle(), 8000) } != WAIT_OBJECT_0 {
+                return Err(io::Error::other("loopback probe did not exit"));
+            }
+            let mut code = 0;
+            if unsafe { GetExitCodeProcess(child.as_raw_handle(), &mut code) } == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if code != 91 {
+                return Err(io::Error::other(format!(
+                    "expected loopback permission denial; probe exited {code:#x}"
+                )));
+            }
+            Ok(())
+        })
+    }
+
+    #[test]
     fn suspended_launch_uses_workspace_token_and_job() {
         use windows_sys::Win32::Security::{
             FreeSid,
@@ -524,12 +605,13 @@ mod tests {
             }
             let grant = Command::new(image.with_file_name("icacls.exe"))
                 .arg(workspace.path())
-                .args(["/grant", &format!("*{sid}:(RX)")])
+                .args(["/grant", &format!("*{sid}:(OI)(CI)(RX)")])
                 .output()?;
             if !grant.status.success() {
                 return Err(io::Error::other(String::from_utf8_lossy(&grant.stderr).into_owned()));
             }
-            probe_suspended_image(&sid, &image, workspace.path())
+            probe_suspended_image(&sid, &image, workspace.path())?;
+            verify_loopback_probe(&sid, workspace.path())
         });
         let removed = unsafe { DeleteAppContainerProfile(name.as_ptr()) };
         assert_eq!(removed, 0, "cannot remove disposable profile: {removed:#x}");

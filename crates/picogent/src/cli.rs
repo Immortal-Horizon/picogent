@@ -170,6 +170,9 @@ pub enum Commands {
         #[arg(long)]
         verify_launch: bool,
     },
+    /// Register this user's AppContainer profile for the selected workspace
+    #[cfg(windows)]
+    WorkerRegister {},
     /// Internal daemon process entry point
     #[command(name = "__daemon", hide = true)]
     InternalDaemon {

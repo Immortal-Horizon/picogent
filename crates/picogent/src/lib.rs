@@ -116,6 +116,15 @@ pub fn dispatch(args: Cli) -> Result<(), String> {
             println!("{sid}");
             return Ok(());
         }
+        #[cfg(windows)]
+        Some(cli::Commands::WorkerRegister {}) => {
+            let sid = windows_worker::register_profile(&args.cwd()?).map_err(|e| e.to_string())?;
+            println!("registered AppContainer profile for this workspace; SID: {sid}");
+            println!(
+                "grant this SID only the workspace access the worker needs; no ACLs were changed"
+            );
+            return Ok(());
+        }
         Some(cli::Commands::Schedule { command: cli::ScheduleCommands::Reload {} }) => {
             return tokio.block_on(daemon::schedule_reload());
         }
