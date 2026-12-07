@@ -107,9 +107,10 @@ pub fn dispatch(args: Cli) -> Result<(), String> {
         Some(cli::Commands::DaemonStatus {}) => return tokio.block_on(daemon::status()),
         #[cfg(windows)]
         Some(cli::Commands::WorkerSid { verify_launch }) => {
-            let sid = windows_worker::workspace_sid(&args.cwd()?).map_err(|e| e.to_string())?;
+            let workspace = args.cwd()?;
+            let sid = windows_worker::workspace_sid(&workspace).map_err(|e| e.to_string())?;
             if *verify_launch {
-                windows_worker::verify_launch(&sid)
+                windows_worker::verify_launch(&sid, &workspace)
                     .map_err(|error| format!("Windows worker launch probe: {error}"))?;
             }
             println!("{sid}");

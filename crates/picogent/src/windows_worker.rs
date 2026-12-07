@@ -134,11 +134,15 @@ pub(crate) fn create_worker_job(memory_bytes: u64, process_count: u32) -> io::Re
     Ok(job)
 }
 
-pub(crate) fn verify_launch(sid: &str) -> io::Result<()> {
-    probe_suspended_image(sid, &std::env::current_exe()?)
+pub(crate) fn verify_launch(sid: &str, workspace: &std::path::Path) -> io::Result<()> {
+    probe_suspended_image(sid, &std::env::current_exe()?, workspace)
 }
 
-fn probe_suspended_image(sid: &str, image: &std::path::Path) -> io::Result<()> {
+fn probe_suspended_image(
+    sid: &str,
+    image: &std::path::Path,
+    workspace: &std::path::Path,
+) -> io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Foundation::{LocalFree, WAIT_OBJECT_0};
     use windows_sys::Win32::Security::{
@@ -248,7 +252,7 @@ fn probe_suspended_image(sid: &str, image: &std::path::Path) -> io::Result<()> {
                 } else if assigned == 0 {
                     Err(io::Error::other("worker created outside its job"))
                 } else {
-                    verify_container_token(&child, container, sid)
+                    verify_container_token(&child, container, sid, workspace)
                 };
             if unsafe { TerminateProcess(child.as_raw_handle(), 0) } == 0 {
                 return Err(io::Error::last_os_error());
@@ -269,6 +273,7 @@ fn verify_container_token(
     process: &OwnedHandle,
     expected: windows_sys::Win32::Security::PSID,
     sid: &str,
+    workspace: &std::path::Path,
 ) -> io::Result<()> {
     use windows_sys::Win32::Security::*;
     use windows_sys::Win32::System::Threading::OpenProcessToken;
@@ -324,15 +329,53 @@ fn verify_container_token(
     if !package_read_allowed(&duplicate, sid)? || package_read_allowed(&duplicate, "AC")? {
         return Err(io::Error::other("worker token does not isolate package-specific ACL grants"));
     }
+    verify_directory_read(&duplicate, workspace)
+}
+
+fn verify_directory_read(token: &OwnedHandle, workspace: &std::path::Path) -> io::Result<()> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::{
+        Authorization::{GetSecurityInfo, SE_FILE_OBJECT},
+        DACL_SECURITY_INFORMATION, GROUP_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION,
+    };
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_GENERIC_READ, READ_CONTROL,
+    };
+    let directory = std::fs::OpenOptions::new()
+        .access_mode(READ_CONTROL)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(workspace)?;
+    let mut descriptor = ptr::null_mut();
+    let status = unsafe {
+        GetSecurityInfo(
+            directory.as_raw_handle(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION | OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            ptr::null_mut(),
+            ptr::null_mut(),
+            &mut descriptor,
+        )
+    };
+    if status != 0 {
+        return Err(io::Error::from_raw_os_error(status as i32));
+    }
+    let allowed = descriptor_allows(token, descriptor, FILE_GENERIC_READ);
+    unsafe { LocalFree(descriptor) };
+    if !allowed? {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "workspace directory ACL does not grant read access to the worker",
+        ));
+    }
     Ok(())
 }
 
 fn package_read_allowed(token: &OwnedHandle, trustee: &str) -> io::Result<bool> {
     use windows_sys::Win32::Foundation::LocalFree;
-    use windows_sys::Win32::Security::{
-        AccessCheck, Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW,
-        GENERIC_MAPPING, PRIVILEGE_SET,
-    };
+    use windows_sys::Win32::Security::Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW;
     let sddl: Vec<_> = format!("O:SYG:SYD:(A;;0x1;;;WD)(A;;0x1;;;{trustee})")
         .encode_utf16()
         .chain(Some(0))
@@ -349,17 +392,35 @@ fn package_read_allowed(token: &OwnedHandle, trustee: &str) -> io::Result<bool> 
     {
         return Err(io::Error::last_os_error());
     }
+    let allowed = descriptor_allows(token, descriptor, 1);
+    unsafe { LocalFree(descriptor) };
+    allowed
+}
+
+fn descriptor_allows(
+    token: &OwnedHandle,
+    descriptor: windows_sys::Win32::Security::PSECURITY_DESCRIPTOR,
+    desired: u32,
+) -> io::Result<bool> {
+    use windows_sys::Win32::Security::{AccessCheck, GENERIC_MAPPING, PRIVILEGE_SET};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ALL_ACCESS, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
+    };
     let mut granted = 0;
     let mut allowed = 0;
     let mut privileges = PRIVILEGE_SET::default();
     let mut length = size_of_val(&privileges) as u32;
-    let mapping =
-        GENERIC_MAPPING { GenericRead: 1, GenericWrite: 2, GenericExecute: 4, GenericAll: 7 };
+    let mapping = GENERIC_MAPPING {
+        GenericRead: FILE_GENERIC_READ,
+        GenericWrite: FILE_GENERIC_WRITE,
+        GenericExecute: FILE_GENERIC_EXECUTE,
+        GenericAll: FILE_ALL_ACCESS,
+    };
     let ok = unsafe {
         AccessCheck(
             descriptor,
             token.as_raw_handle(),
-            1,
+            desired,
             &mapping,
             &mut privileges,
             &mut length,
@@ -367,10 +428,7 @@ fn package_read_allowed(token: &OwnedHandle, trustee: &str) -> io::Result<bool> 
             &mut allowed,
         )
     };
-    let result =
-        if ok == 0 { Err(io::Error::last_os_error()) } else { Ok(allowed != 0 && granted == 1) };
-    unsafe { LocalFree(descriptor) };
-    result
+    if ok == 0 { Err(io::Error::last_os_error()) } else { Ok(allowed != 0 && granted == desired) }
 }
 
 #[cfg(test)]
@@ -404,8 +462,20 @@ mod tests {
         let image = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap())
             .join("System32")
             .join("cmd.exe");
-        let probe =
-            workspace_sid(workspace.path()).and_then(|sid| probe_suspended_image(&sid, &image));
+        let probe = workspace_sid(workspace.path()).and_then(|sid| {
+            let before = probe_suspended_image(&sid, &image, workspace.path());
+            if !before.is_err_and(|error| error.kind() == io::ErrorKind::PermissionDenied) {
+                return Err(io::Error::other("expected ungranted workspace read denial"));
+            }
+            let grant = Command::new(image.with_file_name("icacls.exe"))
+                .arg(workspace.path())
+                .args(["/grant", &format!("*{sid}:(RX)")])
+                .output()?;
+            if !grant.status.success() {
+                return Err(io::Error::other(String::from_utf8_lossy(&grant.stderr).into_owned()));
+            }
+            probe_suspended_image(&sid, &image, workspace.path())
+        });
         let removed = unsafe { DeleteAppContainerProfile(name.as_ptr()) };
         assert_eq!(removed, 0, "cannot remove disposable profile: {removed:#x}");
         probe.unwrap();
