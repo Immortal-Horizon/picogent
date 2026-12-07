@@ -1,9 +1,9 @@
-//! FreeBSD's first verified worker profile: read-only workspace tools under
-//! Capsicum capability mode.
+//! FreeBSD worker process setup under Capsicum capability mode.
 //!
-//! The profile deliberately rejects tools that spawn programs, use the
-//! network, write files, or need external roots. Those routes need additional
-//! descriptor and process controls before they can be admitted here.
+//! Capsicum constrains namespace lookup and descriptor rights, but it does not
+//! prevent a process from creating new network sockets. The strong profile
+//! requires verified no-direct-network isolation, so this backend remains
+//! unavailable until that control has an enforceable implementation.
 
 use capsicum::CapRights;
 use futures_util::future::BoxFuture;
@@ -35,7 +35,7 @@ use std::time::Duration;
 use tokio::io::AsyncReadExt;
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 
-const BACKEND_ID: &str = "freebsd.capsicum-readonly";
+const BACKEND_ID: &str = "freebsd.capsicum";
 const WORKSPACE_FD: RawFd = 3;
 const READY_FD: RawFd = 4;
 const SUPPORTED_WORKERS: [&str; 3] =
@@ -134,14 +134,14 @@ fn limit_descriptor(fd: RawFd, allowed: &[capsicum::Right]) -> Result<(), String
     Ok(())
 }
 
-/// Check that Capsicum is present in the running FreeBSD kernel.
+/// Check whether the FreeBSD worker profile can meet the required controls.
 pub(crate) fn verify_kernel() -> Result<(), String> {
     if capsicum::get_mode()
         .map_err(|error| format!("Capsicum capability mode is unavailable: {error}"))?
     {
         return Err("the Picogent daemon is already in Capsicum capability mode".into());
     }
-    Ok(())
+    Err("Capsicum does not prevent worker-created network sockets; the verified no-direct-network worker profile is unavailable".into())
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -159,10 +159,7 @@ impl CapsicumExecutor {
             .worker_spec()
             .ok_or_else(|| format!("tool `{}` has no worker contract", tool.name()))?;
         if !SUPPORTED_WORKERS.contains(&worker.id.as_str()) {
-            return Err(format!(
-                "FreeBSD Capsicum currently supports only read-only read, glob, and grep workers; `{}` remains unavailable",
-                worker.id
-            ));
+            return Err(format!("FreeBSD Capsicum does not support the `{}` worker", worker.id));
         }
 
         let execution_id = format!("exec_{}", neurust::id::ascending());
@@ -196,7 +193,6 @@ impl CapsicumExecutor {
         if let Some(output) = tool.prepare_worker(context, &request.input, &capabilities).await? {
             return Ok(output);
         }
-
         let limits = crate::worker_sandbox::WorkerLimits {
             memory_bytes: request.capabilities.memory_bytes,
             process_count: request.capabilities.process_count,
@@ -335,6 +331,7 @@ impl SandboxBackend for CapsicumBackend {
 
 impl CapsicumBackend {
     async fn launch_worker(&self, spec: SandboxLaunchSpec) -> Result<SandboxWorkerLease, String> {
+        verify_kernel()?;
         let (session_id, worker_id) = match &spec.kind {
             SandboxWorkerKind::Tool { session_id, worker }
                 if !session_id.is_empty()
@@ -551,10 +548,14 @@ fn capsicum_attestation(
 ) -> SandboxAttestation {
     let mut controls = requirements.controls.clone();
     controls.remove(&SandboxControl::ProcessLimit);
+    controls.remove(&SandboxControl::NoDirectNetwork);
     SandboxAttestation {
         backend_id: BACKEND_ID.into(),
         controls,
-        unavailable_controls: BTreeSet::from([SandboxControl::ProcessLimit]),
+        unavailable_controls: BTreeSet::from([
+            SandboxControl::ProcessLimit,
+            SandboxControl::NoDirectNetwork,
+        ]),
         workspace: requirements.workspace,
         workspace_origin: requirements.workspace_origin.clone(),
         external_workspace_roots: requirements.external_workspace_roots.clone(),

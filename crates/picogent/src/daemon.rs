@@ -6275,7 +6275,7 @@ fn worker_sandbox_warning() -> Option<&'static str> {
     #[cfg(target_os = "freebsd")]
     {
         Some(
-            "FreeBSD Capsicum workers enforce RLIMIT_AS but cannot enforce per-worker PID ceilings; this profile currently supports read-only read, glob, and grep tools.",
+            "FreeBSD Capsicum does not prevent worker-created network sockets, so the verified no-direct-network sandbox profile is unavailable and worker-backed tools fail closed. Capsicum also cannot enforce per-worker PID ceilings.",
         )
     }
     #[cfg(not(target_os = "freebsd"))]
