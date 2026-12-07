@@ -329,7 +329,61 @@ fn verify_container_token(
     if !package_read_allowed(&duplicate, sid)? || package_read_allowed(&duplicate, "AC")? {
         return Err(io::Error::other("worker token does not isolate package-specific ACL grants"));
     }
-    verify_directory_read(&duplicate, workspace)
+    verify_directory_read(&duplicate, workspace)?;
+    verify_no_loopback_exemption(expected)
+}
+
+fn verify_no_loopback_exemption(expected: windows_sys::Win32::Security::PSID) -> io::Result<()> {
+    use windows_sys::Win32::NetworkManagement::WindowsFirewall::NetworkIsolationGetAppContainerConfig;
+    use windows_sys::Win32::System::Memory::{GetProcessHeap, HeapFree};
+
+    let heap = unsafe { GetProcessHeap() };
+    if heap.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    let mut count = 0;
+    let mut entries = ptr::null_mut();
+    let status = unsafe { NetworkIsolationGetAppContainerConfig(&mut count, &mut entries) };
+    if status != 0 {
+        return Err(io::Error::other(format!(
+            "cannot verify Windows loopback exemptions: {}",
+            io::Error::from_raw_os_error(status as i32)
+        )));
+    }
+    if entries.is_null() && count != 0 {
+        return Err(io::Error::other("missing Windows loopback exemption list"));
+    }
+    let mut result = Ok(());
+    for index in 0..count as usize {
+        let sid = unsafe { (*entries.add(index)).Sid };
+        if result.is_ok() {
+            result = check_exempt_sid(expected, sid);
+        }
+        if !sid.is_null() {
+            unsafe { HeapFree(heap, 0, sid) };
+        }
+    }
+    if !entries.is_null() {
+        unsafe { HeapFree(heap, 0, entries.cast()) };
+    }
+    result
+}
+
+fn check_exempt_sid(
+    expected: windows_sys::Win32::Security::PSID,
+    exempt: windows_sys::Win32::Security::PSID,
+) -> io::Result<()> {
+    use windows_sys::Win32::Security::{EqualSid, IsValidSid};
+    if exempt.is_null() || unsafe { IsValidSid(exempt) } == 0 {
+        return Err(io::Error::other("invalid SID in Windows loopback exemption list"));
+    }
+    if unsafe { EqualSid(exempt, expected) } != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "worker AppContainer has a Windows loopback exemption",
+        ));
+    }
+    Ok(())
 }
 
 fn verify_directory_read(token: &OwnedHandle, workspace: &std::path::Path) -> io::Result<()> {
@@ -458,6 +512,7 @@ mod tests {
             )
         };
         assert_eq!(result, 0, "cannot create disposable profile: {result:#x}");
+        let exempt = check_exempt_sid(sid, sid);
         unsafe { FreeSid(sid) };
         let image = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap())
             .join("System32")
@@ -478,6 +533,7 @@ mod tests {
         });
         let removed = unsafe { DeleteAppContainerProfile(name.as_ptr()) };
         assert_eq!(removed, 0, "cannot remove disposable profile: {removed:#x}");
+        assert_eq!(exempt.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
         probe.unwrap();
     }
 
