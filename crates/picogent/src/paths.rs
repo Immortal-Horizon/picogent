@@ -170,7 +170,7 @@ pub fn database() -> PathBuf {
     env_dir("PICOGENT_DB", || data_dir().join("picogent.db"))
 }
 
-/// Where command, agent, skill and theme markdown/json files are discovered.
+/// Where Picogent discovers command, agent, skill, and theme assets.
 #[must_use]
 pub fn global_config_root() -> PathBuf {
     config_dir()
