@@ -163,6 +163,9 @@ pub enum Commands {
     },
     /// Show whether the per-user daemon is reachable
     DaemonStatus {},
+    /// Print this user's AppContainer SID for provisioning the selected workspace ACL
+    #[cfg(windows)]
+    WorkerSid {},
     /// Internal daemon process entry point
     #[command(name = "__daemon", hide = true)]
     InternalDaemon {

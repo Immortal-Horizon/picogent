@@ -105,6 +105,11 @@ pub fn dispatch(args: Cli) -> Result<(), String> {
         Some(cli::Commands::DaemonStart {}) => return tokio.block_on(daemon::start()),
         Some(cli::Commands::DaemonStop {}) => return tokio.block_on(daemon::stop()),
         Some(cli::Commands::DaemonStatus {}) => return tokio.block_on(daemon::status()),
+        #[cfg(windows)]
+        Some(cli::Commands::WorkerSid {}) => {
+            println!("{}", windows_worker::workspace_sid(&args.cwd()?).map_err(|e| e.to_string())?);
+            return Ok(());
+        }
         Some(cli::Commands::Schedule { command: cli::ScheduleCommands::Reload {} }) => {
             return tokio.block_on(daemon::schedule_reload());
         }
