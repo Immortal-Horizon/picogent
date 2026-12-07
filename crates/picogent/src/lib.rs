@@ -35,6 +35,10 @@ pub mod egress_broker;
 #[doc(hidden)]
 pub mod freebsd_worker;
 pub mod identity;
+#[cfg(target_os = "openbsd")]
+#[allow(unsafe_code)]
+#[doc(hidden)]
+pub mod openbsd_worker;
 pub mod paths;
 pub mod runtime;
 pub mod scheduled_tasks;

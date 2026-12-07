@@ -463,7 +463,11 @@ async fn verified_worker_backend_status() -> Result<(), String> {
     {
         crate::freebsd_worker::verify_kernel()
     }
-    #[cfg(all(not(target_os = "linux"), not(target_os = "freebsd")))]
+    #[cfg(target_os = "openbsd")]
+    {
+        crate::openbsd_worker::verify_kernel()
+    }
+    #[cfg(all(not(target_os = "linux"), not(target_os = "freebsd"), not(target_os = "openbsd")))]
     {
         Err("verified worker sandbox is unavailable on this platform".to_owned())
     }
@@ -6242,7 +6246,7 @@ async fn request(
 }
 
 fn print_capability_notice(response: &Response) {
-    #[cfg(target_os = "freebsd")]
+    #[cfg(any(target_os = "freebsd", target_os = "openbsd"))]
     if response.data.get("worker_sandbox_available").and_then(serde_json::Value::as_bool)
         != Some(true)
     {
@@ -6251,23 +6255,27 @@ fn print_capability_notice(response: &Response) {
             .get("system_service")
             .and_then(serde_json::Value::as_bool)
             .unwrap_or(false);
+        #[cfg(target_os = "freebsd")]
+        let platform_profile = "FreeBSD Capsicum";
+        #[cfg(target_os = "openbsd")]
+        let platform_profile = "OpenBSD pledge/unveil";
         if system_service {
             eprintln!(
-                "warning: the system daemon is active, but this Picogent build has no verified FreeBSD Capsicum worker backend; tools and scheduled tasks requiring OS sandboxing are unavailable"
+                "warning: the system daemon is active, but this Picogent build has no verified {platform_profile} worker backend; tools and scheduled tasks requiring OS sandboxing are unavailable"
             );
         } else {
             eprintln!(
-                "warning: using the per-user daemon; this Picogent build has no verified FreeBSD Capsicum worker backend, so tools and scheduled tasks requiring OS sandboxing are unavailable"
+                "warning: using the per-user daemon; this Picogent build has no verified {platform_profile} worker backend, so tools and scheduled tasks requiring OS sandboxing are unavailable"
             );
         }
     }
-    #[cfg(target_os = "freebsd")]
+    #[cfg(any(target_os = "freebsd", target_os = "openbsd"))]
     if let Some(warning) =
         response.data.get("worker_sandbox_warning").and_then(serde_json::Value::as_str)
     {
         eprintln!("warning: {warning}");
     }
-    #[cfg(not(target_os = "freebsd"))]
+    #[cfg(not(any(target_os = "freebsd", target_os = "openbsd")))]
     let _ = response;
 }
 
@@ -6278,7 +6286,13 @@ fn worker_sandbox_warning() -> Option<&'static str> {
             "FreeBSD Capsicum does not prevent worker-created network sockets, so the verified no-direct-network sandbox profile is unavailable and worker-backed tools fail closed. Capsicum also cannot enforce per-worker PID ceilings.",
         )
     }
-    #[cfg(not(target_os = "freebsd"))]
+    #[cfg(target_os = "openbsd")]
+    {
+        Some(
+            "OpenBSD pledge/unveil currently supports only read-only workspace workers (read, glob, grep) with no direct network and one process. Memory is bounded with per-process RLIMIT_DATA and RLIMIT_STACK; other worker types fail closed.",
+        )
+    }
+    #[cfg(not(any(target_os = "freebsd", target_os = "openbsd")))]
     {
         None
     }

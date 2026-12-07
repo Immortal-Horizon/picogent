@@ -93,6 +93,26 @@ fn main() {
         return;
     }
 
+    #[cfg(target_os = "openbsd")]
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("__worker")) {
+        if let Err(error) = picogent::openbsd_worker::enter_worker_capability_mode() {
+            eprintln!("picogent worker: {error}");
+            std::process::exit(1);
+        }
+        let runtime = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+            Ok(runtime) => runtime,
+            Err(error) => {
+                eprintln!("picogent worker: cannot start async runtime: {error}");
+                std::process::exit(1);
+            }
+        };
+        if let Err(error) = runtime.block_on(neurust_tools::worker_runtime::run_stdio()) {
+            eprintln!("picogent worker: {error}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
     init_tracing();
 
     match picogent::dispatch(Cli::parse()) {
