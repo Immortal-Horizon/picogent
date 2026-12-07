@@ -390,8 +390,9 @@ impl ConfigWalk {
             layers.push(ConfigLayer { area, path: path.clone(), values, contents: text });
         }
         let tree = Value::Object(tree);
-        if tree != serde_json::to_value(&config.document)
-            .map_err(|error| format!("cannot encode TOML config document: {error}"))?
+        if tree
+            != serde_json::to_value(&config.document)
+                .map_err(|error| format!("cannot encode TOML config document: {error}"))?
         {
             return Err("config walk does not match the runtime's merged config document".into());
         }
