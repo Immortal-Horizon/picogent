@@ -42,13 +42,12 @@ impl DaemonProcess {
     fn wait_until_ready(&mut self) -> Result<(), String> {
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
-            if let Some(child) = self.child.as_mut() {
-                if let Some(status) = child
+            if let Some(child) = self.child.as_mut()
+                && let Some(status) = child
                     .try_wait()
                     .map_err(|error| format!("cannot inspect test daemon: {error}"))?
-                {
-                    return Err(format!("test daemon exited before becoming ready: {status}"));
-                }
+            {
+                return Err(format!("test daemon exited before becoming ready: {status}"));
             }
 
             if self
