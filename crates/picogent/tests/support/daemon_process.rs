@@ -19,6 +19,7 @@ impl DaemonProcess {
     ) -> Result<Self, String> {
         let mut process = Self { binary: binary.into(), cwd: cwd.into(), environment, child: None };
         let mut command = process.command(&["__daemon"]);
+        isolate_process_tree(&mut command);
         command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
         process.child =
             Some(command.spawn().map_err(|error| format!("cannot start test daemon: {error}"))?);
@@ -114,6 +115,9 @@ impl DaemonProcess {
         }
 
         if let Some(mut child) = self.child.take() {
+            if let Err(error) = kill_process_tree(child.id()) {
+                eprintln!("cannot stop test daemon process tree: {error}");
+            }
             if let Err(error) = child.kill() {
                 eprintln!("cannot kill stalled test daemon: {error}");
             }
@@ -158,6 +162,52 @@ impl DaemonProcess {
                 }
             }
         }
+    }
+}
+
+#[cfg(unix)]
+fn isolate_process_tree(command: &mut Command) {
+    use std::os::unix::process::CommandExt;
+    command.process_group(0);
+}
+
+#[cfg(windows)]
+fn isolate_process_tree(command: &mut Command) {
+    use std::os::windows::process::CommandExt;
+    command.creation_flags(
+        windows_sys::Win32::System::Threading::CREATE_NEW_PROCESS_GROUP
+            | windows_sys::Win32::System::Threading::CREATE_NO_WINDOW,
+    );
+}
+
+#[cfg(unix)]
+#[allow(unsafe_code)]
+fn kill_process_tree(process_id: u32) -> std::io::Result<()> {
+    let process_group = i32::try_from(process_id).map_err(|_| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid test process ID")
+    })?;
+    // SAFETY: a negative process-group ID targets only the group assigned to
+    // this test daemon at spawn time; it cannot target the test runner group.
+    let result = unsafe { libc::kill(-process_group, libc::SIGKILL) };
+    if result == 0 {
+        return Ok(());
+    }
+    let error = std::io::Error::last_os_error();
+    if error.kind() == std::io::ErrorKind::NotFound { Ok(()) } else { Err(error) }
+}
+
+#[cfg(windows)]
+fn kill_process_tree(process_id: u32) -> std::io::Result<()> {
+    let status = Command::new("taskkill")
+        .args(["/PID", &process_id.to_string(), "/T", "/F"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(std::io::Error::other(format!("taskkill exited with {status}")))
     }
 }
 

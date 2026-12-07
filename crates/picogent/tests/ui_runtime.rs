@@ -5,13 +5,8 @@
 
 use picogent::runtime::UiRuntime;
 
-struct DaemonChild(std::process::Child);
-
-impl Drop for DaemonChild {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
+mod test_daemon {
+    include!("support/daemon_process.rs");
 }
 
 #[tokio::test]
@@ -22,6 +17,10 @@ async fn ui_runtime_uses_only_the_redacted_daemon_config_snapshot() {
     std::fs::create_dir_all(&workspace).expect("workspace directory");
     std::fs::create_dir_all(&config).expect("config directory");
     let database = root.path().join("user.db");
+    let data = root.path().join("data");
+    let state = root.path().join("state");
+    std::fs::create_dir_all(&data).expect("data directory");
+    std::fs::create_dir_all(&state).expect("state directory");
 
     // This integration binary has one test, so process environment overrides
     // are isolated from concurrent tests and cannot affect another process.
@@ -46,14 +45,17 @@ command = ["picogent-command-that-must-not-start"]"#,
     )
     .expect("workspace config");
 
-    let daemon = std::process::Command::new(env!("CARGO_BIN_EXE_picogent"))
-        .arg("__daemon")
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .expect("spawn daemon");
-    let mut daemon = DaemonChild(daemon);
+    let mut daemon = test_daemon::DaemonProcess::start(
+        env!("CARGO_BIN_EXE_picogent"),
+        root.path(),
+        test_daemon::environment([
+            ("PICOGENT_CONFIG", config.clone().into_os_string()),
+            ("PICOGENT_DATA", data.into_os_string()),
+            ("PICOGENT_STATE", state.into_os_string()),
+            ("PICOGENT_DB", database.clone().into_os_string()),
+        ]),
+    )
+    .expect("spawn daemon");
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
     let snapshot = loop {
         match picogent::daemon::workspace_config_snapshot(&workspace).await {
@@ -112,6 +114,5 @@ command = ["picogent-command-that-must-not-start"]"#,
         source.contains("client-secret"),
         "daemon config edit dropped another provider's secret"
     );
-    picogent::daemon::stop().await.expect("stop test daemon");
-    daemon.0.wait().expect("wait for daemon shutdown");
+    daemon.shutdown();
 }
