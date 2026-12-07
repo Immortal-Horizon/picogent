@@ -165,7 +165,11 @@ pub enum Commands {
     DaemonStatus {},
     /// Print this user's AppContainer SID for provisioning the selected workspace ACL
     #[cfg(windows)]
-    WorkerSid {},
+    WorkerSid {
+        /// Test AppContainer and job assignment without running any worker code
+        #[arg(long)]
+        verify_launch: bool,
+    },
     /// Internal daemon process entry point
     #[command(name = "__daemon", hide = true)]
     InternalDaemon {

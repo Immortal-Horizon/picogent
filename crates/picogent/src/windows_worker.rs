@@ -4,13 +4,11 @@ use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::ptr;
 use windows_sys::Win32::System::JobObjects::*;
 
-pub(crate) fn workspace_sid(workspace: &std::path::Path) -> io::Result<String> {
+fn profile_name(workspace: &std::path::Path) -> io::Result<Vec<u16>> {
     use sha2::{Digest, Sha256};
     use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::Foundation::LocalFree;
     use windows_sys::Win32::Security::{
-        Authorization::ConvertSidToStringSidW, FreeSid, GetLengthSid, GetTokenInformation,
-        Isolation::DeriveAppContainerSidFromAppContainerName, TOKEN_QUERY, TOKEN_USER, TokenUser,
+        GetLengthSid, GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenUser,
     };
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
@@ -46,8 +44,16 @@ pub(crate) fn workspace_sid(workspace: &std::path::Path) -> io::Result<String> {
         digest.update(unit.to_le_bytes());
     }
     let digest = format!("{:x}", digest.finalize());
-    let name: Vec<_> =
-        format!("picogent.v1.{}", &digest[..40]).encode_utf16().chain(Some(0)).collect();
+    Ok(format!("picogent.v1.{}", &digest[..40]).encode_utf16().chain(Some(0)).collect())
+}
+
+pub(crate) fn workspace_sid(workspace: &std::path::Path) -> io::Result<String> {
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::{
+        Authorization::ConvertSidToStringSidW, FreeSid,
+        Isolation::DeriveAppContainerSidFromAppContainerName,
+    };
+    let name = profile_name(workspace)?;
     let mut sid = ptr::null_mut();
     let result = unsafe { DeriveAppContainerSidFromAppContainerName(name.as_ptr(), &mut sid) };
     if result < 0 {
@@ -128,12 +134,209 @@ pub(crate) fn create_worker_job(memory_bytes: u64, process_count: u32) -> io::Re
     Ok(job)
 }
 
+pub(crate) fn verify_launch(sid: &str) -> io::Result<()> {
+    probe_suspended_image(sid, &std::env::current_exe()?)
+}
+
+fn probe_suspended_image(sid: &str, image: &std::path::Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::{LocalFree, WAIT_OBJECT_0};
+    use windows_sys::Win32::Security::{
+        Authorization::ConvertStringSidToSidW, SECURITY_CAPABILITIES,
+    };
+    use windows_sys::Win32::System::Threading::*;
+
+    let job = create_worker_job(256 * 1024 * 1024, 1)?;
+    let job_handle = job.as_raw_handle();
+    let wide_sid: Vec<_> = sid.encode_utf16().chain(Some(0)).collect();
+    let mut container = ptr::null_mut();
+    if unsafe { ConvertStringSidToSidW(wide_sid.as_ptr(), &mut container) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let capabilities = SECURITY_CAPABILITIES { AppContainerSid: container, ..Default::default() };
+    let result = (|| {
+        let mut bytes = 0;
+        unsafe { InitializeProcThreadAttributeList(ptr::null_mut(), 2, 0, &mut bytes) };
+        if bytes == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut storage = vec![0usize; bytes.div_ceil(size_of::<usize>())];
+        let list = storage.as_mut_ptr().cast();
+        if unsafe { InitializeProcThreadAttributeList(list, 2, 0, &mut bytes) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let launched = (|| {
+            for (attribute, value, len) in [
+                (
+                    PROC_THREAD_ATTRIBUTE_JOB_LIST,
+                    (&raw const job_handle).cast(),
+                    size_of_val(&job_handle),
+                ),
+                (
+                    PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
+                    (&raw const capabilities).cast(),
+                    size_of_val(&capabilities),
+                ),
+            ] {
+                if unsafe {
+                    UpdateProcThreadAttribute(
+                        list,
+                        0,
+                        attribute as usize,
+                        value,
+                        len,
+                        ptr::null_mut(),
+                        ptr::null(),
+                    )
+                } == 0
+                {
+                    return Err(io::Error::last_os_error());
+                }
+            }
+            let mut startup = STARTUPINFOEXW::default();
+            startup.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
+            startup.lpAttributeList = list;
+            let mut process = PROCESS_INFORMATION::default();
+            let executable: Vec<_> = image.as_os_str().encode_wide().chain(Some(0)).collect();
+            let mut environment = Vec::new();
+            for key in ["LOCALAPPDATA", "SystemRoot"] {
+                let value = std::env::var_os(key)
+                    .ok_or_else(|| io::Error::other(format!("Windows {key} is unavailable")))?;
+                environment
+                    .extend(key.encode_utf16().chain([61]).chain(value.encode_wide()).chain([0]));
+            }
+            environment.push(0);
+            if unsafe {
+                CreateProcessW(
+                    executable.as_ptr(),
+                    ptr::null_mut(),
+                    ptr::null(),
+                    ptr::null(),
+                    0,
+                    EXTENDED_STARTUPINFO_PRESENT
+                        | CREATE_NO_WINDOW
+                        | CREATE_SUSPENDED
+                        | CREATE_UNICODE_ENVIRONMENT,
+                    environment.as_ptr().cast(),
+                    ptr::null(),
+                    &startup.StartupInfo,
+                    &mut process,
+                )
+            } == 0
+            {
+                return Err(io::Error::other(format!(
+                    "cannot create suspended AppContainer process: {}",
+                    io::Error::last_os_error()
+                )));
+            }
+            let child = unsafe { OwnedHandle::from_raw_handle(process.hProcess) };
+            let _thread = unsafe { OwnedHandle::from_raw_handle(process.hThread) };
+            let mut assigned = 0;
+            let verified =
+                if unsafe { IsProcessInJob(child.as_raw_handle(), job_handle, &mut assigned) } == 0
+                {
+                    Err(io::Error::last_os_error())
+                } else if assigned == 0 {
+                    Err(io::Error::other("worker created outside its job"))
+                } else {
+                    verify_container_token(&child, container)
+                };
+            if unsafe { TerminateProcess(child.as_raw_handle(), 0) } == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if unsafe { WaitForSingleObject(child.as_raw_handle(), 5000) } != WAIT_OBJECT_0 {
+                return Err(io::Error::other("worker probe did not terminate"));
+            }
+            verified
+        })();
+        unsafe { DeleteProcThreadAttributeList(list) };
+        launched
+    })();
+    unsafe { LocalFree(container) };
+    result
+}
+
+fn verify_container_token(
+    process: &OwnedHandle,
+    expected: windows_sys::Win32::Security::PSID,
+) -> io::Result<()> {
+    use windows_sys::Win32::Security::*;
+    use windows_sys::Win32::System::Threading::OpenProcessToken;
+    let mut token = ptr::null_mut();
+    if unsafe { OpenProcessToken(process.as_raw_handle(), TOKEN_QUERY, &mut token) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let token = unsafe { OwnedHandle::from_raw_handle(token) };
+    let mut storage = [0usize; 128];
+    for class in [TokenIsAppContainer, TokenAppContainerSid, TokenCapabilities] {
+        let mut length = 0;
+        if unsafe {
+            GetTokenInformation(
+                token.as_raw_handle(),
+                class,
+                storage.as_mut_ptr().cast(),
+                size_of_val(&storage) as u32,
+                &mut length,
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        let valid = unsafe {
+            if class == TokenAppContainerSid {
+                let actual =
+                    (*storage.as_ptr().cast::<TOKEN_APPCONTAINER_INFORMATION>()).TokenAppContainer;
+                !actual.is_null() && EqualSid(actual, expected) != 0
+            } else {
+                *storage.as_ptr().cast::<u32>() == u32::from(class == TokenIsAppContainer)
+            }
+        };
+        if !valid {
+            return Err(io::Error::other(
+                "worker AppContainer token differs from the requested profile",
+            ));
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::process::{Command, Stdio};
     use windows_sys::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
     use windows_sys::Win32::System::Threading::WaitForSingleObject;
+
+    #[test]
+    fn suspended_launch_uses_workspace_token_and_job() {
+        use windows_sys::Win32::Security::{
+            FreeSid,
+            Isolation::{CreateAppContainerProfile, DeleteAppContainerProfile},
+        };
+        let workspace = tempfile::tempdir().unwrap();
+        let name = profile_name(workspace.path()).unwrap();
+        let mut sid = ptr::null_mut();
+        let result = unsafe {
+            CreateAppContainerProfile(
+                name.as_ptr(),
+                name.as_ptr(),
+                name.as_ptr(),
+                ptr::null(),
+                0,
+                &mut sid,
+            )
+        };
+        assert_eq!(result, 0, "cannot create disposable profile: {result:#x}");
+        unsafe { FreeSid(sid) };
+        let image = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap())
+            .join("System32")
+            .join("cmd.exe");
+        let probe =
+            workspace_sid(workspace.path()).and_then(|sid| probe_suspended_image(&sid, &image));
+        let removed = unsafe { DeleteAppContainerProfile(name.as_ptr()) };
+        assert_eq!(removed, 0, "cannot remove disposable profile: {removed:#x}");
+        probe.unwrap();
+    }
 
     #[test]
     fn workspace_identity_is_stable_and_separate() {

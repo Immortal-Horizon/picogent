@@ -59,7 +59,9 @@ pub async fn run(runtime: &Runtime, args: Cli) -> Result<(), String> {
             Err("the terminal interface is the default: run `picogent`".to_string())
         }
         #[cfg(windows)]
-        Commands::WorkerSid {} => Err("worker SID lookup must run before workspace startup".into()),
+        Commands::WorkerSid { .. } => {
+            Err("worker SID lookup must run before workspace startup".into())
+        }
         Commands::Serve {}
         | Commands::SystemServe {}
         | Commands::CredentialBroker {}
