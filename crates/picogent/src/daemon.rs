@@ -6743,22 +6743,8 @@ pub async fn schedule_status() -> Result<(), String> {
 /// Read the caller's task file before IPC. A system daemon intentionally has
 /// no need for read access to the peer's private configuration directory.
 fn read_client_task_config() -> Result<String, String> {
-    use std::io::Read;
-
     let path = crate::identity::identity().paths().config_dir.join("tasks.toml");
-    let file = match std::fs::File::open(&path) {
-        Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(String::new()),
-        Err(error) => return Err(format!("cannot open {}: {error}", path.display())),
-    };
-    let mut source = String::new();
-    file.take(1024 * 1024 + 1)
-        .read_to_string(&mut source)
-        .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
-    if source.len() > 1024 * 1024 {
-        return Err(format!("{} exceeds the 1 MiB limit", path.display()));
-    }
-    Ok(source)
+    crate::scheduled_tasks::read_source(&path)
 }
 
 fn hardlink_override_warning(task_ids: &serde_json::Value) -> Option<String> {

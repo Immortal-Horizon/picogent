@@ -41,22 +41,35 @@ pub struct Candidate {
 
 /// Read and validate one complete user-owned configuration candidate.
 pub fn load(path: PathBuf) -> Result<Candidate, String> {
-    let mut file = match std::fs::File::open(&path) {
-        Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(Candidate { path, config: TaskFile::default() });
-        }
-        Err(error) => return Err(format!("cannot open {}: {error}", path.display())),
+    let source = read_source(&path)?;
+    from_source(path, &source)
+}
+
+pub(crate) fn read_source(path: &Path) -> Result<String, String> {
+    let entry = match std::fs::symlink_metadata(path) {
+        Ok(entry) => entry,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(String::new()),
+        Err(error) => return Err(format!("cannot inspect {}: {error}", path.display())),
     };
+    let target = if entry.is_symlink() {
+        std::fs::metadata(path)
+            .map_err(|error| format!("cannot resolve {}: {error}", path.display()))?
+    } else {
+        entry
+    };
+    if !target.is_file() {
+        return Err(format!("{} must be a regular file", path.display()));
+    }
+    let file = std::fs::File::open(path)
+        .map_err(|error| format!("cannot open {}: {error}", path.display()))?;
     let mut source = String::new();
-    file.by_ref()
-        .take(MAX_CONFIG_BYTES + 1)
+    file.take(MAX_CONFIG_BYTES + 1)
         .read_to_string(&mut source)
         .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
     if source.len() as u64 > MAX_CONFIG_BYTES {
         return Err(format!("{} exceeds the 1 MiB limit", path.display()));
     }
-    from_source(path, &source)
+    Ok(source)
 }
 
 /// Parse and validate a bounded task configuration received over authenticated
@@ -944,6 +957,21 @@ overdue = "within_grace"
         assert_eq!(access.tools[0].resources, ["src/**"]);
         assert_eq!(access.tools[1].name, "webfetch");
         assert_eq!(access.tools[1].resources, ["https://docs.example.com/**"]);
+    }
+
+    #[test]
+    fn a_directory_is_not_an_empty_schedule() {
+        let directory = tempfile::tempdir().unwrap();
+        assert!(read_source(directory.path()).unwrap_err().contains("regular file"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dangling_config_link_does_not_deactivate_tasks() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("tasks.toml");
+        std::os::unix::fs::symlink(directory.path().join("removed.toml"), &path).unwrap();
+        assert!(read_source(&path).unwrap_err().contains("cannot resolve"));
     }
 
     #[test]
