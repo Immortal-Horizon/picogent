@@ -610,7 +610,7 @@ impl Runtime {
             cwd.clone(),
             Arc::clone(&identity),
         );
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         let manager = {
             let workspace_fs =
                 neurust_tools::tool::open_read_only_workspace_fs(&cwd).map_err(|error| {
