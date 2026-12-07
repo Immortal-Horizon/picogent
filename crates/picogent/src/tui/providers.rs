@@ -221,7 +221,7 @@ impl ProviderDraft {
                 .and_then(Value::as_u64)
                 .map(|value| value.to_string())
                 .unwrap_or_default(),
-            headers: serde_json::to_string(&Value::Object(headers)).unwrap_or_else(|_| "{}".into()),
+            headers: format_headers(&headers),
             enabled: !entry
                 .and_then(|value| value.get("disabled"))
                 .and_then(Value::as_bool)
@@ -312,15 +312,10 @@ impl ProviderDraft {
         };
         provider.insert("timeoutMs".into(), timeout);
         provider.insert("disabled".into(), Value::Bool(!self.enabled));
-        let headers: Value = serde_json::from_str(&self.headers)
-            .map_err(|error| format!("headers must be valid JSON: {error}"))?;
-        let Value::Object(mut headers) = headers else {
-            return Err("headers must be a JSON object".into());
-        };
-        for (name, value) in &mut headers {
-            if is_secret_header(name) {
-                *value = Value::String(String::new());
-            }
+        let mut headers = Map::new();
+        for (name, value) in parse_headers(&self.headers)? {
+            let value = if is_secret_header(&name) { String::new() } else { value };
+            headers.insert(name, Value::String(value));
         }
         if !self.authorization.trim().is_empty() {
             headers.insert("Authorization".into(), Value::String(String::new()));
@@ -339,23 +334,45 @@ impl ProviderDraft {
         if !self.authorization.trim().is_empty() {
             updates.push(("header:Authorization".into(), self.authorization.trim().into()));
         }
-        let headers: Value = serde_json::from_str(&self.headers)
-            .map_err(|error| format!("headers must be valid JSON: {error}"))?;
-        let Value::Object(headers) = headers else {
-            return Err("headers must be a JSON object".into());
-        };
-        for (name, value) in headers {
-            if is_secret_header(&name) {
-                let value = value
-                    .as_str()
-                    .ok_or_else(|| format!("secret header {name:?} must have a string value"))?;
-                if !value.is_empty() && !name.eq_ignore_ascii_case("authorization") {
-                    updates.push((format!("header:{name}"), value.into()));
-                }
+        for (name, value) in parse_headers(&self.headers)? {
+            if is_secret_header(&name)
+                && !value.is_empty()
+                && !name.eq_ignore_ascii_case("authorization")
+            {
+                updates.push((format!("header:{name}"), value));
             }
         }
         Ok(updates)
     }
+}
+
+fn parse_headers(source: &str) -> Result<std::collections::BTreeMap<String, String>, String> {
+    let document = format!("headers = {source}");
+    let document: toml::Value = toml::from_str(&document).map_err(|_| {
+        "headers must be a TOML inline table of strings, for example { X-Team = \"alpha\" }"
+            .to_string()
+    })?;
+    let table = document.get("headers").and_then(toml::Value::as_table).ok_or_else(|| {
+        "headers must be a TOML inline table of strings, for example { X-Team = \"alpha\" }"
+            .to_string()
+    })?;
+    let mut headers = std::collections::BTreeMap::new();
+    for (name, value) in table {
+        let value =
+            value.as_str().ok_or_else(|| format!("header {name:?} must have a string value"))?;
+        headers.insert(name.clone(), value.to_owned());
+    }
+    Ok(headers)
+}
+
+fn format_headers(headers: &Map<String, Value>) -> String {
+    let mut table = toml::map::Map::new();
+    for (name, value) in headers {
+        if let Some(value) = value.as_str() {
+            table.insert(name.clone(), toml::Value::String(value.to_owned()));
+        }
+    }
+    toml::Value::Table(table).to_string()
 }
 
 fn is_secret_header(name: &str) -> bool {
@@ -383,7 +400,7 @@ pub const FIELDS: &[&str] = &[
     "API key",
     "Authorization header",
     "Timeout (ms)",
-    "Headers (JSON)",
+    "Headers (TOML inline table)",
     "Enabled",
     "Default model id (optional)",
     "Save provider",
@@ -393,7 +410,7 @@ pub const DIALECTS: &[&str] = &["openai-compatible", "openai", "anthropic", "goo
 
 #[cfg(test)]
 mod tests {
-    use super::ProviderDraft;
+    use super::{ProviderDraft, parse_headers};
     use serde_json::json;
 
     #[test]
@@ -419,7 +436,7 @@ mod tests {
         assert!(draft.api_key_configured);
         assert!(draft.authorization_configured);
         assert!(draft.other_secret_headers_configured);
-        assert_eq!(draft.headers, r#"{"X-Tenant":"tenant-a"}"#);
+        assert_eq!(parse_headers(&draft.headers).unwrap()["X-Tenant"], "tenant-a");
 
         let saved = draft.to_value().expect("provider draft should validate");
         assert!(saved.get("apiKey").is_none());
@@ -434,7 +451,7 @@ mod tests {
         draft.base_url = "https://example.invalid/v1".into();
         draft.api_key = "api-secret".into();
         draft.authorization = "Bearer header-secret".into();
-        draft.headers = r#"{"X-API-Key":"custom-secret","X-Tenant":"tenant-a"}"#.into();
+        draft.headers = r#"{ X-API-Key = "custom-secret", X-Tenant = "tenant-a" }"#.into();
 
         let profile = draft.to_value().unwrap();
         assert!(profile.get("apiKey").is_none());
@@ -464,5 +481,17 @@ mod tests {
             let draft = ProviderDraft::from_config("example", &config);
             assert!(!draft.headers.contains("secret-value"), "{name}");
         }
+    }
+
+    #[test]
+    fn headers_require_toml_and_string_values() {
+        let mut draft = ProviderDraft::custom("openai-compatible");
+        draft.id = "example".into();
+        draft.base_url = "https://example.invalid/v1".into();
+        draft.headers = r#"{"X-Tenant":"tenant-a"}"#.into();
+        assert!(draft.to_value().unwrap_err().contains("TOML inline table"));
+
+        draft.headers = "{ X-Tenant = 7 }".into();
+        assert!(draft.to_value().unwrap_err().contains("string value"));
     }
 }
