@@ -984,7 +984,7 @@ fn handle_provider_setup_key(
                     app.provider_setup.notice = match field {
                         4 => "API key is hidden · Ctrl+U clears it · Enter accepts · Esc cancels".into(),
                         5 => "Full Authorization value, e.g. Bearer <key> · stored as a secret header".into(),
-                        7 => "Enter a JSON object of additional request headers · Enter accepts · Esc cancels".into(),
+                        7 => "Headers as TOML inline table, e.g. { X-Team = \"alpha\" } · Enter accepts · Esc cancels".into(),
                         9 => "Model id only, without the provider prefix · blank leaves the current default".into(),
                         _ => "Type value · Ctrl+U clears · Enter accepts · Esc cancels".into(),
                     };
