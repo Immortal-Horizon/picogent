@@ -154,19 +154,25 @@ fn probe_suspended_image(sid: &str, image: &std::path::Path) -> io::Result<()> {
         return Err(io::Error::last_os_error());
     }
     let capabilities = SECURITY_CAPABILITIES { AppContainerSid: container, ..Default::default() };
+    let package_policy = windows_sys::Win32::System::WindowsProgramming::PROCESS_CREATION_ALL_APPLICATION_PACKAGES_OPT_OUT;
     let result = (|| {
         let mut bytes = 0;
-        unsafe { InitializeProcThreadAttributeList(ptr::null_mut(), 2, 0, &mut bytes) };
+        unsafe { InitializeProcThreadAttributeList(ptr::null_mut(), 3, 0, &mut bytes) };
         if bytes == 0 {
             return Err(io::Error::last_os_error());
         }
         let mut storage = vec![0usize; bytes.div_ceil(size_of::<usize>())];
         let list = storage.as_mut_ptr().cast();
-        if unsafe { InitializeProcThreadAttributeList(list, 2, 0, &mut bytes) } == 0 {
+        if unsafe { InitializeProcThreadAttributeList(list, 3, 0, &mut bytes) } == 0 {
             return Err(io::Error::last_os_error());
         }
         let launched = (|| {
             for (attribute, value, len) in [
+                (
+                    PROC_THREAD_ATTRIBUTE_ALL_APPLICATION_PACKAGES_POLICY,
+                    (&raw const package_policy).cast(),
+                    size_of_val(&package_policy),
+                ),
                 (
                     PROC_THREAD_ATTRIBUTE_JOB_LIST,
                     (&raw const job_handle).cast(),
@@ -190,7 +196,10 @@ fn probe_suspended_image(sid: &str, image: &std::path::Path) -> io::Result<()> {
                     )
                 } == 0
                 {
-                    return Err(io::Error::last_os_error());
+                    return Err(io::Error::other(format!(
+                        "cannot set Windows worker attribute {attribute:#x}: {}",
+                        io::Error::last_os_error()
+                    )));
                 }
             }
             let mut startup = STARTUPINFOEXW::default();
@@ -239,7 +248,7 @@ fn probe_suspended_image(sid: &str, image: &std::path::Path) -> io::Result<()> {
                 } else if assigned == 0 {
                     Err(io::Error::other("worker created outside its job"))
                 } else {
-                    verify_container_token(&child, container)
+                    verify_container_token(&child, container, sid)
                 };
             if unsafe { TerminateProcess(child.as_raw_handle(), 0) } == 0 {
                 return Err(io::Error::last_os_error());
@@ -259,11 +268,15 @@ fn probe_suspended_image(sid: &str, image: &std::path::Path) -> io::Result<()> {
 fn verify_container_token(
     process: &OwnedHandle,
     expected: windows_sys::Win32::Security::PSID,
+    sid: &str,
 ) -> io::Result<()> {
     use windows_sys::Win32::Security::*;
     use windows_sys::Win32::System::Threading::OpenProcessToken;
     let mut token = ptr::null_mut();
-    if unsafe { OpenProcessToken(process.as_raw_handle(), TOKEN_QUERY, &mut token) } == 0 {
+    if unsafe {
+        OpenProcessToken(process.as_raw_handle(), TOKEN_QUERY | TOKEN_DUPLICATE, &mut token)
+    } == 0
+    {
         return Err(io::Error::last_os_error());
     }
     let token = unsafe { OwnedHandle::from_raw_handle(token) };
@@ -280,15 +293,20 @@ fn verify_container_token(
             )
         } == 0
         {
-            return Err(io::Error::last_os_error());
+            return Err(io::Error::other(format!(
+                "cannot query worker token class {class}: {}",
+                io::Error::last_os_error()
+            )));
         }
         let valid = unsafe {
             if class == TokenAppContainerSid {
                 let actual =
                     (*storage.as_ptr().cast::<TOKEN_APPCONTAINER_INFORMATION>()).TokenAppContainer;
                 !actual.is_null() && EqualSid(actual, expected) != 0
+            } else if class == TokenCapabilities {
+                (*storage.as_ptr().cast::<TOKEN_GROUPS>()).GroupCount == 0
             } else {
-                *storage.as_ptr().cast::<u32>() == u32::from(class == TokenIsAppContainer)
+                *storage.as_ptr().cast::<u32>() == 1
             }
         };
         if !valid {
@@ -297,7 +315,62 @@ fn verify_container_token(
             ));
         }
     }
+    let mut duplicate = ptr::null_mut();
+    if unsafe { DuplicateToken(token.as_raw_handle(), SecurityIdentification, &mut duplicate) } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    let duplicate = unsafe { OwnedHandle::from_raw_handle(duplicate) };
+    if !package_read_allowed(&duplicate, sid)? || package_read_allowed(&duplicate, "AC")? {
+        return Err(io::Error::other("worker token does not isolate package-specific ACL grants"));
+    }
     Ok(())
+}
+
+fn package_read_allowed(token: &OwnedHandle, trustee: &str) -> io::Result<bool> {
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::{
+        AccessCheck, Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW,
+        GENERIC_MAPPING, PRIVILEGE_SET,
+    };
+    let sddl: Vec<_> = format!("O:SYG:SYD:(A;;0x1;;;WD)(A;;0x1;;;{trustee})")
+        .encode_utf16()
+        .chain(Some(0))
+        .collect();
+    let mut descriptor = ptr::null_mut();
+    if unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl.as_ptr(),
+            1,
+            &mut descriptor,
+            ptr::null_mut(),
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    let mut granted = 0;
+    let mut allowed = 0;
+    let mut privileges = PRIVILEGE_SET::default();
+    let mut length = size_of_val(&privileges) as u32;
+    let mapping =
+        GENERIC_MAPPING { GenericRead: 1, GenericWrite: 2, GenericExecute: 4, GenericAll: 7 };
+    let ok = unsafe {
+        AccessCheck(
+            descriptor,
+            token.as_raw_handle(),
+            1,
+            &mapping,
+            &mut privileges,
+            &mut length,
+            &mut granted,
+            &mut allowed,
+        )
+    };
+    let result =
+        if ok == 0 { Err(io::Error::last_os_error()) } else { Ok(allowed != 0 && granted == 1) };
+    unsafe { LocalFree(descriptor) };
+    result
 }
 
 #[cfg(test)]
