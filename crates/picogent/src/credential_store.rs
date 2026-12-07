@@ -7,12 +7,14 @@
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs;
+use std::io::{Read, Write};
 use std::path::Path;
 #[cfg(test)]
 use std::path::PathBuf;
 
 const SERVICE: &str = "picogent.provider-credentials.v1";
 const SETTINGS_FILE: &str = "credential-store.toml";
+const MAX_SETTINGS_BYTES: u64 = 16 * 1024;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -42,15 +44,28 @@ impl Default for Settings {
 /// provider storage.
 pub fn backend(config_dir: &Path) -> Result<Backend, String> {
     let path = config_dir.join(SETTINGS_FILE);
-    let contents = match fs::read_to_string(&path) {
-        Ok(contents) => contents,
+    let file = match fs::File::open(&path) {
+        Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(Backend::Config);
+            return match fs::symlink_metadata(&path) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Backend::Config),
+                _ => Err(format!("cannot resolve credential store settings {}", path.display())),
+            };
         }
         Err(error) => return Err(format!("cannot read {}: {error}", path.display())),
     };
-    let settings: Settings = toml::from_str(&contents)
-        .map_err(|error| format!("invalid credential store settings: {error}"))?;
+    let mut bytes = Vec::new();
+    file.take(MAX_SETTINGS_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
+    if bytes.len() as u64 > MAX_SETTINGS_BYTES {
+        return Err("credential store settings exceed the 16 KiB limit".into());
+    }
+    let contents =
+        std::str::from_utf8(&bytes).map_err(|_| "credential store settings must be UTF-8")?;
+    let settings: Settings = neurust::config::parse_document(contents)?
+        .try_into()
+        .map_err(|_| "credential store settings require version and backend (config or keyring)")?;
     if settings.version != 1 {
         return Err(format!("unsupported credential store settings version {}", settings.version));
     }
@@ -63,15 +78,18 @@ pub fn set_backend(config_dir: &Path, backend: Backend) -> Result<(), String> {
     fs::create_dir_all(config_dir)
         .map_err(|error| format!("cannot create {}: {error}", config_dir.display()))?;
     let path = config_dir.join(SETTINGS_FILE);
-    let temporary = config_dir.join(format!("{SETTINGS_FILE}.{}.tmp", std::process::id()));
     let contents = toml::to_string_pretty(&Settings { version: 1, backend })
         .map_err(|error| error.to_string())?;
-    fs::write(&temporary, contents)
-        .map_err(|error| format!("cannot write {}: {error}", temporary.display()))?;
-    fs::rename(&temporary, &path).map_err(|error| {
-        let _ = fs::remove_file(&temporary);
+    let mut temporary = tempfile::NamedTempFile::new_in(config_dir)
+        .map_err(|error| format!("cannot stage credential store settings: {error}"))?;
+    temporary
+        .write_all(contents.as_bytes())
+        .and_then(|()| temporary.as_file().sync_all())
+        .map_err(|error| format!("cannot write credential store settings: {error}"))?;
+    temporary.persist(&path).map_err(|error| {
         format!("cannot activate credential store settings {}: {error}", path.display())
-    })
+    })?;
+    Ok(())
 }
 
 /// Provider secret fields supported by the keyring backend.
@@ -292,6 +310,18 @@ fn digest(bytes: &[u8]) -> String {
 mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[test]
+    fn invalid_settings_fail_without_echoing_the_input() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(SETTINGS_FILE);
+        for input in ["backend = 'private-value' !", "version = 1\nbackend = 'private-value'"] {
+            fs::write(&path, input).unwrap();
+            assert!(!backend(dir.path()).unwrap_err().contains("private-value"));
+        }
+        fs::write(&path, vec![b' '; MAX_SETTINGS_BYTES as usize + 1]).unwrap();
+        assert!(backend(dir.path()).unwrap_err().contains("16 KiB"));
+    }
 
     #[test]
     fn missing_settings_keep_config_file_storage() {
