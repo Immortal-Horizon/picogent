@@ -35,6 +35,13 @@ pub(crate) fn workspace_access_value(access: WorkspaceAccess) -> Result<&'static
     }
 }
 
+pub(crate) fn call_access_matches_launch(
+    launch_access: WorkspaceAccess,
+    call_access: WorkspaceAccess,
+) -> bool {
+    launch_access == call_access && workspace_access_value(launch_access).is_ok()
+}
+
 pub(crate) fn policy_for(
     access: WorkspaceAccess,
 ) -> Result<(&'static CStr, &'static CStr), String> {
@@ -50,8 +57,8 @@ pub(crate) fn policy_for(
 #[cfg(test)]
 mod tests {
     use super::{
-        READ_ONLY_PROMISES, READ_WRITE_PROMISES, SUPPORTED_WORKERS, parse_workspace_access,
-        policy_for, workspace_access_value,
+        READ_ONLY_PROMISES, READ_WRITE_PROMISES, SUPPORTED_WORKERS, call_access_matches_launch,
+        parse_workspace_access, policy_for, workspace_access_value,
     };
     use neurust::tool::worker::WorkspaceAccess;
 
@@ -81,6 +88,9 @@ mod tests {
         assert!(policy_for(WorkspaceAccess::None).is_err());
         assert!(policy_for(WorkspaceAccess::TargetWrite).is_err());
         assert!(workspace_access_value(WorkspaceAccess::None).is_err());
+        assert!(call_access_matches_launch(WorkspaceAccess::ReadWrite, WorkspaceAccess::ReadWrite));
+        assert!(!call_access_matches_launch(WorkspaceAccess::ReadOnly, WorkspaceAccess::ReadWrite));
+        assert!(!call_access_matches_launch(WorkspaceAccess::None, WorkspaceAccess::None));
     }
 
     #[test]

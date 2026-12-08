@@ -7,8 +7,8 @@
 //! sockets, process creation, and exec promises.
 
 use crate::openbsd_policy::{
-    SUPPORTED_WORKERS, WORKSPACE_ACCESS_ENV, parse_workspace_access, policy_for,
-    workspace_access_value,
+    SUPPORTED_WORKERS, WORKSPACE_ACCESS_ENV, call_access_matches_launch, parse_workspace_access,
+    policy_for, workspace_access_value,
 };
 use futures_util::future::BoxFuture;
 use neurust::error::Error;
@@ -452,8 +452,15 @@ impl OpenBsdBackend {
                 cleanup,
             ));
         }
-        let worker =
-            OpenBsdWorker { child: Some(child), stdin, stdout, attestation, session_id, worker_id };
+        let worker = OpenBsdWorker {
+            child: Some(child),
+            stdin,
+            stdout,
+            attestation,
+            session_id,
+            worker_id,
+            workspace_access: spec.capabilities.workspace,
+        };
         SandboxWorkerLease::establish(&spec, self.backend_id(), Box::new(worker)).await
     }
 }
@@ -465,6 +472,7 @@ struct OpenBsdWorker {
     attestation: SandboxAttestation,
     session_id: String,
     worker_id: String,
+    workspace_access: WorkspaceAccess,
 }
 
 impl SandboxedWorker for OpenBsdWorker {
@@ -481,10 +489,13 @@ impl SandboxedWorker for OpenBsdWorker {
         Box::pin(async move {
             if request.session_id != self.session_id
                 || request.tool.id != self.worker_id
-                || request.capabilities.workspace != WorkspaceAccess::ReadOnly
+                || !call_access_matches_launch(
+                    self.workspace_access,
+                    request.capabilities.workspace,
+                )
                 || request.capabilities.process_count != 1
             {
-                return Err("OpenBSD request does not match the launched worker".into());
+                return Err("OpenBSD request does not match the launched worker access".into());
             }
             if self.child.is_none() || !requirements.egress.is_empty() {
                 return Err("OpenBSD worker lease is stopped or has a network grant".into());
