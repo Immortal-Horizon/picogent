@@ -185,4 +185,14 @@ mod tests {
             .contains("16 KiB limit")
         );
     }
+
+    #[test]
+    fn daemon_config_rejects_legacy_json_and_yaml_syntax() {
+        for document in [r#"{"allowed_group":"picogent"}"#, "allowed_group: picogent\n"] {
+            assert!(
+                SystemDaemonConfig::parse(document).is_err(),
+                "system daemon config must accept TOML only: {document:?}"
+            );
+        }
+    }
 }
