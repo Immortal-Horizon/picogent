@@ -423,10 +423,8 @@ mod tests {
             &workspace,
         )
         .unwrap();
-        let mut config: neurust::config::Config = serde_json::from_value(serde_json::json!({
-            "provider": {"sample": {"apiKey": "", "headers": {}}}
-        }))
-        .unwrap();
+        let mut config: neurust::config::Config =
+            toml::from_str("[provider.sample]\napiKey = ''\n[provider.sample.headers]").unwrap();
 
         let (broker, commands, stopped) = crate::credential_broker::BrokerClient::channel();
         let (daemon_stream, mut helper_stream) = tokio::io::duplex(32 * 1024);
