@@ -1862,6 +1862,8 @@ mod tests {
             "model = 'provider/global'\n\n[provider.sample]\napiKey = 'user-secret'",
         )
         .unwrap();
+        std::fs::write(config_dir.join("picogent.json"), r#"{"model":"provider/legacy-user"}"#)
+            .unwrap();
         crate::credential_store::set_backend(
             &config_dir,
             crate::credential_store::Backend::Keyring,
@@ -1869,6 +1871,11 @@ mod tests {
         .unwrap();
         std::fs::write(project_config.join("picogent.toml"), "smallModel = 'provider/project'")
             .unwrap();
+        std::fs::write(
+            project_config.join("picogent.json"),
+            r#"{"smallModel":"provider/legacy-project"}"#,
+        )
+        .unwrap();
         let identity = neurust::identity::Identity::new(
             "picogent",
             env!("CARGO_PKG_VERSION"),
@@ -1887,6 +1894,10 @@ mod tests {
         assert_eq!(snapshot.credential_backend, crate::credential_store::Backend::Keyring);
         assert_eq!(snapshot.tree["model"], "provider/global");
         assert_eq!(snapshot.tree["smallModel"], "provider/project");
+        assert_eq!(snapshot.layers.len(), 2);
+        assert!(snapshot.layers.iter().all(|layer| {
+            layer.path.file_name().and_then(|name| name.to_str()) == Some("picogent.toml")
+        }));
         assert!(snapshot.layers.iter().all(|layer| layer.area != ConfigArea::System));
         assert!(!encoded.contains("user-secret"));
         assert!(
