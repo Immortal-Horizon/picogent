@@ -1645,10 +1645,10 @@ mod tests {
         use neurust::permission::{EgressGrant, ToolAccessPolicy};
 
         let mut capabilities = ToolExecutionCapabilities {
-            session_shell_egress: vec![neurust::tool::NetworkDestination {
+            session_egress_allowlist: Some(vec![neurust::tool::NetworkDestination {
                 host: "example.test".into(),
                 port: 443,
-            }],
+            }]),
             ..Default::default()
         };
         let policy = container_egress_policy(&capabilities, true)
@@ -2053,10 +2053,10 @@ mod tests {
         });
         let network_request = tool.run_request(&network_input).expect("network sandbox request");
         let capabilities = ToolExecutionCapabilities {
-            session_shell_egress: vec![neurust::tool::NetworkDestination {
+            session_egress_allowlist: Some(vec![neurust::tool::NetworkDestination {
                 host: egress_address.ip().to_string(),
                 port: egress_address.port(),
-            }],
+            }]),
             ..Default::default()
         };
         let network_output = execute(
