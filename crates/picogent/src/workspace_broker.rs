@@ -178,7 +178,9 @@ impl Default for WindowsWorkerRuntimeHost {
 
 impl WorkerRuntimeHost for WindowsWorkerRuntimeHost {
     fn prepare_broker_network(&self) -> Result<(), String> {
-        Ok(())
+        Err(
+            "Windows AppContainer blocks worker-created TCP listeners; socket-based worker network tools remain disabled until they use inherited broker streams directly".into(),
+        )
     }
 
     fn open_workspace_filesystem(
@@ -566,6 +568,14 @@ impl From<ErrorKind> for io::ErrorKind {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn windows_worker_host_rejects_socket_backed_network_tools() {
+        let error = WindowsWorkerRuntimeHost::new()
+            .prepare_broker_network()
+            .expect_err("AppContainer workers cannot bind the local proxy listener");
+        assert!(error.contains("inherited broker streams directly"));
+    }
 
     #[test]
     fn workspace_paths_are_revalidated_at_the_broker_boundary() {

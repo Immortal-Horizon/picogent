@@ -152,6 +152,8 @@ impl ToolExecutor for WindowsSandboxExecutor {
                     },
                 )
                 .map_err(|error| Error::tool(tool.name(), error))?;
+            validate_egress_runtime(&request.capabilities.egress)
+                .map_err(|error| Error::tool(tool.name(), error))?;
             if direct_workspace && !request.capabilities.external_workspace_roots.is_empty() {
                 return Err(Error::tool(
                     tool.name(),
@@ -668,6 +670,18 @@ fn limits(
     Ok(WorkerLimits { memory_bytes, process_count, timeout_ms, output_bytes })
 }
 
+fn validate_egress_runtime(
+    destinations: &[neurust::tool::NetworkDestination],
+) -> Result<(), String> {
+    if destinations.is_empty() {
+        Ok(())
+    } else {
+        Err(
+            "Windows AppContainer workers cannot bind the local proxy sockets required by shipped network tools; egress stays disabled until those tools use inherited broker streams directly".into(),
+        )
+    }
+}
+
 async fn serve_windows_egress(
     mut mux: crate::worker_pipe_mux::WorkerPipeMux,
     policy: neurust::permission::ToolAccessPolicy,
@@ -845,6 +859,17 @@ mod tests {
         assert!(limits(1024, 0, 1_000, 1).is_err());
         assert!(limits(1024, 1, 0, 1).is_err());
         assert!(limits(1024, 1, 1_000, 16 * 1024 * 1024 + 1).is_err());
+    }
+
+    #[test]
+    fn windows_executor_fails_closed_for_socket_backed_egress_tools() {
+        assert!(validate_egress_runtime(&[]).is_ok());
+        let error = validate_egress_runtime(&[neurust::tool::NetworkDestination {
+            host: "docs.example.com".into(),
+            port: 443,
+        }])
+        .expect_err("the built-in runtime still requires worker-local proxy sockets");
+        assert!(error.contains("inherited broker streams directly"));
     }
 
     #[tokio::test]
