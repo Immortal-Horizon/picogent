@@ -32,7 +32,6 @@ use neurust::tool::{
     ToolExecutor, ToolOutput,
 };
 use serde_json::Value;
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -1709,6 +1708,18 @@ impl LinuxSandboxBackend<'_> {
 impl SandboxedWorker for LinuxSandboxedWorker {
     fn attestation(&self) -> &SandboxAttestation {
         &self.attestation
+    }
+
+    fn abort(&mut self) -> Result<(), String> {
+        let process = self.process.take().map(GatedWorker::abort).transpose();
+        if let Some(task) = self.broker_task.take() {
+            task.abort();
+        }
+        if let Some(task) = self.stderr_task.take() {
+            task.abort();
+        }
+        self.broker_endpoint.take();
+        process.map(|_| ())
     }
 
     fn execute<'a>(

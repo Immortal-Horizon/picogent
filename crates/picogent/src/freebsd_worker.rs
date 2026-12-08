@@ -591,6 +591,13 @@ impl SandboxedWorker for CapsicumWorker {
         &self.attestation
     }
 
+    fn abort(&mut self) -> Result<(), String> {
+        match self.child.take() {
+            Some(mut child) => abort_process_tree(&mut child),
+            None => Ok(()),
+        }
+    }
+
     fn execute<'a>(
         &'a mut self,
         request: &'a WorkerRequest,
@@ -806,6 +813,45 @@ async fn terminate_process_tree(child: &mut Child, reaper_active: bool) -> Resul
     }
     if let Err(error) = child.wait().await {
         errors.push(format!("cannot reap Capsicum worker: {error}"));
+    }
+    if errors.is_empty() { Ok(()) } else { Err(errors.join("; ")) }
+}
+
+fn abort_process_tree(child: &mut Child) -> Result<(), String> {
+    let Some(pid) = child.id() else { return Ok(()) };
+    let mut errors = Vec::new();
+    let reaper_pid = i32::try_from(pid)
+        .ok()
+        .and_then(rustix::process::Pid::from_raw)
+        .ok_or_else(|| "Capsicum worker PID is outside the FreeBSD PID range".to_owned())?;
+    match rustix::process::reaper_kill(
+        Some((rustix::process::IdType::Pid, reaper_pid)),
+        rustix::process::Signal::KILL,
+        false,
+        None,
+    ) {
+        Ok(result) => {
+            if let Some(failed_pid) = result.first_failed {
+                errors.push(format!(
+                    "FreeBSD process reaper could not stop descendant {}",
+                    failed_pid.as_raw_pid()
+                ));
+            }
+        }
+        Err(error) if error.raw_os_error() == libc::ESRCH => {}
+        Err(error) => errors.push(format!("cannot stop Capsicum worker descendants: {error}")),
+    }
+    // SAFETY: the launcher assigned this child a private process group.
+    if unsafe { libc::kill(-(pid as libc::pid_t), libc::SIGKILL) } < 0 {
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() != Some(libc::ESRCH) {
+            errors.push(format!("cannot stop Capsicum worker process group: {error}"));
+        }
+    }
+    if let Err(error) = child.start_kill()
+        && error.kind() != io::ErrorKind::InvalidInput
+    {
+        errors.push(format!("cannot stop Capsicum worker: {error}"));
     }
     if errors.is_empty() { Ok(()) } else { Err(errors.join("; ")) }
 }

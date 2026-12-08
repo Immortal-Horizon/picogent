@@ -260,6 +260,27 @@ pub(crate) struct WindowsWorkerLaunch {
 }
 
 impl WindowsWorkerProcess {
+    pub(crate) fn abort(&self) -> io::Result<()> {
+        use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
+
+        // SAFETY: `self.job` is a live owned job handle for this worker tree.
+        if unsafe { TerminateJobObject(self.job.as_raw_handle(), 1) } == 0 {
+            let error = io::Error::last_os_error();
+            // A job is signaled once every process assigned to it has exited.
+            // SAFETY: `self.job` remains a valid owned handle for this query.
+            if unsafe {
+                windows_sys::Win32::System::Threading::WaitForSingleObject(
+                    self.job.as_raw_handle(),
+                    0,
+                )
+            } != WAIT_OBJECT_0
+            {
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn duplicate_output_handles(&self) -> io::Result<(OwnedHandle, OwnedHandle)> {
         fn duplicate(handle: &OwnedHandle) -> io::Result<OwnedHandle> {
             use windows_sys::Win32::Foundation::{DUPLICATE_SAME_ACCESS, DuplicateHandle};
@@ -1735,7 +1756,7 @@ mod tests {
     }
 
     #[test]
-    fn appcontainer_worker_without_workspace_access_starts_without_workspace_acl() {
+    fn appcontainer_worker_without_workspace_access_can_be_aborted() {
         use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
         use windows_sys::Win32::Security::{
             FreeSid,
@@ -1770,7 +1791,7 @@ mod tests {
         let _profile_cleanup = ProfileCleanup(name);
         let sid = workspace_sid(workspace.path()).expect("worker SID");
 
-        let mut worker = spawn_worker(
+        let worker = spawn_worker(
             &sid,
             workspace.path(),
             neurust::tool::worker::WorkspaceAccess::None,
@@ -1779,12 +1800,13 @@ mod tests {
             1,
         )
         .expect("start worker without a workspace ACL grant");
-        drop(worker.stdin.take());
-        // SAFETY: the worker owns this live process handle while waiting for the child to exit.
-        if unsafe { WaitForSingleObject(worker.process.as_raw_handle(), 5000) } != WAIT_OBJECT_0 {
-            worker.terminate_and_reap().expect("terminate and reap worker");
-            panic!("worker did not stop after stdin closed");
-        }
+        worker.abort().expect("signal worker job to stop");
+        // SAFETY: the worker owns this process handle while waiting for job termination.
+        assert_eq!(
+            unsafe { WaitForSingleObject(worker.process.as_raw_handle(), 5000) },
+            WAIT_OBJECT_0,
+            "worker did not stop after abort"
+        );
         drop(worker);
     }
 

@@ -391,6 +391,24 @@ impl SandboxedWorker for WindowsSandboxedWorker {
         &self.attestation
     }
 
+    fn abort(&mut self) -> Result<(), String> {
+        let process = self
+            .process
+            .as_ref()
+            .map(crate::windows_worker::WindowsWorkerProcess::abort)
+            .transpose()
+            .map(|_| ())
+            .map_err(|error| format!("cannot abort Windows worker tree: {error}"));
+        if let Some(broker) = self.egress_broker.take() {
+            broker.abort();
+        }
+        if let Some(stderr_task) = self.stderr_task.take() {
+            stderr_task.abort();
+        }
+        self.broker.take();
+        process
+    }
+
     fn execute<'a>(
         &'a mut self,
         request: &'a WorkerRequest,

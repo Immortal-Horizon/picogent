@@ -490,6 +490,13 @@ impl SandboxedWorker for OpenBsdWorker {
         &self.attestation
     }
 
+    fn abort(&mut self) -> Result<(), String> {
+        match self.child.take() {
+            Some(mut child) => abort_worker(&mut child),
+            None => Ok(()),
+        }
+    }
+
     fn execute<'a>(
         &'a mut self,
         request: &'a WorkerRequest,
@@ -696,6 +703,25 @@ async fn terminate_worker(child: &mut Child) -> Result<(), String> {
         errors.push(format!("cannot reap OpenBSD worker: {error}"));
     }
     if errors.is_empty() { Ok(()) } else { Err(errors.join("; ")) }
+}
+
+fn abort_worker(child: &mut Child) -> Result<(), String> {
+    let Some(pid) = child.id() else { return Ok(()) };
+    let group = i32::try_from(pid)
+        .map_err(|_| "OpenBSD worker PID is outside the process range".to_owned())?;
+    // SAFETY: the launcher assigned this child a private process group.
+    if unsafe { libc::kill(-group, libc::SIGKILL) } < 0 {
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() != Some(libc::ESRCH) {
+            return Err(format!("cannot stop OpenBSD worker process group: {error}"));
+        }
+    }
+    if let Err(error) = child.start_kill()
+        && error.kind() != io::ErrorKind::InvalidInput
+    {
+        return Err(format!("cannot stop OpenBSD worker: {error}"));
+    }
+    Ok(())
 }
 
 fn append_cleanup_failure(error: String, cleanup: Result<(), String>) -> String {

@@ -852,7 +852,7 @@ async fn bounded_output(
 }
 
 #[cfg(target_os = "linux")]
-async fn verified_runtime(request: &ContainerRunRequest, home: &Path) -> Result<PathBuf, String> {
+async fn verified_runtime(home: &Path) -> Result<PathBuf, String> {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
     if current_effective_uid() == 0 {
@@ -1271,7 +1271,7 @@ pub(crate) async fn execute(
         None
     };
     let home = context.identity.paths().home.clone();
-    let runtime = verified_runtime(&request, &home).await?;
+    let runtime = verified_runtime(&home).await?;
     let image_id = local_image_id(&runtime, &home, &request.image).await?;
     let workspace_access = if request.read_write_workspace {
         WorkspaceAccess::ReadWrite

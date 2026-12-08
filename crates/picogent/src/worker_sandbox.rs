@@ -1229,6 +1229,21 @@ pub(crate) fn append_cleanup_failure(
 
 #[cfg(target_os = "linux")]
 impl GatedWorker {
+    pub(crate) fn abort(mut self) -> Result<(), String> {
+        let mut errors = Vec::new();
+        if let Some(cgroup) = self.cgroup.as_ref()
+            && let Err(error) = write_cgroup_value(&cgroup.root.join("cgroup.kill"), "1")
+        {
+            errors.push(format!("cannot signal worker cgroup termination: {error}"));
+        }
+        if let Err(error) = self.child.start_kill()
+            && error.kind() != std::io::ErrorKind::InvalidInput
+        {
+            errors.push(format!("cannot signal worker termination: {error}"));
+        }
+        if errors.is_empty() { Ok(()) } else { Err(errors.join("; ")) }
+    }
+
     pub(crate) fn take_stdin(&mut self) -> Option<tokio::process::ChildStdin> {
         self.child.stdin.take()
     }
