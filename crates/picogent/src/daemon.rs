@@ -398,6 +398,7 @@ fn task_status_rows(
                     .map(|grant| grant.name.clone())
                     .collect::<Vec<_>>(),
                 "platform_profile_warning": freebsd_task_profile_warning(&task),
+                "openbsd_profile_warning": openbsd_task_profile_warning(&task),
             }))
         })
         .collect()
@@ -419,6 +420,28 @@ fn freebsd_task_profile_warning(
         }
     }
     #[cfg(not(target_os = "freebsd"))]
+    {
+        let _ = task;
+        None
+    }
+}
+
+fn openbsd_task_profile_warning(
+    task: &crate::scheduled_tasks::TaskDefinition,
+) -> Option<&'static str> {
+    #[cfg(target_os = "openbsd")]
+    {
+        if crate::scheduled_tasks::supports_openbsd_pledge_task(task) {
+            Some(
+                "pledge/unveil filesystem-only profile: network and process creation are blocked; memory limits apply per process",
+            )
+        } else {
+            Some(
+                "unavailable on OpenBSD: scheduled runs require built-in filesystem tools, no egress, and process_count = 1",
+            )
+        }
+    }
+    #[cfg(not(target_os = "openbsd"))]
     {
         let _ = task;
         None
@@ -702,10 +725,10 @@ async fn execute_claimed_task(
     use neurust_store::scheduled_tasks::RunState;
 
     let fail = |error: String| Some((RunState::Failed, Some(error)));
-    if !cfg!(any(target_os = "linux", target_os = "freebsd")) {
+    if !cfg!(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd")) {
         let _ = (&state, &claim, &shutdown);
         return fail(
-            "scheduled execution is available only with the Linux worker sandbox or the FreeBSD filesystem-only Capsicum profile".to_owned(),
+            "scheduled execution is available only with the Linux worker sandbox or a BSD filesystem-only profile".to_owned(),
         );
     }
     let definitions = match state.store.task_generation(claim.run.generation) {
@@ -730,6 +753,13 @@ async fn execute_claimed_task(
     if !crate::scheduled_tasks::supports_freebsd_capsicum_task(&task) {
         return fail(format!(
             "task {:?} is unavailable on FreeBSD: Capsicum scheduled runs are limited to built-in filesystem tools without egress; worker-created sockets are not blocked and per-worker PID ceilings are unavailable",
+            task.id
+        ));
+    }
+    #[cfg(target_os = "openbsd")]
+    if !crate::scheduled_tasks::supports_openbsd_pledge_task(&task) {
+        return fail(format!(
+            "task {:?} is unavailable on OpenBSD: pledge/unveil scheduled runs require built-in filesystem tools, no egress, and process_count = 1; memory limits apply per process",
             task.id
         ));
     }
@@ -6375,7 +6405,7 @@ fn worker_sandbox_warning() -> Option<&'static str> {
     #[cfg(target_os = "openbsd")]
     {
         Some(
-            "OpenBSD pledge/unveil supports workspace-only read, glob, grep, write, edit, and patch workers. Hard-linked writes require approval. Network and process creation are blocked; memory is bounded with per-process RLIMIT_DATA and RLIMIT_STACK. Other worker types fail closed.",
+            "OpenBSD pledge/unveil supports workspace-only read, glob, grep, write, edit, and patch workers, including scheduled filesystem-only tasks. Hard-linked writes require approval. Network and process creation are blocked; memory is bounded with per-process RLIMIT_DATA and RLIMIT_STACK. Other worker types fail closed.",
         )
     }
     #[cfg(not(any(target_os = "freebsd", target_os = "openbsd")))]
@@ -6787,6 +6817,9 @@ pub async fn schedule_status() -> Result<(), String> {
                 .unwrap_or_else(|| "none".to_owned());
             println!("  {id}: {enabled}; {cron} ({timezone}); next {next}");
             if let Some(warning) = task["platform_profile_warning"].as_str() {
+                println!("    warning: {warning}");
+            }
+            if let Some(warning) = task["openbsd_profile_warning"].as_str() {
                 println!("    warning: {warning}");
             }
         }

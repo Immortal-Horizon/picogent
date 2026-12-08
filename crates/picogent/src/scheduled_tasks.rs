@@ -38,13 +38,24 @@ pub fn supports_freebsd_capsicum_task(task: &TaskDefinition) -> bool {
             .policy
             .tools
             .iter()
-            .all(|grant| supports_freebsd_capsicum_tool(&grant.name) && grant.egress.is_empty())
+            .all(|grant| is_bsd_filesystem_tool(&grant.name) && grant.egress.is_empty())
 }
 
 /// Whether a single tool grant is within the FreeBSD filesystem-only profile.
 #[must_use]
-pub fn supports_freebsd_capsicum_tool(name: &str) -> bool {
+pub fn is_bsd_filesystem_tool(name: &str) -> bool {
     FREEBSD_CAPSICUM_SCHEDULED_TOOLS.contains(&name)
+}
+
+/// Whether a task fits OpenBSD's workspace-only pledge/unveil profile.
+#[must_use]
+pub fn supports_openbsd_pledge_task(task: &TaskDefinition) -> bool {
+    !task.policy.tools.is_empty()
+        && task.policy.tools.iter().all(|grant| {
+            is_bsd_filesystem_tool(&grant.name)
+                && grant.egress.is_empty()
+                && grant.process_count == 1
+        })
 }
 
 fn is_mcp_tool_name(name: &str) -> bool {
@@ -749,6 +760,23 @@ overdue = "within_grace"
 
         task.policy.tools.clear();
         assert!(!supports_freebsd_capsicum_task(&task));
+    }
+
+    #[test]
+    fn openbsd_scheduled_profile_requires_single_process_offline_filesystem_tools() {
+        let mut task = parse(VALID).expect("task parses").tasks.remove(0);
+        task.policy.tools.retain(|grant| grant.name == "read");
+        task.policy.tools[0].process_count = 1;
+        assert!(supports_openbsd_pledge_task(&task));
+
+        task.policy.tools[0].process_count = 2;
+        assert!(!supports_openbsd_pledge_task(&task));
+
+        task.policy.tools[0].process_count = 1;
+        task.policy.tools[0]
+            .egress
+            .push(EgressGrant { host: "example.com".to_owned(), ports: vec![443] });
+        assert!(!supports_openbsd_pledge_task(&task));
     }
 
     #[test]

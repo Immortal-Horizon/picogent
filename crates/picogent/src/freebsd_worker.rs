@@ -200,7 +200,7 @@ impl CapsicumExecutor {
             if policy
                 .tools
                 .iter()
-                .any(|grant| !crate::scheduled_tasks::supports_freebsd_capsicum_tool(&grant.name))
+                .any(|grant| !crate::scheduled_tasks::is_bsd_filesystem_tool(&grant.name))
                 || !policy.egress.is_empty()
             {
                 return Err(
@@ -251,7 +251,7 @@ impl CapsicumExecutor {
             );
         }
         if capabilities.task_policy.is_some()
-            && (!crate::scheduled_tasks::supports_freebsd_capsicum_tool(tool.name())
+            && (!crate::scheduled_tasks::is_bsd_filesystem_tool(tool.name())
                 || !request.capabilities.egress.is_empty())
         {
             return Err(

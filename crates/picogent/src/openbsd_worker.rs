@@ -117,6 +117,17 @@ impl OpenBsdExecutor {
         input: serde_json::Value,
         capabilities: ToolExecutionCapabilities,
     ) -> Result<ToolOutput, String> {
+        if let Some(policy) = &capabilities.task_policy {
+            if policy.tools.iter().any(|grant| {
+                !crate::scheduled_tasks::is_bsd_filesystem_tool(&grant.name)
+                    || grant.process_count != 1
+            }) || !policy.egress.is_empty()
+            {
+                return Err(
+                    "OpenBSD scheduled runs require built-in filesystem tools, no egress, and process_count = 1".into(),
+                );
+            }
+        }
         let worker = tool
             .worker_spec()
             .ok_or_else(|| format!("tool `{}` has no worker contract", tool.name()))?;
