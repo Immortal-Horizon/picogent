@@ -233,7 +233,7 @@ impl WindowsWorkerProcess {
 
 /// Start Picogent's own worker executable suspended in the registered
 /// AppContainer, attach it to a kill-on-close job, and resume only after the
-/// token, workspace ACL, and loopback policy have been checked.
+/// token, workspace denial, and loopback policy have been checked.
 pub(crate) fn spawn_worker(
     sid: &str,
     workspace: &std::path::Path,
@@ -273,7 +273,6 @@ pub(crate) fn spawn_worker(
         sid,
         &image,
         &workspace,
-        access,
         &scratch,
         broker_pipe,
         memory_bytes,
@@ -299,7 +298,6 @@ fn launch_appcontainer_image(
     sid: &str,
     image: &std::path::Path,
     workspace: &std::path::Path,
-    access: neurust::tool::worker::WorkspaceAccess,
     scratch: &std::path::Path,
     broker_pipe: Option<&str>,
     memory_bytes: u64,
@@ -399,7 +397,7 @@ fn launch_appcontainer_image(
             startup.lpAttributeList = list;
             let mut process_info = PROCESS_INFORMATION::default();
             let executable: Vec<_> = image.as_os_str().encode_wide().chain(Some(0)).collect();
-            let environment = worker_environment(workspace, scratch, broker_pipe)?;
+            let environment = worker_environment(scratch, broker_pipe)?;
             if unsafe {
                 CreateProcessW(
                     executable.as_ptr(),
@@ -434,7 +432,7 @@ fn launch_appcontainer_image(
                 } else if assigned == 0 {
                     Err(io::Error::other("worker created outside its job"))
                 } else {
-                    verify_container_token(&process, container, sid, workspace, access)
+                    verify_container_token(&process, container, sid, workspace)
                 };
             if let Err(error) = verification {
                 unsafe { TerminateProcess(process.as_raw_handle(), 1) };
@@ -487,7 +485,6 @@ fn create_worker_pipe() -> io::Result<(OwnedHandle, OwnedHandle)> {
 }
 
 fn worker_environment(
-    workspace: &std::path::Path,
     scratch: &std::path::Path,
     broker_pipe: Option<&str>,
 ) -> io::Result<Vec<u16>> {
@@ -504,7 +501,6 @@ fn worker_environment(
             std::env::var_os("SystemRoot")
                 .ok_or_else(|| io::Error::other("Windows SystemRoot is unavailable"))?,
         ),
-        ("NEURUST_WORKSPACE_ROOT".to_owned(), workspace.as_os_str().to_owned()),
         ("NEURUST_WORKER_SCRATCH".to_owned(), scratch.as_os_str().to_owned()),
     ];
     if let Some(pipe) = broker_pipe {
@@ -675,13 +671,7 @@ fn with_verified_image(
                 } else if assigned == 0 {
                     Err(io::Error::other("worker created outside its job"))
                 } else {
-                    verify_container_token(
-                        &child,
-                        container,
-                        sid,
-                        workspace,
-                        neurust::tool::worker::WorkspaceAccess::ReadOnly,
-                    )
+                    verify_container_token(&child, container, sid, workspace)
                 };
             let outcome = verification.and_then(|()| verified(&child, &thread));
             if unsafe { WaitForSingleObject(child.as_raw_handle(), 0) } != WAIT_OBJECT_0
@@ -712,7 +702,6 @@ fn verify_container_token(
     expected: windows_sys::Win32::Security::PSID,
     sid: &str,
     workspace: &std::path::Path,
-    access: neurust::tool::worker::WorkspaceAccess,
 ) -> io::Result<()> {
     use windows_sys::Win32::Security::*;
     use windows_sys::Win32::System::Threading::OpenProcessToken;
@@ -768,7 +757,7 @@ fn verify_container_token(
     if !package_read_allowed(&duplicate, sid)? || package_read_allowed(&duplicate, "AC")? {
         return Err(io::Error::other("worker token does not isolate package-specific ACL grants"));
     }
-    verify_directory_access(&duplicate, workspace, access)?;
+    verify_no_directory_access(&duplicate, workspace)?;
     verify_no_loopback_exemption(expected)
 }
 
@@ -825,59 +814,68 @@ fn check_exempt_sid(
     Ok(())
 }
 
-fn verify_directory_access(
-    token: &OwnedHandle,
-    workspace: &std::path::Path,
-    access: neurust::tool::worker::WorkspaceAccess,
-) -> io::Result<()> {
+fn verify_no_directory_access(token: &OwnedHandle, workspace: &std::path::Path) -> io::Result<()> {
+    use std::os::windows::fs::MetadataExt;
     use std::os::windows::fs::OpenOptionsExt;
     use windows_sys::Win32::Foundation::LocalFree;
     use windows_sys::Win32::Security::{
         Authorization::{GetSecurityInfo, SE_FILE_OBJECT},
         DACL_SECURITY_INFORMATION, GROUP_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION,
     };
-    use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_BACKUP_SEMANTICS, READ_CONTROL};
-    let directory = std::fs::OpenOptions::new()
-        .access_mode(READ_CONTROL)
-        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
-        .open(workspace)?;
-    let mut descriptor = ptr::null_mut();
-    let status = unsafe {
-        GetSecurityInfo(
-            directory.as_raw_handle(),
-            SE_FILE_OBJECT,
-            DACL_SECURITY_INFORMATION | OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION,
-            ptr::null_mut(),
-            ptr::null_mut(),
-            ptr::null_mut(),
-            ptr::null_mut(),
-            &mut descriptor,
-        )
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+        FILE_GENERIC_READ, FILE_GENERIC_WRITE, READ_CONTROL,
     };
-    if status != 0 {
-        return Err(io::Error::from_raw_os_error(status as i32));
+
+    fn check_path(token: &OwnedHandle, path: &std::path::Path, directory: bool) -> io::Result<()> {
+        let metadata = std::fs::symlink_metadata(path)?;
+        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "workspace reparse points require brokered resolution",
+            ));
+        }
+        let flags =
+            FILE_FLAG_OPEN_REPARSE_POINT | if directory { FILE_FLAG_BACKUP_SEMANTICS } else { 0 };
+        let handle =
+            std::fs::OpenOptions::new().access_mode(READ_CONTROL).custom_flags(flags).open(path)?;
+        let mut descriptor = ptr::null_mut();
+        let status = unsafe {
+            GetSecurityInfo(
+                handle.as_raw_handle(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION | OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                &mut descriptor,
+            )
+        };
+        if status != 0 {
+            return Err(io::Error::from_raw_os_error(status as i32));
+        }
+        let read_allowed = descriptor_allows(token, descriptor, FILE_GENERIC_READ);
+        let write_allowed = descriptor_allows(token, descriptor, FILE_GENERIC_WRITE);
+        unsafe { LocalFree(descriptor) };
+        if read_allowed? || write_allowed? {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "AppContainer worker has direct workspace access; all workspace I/O must use the daemon broker",
+            ));
+        }
+        drop(handle);
+        if directory {
+            for entry in std::fs::read_dir(path)? {
+                let entry = entry?;
+                let entry_type = entry.file_type()?;
+                check_path(token, &entry.path(), entry_type.is_dir())?;
+            }
+        }
+        Ok(())
     }
-    use windows_sys::Win32::Storage::FileSystem::{FILE_GENERIC_READ, FILE_GENERIC_WRITE};
-    let read_allowed = descriptor_allows(token, descriptor, FILE_GENERIC_READ);
-    let write_allowed = descriptor_allows(token, descriptor, FILE_GENERIC_WRITE);
-    unsafe { LocalFree(descriptor) };
-    let read_allowed = read_allowed?;
-    let write_allowed = write_allowed?;
-    let valid = match access {
-        neurust::tool::worker::WorkspaceAccess::ReadOnly => read_allowed && !write_allowed,
-        neurust::tool::worker::WorkspaceAccess::ReadWrite => read_allowed && write_allowed,
-        // TargetWrite launch is rejected until the exact target ACL can be
-        // checked. The workspace root itself must not carry write access.
-        neurust::tool::worker::WorkspaceAccess::TargetWrite => read_allowed && !write_allowed,
-        neurust::tool::worker::WorkspaceAccess::None => !read_allowed && !write_allowed,
-    };
-    if !valid {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "workspace ACL does not match the worker's admitted access level",
-        ));
-    }
-    Ok(())
+
+    check_path(token, workspace, true)
 }
 
 fn package_read_allowed(token: &OwnedHandle, trustee: &str) -> io::Result<bool> {
@@ -948,14 +946,11 @@ mod tests {
     #[test]
     fn worker_environment_uses_picogent_broker_key() {
         let workspace = tempfile::tempdir().unwrap();
-        let environment = worker_environment(
-            workspace.path(),
-            workspace.path(),
-            Some(r"\\.\pipe\picogent\worker-test"),
-        )
-        .unwrap();
+        let environment =
+            worker_environment(workspace.path(), Some(r"\\.\pipe\picogent\worker-test")).unwrap();
         let decoded = String::from_utf16_lossy(&environment);
         assert!(decoded.contains("PICOGENT_WORKER_EGRESS_PIPE="));
+        assert!(!decoded.contains("NEURUST_WORKSPACE_ROOT="));
         assert!(!decoded.contains("NEURUST_EGRESS_PIPE="));
     }
 
@@ -1141,17 +1136,6 @@ mod tests {
         }
         let _profile_cleanup = ProfileCleanup(name.clone());
         let sid = workspace_sid(workspace.path()).expect("worker SID");
-        let grant = Command::new(
-            std::path::PathBuf::from(std::env::var_os("SystemRoot").expect("SystemRoot"))
-                .join("System32")
-                .join("icacls.exe"),
-        )
-        .arg(workspace.path())
-        .args(["/grant", &format!("*{sid}:(OI)(CI)(RX)")])
-        .output()
-        .expect("grant read-only workspace access");
-        assert!(grant.status.success(), "{}", String::from_utf8_lossy(&grant.stderr));
-
         let worker = spawn_worker(
             &sid,
             workspace.path(),
@@ -1195,6 +1179,70 @@ mod tests {
         stderr.read_to_string(&mut errors).expect("read worker stderr");
         assert_eq!(exit_code, 0, "worker failed: {errors}\n{output}");
         drop(job);
+    }
+
+    #[test]
+    fn appcontainer_worker_rejects_nested_workspace_acl() {
+        use windows_sys::Win32::Security::{
+            FreeSid,
+            Isolation::{CreateAppContainerProfile, DeleteAppContainerProfile},
+        };
+
+        let workspace = tempfile::tempdir().expect("workspace directory");
+        let protected_file = workspace.path().join("private.txt");
+        std::fs::write(&protected_file, b"private").expect("workspace file");
+        let name = profile_name(workspace.path()).expect("profile name");
+        let mut profile_sid = ptr::null_mut();
+        let created = unsafe {
+            CreateAppContainerProfile(
+                name.as_ptr(),
+                name.as_ptr(),
+                name.as_ptr(),
+                ptr::null(),
+                0,
+                &mut profile_sid,
+            )
+        };
+        assert_eq!(created, 0, "cannot create worker profile: {created:#x}");
+        unsafe { FreeSid(profile_sid) };
+        struct ProfileCleanup(Vec<u16>);
+        impl Drop for ProfileCleanup {
+            fn drop(&mut self) {
+                // SAFETY: this test owns the profile identified by this name.
+                unsafe { DeleteAppContainerProfile(self.0.as_ptr()) };
+            }
+        }
+        let _profile_cleanup = ProfileCleanup(name);
+        let sid = workspace_sid(workspace.path()).expect("worker SID");
+        let grant = Command::new(
+            std::path::PathBuf::from(std::env::var_os("SystemRoot").expect("SystemRoot"))
+                .join("System32")
+                .join("icacls.exe"),
+        )
+        .arg(&protected_file)
+        .args(["/grant", &format!("*{sid}:R")])
+        .output()
+        .expect("grant nested workspace access");
+        assert!(grant.status.success(), "{}", String::from_utf8_lossy(&grant.stderr));
+
+        let error = match spawn_worker(
+            &sid,
+            workspace.path(),
+            neurust::tool::worker::WorkspaceAccess::ReadOnly,
+            workspace.path(),
+            None,
+            256 * 1024 * 1024,
+            1,
+        ) {
+            Ok(worker) => {
+                worker.terminate_and_reap().expect("stop unsafe worker");
+                panic!("worker must reject a nested direct workspace ACL");
+            }
+            Err(error) => error,
+        };
+
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert!(error.to_string().contains("direct workspace access"));
     }
 
     #[test]
