@@ -49,10 +49,15 @@ pub mod settings;
 mod system_daemon;
 pub mod theme;
 pub mod tui;
+// Worker broker adoption owns the inherited handles provisioned by the Windows launcher.
+#[cfg_attr(windows, allow(unsafe_code))]
 mod worker_broker;
 pub use worker_broker::PicogentWorkerBrokerConnector;
+
 #[cfg(windows)]
 mod windows_executor;
+#[cfg(windows)]
+mod worker_pipe_mux;
 #[cfg(windows)]
 pub use windows_executor::WindowsSandboxExecutor;
 #[cfg(windows)]

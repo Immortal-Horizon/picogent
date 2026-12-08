@@ -188,7 +188,6 @@ pub(crate) fn verify_launch(sid: &str, workspace: &std::path::Path) -> io::Resul
         workspace,
         neurust::tool::worker::WorkspaceAccess::ReadOnly,
         workspace,
-        None,
         256 * 1024 * 1024,
         1,
     )?;
@@ -239,6 +238,7 @@ pub(crate) struct WindowsWorkerProcess {
     pub(crate) stdout: OwnedHandle,
     pub(crate) stderr: OwnedHandle,
     workspace_broker: Option<(OwnedHandle, OwnedHandle)>,
+    egress_broker: Option<(OwnedHandle, OwnedHandle)>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -253,7 +253,7 @@ pub(crate) struct WindowsWorkerLaunch {
     pub(crate) workspace: std::path::PathBuf,
     pub(crate) access: neurust::tool::worker::WorkspaceAccess,
     pub(crate) scratch: std::path::PathBuf,
-    pub(crate) broker_pipe: Option<String>,
+    pub(crate) egress_broker: bool,
     pub(crate) memory_bytes: u64,
     pub(crate) process_count: u32,
     pub(crate) workspace_isolation: WorkspaceIsolation,
@@ -308,6 +308,15 @@ impl WindowsWorkerProcess {
         })))
     }
 
+    pub(crate) fn take_egress_broker(&mut self) -> Option<(tokio::fs::File, tokio::fs::File)> {
+        self.egress_broker.take().map(|(reader, writer)| {
+            (
+                tokio::fs::File::from_std(std::fs::File::from(reader)),
+                tokio::fs::File::from_std(std::fs::File::from(writer)),
+            )
+        })
+    }
+
     pub(crate) fn terminate_and_reap(self) -> io::Result<()> {
         use windows_sys::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
         use windows_sys::Win32::System::Threading::WaitForSingleObject;
@@ -342,7 +351,6 @@ pub(crate) fn spawn_worker(
     workspace: &std::path::Path,
     access: neurust::tool::worker::WorkspaceAccess,
     scratch: &std::path::Path,
-    broker_pipe: Option<&str>,
     memory_bytes: u64,
     process_count: u32,
 ) -> io::Result<WindowsWorkerProcess> {
@@ -353,7 +361,7 @@ pub(crate) fn spawn_worker(
         workspace: workspace.to_path_buf(),
         access,
         scratch: scratch.to_path_buf(),
-        broker_pipe: broker_pipe.map(str::to_owned),
+        egress_broker: false,
         memory_bytes,
         process_count,
         workspace_isolation: WorkspaceIsolation::Brokered,
@@ -370,16 +378,6 @@ pub(crate) fn spawn_worker_for_image(
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "worker workspace and scratch paths must be directories",
-        ));
-    }
-    if let Some(pipe) = launch.broker_pipe.as_deref()
-        && (!pipe.starts_with(r"\\.\pipe\picogent\")
-            || pipe.chars().any(char::is_control)
-            || pipe.len() > 240)
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "worker egress pipe must use Picogent's private named-pipe namespace",
         ));
     }
     let mut command_line = quote_worker_command_line(&launch.image);
@@ -415,7 +413,7 @@ fn launch_appcontainer_image(
     let workspace = launch.workspace.as_path();
     let access = launch.access;
     let scratch = launch.scratch.as_path();
-    let broker_pipe = launch.broker_pipe.as_deref();
+    let egress_enabled = launch.egress_broker;
     let workspace_isolation = launch.workspace_isolation;
     let job = create_worker_job(launch.memory_bytes, launch.process_count)?;
     let job_handle = job.as_raw_handle();
@@ -430,6 +428,16 @@ fn launch_appcontainer_image(
         let (request_reader, request_writer) = create_worker_pipe()?;
         let (response_reader, response_writer) = create_worker_pipe()?;
         Some(((request_reader, request_writer), (response_reader, response_writer)))
+    };
+    let egress_broker = if egress_enabled {
+        let (worker_to_host_reader, worker_to_host_writer) = create_worker_pipe()?;
+        let (host_to_worker_reader, host_to_worker_writer) = create_worker_pipe()?;
+        Some((
+            (worker_to_host_reader, worker_to_host_writer),
+            (host_to_worker_reader, host_to_worker_writer),
+        ))
+    } else {
+        None
     };
     for handle in [&mut parent_stdin, &mut parent_stdout, &mut parent_stderr] {
         // SAFETY: each handle is a live owned pipe endpoint; only the parent ends must be non-inheritable.
@@ -449,6 +457,18 @@ fn launch_appcontainer_image(
             } == 0;
             request_denied || response_denied
         })
+    {
+        return Err(io::Error::last_os_error());
+    }
+    if let Some(((worker_to_host_reader, _), (_, host_to_worker_writer))) = egress_broker.as_ref()
+        && (unsafe {
+            // SAFETY: this endpoint remains daemon-owned and must not inherit into the worker.
+            SetHandleInformation(worker_to_host_reader.as_raw_handle(), HANDLE_FLAG_INHERIT, 0)
+        } == 0
+            || unsafe {
+                // SAFETY: this endpoint remains daemon-owned and must not inherit into the worker.
+                SetHandleInformation(host_to_worker_writer.as_raw_handle(), HANDLE_FLAG_INHERIT, 0)
+            } == 0)
     {
         return Err(io::Error::last_os_error());
     }
@@ -487,6 +507,12 @@ fn launch_appcontainer_image(
             if let Some(((_, request_writer), (response_reader, _))) = workspace_broker.as_ref() {
                 inherited_handles.push(request_writer.as_raw_handle());
                 inherited_handles.push(response_reader.as_raw_handle());
+            }
+            if let Some(((_, worker_to_host_writer), (host_to_worker_reader, _))) =
+                egress_broker.as_ref()
+            {
+                inherited_handles.push(worker_to_host_writer.as_raw_handle());
+                inherited_handles.push(host_to_worker_reader.as_raw_handle());
             }
             for (attribute, value, len) in [
                 (
@@ -543,6 +569,13 @@ fn launch_appcontainer_image(
                 workspace_broker.as_ref().map(|((_, request), (response, _))| {
                     (request.as_raw_handle() as usize, response.as_raw_handle() as usize)
                 });
+            let egress_handles =
+                egress_broker.as_ref().map(|((_, worker_to_host), (host_to_worker, _))| {
+                    (
+                        host_to_worker.as_raw_handle() as usize,
+                        worker_to_host.as_raw_handle() as usize,
+                    )
+                });
             let working_directory =
                 (workspace_isolation == WorkspaceIsolation::DirectAcl).then(|| {
                     appcontainer_workspace_path(workspace)
@@ -555,8 +588,8 @@ fn launch_appcontainer_image(
                 working_directory.as_ref().map_or(ptr::null(), |directory| directory.as_ptr());
             let environment = worker_environment(
                 scratch,
-                broker_pipe,
                 workspace_handles,
+                egress_handles,
                 (workspace_isolation == WorkspaceIsolation::DirectAcl).then_some(workspace),
             )?;
             // SAFETY: all strings, structures, handles, and the mutable command line remain alive and valid through the call.
@@ -587,6 +620,18 @@ fn launch_appcontainer_image(
             let process = unsafe { OwnedHandle::from_raw_handle(process_info.hProcess) };
             // SAFETY: successful CreateProcessW returned a distinct owned primary-thread handle.
             let thread = unsafe { OwnedHandle::from_raw_handle(process_info.hThread) };
+            for handle in &inherited_handles {
+                // SAFETY: each listed handle is still live in the daemon process; after creation
+                // only the new worker should retain an inherited copy.
+                if unsafe { SetHandleInformation(*handle, HANDLE_FLAG_INHERIT, 0) } == 0 {
+                    let error = io::Error::last_os_error();
+                    // SAFETY: the process was created suspended and must stop if handle cleanup fails.
+                    unsafe { TerminateProcess(process.as_raw_handle(), 1) };
+                    // SAFETY: `process` remains live while the suspended worker is reaped.
+                    unsafe { WaitForSingleObject(process.as_raw_handle(), 5000) };
+                    return Err(error);
+                }
+            }
             let mut assigned = 0;
             let verification =
                 // SAFETY: `process` is live and `assigned` is writable BOOL storage.
@@ -635,6 +680,11 @@ fn launch_appcontainer_image(
                 workspace_broker: workspace_broker.map(
                     |((request_reader, _), (_, response_writer))| (request_reader, response_writer),
                 ),
+                egress_broker: egress_broker.map(
+                    |((worker_to_host_reader, _), (_, host_to_worker_writer))| {
+                        (worker_to_host_reader, host_to_worker_writer)
+                    },
+                ),
             })
         })();
         // SAFETY: the attribute list was initialized successfully and `storage` is still alive.
@@ -668,8 +718,8 @@ pub(crate) fn create_worker_pipe() -> io::Result<(OwnedHandle, OwnedHandle)> {
 
 fn worker_environment(
     scratch: &std::path::Path,
-    broker_pipe: Option<&str>,
     workspace_handles: Option<(usize, usize)>,
+    egress_handles: Option<(usize, usize)>,
     direct_workspace_root: Option<&std::path::Path>,
 ) -> io::Result<Vec<u16>> {
     use std::os::windows::ffi::OsStrExt;
@@ -687,9 +737,6 @@ fn worker_environment(
         ),
         ("NEURUST_WORKER_SCRATCH".to_owned(), scratch.as_os_str().to_owned()),
     ];
-    if let Some(pipe) = broker_pipe {
-        variables.push(("PICOGENT_WORKER_EGRESS_PIPE".to_owned(), pipe.into()));
-    }
     if let Some((request, response)) = workspace_handles {
         variables.push((
             crate::workspace_broker::REQUEST_HANDLE_ENV.to_owned(),
@@ -699,6 +746,10 @@ fn worker_environment(
             crate::workspace_broker::RESPONSE_HANDLE_ENV.to_owned(),
             response.to_string().into(),
         ));
+    }
+    if let Some((read, write)) = egress_handles {
+        variables.push(("PICOGENT_EGRESS_READ_HANDLE".to_owned(), read.to_string().into()));
+        variables.push(("PICOGENT_EGRESS_WRITE_HANDLE".to_owned(), write.to_string().into()));
     }
     if let Some(root) = direct_workspace_root {
         variables.push(("PICOGENT_WORKER_DIRECT_WORKSPACE".to_owned(), "1".into()));
@@ -1321,17 +1372,14 @@ mod tests {
     use windows_sys::Win32::System::Threading::WaitForSingleObject;
 
     #[test]
-    fn worker_environment_uses_picogent_broker_key() {
+    fn worker_environment_carries_only_inherited_private_broker_handles() {
         let workspace = tempfile::tempdir().unwrap();
-        let environment = worker_environment(
-            workspace.path(),
-            Some(r"\\.\pipe\picogent\worker-test"),
-            Some((123, 456)),
-            None,
-        )
-        .unwrap();
+        let environment =
+            worker_environment(workspace.path(), Some((123, 456)), Some((789, 1011)), None)
+                .unwrap();
         let decoded = String::from_utf16_lossy(&environment);
-        assert!(decoded.contains("PICOGENT_WORKER_EGRESS_PIPE="));
+        assert!(decoded.contains("PICOGENT_EGRESS_READ_HANDLE=789"));
+        assert!(decoded.contains("PICOGENT_EGRESS_WRITE_HANDLE=1011"));
         assert!(!decoded.contains("NEURUST_WORKSPACE_ROOT="));
         assert!(!decoded.contains("NEURUST_EGRESS_PIPE="));
         assert!(decoded.contains("PICOGENT_WORKER_WORKSPACE_REQUEST_HANDLE=123"));
@@ -1577,7 +1625,6 @@ mod tests {
             workspace.path(),
             neurust::tool::worker::WorkspaceAccess::ReadOnly,
             workspace.path(),
-            None,
             256 * 1024 * 1024,
             1,
         )
@@ -1673,7 +1720,6 @@ mod tests {
             workspace.path(),
             neurust::tool::worker::WorkspaceAccess::ReadOnly,
             workspace.path(),
-            None,
             256 * 1024 * 1024,
             1,
         ) {
@@ -1729,7 +1775,6 @@ mod tests {
             workspace.path(),
             neurust::tool::worker::WorkspaceAccess::None,
             workspace.path(),
-            None,
             256 * 1024 * 1024,
             1,
         )
@@ -1794,7 +1839,7 @@ mod tests {
             workspace: workspace.path().to_path_buf(),
             access: neurust::tool::worker::WorkspaceAccess::ReadWrite,
             scratch: workspace.path().to_path_buf(),
-            broker_pipe: None,
+            egress_broker: false,
             memory_bytes: 256 * 1024 * 1024,
             process_count: 1,
             workspace_isolation: WorkspaceIsolation::DirectAcl,
