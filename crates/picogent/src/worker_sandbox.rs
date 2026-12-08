@@ -41,6 +41,21 @@ impl neurust_tools::worker_runtime::WorkerRuntimeHost for LinuxWorkerRuntimeHost
     }
 }
 
+/// Runtime host for Picogent's offline FreeBSD Capsicum and OpenBSD workers.
+#[cfg(any(target_os = "freebsd", target_os = "openbsd"))]
+pub struct BsdWorkerRuntimeHost;
+
+#[cfg(any(target_os = "freebsd", target_os = "openbsd"))]
+impl neurust_tools::worker_runtime::WorkerRuntimeHost for BsdWorkerRuntimeHost {
+    fn prepare_broker_network(&self) -> Result<(), String> {
+        Err("Picogent's BSD worker profiles do not provide brokered egress".into())
+    }
+
+    fn worker_workspace_root(&self) -> Option<PathBuf> {
+        Some(PathBuf::from("/workspace"))
+    }
+}
+
 #[cfg(target_os = "linux")]
 #[allow(unsafe_code)]
 fn enable_worker_loopback() -> Result<(), String> {
