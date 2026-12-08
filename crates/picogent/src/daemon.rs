@@ -397,9 +397,32 @@ fn task_status_rows(
                     .filter(|grant| grant.allow_sensitive_reads)
                     .map(|grant| grant.name.clone())
                     .collect::<Vec<_>>(),
+                "platform_profile_warning": freebsd_task_profile_warning(&task),
             }))
         })
         .collect()
+}
+
+fn freebsd_task_profile_warning(
+    task: &crate::scheduled_tasks::TaskDefinition,
+) -> Option<&'static str> {
+    #[cfg(target_os = "freebsd")]
+    {
+        if crate::scheduled_tasks::supports_freebsd_capsicum_task(task) {
+            Some(
+                "filesystem-only Capsicum profile: worker-created network sockets are not blocked; per-worker PID ceilings are unavailable",
+            )
+        } else {
+            Some(
+                "unavailable on FreeBSD: scheduled runs support only built-in filesystem tools with no egress",
+            )
+        }
+    }
+    #[cfg(not(target_os = "freebsd"))]
+    {
+        let _ = task;
+        None
+    }
 }
 
 fn task_run_status_rows(runs: Vec<neurust_store::scheduled_tasks::Run>) -> Vec<serde_json::Value> {
@@ -461,8 +484,7 @@ async fn verified_worker_backend_status() -> Result<(), String> {
     }
     #[cfg(target_os = "freebsd")]
     {
-        crate::freebsd_worker::verify_kernel()?;
-        Err("scheduled worker tasks require destination-scoped Linux network isolation".into())
+        crate::freebsd_worker::verify_kernel()
     }
     #[cfg(target_os = "openbsd")]
     {
@@ -680,11 +702,12 @@ async fn execute_claimed_task(
     use neurust_store::scheduled_tasks::RunState;
 
     let fail = |error: String| Some((RunState::Failed, Some(error)));
-    if !cfg!(target_os = "linux") {
+    if !cfg!(any(target_os = "linux", target_os = "freebsd")) {
         let _ = (&state, &claim, &shutdown);
-        return fail("scheduled execution requires the verified Linux worker sandbox".to_owned());
+        return fail(
+            "scheduled execution is available only with the Linux worker sandbox or the FreeBSD filesystem-only Capsicum profile".to_owned(),
+        );
     }
-
     let definitions = match state.store.task_generation(claim.run.generation) {
         Ok(definitions) => definitions,
         Err(error) => return fail(error.to_string()),
@@ -703,6 +726,13 @@ async fn execute_claimed_task(
         }
     };
     let task = stored_task.task;
+    #[cfg(target_os = "freebsd")]
+    if !crate::scheduled_tasks::supports_freebsd_capsicum_task(&task) {
+        return fail(format!(
+            "task {:?} is unavailable on FreeBSD: Capsicum scheduled runs are limited to built-in filesystem tools without egress; worker-created sockets are not blocked and per-worker PID ceilings are unavailable",
+            task.id
+        ));
+    }
     if task
         .policy
         .tools
@@ -6339,7 +6369,7 @@ fn worker_sandbox_warning() -> Option<&'static str> {
     #[cfg(target_os = "freebsd")]
     {
         Some(
-            "FreeBSD is using the limited Capsicum-only profile: read, glob, grep, write, edit, and patch workers are confined to one workspace capability; hard-link writes require approval. Direct worker-created network sockets are not blocked, brokered egress and scheduled worker tasks are unavailable, and per-worker PID ceilings are unavailable.",
+            "FreeBSD is using the limited Capsicum-only profile: read, glob, grep, write, edit, and patch workers are confined to one workspace capability; hard-link writes require approval. Scheduled runs are limited to those filesystem tools. Worker-created network sockets are not blocked, brokered egress is unavailable, and per-worker PID ceilings are unavailable.",
         )
     }
     #[cfg(target_os = "openbsd")]
@@ -6756,6 +6786,9 @@ pub async fn schedule_status() -> Result<(), String> {
                 .map(|time| time.to_rfc3339())
                 .unwrap_or_else(|| "none".to_owned());
             println!("  {id}: {enabled}; {cron} ({timezone}); next {next}");
+            if let Some(warning) = task["platform_profile_warning"].as_str() {
+                println!("    warning: {warning}");
+            }
         }
     }
     if let Some(runs) = response.data["recent_runs"].as_array() {

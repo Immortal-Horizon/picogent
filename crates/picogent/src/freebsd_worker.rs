@@ -2,8 +2,9 @@
 //!
 //! Capsicum constrains namespace lookup and descriptor rights, but it does not
 //! prevent a process from creating new network sockets. This backend therefore
-//! exposes a labeled interactive profile without brokered egress; it never
-//! claims direct-network isolation or serves scheduled tasks.
+//! exposes a labeled filesystem-only profile without brokered egress. The
+//! profile does not block worker-created sockets or enforce per-worker PID
+//! ceilings, so scheduled use is restricted to built-in filesystem tools.
 
 use capsicum::CapRights;
 use futures_util::future::BoxFuture;
@@ -175,7 +176,7 @@ pub(crate) fn verify_kernel() -> Result<(), String> {
         tracing::warn!(
             target: "picogent::sandbox",
             backend = BACKEND_ID,
-            "FreeBSD Capsicum-only profile is active: worker-created network sockets are not blocked, egress grants and scheduled worker tasks are unavailable, and per-worker PID ceilings are unavailable"
+            "FreeBSD Capsicum-only profile is active: scheduled tasks are limited to built-in filesystem tools; worker-created network sockets are not blocked, egress grants are unavailable, and per-worker PID ceilings are unavailable"
         );
     }
     Ok(())
@@ -192,10 +193,21 @@ impl CapsicumExecutor {
         input: serde_json::Value,
         capabilities: ToolExecutionCapabilities,
     ) -> Result<ToolOutput, String> {
-        if capabilities.task_policy.is_some() {
-            return Err(
-                "scheduled tools require destination-scoped network isolation unavailable in the Capsicum-only profile".into(),
-            );
+        if capabilities.system_tool_ceiling.require_strong_sandbox {
+            return Err("administrator policy requires a strong sandbox; the FreeBSD Capsicum-only profile does not block worker-created network sockets or enforce per-worker PID ceilings".into());
+        }
+        if let Some(policy) = &capabilities.task_policy {
+            if policy
+                .tools
+                .iter()
+                .any(|grant| !crate::scheduled_tasks::supports_freebsd_capsicum_tool(&grant.name))
+                || !policy.egress.is_empty()
+            {
+                return Err(
+                    "FreeBSD scheduled runs support only built-in filesystem tools without egress"
+                        .into(),
+                );
+            }
         }
         let worker = tool
             .worker_spec()
@@ -236,6 +248,15 @@ impl CapsicumExecutor {
         {
             return Err(
                 "FreeBSD Capsicum workers require one workspace root and no network grant".into()
+            );
+        }
+        if capabilities.task_policy.is_some()
+            && (!crate::scheduled_tasks::supports_freebsd_capsicum_tool(tool.name())
+                || !request.capabilities.egress.is_empty())
+        {
+            return Err(
+                "FreeBSD scheduled runs support only built-in filesystem tools without egress"
+                    .into(),
             );
         }
 

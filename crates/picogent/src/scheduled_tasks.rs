@@ -20,11 +20,31 @@ const VERIFIED_SCHEDULED_TOOLS: &[&str] = &[
     "browser",
     "sandbox",
 ];
+const FREEBSD_CAPSICUM_SCHEDULED_TOOLS: &[&str] =
+    &["read", "glob", "grep", "write", "edit", "patch"];
 
 /// Whether a task grant names a tool with a verified isolated execution route.
 #[must_use]
 pub fn has_verified_scheduled_backend(name: &str) -> bool {
     VERIFIED_SCHEDULED_TOOLS.contains(&name) || is_mcp_tool_name(name)
+}
+
+/// Whether a task can run with FreeBSD's weaker, filesystem-only Capsicum
+/// profile. Network and process-count controls are unavailable there.
+#[must_use]
+pub fn supports_freebsd_capsicum_task(task: &TaskDefinition) -> bool {
+    !task.policy.tools.is_empty()
+        && task
+            .policy
+            .tools
+            .iter()
+            .all(|grant| supports_freebsd_capsicum_tool(&grant.name) && grant.egress.is_empty())
+}
+
+/// Whether a single tool grant is within the FreeBSD filesystem-only profile.
+#[must_use]
+pub fn supports_freebsd_capsicum_tool(name: &str) -> bool {
+    FREEBSD_CAPSICUM_SCHEDULED_TOOLS.contains(&name)
 }
 
 fn is_mcp_tool_name(name: &str) -> bool {
@@ -710,6 +730,25 @@ overdue = "within_grace"
         assert!(!has_verified_scheduled_backend("mcp__"));
         assert!(!has_verified_scheduled_backend("mcp__docs"));
         assert!(!has_verified_scheduled_backend("mcp__docs__"));
+    }
+
+    #[test]
+    fn capsicum_scheduled_profile_accepts_only_offline_filesystem_tools() {
+        let mut task = parse(VALID).expect("task parses").tasks.remove(0);
+        task.policy.tools.retain(|grant| grant.name == "read");
+        assert!(supports_freebsd_capsicum_task(&task));
+
+        task.policy.tools[0].name = "shell".to_owned();
+        assert!(!supports_freebsd_capsicum_task(&task));
+
+        task.policy.tools[0].name = "read".to_owned();
+        task.policy.tools[0]
+            .egress
+            .push(EgressGrant { host: "example.com".to_owned(), ports: vec![443] });
+        assert!(!supports_freebsd_capsicum_task(&task));
+
+        task.policy.tools.clear();
+        assert!(!supports_freebsd_capsicum_task(&task));
     }
 
     #[test]
