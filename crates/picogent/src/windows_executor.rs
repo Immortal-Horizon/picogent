@@ -690,9 +690,9 @@ fn validate_egress_runtime(
     tool: &str,
     destinations: &[neurust::tool::NetworkDestination],
 ) -> Result<(), String> {
-    if destinations.is_empty() {
-        Ok(())
-    } else if matches!(tool, neurust_tools::worker::WEBFETCH | neurust_tools::worker::WEBSEARCH) {
+    if destinations.is_empty()
+        || matches!(tool, neurust_tools::worker::WEBFETCH | neurust_tools::worker::WEBSEARCH)
+    {
         Ok(())
     } else {
         Err(

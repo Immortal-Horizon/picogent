@@ -1801,12 +1801,9 @@ mod tests {
         )
         .expect("start worker without a workspace ACL grant");
         worker.abort().expect("signal worker job to stop");
-        // SAFETY: the worker owns this process handle while waiting for job termination.
-        assert_eq!(
-            unsafe { WaitForSingleObject(worker.process.as_raw_handle(), 5000) },
-            WAIT_OBJECT_0,
-            "worker did not stop after abort"
-        );
+        // SAFETY: worker.process is the live process handle owned by worker.
+        let exit = unsafe { WaitForSingleObject(worker.process.as_raw_handle(), 5000) };
+        assert_eq!(exit, WAIT_OBJECT_0, "worker did not stop after abort");
         drop(worker);
     }
 
