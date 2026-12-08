@@ -122,15 +122,6 @@ fn container_egress_policy(
     Ok(Some(policy))
 }
 
-fn podman_name(runtime: Option<&str>) -> Result<&'static str, String> {
-    match runtime {
-        None | Some("podman") => Ok("podman"),
-        Some(_) => {
-            Err("the verified container route currently supports local rootless Podman only".into())
-        }
-    }
-}
-
 fn valid_image_id(value: &str) -> bool {
     let Some(digest) = value.strip_prefix("sha256:") else { return false };
     digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit())
@@ -869,7 +860,7 @@ async fn verified_runtime(request: &ContainerRunRequest, home: &Path) -> Result<
             "the Picogent daemon must not run as root for the rootless Podman sandbox".into()
         );
     }
-    let runtime_name = podman_name(request.runtime.as_deref())?;
+    let runtime_name = "podman";
     let runtime = crate::worker_sandbox::find_executable(runtime_name)?
         .canonicalize()
         .map_err(|error| format!("cannot resolve Podman executable: {error}"))?;
@@ -1559,7 +1550,6 @@ mod tests {
 
     fn request() -> ContainerRunRequest {
         ContainerRunRequest {
-            runtime: Some("podman".into()),
             image: "registry.example/runner:stable".into(),
             language: "sh".into(),
             argv: vec!["/bin/sh".into(), "-c".into(), "printf ok".into()],
@@ -1881,8 +1871,7 @@ mod tests {
     }
 
     #[test]
-    fn rootless_route_rejects_docker_and_mutable_image_ids() {
-        assert!(podman_name(Some("docker")).is_err());
+    fn immutable_image_ids_are_required() {
         assert!(!valid_image_id("alpine:latest"));
         assert!(!valid_image_id(&format!("sha256:{}", "g".repeat(64))));
         assert!(valid_image_id(&format!("sha256:{}", "a".repeat(64))));
@@ -1972,7 +1961,6 @@ mod tests {
             crate::paths::home(),
         ));
         let tool = neurust_tools::tool::sandbox::SandboxTool::new(neurust::config::SandboxConfig {
-            runtime: Some("podman".into()),
             image,
             language: "sh".into(),
             timeout_ms: 30_000,

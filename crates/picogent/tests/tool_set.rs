@@ -1,9 +1,9 @@
 //! Verify that the runtime builds one configured tool set for every front end.
 //!
 //! The container-backed `sandbox` settings remain in the loaded config, but the
-//! tool is removed from the model-visible registry until its host runtime has a
-//! verified executor route. The remaining tests check that the supported tools
-//! continue to receive their configured values.
+//! tool is removed from the model-visible registry until its host has a
+//! verified executor route. The remaining tests check that supported tools
+//! receive their configured values.
 
 use neurust::tool::Tool;
 use neurust_store::Store;
@@ -57,7 +57,6 @@ async fn both_front_ends_are_offered_the_same_tools() {
 formatter = true
 
 [sandbox]
-runtime = "podman"
 image = "python:3.12-slim"
 
 [shell]
@@ -79,13 +78,12 @@ browserTimeoutMs = 6000"#;
     );
 }
 
-/// Keep the user's container settings, but do not advertise an unrouted tool.
+/// Keep the user's image setting, but do not advertise an unrouted tool.
 #[tokio::test]
 async fn the_container_sandbox_is_not_offered_without_a_verified_route() {
     let runtime = runtime_for(
         FrontEnd::Terminal,
         r#"[sandbox]
-runtime = "podman"
 image = "python:3.12-slim""#,
     )
     .await;
@@ -95,7 +93,6 @@ image = "python:3.12-slim""#,
             .is_none(),
         "an unrouted host container launcher must not be advertised to the model"
     );
-    assert_eq!(runtime.config.sandbox.runtime.as_deref(), Some("podman"));
     assert_eq!(runtime.config.sandbox.image, "python:3.12-slim");
 }
 

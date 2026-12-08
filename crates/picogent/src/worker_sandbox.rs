@@ -2553,7 +2553,6 @@ mod tests {
         ) -> Option<Result<neurust::tool::ContainerRunRequest, String>> {
             self.container_service.then(|| {
                 Ok(neurust::tool::ContainerRunRequest {
-                    runtime: Some("podman".into()),
                     image:
                         "sha256:0000000000000000000000000000000000000000000000000000000000000000"
                             .into(),
