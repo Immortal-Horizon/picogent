@@ -5,7 +5,7 @@
 //! sandbox; the cgroup lease must contain the gated launcher before it runs.
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
-use neurust::tool::worker::WorkspaceAccess;
+use neurust::tool::worker::{McpServerSpec, WorkspaceAccess};
 use neurust::tool::{
     ApprovedExternalPath, Tool, ToolContext, ToolExecutionCapabilities,
     worker::HardlinkWriteApproval,
@@ -1994,6 +1994,30 @@ pub(crate) fn bubblewrap_mcp_arguments(
     bubblewrap_arguments_with_entrypoint(bwrap, worker, workspace, Some(broker), "__mcp_worker")
 }
 
+/// Validate the Linux mount paths Picogent assigns to a persistent MCP server.
+/// Neurust treats these paths as backend-owned namespace values.
+pub(crate) fn validate_mcp_namespace_paths(server: &McpServerSpec) -> Result<(), String> {
+    if server.command.first().map(String::as_str) != Some("/run/agent/executables/0") {
+        return Err("Picogent MCP executable is not at its pinned runtime mount".to_owned());
+    }
+    let valid_cwd = server.cwd.as_deref().is_some_and(|cwd| {
+        let relative = cwd.strip_prefix("/workspace");
+        let Some(relative) = relative else { return false };
+        let relative_components = relative.strip_prefix('/').unwrap_or(relative);
+        (relative.is_empty()
+            || (relative.starts_with('/')
+                && !relative_components.is_empty()
+                && relative_components.split('/').all(|component| !component.is_empty())))
+            && !cwd.contains('\\')
+            && !cwd.chars().any(char::is_control)
+            && relative_components.split('/').all(|component| component != "." && component != "..")
+    });
+    if !valid_cwd {
+        return Err("Picogent MCP working directory is outside its workspace mount".to_owned());
+    }
+    Ok(())
+}
+
 /// Build the fixed, network-isolated launcher for a single Git checkpoint
 /// operation. Checkpoint workers receive the minimum workspace access needed
 /// by their closed operation and never receive an egress broker.
@@ -2439,6 +2463,37 @@ mod tests {
             append_cleanup_failure("browser call timed out".into(), Ok(()), "shutdown failed"),
             "browser call timed out"
         );
+    }
+
+    #[test]
+    fn picogent_mcp_mount_contract_stays_in_the_linux_host_layer() {
+        let mut server = McpServerSpec {
+            server_id: "mcp_search".into(),
+            command: vec!["/run/agent/executables/0".into()],
+            cwd: Some("/workspace/project".into()),
+            environment: Default::default(),
+            workspace: WorkspaceAccess::ReadWrite,
+            memory_bytes: 512 * 1024 * 1024,
+            process_count: 16,
+            timeout_ms: 30_000,
+        };
+        assert!(validate_mcp_namespace_paths(&server).is_ok());
+
+        server.command[0] = "/usr/bin/untrusted-server".into();
+        assert!(validate_mcp_namespace_paths(&server).is_err());
+        server.command[0] = "/run/agent/executables/0".into();
+
+        for cwd in [
+            "/workspace/../outside",
+            "/workspace//project",
+            "/workspace/project/",
+            "/tmp",
+            "/workspacesibling",
+            "/workspace\\secret",
+        ] {
+            server.cwd = Some(cwd.into());
+            assert!(validate_mcp_namespace_paths(&server).is_err(), "accepted {cwd}");
+        }
     }
 
     #[test]

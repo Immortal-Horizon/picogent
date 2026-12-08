@@ -1738,14 +1738,13 @@ impl LinuxSandboxBackend<'_> {
                     || server.memory_bytes > spec.capabilities.memory_bytes
                     || server.process_count > spec.capabilities.process_count
                     || server.timeout_ms > spec.capabilities.timeout_ms
-                    || server.command.first().map(String::as_str)
-                        != Some("/run/agent/executables/0")
                     || spec.executable_paths.len() != 1
                     || spec.arguments != ["__mcp_worker"]
                 {
                     return Err("sandbox MCP launch identity, resources, or entrypoint is invalid"
                         .to_owned());
                 }
+                crate::worker_sandbox::validate_mcp_namespace_paths(server)?;
                 (server.server_id.clone(), format!("mcp_{}", server.server_id))
             }
         };
