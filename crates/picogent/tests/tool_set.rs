@@ -95,6 +95,17 @@ image = "python:3.12-slim""#,
     assert_eq!(runtime.config.sandbox.image, "python:3.12-slim");
 }
 
+/// Browser support is deferred until Picogent has a verified sandboxed engine.
+#[tokio::test]
+async fn the_unimplemented_browser_is_not_offered() {
+    let runtime = runtime_for(FrontEnd::Terminal, "").await;
+
+    assert!(
+        !tool_names(&runtime).contains(&"browser".to_string()),
+        "a browser without a Picogent-owned sandbox route must not be advertised"
+    );
+}
+
 /// The shell tool is built from the configuration.
 ///
 /// `shell.path` and `shell.args` were parsed and never read: the tool took no
