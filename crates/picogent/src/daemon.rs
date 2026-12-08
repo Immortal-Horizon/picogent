@@ -6343,7 +6343,7 @@ fn worker_sandbox_warning() -> Option<&'static str> {
     #[cfg(target_os = "openbsd")]
     {
         Some(
-            "OpenBSD pledge/unveil currently supports only read-only workspace workers (read, glob, grep) with no direct network and one process. Memory is bounded with per-process RLIMIT_DATA and RLIMIT_STACK; other worker types fail closed.",
+            "OpenBSD pledge/unveil supports workspace-only read, glob, grep, write, edit, and patch workers. Hard-linked writes require approval. Network and process creation are blocked; memory is bounded with per-process RLIMIT_DATA and RLIMIT_STACK. Other worker types fail closed.",
         )
     }
     #[cfg(not(any(target_os = "freebsd", target_os = "openbsd")))]
