@@ -30,6 +30,7 @@ const SUPPORTED_WORKERS: &[&str] = &[
     neurust_tools::worker::EDIT,
     neurust_tools::worker::PATCH,
     neurust_tools::worker::FORMATTER,
+    neurust_tools::worker::WEBFETCH,
     neurust_tools::worker::SHELL,
 ];
 
@@ -152,7 +153,7 @@ impl ToolExecutor for WindowsSandboxExecutor {
                     },
                 )
                 .map_err(|error| Error::tool(tool.name(), error))?;
-            validate_egress_runtime(&request.capabilities.egress)
+            validate_egress_runtime(&request.tool.id, &request.capabilities.egress)
                 .map_err(|error| Error::tool(tool.name(), error))?;
             if direct_workspace && !request.capabilities.external_workspace_roots.is_empty() {
                 return Err(Error::tool(
@@ -262,9 +263,6 @@ impl SandboxBackend for WindowsSandboxBackend {
                 requirements.timeout_ms,
                 requirements.output_bytes,
             )?;
-            if requirements.workspace == WorkspaceAccess::None {
-                return Err("Windows worker backend currently requires a brokered workspace".into());
-            }
             Ok(())
         })
     }
@@ -294,8 +292,7 @@ impl WindowsSandboxBackend {
                     && spec.arguments == ["__worker"] => {}
             _ => return Err("Windows worker launch identity or entrypoint is invalid".into()),
         }
-        if spec.capabilities.workspace == WorkspaceAccess::None
-            || !spec.environment.is_empty()
+        if !spec.environment.is_empty()
             || !spec.executable_paths.is_empty()
             || spec.working_directory.is_some()
             || spec.allowed_unavailable_controls
@@ -671,13 +668,16 @@ fn limits(
 }
 
 fn validate_egress_runtime(
+    tool: &str,
     destinations: &[neurust::tool::NetworkDestination],
 ) -> Result<(), String> {
     if destinations.is_empty() {
         Ok(())
+    } else if tool == neurust_tools::worker::WEBFETCH {
+        Ok(())
     } else {
         Err(
-            "Windows AppContainer workers cannot bind the local proxy sockets required by shipped network tools; egress stays disabled until those tools use inherited broker streams directly".into(),
+            "Windows AppContainer workers cannot bind the local proxy sockets required by this tool; egress stays disabled until it uses inherited broker streams directly".into(),
         )
     }
 }
@@ -862,13 +862,19 @@ mod tests {
     }
 
     #[test]
-    fn windows_executor_fails_closed_for_socket_backed_egress_tools() {
-        assert!(validate_egress_runtime(&[]).is_ok());
-        let error = validate_egress_runtime(&[neurust::tool::NetworkDestination {
-            host: "docs.example.com".into(),
-            port: 443,
-        }])
-        .expect_err("the built-in runtime still requires worker-local proxy sockets");
+    fn windows_executor_allows_only_direct_broker_stream_egress() {
+        assert!(validate_egress_runtime(neurust_tools::worker::WEBFETCH, &[]).is_ok());
+        let destination =
+            neurust::tool::NetworkDestination { host: "docs.example.com".into(), port: 443 };
+        assert!(
+            validate_egress_runtime(
+                neurust_tools::worker::WEBFETCH,
+                std::slice::from_ref(&destination)
+            )
+            .is_ok()
+        );
+        let error = validate_egress_runtime(neurust_tools::worker::SHELL, &[destination])
+            .expect_err("the built-in runtime still requires worker-local proxy sockets");
         assert!(error.contains("inherited broker streams directly"));
     }
 
