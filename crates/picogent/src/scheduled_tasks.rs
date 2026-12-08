@@ -950,6 +950,12 @@ overdue = "within_grace"
     #[test]
     fn rejects_ambiguous_or_empty_task_policy_grants() {
         let directory = tempfile::tempdir().expect("temporary workspace");
+        let source = valid_in_workspace(directory.path())
+            .replace("name = \"webfetch\"", "name = \"browser\"");
+        let file = parse(&source).expect("removed browser grant parses");
+        let error = validate(&file).expect_err("removed browser has no scheduled backend");
+        assert!(error.contains("no verified scheduled isolated backend"));
+
         let source =
             valid_in_workspace(directory.path()).replace("name = \"webfetch\"", "name = \"mcp\"");
         let file = parse(&source).expect("unsupported worker grant parses");
