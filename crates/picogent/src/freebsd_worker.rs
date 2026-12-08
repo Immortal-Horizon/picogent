@@ -397,6 +397,7 @@ impl CapsicumBackend {
             .arg("__worker")
             .env_clear()
             .env("NEURUST_CAPABILITY_MODE", "capsicum")
+            .env("NEURUST_WORKER_NO_AMBIENT_FILESYSTEM", "1")
             .env("NEURUST_WORKSPACE_FD", WORKSPACE_FD.to_string())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
