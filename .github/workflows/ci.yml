@@ -50,6 +50,38 @@ jobs:
         # forty-three never ran. That is how a suite stops being evidence.
         run: cargo test --workspace --locked --no-fail-fast
 
+  freebsd:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check and test on FreeBSD 15.1
+        uses: vmactions/freebsd-vm@v1
+        with:
+          release: "15.1"
+          mem: 8192
+          prepare: pkg install -y rust
+          run: |
+            export RUSTFLAGS='-D warnings'
+            cargo check --workspace --all-targets --locked
+            cargo test --workspace --lib --locked --no-fail-fast
+
+  openbsd:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check and test on OpenBSD 8.0
+        uses: vmactions/openbsd-vm@v1
+        with:
+          release: "8.0"
+          mem: 8192
+          prepare: pkg_add rust
+          run: |
+            export RUSTFLAGS='-D warnings'
+            cargo check --workspace --all-targets --locked
+            cargo test --workspace --lib --locked --no-fail-fast
+
   line_endings:
     # Not part of the matrix: this is a property of the repository, not of a
     # platform, and it only has to be checked once.
