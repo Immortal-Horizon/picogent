@@ -275,11 +275,6 @@ impl CapsicumExecutor {
             ]),
         };
         let backend = CapsicumBackend;
-        let mut requirements = SandboxRequirements::for_worker(&request);
-        requirements.allowed_unavailable_controls = spec.allowed_unavailable_controls.clone();
-        tokio::time::timeout_at(deadline, backend.verify_backend(&requirements))
-            .await
-            .map_err(|_| "Capsicum worker timed out during verification".to_owned())??;
         let mut lease = tokio::time::timeout_at(deadline, backend.launch(spec))
             .await
             .map_err(|_| "Capsicum worker timed out during startup".to_owned())??;
@@ -388,16 +383,19 @@ impl SandboxBackend for CapsicumBackend {
         })
     }
 
-    fn launch<'a>(
+    fn start_worker<'a>(
         &'a self,
         spec: SandboxLaunchSpec,
-    ) -> BoxFuture<'a, Result<SandboxWorkerLease, String>> {
+    ) -> BoxFuture<'a, Result<Box<dyn SandboxedWorker>, String>> {
         Box::pin(async move { self.launch_worker(spec).await })
     }
 }
 
 impl CapsicumBackend {
-    async fn launch_worker(&self, spec: SandboxLaunchSpec) -> Result<SandboxWorkerLease, String> {
+    async fn launch_worker(
+        &self,
+        spec: SandboxLaunchSpec,
+    ) -> Result<Box<dyn SandboxedWorker>, String> {
         verify_kernel()?;
         let (session_id, worker_id) = match &spec.kind {
             SandboxWorkerKind::Tool { session_id, worker }
@@ -555,7 +553,7 @@ impl CapsicumBackend {
             session_id,
             worker_id,
         };
-        SandboxWorkerLease::establish(&spec, self.backend_id(), Box::new(worker)).await
+        Ok(Box::new(worker))
     }
 }
 

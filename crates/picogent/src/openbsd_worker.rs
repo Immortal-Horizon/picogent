@@ -192,10 +192,6 @@ impl OpenBsdExecutor {
             allowed_unavailable_controls: Default::default(),
         };
         let backend = OpenBsdBackend;
-        let requirements = SandboxRequirements::for_worker(&request);
-        tokio::time::timeout_at(deadline, backend.verify_backend(&requirements))
-            .await
-            .map_err(|_| "OpenBSD worker timed out during verification".to_owned())??;
         let mut lease = tokio::time::timeout_at(deadline, backend.launch(spec))
             .await
             .map_err(|_| "OpenBSD worker timed out during startup".to_owned())??;
@@ -291,16 +287,19 @@ impl SandboxBackend for OpenBsdBackend {
         })
     }
 
-    fn launch<'a>(
+    fn start_worker<'a>(
         &'a self,
         spec: SandboxLaunchSpec,
-    ) -> BoxFuture<'a, Result<SandboxWorkerLease, String>> {
+    ) -> BoxFuture<'a, Result<Box<dyn SandboxedWorker>, String>> {
         Box::pin(async move { self.launch_worker(spec).await })
     }
 }
 
 impl OpenBsdBackend {
-    async fn launch_worker(&self, spec: SandboxLaunchSpec) -> Result<SandboxWorkerLease, String> {
+    async fn launch_worker(
+        &self,
+        spec: SandboxLaunchSpec,
+    ) -> Result<Box<dyn SandboxedWorker>, String> {
         verify_kernel()?;
         let (session_id, worker_id) = match &spec.kind {
             SandboxWorkerKind::Tool { session_id, worker }
@@ -461,7 +460,7 @@ impl OpenBsdBackend {
             worker_id,
             workspace_access: spec.capabilities.workspace,
         };
-        SandboxWorkerLease::establish(&spec, self.backend_id(), Box::new(worker)).await
+        Ok(Box::new(worker))
     }
 }
 

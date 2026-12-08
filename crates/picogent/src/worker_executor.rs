@@ -472,10 +472,6 @@ impl LinuxSandboxExecutor {
             allowed_unavailable_controls: Default::default(),
         };
         let backend = LinuxSandboxBackend { executor: self, tool: tool.name().to_owned() };
-        let requirements = SandboxRequirements::for_worker(&request);
-        tokio::time::timeout_at(deadline, backend.verify_backend(&requirements))
-            .await
-            .map_err(|_| "sandbox worker timed out during sandbox verification".to_owned())??;
         let mut lease = tokio::time::timeout_at(deadline, backend.launch(spec))
             .await
             .map_err(|_| "sandbox worker timed out during startup".to_owned())??;
@@ -1056,10 +1052,6 @@ impl LinuxSandboxExecutor {
     ) -> Result<PersistentBrowserWorker, String> {
         let backend = LinuxSandboxBackend { executor: self, tool: "browser".to_owned() };
         let deadline = tokio::time::Instant::now() + limits.timeout;
-        let requirements = SandboxRequirements::for_worker(request);
-        tokio::time::timeout_at(deadline, backend.verify_backend(&requirements)).await.map_err(
-            |_| "sandbox browser worker timed out during sandbox verification".to_owned(),
-        )??;
         let spec = SandboxLaunchSpec {
             kind: SandboxWorkerKind::Tool {
                 session_id: request.session_id.clone(),
@@ -1263,8 +1255,6 @@ async fn start_mcp_transport(
     let executable = std::env::current_exe()
         .map_err(|error| format!("cannot resolve Picogent executable: {error}"))?;
     let backend = LinuxSandboxBackend { executor, tool: "mcp".to_owned() };
-    let requirements = SandboxRequirements::for_capabilities(&capabilities);
-    backend.verify_backend(&requirements).await?;
     let launch = SandboxLaunchSpec {
         kind: SandboxWorkerKind::McpServer { server: spec.clone() },
         capabilities,
@@ -1713,16 +1703,19 @@ impl SandboxBackend for LinuxSandboxBackend<'_> {
         })
     }
 
-    fn launch<'a>(
+    fn start_worker<'a>(
         &'a self,
         spec: SandboxLaunchSpec,
-    ) -> BoxFuture<'a, Result<SandboxWorkerLease, String>> {
+    ) -> BoxFuture<'a, Result<Box<dyn SandboxedWorker>, String>> {
         Box::pin(async move { self.launch_worker(spec).await })
     }
 }
 
 impl LinuxSandboxBackend<'_> {
-    async fn launch_worker(&self, spec: SandboxLaunchSpec) -> Result<SandboxWorkerLease, String> {
+    async fn launch_worker(
+        &self,
+        spec: SandboxLaunchSpec,
+    ) -> Result<Box<dyn SandboxedWorker>, String> {
         let (worker_id, session_id) = match &spec.kind {
             SandboxWorkerKind::Tool { session_id, worker } => {
                 if session_id.is_empty() || worker.id.is_empty() || spec.arguments != ["__worker"] {
@@ -1860,7 +1853,7 @@ impl LinuxSandboxBackend<'_> {
             broker_endpoint: Some(endpoint),
             stderr_task,
         };
-        SandboxWorkerLease::establish(&spec, self.backend_id(), Box::new(worker)).await
+        Ok(Box::new(worker))
     }
 }
 

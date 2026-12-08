@@ -6,8 +6,7 @@ use futures_util::future::BoxFuture;
 use neurust::error::Error;
 use neurust::sandbox::{
     SandboxAttestation, SandboxBackend, SandboxCallAttestation, SandboxCallRequirements,
-    SandboxControl, SandboxLaunchSpec, SandboxRequirements, SandboxWorkerKind, SandboxWorkerLease,
-    SandboxedWorker,
+    SandboxControl, SandboxLaunchSpec, SandboxRequirements, SandboxWorkerKind, SandboxedWorker,
 };
 use neurust::tool::worker::{
     WorkerOutcome, WorkerRequest, WorkspaceAccess, read_response, write_request,
@@ -202,11 +201,6 @@ impl ToolExecutor for WindowsSandboxExecutor {
                 },
             };
             let backend = WindowsSandboxBackend { worker_executable: executable };
-            let requirements = SandboxRequirements::for_worker(&request);
-            backend
-                .verify_backend(&requirements)
-                .await
-                .map_err(|error| Error::tool(tool.name(), error))?;
             let mut lease =
                 backend.launch(spec).await.map_err(|error| Error::tool(tool.name(), error))?;
             let call_requirements = SandboxCallRequirements::for_worker(&request, Vec::new());
@@ -279,16 +273,19 @@ impl SandboxBackend for WindowsSandboxBackend {
         })
     }
 
-    fn launch<'a>(
+    fn start_worker<'a>(
         &'a self,
         spec: SandboxLaunchSpec,
-    ) -> BoxFuture<'a, Result<SandboxWorkerLease, String>> {
+    ) -> BoxFuture<'a, Result<Box<dyn SandboxedWorker>, String>> {
         Box::pin(async move { self.launch_worker(spec).await })
     }
 }
 
 impl WindowsSandboxBackend {
-    async fn launch_worker(&self, spec: SandboxLaunchSpec) -> Result<SandboxWorkerLease, String> {
+    async fn launch_worker(
+        &self,
+        spec: SandboxLaunchSpec,
+    ) -> Result<Box<dyn SandboxedWorker>, String> {
         let direct_workspace = matches!(
             &spec.kind,
             SandboxWorkerKind::Tool { worker, .. }
@@ -391,7 +388,7 @@ impl WindowsSandboxBackend {
             executed: false,
             direct_workspace,
         };
-        SandboxWorkerLease::establish(&spec, self.backend_id(), Box::new(sandboxed)).await
+        Ok(Box::new(sandboxed))
     }
 }
 
