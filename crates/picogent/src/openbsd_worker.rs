@@ -170,7 +170,7 @@ impl OpenBsdExecutor {
             environment: Vec::new(),
             executable_paths: Vec::new(),
             working_directory: None,
-            allow_process_limit_unavailable: false,
+            allowed_unavailable_controls: Default::default(),
         };
         let backend = OpenBsdBackend;
         let requirements = SandboxRequirements::for_worker(&request);
@@ -306,7 +306,7 @@ impl OpenBsdBackend {
             || !spec.environment.is_empty()
             || !spec.executable_paths.is_empty()
             || spec.working_directory.is_some()
-            || spec.allow_process_limit_unavailable
+            || !spec.allowed_unavailable_controls.is_empty()
         {
             return Err("OpenBSD launch exceeds the read-only no-network worker profile".into());
         }

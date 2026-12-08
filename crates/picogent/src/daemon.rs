@@ -461,6 +461,32 @@ async fn verified_worker_backend_status() -> Result<(), String> {
     }
     #[cfg(target_os = "freebsd")]
     {
+        crate::freebsd_worker::verify_kernel()?;
+        Err("scheduled worker tasks require destination-scoped Linux network isolation".into())
+    }
+    #[cfg(target_os = "openbsd")]
+    {
+        crate::openbsd_worker::verify_kernel()
+    }
+    #[cfg(windows)]
+    {
+        crate::windows_worker::create_worker_job(256 * 1024 * 1024, 1)
+            .map_err(|error| format!("Windows worker job limits are unavailable: {error}"))?;
+        Err("Windows worker job limits verified; AppContainer launch is unavailable".into())
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "freebsd", target_os = "openbsd")))]
+    {
+        Err("verified worker sandbox is unavailable on this platform".to_owned())
+    }
+}
+
+async fn verified_interactive_worker_backend_status() -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    {
+        crate::worker_executor::LinuxSandboxExecutor::new().verify_backend().await
+    }
+    #[cfg(target_os = "freebsd")]
+    {
         crate::freebsd_worker::verify_kernel()
     }
     #[cfg(target_os = "openbsd")]
@@ -2134,7 +2160,7 @@ where
                 "ok",
                 serde_json::json!({
                     "system_service": state.owner_uid.is_some(),
-                    "worker_sandbox_available": verified_worker_backend_status().await.is_ok(),
+                    "worker_sandbox_available": verified_interactive_worker_backend_status().await.is_ok(),
                     "worker_sandbox_warning": worker_sandbox_warning(),
                 }),
             ),
@@ -6311,7 +6337,7 @@ fn worker_sandbox_warning() -> Option<&'static str> {
     #[cfg(target_os = "freebsd")]
     {
         Some(
-            "FreeBSD Capsicum does not prevent worker-created network sockets, so the verified no-direct-network sandbox profile is unavailable and worker-backed tools fail closed. Capsicum also cannot enforce per-worker PID ceilings.",
+            "FreeBSD is using the limited Capsicum-only profile: only read, glob, and grep workers run; direct worker-created network sockets are not blocked, brokered egress and scheduled worker tasks are unavailable, and per-worker PID ceilings are unavailable.",
         )
     }
     #[cfg(target_os = "openbsd")]

@@ -469,7 +469,7 @@ impl LinuxSandboxExecutor {
             environment: Vec::new(),
             executable_paths: pinned_executables,
             working_directory: None,
-            allow_process_limit_unavailable: false,
+            allowed_unavailable_controls: Default::default(),
         };
         let backend = LinuxSandboxBackend { executor: self, tool: tool.name().to_owned() };
         let requirements = SandboxRequirements::for_worker(&request);
@@ -1072,7 +1072,7 @@ impl LinuxSandboxExecutor {
             environment: Vec::new(),
             executable_paths: Vec::new(),
             working_directory: None,
-            allow_process_limit_unavailable: false,
+            allowed_unavailable_controls: Default::default(),
         };
         let lease = tokio::time::timeout_at(deadline, backend.launch(spec))
             .await
@@ -1273,7 +1273,7 @@ async fn start_mcp_transport(
         environment: Vec::new(),
         executable_paths: vec![program],
         working_directory: None,
-        allow_process_limit_unavailable: false,
+        allowed_unavailable_controls: Default::default(),
     };
     let lease = backend.launch(launch).await?;
     Ok(Box::new(SandboxedMcpTransport {

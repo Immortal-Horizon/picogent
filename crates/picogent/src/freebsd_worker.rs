@@ -1,9 +1,9 @@
 //! FreeBSD worker process setup under Capsicum capability mode.
 //!
 //! Capsicum constrains namespace lookup and descriptor rights, but it does not
-//! prevent a process from creating new network sockets. The strong profile
-//! requires verified no-direct-network isolation, so this backend remains
-//! unavailable until that control has an enforceable implementation.
+//! prevent a process from creating new network sockets. This backend therefore
+//! exposes a labeled interactive profile without brokered egress; it never
+//! claims direct-network isolation or serves scheduled tasks.
 
 use capsicum::CapRights;
 use futures_util::future::BoxFuture;
@@ -35,12 +35,13 @@ use std::time::Duration;
 use tokio::io::AsyncReadExt;
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 
-const BACKEND_ID: &str = "freebsd.capsicum";
+const BACKEND_ID: &str = "freebsd.capsicum-only";
 const WORKSPACE_FD: RawFd = 3;
 const READY_FD: RawFd = 4;
 const SUPPORTED_WORKERS: [&str; 3] =
     [neurust_tools::worker::READ, neurust_tools::worker::GLOB, neurust_tools::worker::GREP];
 static PID_LIMIT_WARNING_EMITTED: AtomicBool = AtomicBool::new(false);
+static CAPSICUM_PROFILE_WARNING_EMITTED: AtomicBool = AtomicBool::new(false);
 
 /// Enter Capsicum before the worker creates its async runtime or reads a
 /// request. The launcher supplies only stdin, stdout, stderr, the workspace
@@ -141,7 +142,14 @@ pub(crate) fn verify_kernel() -> Result<(), String> {
     {
         return Err("the Picogent daemon is already in Capsicum capability mode".into());
     }
-    Err("Capsicum does not prevent worker-created network sockets; the verified no-direct-network worker profile is unavailable".into())
+    if !CAPSICUM_PROFILE_WARNING_EMITTED.swap(true, Ordering::AcqRel) {
+        tracing::warn!(
+            target: "picogent::sandbox",
+            backend = BACKEND_ID,
+            "FreeBSD Capsicum-only profile is active: worker-created network sockets are not blocked, egress grants and scheduled worker tasks are unavailable, and per-worker PID ceilings are unavailable"
+        );
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -155,6 +163,11 @@ impl CapsicumExecutor {
         input: serde_json::Value,
         capabilities: ToolExecutionCapabilities,
     ) -> Result<ToolOutput, String> {
+        if capabilities.task_policy.is_some() {
+            return Err(
+                "scheduled tools require destination-scoped network isolation unavailable in the Capsicum-only profile".into(),
+            );
+        }
         let worker = tool
             .worker_spec()
             .ok_or_else(|| format!("tool `{}` has no worker contract", tool.name()))?;
@@ -213,10 +226,14 @@ impl CapsicumExecutor {
             environment: Vec::new(),
             executable_paths: Vec::new(),
             working_directory: None,
-            allow_process_limit_unavailable: true,
+            allowed_unavailable_controls: BTreeSet::from([
+                SandboxControl::ProcessLimit,
+                SandboxControl::NoDirectNetwork,
+            ]),
         };
         let backend = CapsicumBackend;
-        let requirements = SandboxRequirements::for_worker(&request);
+        let mut requirements = SandboxRequirements::for_worker(&request);
+        requirements.allowed_unavailable_controls = spec.allowed_unavailable_controls.clone();
         tokio::time::timeout_at(deadline, backend.verify_backend(&requirements))
             .await
             .map_err(|_| "Capsicum worker timed out during verification".to_owned())??;
@@ -317,6 +334,13 @@ impl SandboxBackend for CapsicumBackend {
                     "FreeBSD Capsicum workers enforce RLIMIT_AS; per-worker PID ceilings are unavailable"
                 );
             }
+            if !requirements.allowed_unavailable_controls.contains(&SandboxControl::NoDirectNetwork)
+                || requirements.controls.contains(&SandboxControl::BrokeredEgress)
+            {
+                return Err(
+                    "Capsicum-only profile cannot satisfy this request's network controls".into()
+                );
+            }
             Ok(())
         })
     }
@@ -354,7 +378,8 @@ impl CapsicumBackend {
             || !spec.environment.is_empty()
             || !spec.executable_paths.is_empty()
             || spec.working_directory.is_some()
-            || !spec.allow_process_limit_unavailable
+            || spec.allowed_unavailable_controls
+                != BTreeSet::from([SandboxControl::ProcessLimit, SandboxControl::NoDirectNetwork])
         {
             return Err("Capsicum launch exceeds the read-only worker profile".into());
         }
@@ -462,12 +487,10 @@ impl CapsicumBackend {
             terminate_process_tree(&mut child, true).await?;
             return Err("Capsicum worker stdout was not created".into());
         };
-        let requirements = SandboxRequirements::for_capabilities(&spec.capabilities);
+        let mut requirements = SandboxRequirements::for_capabilities(&spec.capabilities);
+        requirements.allowed_unavailable_controls = spec.allowed_unavailable_controls.clone();
         let attestation = capsicum_attestation(&requirements, memory_bytes);
-        if let Err(error) =
-            (SandboxRequirements { allow_process_limit_unavailable: true, ..requirements })
-                .verify(&attestation)
-        {
+        if let Err(error) = requirements.verify(&attestation) {
             let cleanup = terminate_process_tree(&mut child, true).await;
             return Err(append_cleanup_failure(error, cleanup));
         }
@@ -518,7 +541,11 @@ impl SandboxedWorker for CapsicumWorker {
                 fence_generation: request.fence_generation,
                 call_id: request.call_id.clone(),
                 tool: request.tool.id.clone(),
-                controls: requirements.controls.clone(),
+                controls: requirements
+                    .controls
+                    .difference(&requirements.allowed_unavailable_controls)
+                    .copied()
+                    .collect(),
                 egress: Vec::new(),
                 timeout_ms: requirements.timeout_ms,
                 output_bytes: requirements.output_bytes,
