@@ -35,6 +35,10 @@ impl neurust_tools::worker_runtime::WorkerRuntimeHost for LinuxWorkerRuntimeHost
     fn prepare_broker_network(&self) -> Result<(), String> {
         enable_worker_loopback()
     }
+
+    fn worker_workspace_root(&self) -> Option<PathBuf> {
+        Some(PathBuf::from("/workspace"))
+    }
 }
 
 #[cfg(target_os = "linux")]
