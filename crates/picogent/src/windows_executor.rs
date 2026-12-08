@@ -31,6 +31,7 @@ const SUPPORTED_WORKERS: &[&str] = &[
     neurust_tools::worker::PATCH,
     neurust_tools::worker::FORMATTER,
     neurust_tools::worker::WEBFETCH,
+    neurust_tools::worker::WEBSEARCH,
     neurust_tools::worker::SHELL,
 ];
 
@@ -673,7 +674,7 @@ fn validate_egress_runtime(
 ) -> Result<(), String> {
     if destinations.is_empty() {
         Ok(())
-    } else if tool == neurust_tools::worker::WEBFETCH {
+    } else if matches!(tool, neurust_tools::worker::WEBFETCH | neurust_tools::worker::WEBSEARCH) {
         Ok(())
     } else {
         Err(
@@ -869,6 +870,13 @@ mod tests {
         assert!(
             validate_egress_runtime(
                 neurust_tools::worker::WEBFETCH,
+                std::slice::from_ref(&destination)
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_egress_runtime(
+                neurust_tools::worker::WEBSEARCH,
                 std::slice::from_ref(&destination)
             )
             .is_ok()
