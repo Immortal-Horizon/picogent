@@ -64,8 +64,7 @@ path = "bash"
 args = ["-c"]
 
 [tools]
-webfetchTimeoutMs = 5000
-browserTimeoutMs = 6000"#;
+webfetchTimeoutMs = 5000"#;
 
     let terminal = runtime_for(FrontEnd::Terminal, config).await;
     let headless =
@@ -115,11 +114,7 @@ async fn the_shell_tool_is_built_from_the_configuration() {
 /// The `tools` section reaches the tools it names.
 #[tokio::test]
 async fn the_tools_section_reaches_the_tools_it_names() {
-    let runtime = runtime_for(
-        FrontEnd::Terminal,
-        "[tools]\nwebfetchTimeoutMs = 5000\nbrowserTimeoutMs = 6000",
-    )
-    .await;
+    let runtime = runtime_for(FrontEnd::Terminal, "[tools]\nwebfetchTimeoutMs = 5000").await;
 
     let webfetch =
         with_tool::<neurust_tools::tool::webfetch::WebFetchTool, _>(&runtime, "webfetch", |tool| {
@@ -127,13 +122,6 @@ async fn the_tools_section_reaches_the_tools_it_names() {
         })
         .expect("the webfetch tool is always offered");
     assert_eq!(webfetch, 5000);
-
-    let browser =
-        with_tool::<neurust_tools::tool::browser::BrowserTool, _>(&runtime, "browser", |tool| {
-            tool.timeout_ms()
-        })
-        .expect("the browser tool is always offered");
-    assert_eq!(browser, 6000);
 }
 
 /// The formatter section reaches the tools that format.

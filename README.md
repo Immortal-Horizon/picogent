@@ -395,7 +395,6 @@ not want filesystem access does not compile it. Picogent includes it.
 | `grep` | Search file contents. |
 | `shell` | Run a command in the workspace. |
 | `webfetch` | Fetch a URL and return readable text. |
-| `browser` | Render a page in a local headless Chromium-family browser. |
 | `sandbox` | Run code in a container with real containment. |
 | `websearch` | Query a configured SearXNG instance. |
 | `skill` | Load a skill's instructions on demand. |
@@ -407,11 +406,6 @@ Two of these deserve a note.
 `patch` resolves every hunk before it writes anything. A patch whose third file
 has a bad context leaves the first two untouched, because a half-applied patch
 leaves the model reasoning about a repository state it cannot see.
-
-`browser` drives the Chromium-family browser already installed on the machine,
-in headless mode, with a virtual time budget so JavaScript can settle before
-the DOM is captured. It cannot click or type. It renders a URL, which is the
-capability it claims. If no browser is installed it fails loudly.
 
 `sandbox` refuses to run code locally. It requires a container runtime and
 reports the containment it actually got. No network unless asked, a read-only
@@ -856,11 +850,6 @@ non-interactive environment.
 
 The server failed to start or could not be reached. The warning names it. Fix
 the command or URL, then run `/reload` in the terminal interface or restart.
-
-**`browser` fails.**
-
-It needs a Chromium-family browser installed locally. It does not download one
-and does not ship a browser engine.
 
 **`sandbox` fails.**
 

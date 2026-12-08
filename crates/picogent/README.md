@@ -2,7 +2,7 @@
 
 Picogent is a local coding agent with an interactive terminal interface and
 headless commands. It supports Anthropic, OpenAI, and Gemini providers, records
-sessions in SQLite, and includes file editing, shell, browser rendering, skills,
+sessions in SQLite, and includes file editing, shell, skills,
 and MCP tool support.
 
 This is the product crate. It uses the [`neurust`](https://crates.io/crates/neurust),
