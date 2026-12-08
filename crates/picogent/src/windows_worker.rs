@@ -537,8 +537,11 @@ fn with_verified_image(
     mut command_line: Option<&mut [u16]>,
     verified: impl FnOnce(&OwnedHandle, &OwnedHandle) -> io::Result<()>,
 ) -> io::Result<()> {
+    use std::io::Read;
     use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::Foundation::{LocalFree, WAIT_OBJECT_0};
+    use windows_sys::Win32::Foundation::{
+        HANDLE_FLAG_INHERIT, LocalFree, SetHandleInformation, WAIT_OBJECT_0,
+    };
     use windows_sys::Win32::Security::{
         Authorization::ConvertStringSidToSidW, SECURITY_CAPABILITIES,
     };
@@ -554,14 +557,30 @@ fn with_verified_image(
     let capabilities = SECURITY_CAPABILITIES { AppContainerSid: container, ..Default::default() };
     let package_policy = windows_sys::Win32::System::WindowsProgramming::PROCESS_CREATION_ALL_APPLICATION_PACKAGES_OPT_OUT;
     let result = (|| {
+        // The no-console child needs valid standard handles; capture its test
+        // harness output so a startup failure cannot be mistaken for a socket
+        // denial.
+        let null = std::fs::OpenOptions::new().read(true).write(true).open("NUL")?;
+        let (output_read, output_write) = create_worker_pipe()?;
+        if unsafe { SetHandleInformation(output_read.as_raw_handle(), HANDLE_FLAG_INHERIT, 0) } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        if unsafe {
+            SetHandleInformation(null.as_raw_handle(), HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT)
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        let inherited_handles = [null.as_raw_handle(), output_write.as_raw_handle()];
         let mut bytes = 0;
-        unsafe { InitializeProcThreadAttributeList(ptr::null_mut(), 3, 0, &mut bytes) };
+        unsafe { InitializeProcThreadAttributeList(ptr::null_mut(), 4, 0, &mut bytes) };
         if bytes == 0 {
             return Err(io::Error::last_os_error());
         }
         let mut storage = vec![0usize; bytes.div_ceil(size_of::<usize>())];
         let list = storage.as_mut_ptr().cast();
-        if unsafe { InitializeProcThreadAttributeList(list, 3, 0, &mut bytes) } == 0 {
+        if unsafe { InitializeProcThreadAttributeList(list, 4, 0, &mut bytes) } == 0 {
             return Err(io::Error::last_os_error());
         }
         let launched = (|| {
@@ -580,6 +599,11 @@ fn with_verified_image(
                     PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
                     (&raw const capabilities).cast(),
                     size_of_val(&capabilities),
+                ),
+                (
+                    PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                    inherited_handles.as_ptr().cast(),
+                    size_of_val(&inherited_handles),
                 ),
             ] {
                 if unsafe {
@@ -602,6 +626,10 @@ fn with_verified_image(
             }
             let mut startup = STARTUPINFOEXW::default();
             startup.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
+            startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+            startup.StartupInfo.hStdInput = null.as_raw_handle();
+            startup.StartupInfo.hStdOutput = output_write.as_raw_handle();
+            startup.StartupInfo.hStdError = output_write.as_raw_handle();
             startup.lpAttributeList = list;
             let mut process = PROCESS_INFORMATION::default();
             let executable: Vec<_> = image.as_os_str().encode_wide().chain(Some(0)).collect();
@@ -619,7 +647,7 @@ fn with_verified_image(
                     command_line.as_mut().map_or(ptr::null_mut(), |line| line.as_mut_ptr()),
                     ptr::null(),
                     ptr::null(),
-                    0,
+                    1,
                     EXTENDED_STARTUPINFO_PRESENT
                         | CREATE_NO_WINDOW
                         | CREATE_SUSPENDED
@@ -638,6 +666,7 @@ fn with_verified_image(
             }
             let child = unsafe { OwnedHandle::from_raw_handle(process.hProcess) };
             let thread = unsafe { OwnedHandle::from_raw_handle(process.hThread) };
+            drop(output_write);
             let mut assigned = 0;
             let verification =
                 if unsafe { IsProcessInJob(child.as_raw_handle(), job_handle, &mut assigned) } == 0
@@ -663,7 +692,13 @@ fn with_verified_image(
             if unsafe { WaitForSingleObject(child.as_raw_handle(), 5000) } != WAIT_OBJECT_0 {
                 return Err(io::Error::other("worker probe did not terminate"));
             }
-            outcome
+            let mut output = String::new();
+            std::fs::File::from(output_read).read_to_string(&mut output)?;
+            match outcome {
+                Ok(()) => Ok(()),
+                Err(error) if output.is_empty() => Err(error),
+                Err(error) => Err(io::Error::other(format!("{error}; worker output: {output}"))),
+            }
         })();
         unsafe { DeleteProcThreadAttributeList(list) };
         launched
@@ -927,13 +962,38 @@ mod tests {
     #[test]
     #[ignore = "invoked inside the verified AppContainer with a live listener"]
     fn loopback_probe_child() {
+        #[link(name = "Ws2_32")]
+        unsafe extern "system" {
+            fn WSAStartup(version: u16, data: *mut u64) -> i32;
+            fn WSACleanup() -> i32;
+        }
+
         let port: u16 =
             std::env::args().find_map(|arg| arg.strip_prefix("probe_port_")?.parse().ok()).unwrap();
+        // Rust's Windows networking layer panics when Winsock initialization
+        // fails. Probe it directly so AppContainer's WSAEPROVIDERFAILEDINIT
+        // result is recognized as network denial rather than a test-harness
+        // panic.
+        let mut data = [0_u64; 64];
+        // SAFETY: the aligned buffer is larger than WSADATA and remains live
+        // through WSAStartup's initialization call.
+        let startup = unsafe { WSAStartup(0x0202, data.as_mut_ptr()) };
+        if startup == 10107 {
+            std::process::exit(91);
+        }
+        if startup != 0 {
+            std::process::exit(93);
+        }
         let endpoint = std::net::SocketAddr::from(([127, 0, 0, 1], port));
         match std::net::TcpStream::connect_timeout(&endpoint, std::time::Duration::from_secs(2)) {
             Err(error) if error.kind() == io::ErrorKind::PermissionDenied => std::process::exit(91),
             Ok(_) => std::process::exit(92),
-            Err(_) => std::process::exit(93),
+            Err(_) => {
+                // SAFETY: WSAStartup succeeded above and this balances the
+                // explicit initialization before the process exits.
+                unsafe { WSACleanup() };
+                std::process::exit(93)
+            }
         }
     }
 
