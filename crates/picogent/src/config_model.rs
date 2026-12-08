@@ -1451,7 +1451,8 @@ fn system_security_policy(
     for layer in layers.iter().filter(|layer| layer.area == ConfigArea::System) {
         neurust::config::merge_into(&mut system, layer.values.clone());
     }
-    crate::security_policy::SystemSecurityPolicy::from_config(&Value::Object(system))
+    let document = config_document(&Value::Object(system))?;
+    crate::security_policy::SystemSecurityPolicy::from_config(&document)
 }
 
 fn provider_secret_presence(provider: &Value) -> Value {

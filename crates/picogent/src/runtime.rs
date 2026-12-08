@@ -1349,7 +1349,7 @@ mod mcp_bootstrap_policy_tests {
         let destination =
             neurust::tool::NetworkDestination { host: "mcp.example.test".to_owned(), port: 443 };
         let ceiling = crate::security_policy::SystemSecurityPolicy::from_config(
-            &serde_json::json!({"security": {"egress": {}}}),
+            &toml::from_str("[security.egress]\n").expect("valid TOML"),
         )
         .expect("valid empty egress ceiling");
 

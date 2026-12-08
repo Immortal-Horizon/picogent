@@ -32,11 +32,13 @@ pub struct SystemSecurityPolicy {
 }
 
 impl SystemSecurityPolicy {
-    pub fn from_config(config: &serde_json::Value) -> Result<Self, String> {
+    pub fn from_config(config: &toml::Value) -> Result<Self, String> {
         let Some(value) = config.get("security") else {
             return Ok(Self::default());
         };
-        let policy: Self = serde_json::from_value(value.clone())
+        let policy: Self = value
+            .clone()
+            .try_into()
             .map_err(|error| format!("invalid system security policy: {error}"))?;
         policy.validate()?;
         Ok(policy)
@@ -170,30 +172,26 @@ fn valid_host(host: &str) -> bool {
 mod tests {
     use super::{MinimumSandbox, SystemSecurityPolicy};
     use neurust::tool::NetworkDestination;
-    use serde_json::json;
+
+    fn config(source: &str) -> toml::Value {
+        toml::from_str(source).expect("valid TOML test document")
+    }
 
     #[test]
     fn missing_fields_do_not_add_ceilings_but_empty_tool_list_denies_all() {
-        let open = SystemSecurityPolicy::from_config(&json!({})).unwrap();
+        let open = SystemSecurityPolicy::from_config(&config("")).unwrap();
         assert!(open.allows_tool("shell"));
         assert!(!open.neurust_ceiling().require_strong_sandbox);
-        let deny = SystemSecurityPolicy::from_config(&json!({
-            "security": {"allowedTools": []}
-        }))
-        .unwrap();
+        let deny =
+            SystemSecurityPolicy::from_config(&config("[security]\nallowedTools = []\n")).unwrap();
         assert!(!deny.allows_tool("shell"));
     }
 
     #[test]
     fn resource_and_egress_limits_intersect_with_requested_capabilities() {
-        let policy = SystemSecurityPolicy::from_config(&json!({
-            "security": {
-                "egress": {"webfetch": [{"host":"Docs.Example.com", "ports":[443]}]},
-                "maxMemoryBytes": 268435456,
-                "maxProcessCount": 4,
-                "minimumSandbox": "strong"
-            }
-        }))
+        let policy = SystemSecurityPolicy::from_config(&config(
+            "[security]\nmaxMemoryBytes = 268435456\nmaxProcessCount = 4\nminimumSandbox = 'strong'\n\n[[security.egress.webfetch]]\nhost = 'Docs.Example.com'\nports = [443]\n",
+        ))
         .unwrap();
         assert_eq!(policy.minimum_sandbox, MinimumSandbox::Strong);
         assert!(policy.neurust_ceiling().require_strong_sandbox);
@@ -221,20 +219,20 @@ mod tests {
     #[test]
     fn malformed_or_duplicate_ceiling_entries_fail_closed() {
         assert!(
-            SystemSecurityPolicy::from_config(&json!({
-                "security": {"maxProcessCount": 0}
-            }))
+            SystemSecurityPolicy::from_config(&config("[security]\nmaxProcessCount = 0\n",))
+                .is_err()
+        );
+        assert!(
+            SystemSecurityPolicy::from_config(&config(
+                "[security]\nallowedTools = ['read', 'read']\n",
+            ))
             .is_err()
         );
         assert!(
-            SystemSecurityPolicy::from_config(&json!({
-                "security": {"allowedTools": ["read", "read"]}
-            }))
+            SystemSecurityPolicy::from_config(&config(
+                "[[security.egress.webfetch]]\nhost = 'https://example.com'\nports = [443]\n",
+            ))
             .is_err()
         );
-        assert!(SystemSecurityPolicy::from_config(&json!({
-            "security": {"egress": {"webfetch": [{"host": "https://example.com", "ports": [443]}]}}
-        }))
-        .is_err());
     }
 }
