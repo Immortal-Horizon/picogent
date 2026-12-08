@@ -245,7 +245,7 @@ impl ConfigWalk {
         layers.extend(self.layers.iter().filter(|layer| layer.area != ConfigArea::System).cloned());
         let mut merged = Map::new();
         for layer in &layers {
-            neurust::config::merge_into(&mut merged, layer.values.clone());
+            merge_json_config_layer(&mut merged, layer.values.clone())?;
         }
         let tree = Value::Object(merged);
         let dirs = self.structured.dirs.clone();
@@ -323,7 +323,7 @@ impl ConfigWalk {
             let values = layer.values.as_object().ok_or_else(|| {
                 format!("config layer {} must be an object", layer.path.display())
             })?;
-            neurust::config::merge_into(&mut merged, Value::Object(values.clone()));
+            merge_json_config_layer(&mut merged, Value::Object(values.clone()))?;
         }
         if Value::Object(merged) != snapshot.tree {
             return Err("client config snapshot tree does not match its ordered layers".into());
@@ -342,7 +342,7 @@ impl ConfigWalk {
             let values = layer.values.as_object().ok_or_else(|| {
                 format!("config layer {} must be an object", layer.path.display())
             })?;
-            neurust::config::merge_into(&mut merged, Value::Object(values.clone()));
+            merge_json_config_layer(&mut merged, Value::Object(values.clone()))?;
         }
         let asset_dir = materialize_client_config_assets(identity, cwd, &snapshot.assets)?;
         let mut walk = Self::from_snapshot(
@@ -407,7 +407,7 @@ impl ConfigWalk {
                     path.display()
                 ));
             }
-            neurust::config::merge_into(&mut tree, values.clone());
+            merge_json_config_layer(&mut tree, values.clone())?;
             layers.push(ConfigLayer { area, path: path.clone(), values, contents: text });
         }
         let tree = Value::Object(tree);
@@ -838,7 +838,7 @@ impl ConfigWalk {
         }
         let mut merged = Map::new();
         for layer in &layers {
-            neurust::config::merge_into(&mut merged, layer.values.clone());
+            merge_json_config_layer(&mut merged, layer.values.clone())?;
         }
         let tree = Value::Object(merged);
         let mut structured: neurust::config::Config =
@@ -1449,7 +1449,7 @@ fn system_security_policy(
 ) -> Result<crate::security_policy::SystemSecurityPolicy, String> {
     let mut system = Map::new();
     for layer in layers.iter().filter(|layer| layer.area == ConfigArea::System) {
-        neurust::config::merge_into(&mut system, layer.values.clone());
+        merge_json_config_layer(&mut system, layer.values.clone())?;
     }
     let document = config_document(&Value::Object(system))?;
     crate::security_policy::SystemSecurityPolicy::from_config(&document)
@@ -1556,6 +1556,24 @@ fn config_document(value: &Value) -> Result<toml::Value, String> {
         return Err("configuration snapshot must contain a TOML table".into());
     }
     Ok(document)
+}
+
+/// Applies the ordered snapshot layers through Neurust's TOML merge API.
+/// JSON is kept only because this tree currently crosses the daemon IPC boundary.
+fn merge_json_config_layer(base: &mut Map<String, Value>, overlay: Value) -> Result<(), String> {
+    let mut document = config_document(&Value::Object(base.clone()))?;
+    let overlay = config_document(&overlay)?;
+    let table = document
+        .as_table_mut()
+        .ok_or_else(|| "configuration layer must be a TOML table".to_owned())?;
+    neurust::config::merge_into(table, overlay);
+    let merged = serde_json::to_value(document)
+        .map_err(|error| format!("cannot encode merged config snapshot: {error}"))?;
+    *base = merged
+        .as_object()
+        .cloned()
+        .ok_or_else(|| "merged config snapshot must be an object".to_owned())?;
+    Ok(())
 }
 
 /// Removes Picogent-only presentation metadata before typed settings cross into
