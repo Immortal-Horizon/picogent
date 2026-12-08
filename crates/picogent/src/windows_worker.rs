@@ -17,12 +17,15 @@ fn profile_name(workspace: &std::path::Path) -> io::Result<Vec<u16>> {
         return Err(io::Error::other("worker workspace must be a directory"));
     }
     let mut token = ptr::null_mut();
+    // SAFETY: GetCurrentProcess returns a valid pseudo-handle and `token` is writable HANDLE storage.
     if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
         return Err(io::Error::last_os_error());
     }
+    // SAFETY: OpenProcessToken succeeded and transferred ownership of `token` to this scope.
     let token = unsafe { OwnedHandle::from_raw_handle(token) };
     let mut storage = [0usize; 128];
     let mut length = 0;
+    // SAFETY: `storage` is aligned writable memory and both output lengths are valid pointers.
     if unsafe {
         GetTokenInformation(
             token.as_raw_handle(),
@@ -35,8 +38,10 @@ fn profile_name(workspace: &std::path::Path) -> io::Result<Vec<u16>> {
     {
         return Err(io::Error::last_os_error());
     }
+    // SAFETY: successful TokenUser output contains a TOKEN_USER in the aligned buffer.
     let user = unsafe { (*storage.as_ptr().cast::<TOKEN_USER>()).User.Sid };
     let mut digest = Sha256::new();
+    // SAFETY: the SID points into the successful TokenUser result and GetLengthSid gives its size.
     digest.update(unsafe {
         std::slice::from_raw_parts(user.cast::<u8>(), GetLengthSid(user) as usize)
     });
@@ -55,22 +60,28 @@ pub(crate) fn workspace_sid(workspace: &std::path::Path) -> io::Result<String> {
     };
     let name = profile_name(workspace)?;
     let mut sid = ptr::null_mut();
+    // SAFETY: `name` is NUL-terminated UTF-16 and `sid` is writable output storage.
     let result = unsafe { DeriveAppContainerSidFromAppContainerName(name.as_ptr(), &mut sid) };
     if result < 0 {
         return Err(io::Error::other(format!("cannot derive worker SID: HRESULT {result:#x}")));
     }
     let mut string = ptr::null_mut();
+    // SAFETY: `sid` is the valid SID returned by the successful derivation above.
     let converted = unsafe { ConvertSidToStringSidW(sid, &mut string) };
     let error = (converted == 0).then(io::Error::last_os_error);
+    // SAFETY: `sid` was allocated by DeriveAppContainerSidFromAppContainerName.
     unsafe { FreeSid(sid) };
     if let Some(error) = error {
         return Err(error);
     }
     let mut end = 0;
+    // SAFETY: ConvertSidToStringSidW returned a valid NUL-terminated UTF-16 string.
     while unsafe { *string.add(end) } != 0 {
         end += 1;
     }
+    // SAFETY: `string` remains allocated through `end` UTF-16 code units, as returned by Win32.
     let value = String::from_utf16(unsafe { std::slice::from_raw_parts(string, end) });
+    // SAFETY: ConvertSidToStringSidW allocates this buffer with the LocalAlloc family.
     unsafe { LocalFree(string.cast()) };
     value.map_err(io::Error::other)
 }
@@ -79,6 +90,7 @@ pub(crate) fn register_profile(workspace: &std::path::Path) -> io::Result<String
     use windows_sys::Win32::Security::{FreeSid, Isolation::CreateAppContainerProfile};
     let name = profile_name(workspace)?;
     let mut profile_sid = ptr::null_mut();
+    // SAFETY: strings are NUL-terminated UTF-16; optional capabilities are null with count zero.
     let result = unsafe {
         CreateAppContainerProfile(
             name.as_ptr(),
@@ -90,6 +102,7 @@ pub(crate) fn register_profile(workspace: &std::path::Path) -> io::Result<String
         )
     };
     if !profile_sid.is_null() {
+        // SAFETY: the API returned this allocated SID through `profile_sid`.
         unsafe { FreeSid(profile_sid) };
     }
     // HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS): this profile was registered
@@ -108,10 +121,12 @@ pub(crate) fn create_worker_job(memory_bytes: u64, process_count: u32) -> io::Re
     if memory == 0 || process_count == 0 {
         return Err(io::Error::other("worker resource limits must be nonzero"));
     }
+    // SAFETY: null name and security attributes request a default unnamed job object.
     let raw = unsafe { CreateJobObjectW(ptr::null(), ptr::null()) };
     if raw.is_null() {
         return Err(io::Error::last_os_error());
     }
+    // SAFETY: CreateJobObjectW returned a valid owned handle.
     let job = unsafe { OwnedHandle::from_raw_handle(raw) };
     let flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
         | JOB_OBJECT_LIMIT_ACTIVE_PROCESS
@@ -126,6 +141,7 @@ pub(crate) fn create_worker_job(memory_bytes: u64, process_count: u32) -> io::Re
         ..Default::default()
     };
     let size = size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32;
+    // SAFETY: `limits` is initialized and `size` matches the supplied structure.
     if unsafe {
         SetInformationJobObject(
             job.as_raw_handle(),
@@ -139,6 +155,7 @@ pub(crate) fn create_worker_job(memory_bytes: u64, process_count: u32) -> io::Re
     }
     let mut actual = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
     let mut returned = 0;
+    // SAFETY: `actual` and `returned` are writable outputs with the documented size.
     if unsafe {
         QueryInformationJobObject(
             job.as_raw_handle(),
@@ -180,6 +197,7 @@ pub(crate) fn verify_launch(sid: &str, workspace: &std::path::Path) -> io::Resul
         .start_workspace_broker(workspace_fs)?
         .ok_or_else(|| io::Error::other("workspace worker did not receive private broker pipes"))?;
     drop(worker.stdin.take());
+    // SAFETY: `worker.process` is a live owned process handle.
     let stopped = unsafe { WaitForSingleObject(worker.process.as_raw_handle(), 5000) };
     if stopped != WAIT_OBJECT_0 {
         worker.terminate_and_reap()?;
@@ -234,6 +252,7 @@ impl WindowsWorkerProcess {
         fn duplicate(handle: &OwnedHandle) -> io::Result<OwnedHandle> {
             use windows_sys::Win32::Foundation::{DUPLICATE_SAME_ACCESS, DuplicateHandle};
             use windows_sys::Win32::System::Threading::GetCurrentProcess;
+            // SAFETY: GetCurrentProcess returns a valid pseudo-handle for this process.
             let current = unsafe { GetCurrentProcess() };
             let mut copy = ptr::null_mut();
             // SAFETY: both process handles are pseudo-handles for the current
@@ -281,17 +300,21 @@ impl WindowsWorkerProcess {
         use windows_sys::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
         use windows_sys::Win32::System::Threading::WaitForSingleObject;
 
+        // SAFETY: `self.job` is a live job handle owned by this worker lease.
         if unsafe { TerminateJobObject(self.job.as_raw_handle(), 1) } == 0 {
             let error = io::Error::last_os_error();
+            // SAFETY: the same owned job handle remains valid for this status query.
             match unsafe { WaitForSingleObject(self.job.as_raw_handle(), 0) } {
                 WAIT_OBJECT_0 => {}
                 WAIT_TIMEOUT => return Err(error),
                 _ => return Err(io::Error::last_os_error()),
             }
         }
+        // SAFETY: the job handle remains owned and valid until this method returns.
         if unsafe { WaitForSingleObject(self.job.as_raw_handle(), 5000) } != WAIT_OBJECT_0 {
             return Err(io::Error::other("Windows worker process tree did not stop"));
         }
+        // SAFETY: the process handle remains owned and valid until this method returns.
         if unsafe { WaitForSingleObject(self.process.as_raw_handle(), 5000) } != WAIT_OBJECT_0 {
             return Err(io::Error::other("Windows worker process tree did not stop"));
         }
@@ -439,22 +462,30 @@ fn launch_appcontainer_image(
         Some(((request_reader, request_writer), (response_reader, response_writer)))
     };
     for handle in [&mut parent_stdin, &mut parent_stdout, &mut parent_stderr] {
+        // SAFETY: each handle is a live owned pipe endpoint; only the parent ends must be non-inheritable.
         if unsafe { SetHandleInformation(handle.as_raw_handle(), HANDLE_FLAG_INHERIT, 0) } == 0 {
             return Err(io::Error::last_os_error());
         }
     }
     if let Some(((request_reader, _), (_, response_writer))) = workspace_broker.as_ref()
-        && (unsafe { SetHandleInformation(request_reader.as_raw_handle(), HANDLE_FLAG_INHERIT, 0) }
-            == 0
-            || unsafe {
+        && ({
+            // SAFETY: both are live parent-side endpoints of the private broker pipes.
+            let request_denied = unsafe {
+                SetHandleInformation(request_reader.as_raw_handle(), HANDLE_FLAG_INHERIT, 0)
+            } == 0;
+            // SAFETY: this response endpoint is also parent-owned and must not enter the worker.
+            let response_denied = unsafe {
                 SetHandleInformation(response_writer.as_raw_handle(), HANDLE_FLAG_INHERIT, 0)
-            } == 0)
+            } == 0;
+            request_denied || response_denied
+        })
     {
         return Err(io::Error::last_os_error());
     }
 
     let wide_sid: Vec<_> = sid.encode_utf16().chain(Some(0)).collect();
     let mut container = ptr::null_mut();
+    // SAFETY: `wide_sid` is NUL-terminated UTF-16 and `container` is writable output storage.
     if unsafe { ConvertStringSidToSidW(wide_sid.as_ptr(), &mut container) } == 0 {
         return Err(io::Error::last_os_error());
     }
@@ -466,12 +497,14 @@ fn launch_appcontainer_image(
     };
     let launch_result = (|| {
         let mut bytes = 0;
+        // SAFETY: null list is the documented size-query form; `bytes` is writable output storage.
         unsafe { InitializeProcThreadAttributeList(ptr::null_mut(), 4, 0, &mut bytes) };
         if bytes == 0 {
             return Err(io::Error::last_os_error());
         }
         let mut storage = vec![0usize; bytes.div_ceil(size_of::<usize>())];
         let list = storage.as_mut_ptr().cast();
+        // SAFETY: `storage` is aligned and large enough for the byte count returned by the size query.
         if unsafe { InitializeProcThreadAttributeList(list, 4, 0, &mut bytes) } == 0 {
             return Err(io::Error::last_os_error());
         }
@@ -507,6 +540,7 @@ fn launch_appcontainer_image(
                     (inherited_handles.len() * size_of::<*mut std::ffi::c_void>()) as usize,
                 ),
             ] {
+                // SAFETY: `list` is initialized and each value pointer/length matches its live input.
                 if unsafe {
                     UpdateProcThreadAttribute(
                         list,
@@ -555,6 +589,7 @@ fn launch_appcontainer_image(
                 workspace_handles,
                 (workspace_isolation == WorkspaceIsolation::DirectAcl).then_some(workspace),
             )?;
+            // SAFETY: all strings, structures, handles, and the mutable command line remain alive and valid through the call.
             if unsafe {
                 CreateProcessW(
                     executable.as_ptr(),
@@ -578,10 +613,13 @@ fn launch_appcontainer_image(
                     io::Error::last_os_error()
                 )));
             }
+            // SAFETY: successful CreateProcessW returned a new owned process handle.
             let process = unsafe { OwnedHandle::from_raw_handle(process_info.hProcess) };
+            // SAFETY: successful CreateProcessW returned a distinct owned primary-thread handle.
             let thread = unsafe { OwnedHandle::from_raw_handle(process_info.hThread) };
             let mut assigned = 0;
             let verification =
+                // SAFETY: `process` is live and `assigned` is writable BOOL storage.
                 if unsafe { IsProcessInJob(process.as_raw_handle(), job_handle, &mut assigned) }
                     == 0
                 {
@@ -599,13 +637,18 @@ fn launch_appcontainer_image(
                     )
                 };
             if let Err(error) = verification {
+                // SAFETY: the process was created suspended and remains owned until reaped below.
                 unsafe { TerminateProcess(process.as_raw_handle(), 1) };
+                // SAFETY: `process` remains a live owned handle for this bounded wait.
                 unsafe { WaitForSingleObject(process.as_raw_handle(), 5000) };
                 return Err(error);
             }
+            // SAFETY: `thread` is the live primary thread created suspended by CreateProcessW.
             if unsafe { ResumeThread(thread.as_raw_handle()) } == u32::MAX {
                 let error = io::Error::last_os_error();
+                // SAFETY: the suspended process remains owned and must be stopped after resume failure.
                 unsafe { TerminateProcess(process.as_raw_handle(), 1) };
+                // SAFETY: `process` remains a live owned handle for this bounded wait.
                 unsafe { WaitForSingleObject(process.as_raw_handle(), 5000) };
                 return Err(error);
             }
@@ -624,9 +667,11 @@ fn launch_appcontainer_image(
                 ),
             })
         })();
+        // SAFETY: the attribute list was initialized successfully and `storage` is still alive.
         unsafe { DeleteProcThreadAttributeList(list) };
         process_result
     })();
+    // SAFETY: ConvertStringSidToSidW allocated `container` for LocalFree.
     unsafe { LocalFree(container) };
     launch_result
 }
@@ -699,7 +744,7 @@ fn worker_environment(
         .map_err(|error| io::Error::other(format!("cannot construct worker PATH: {error}")))?;
         variables.push(("Path".to_owned(), search_path));
     }
-    variables.sort_by(|left, right| left.0.to_ascii_lowercase().cmp(&right.0.to_ascii_lowercase()));
+    variables.sort_by_key(|left| left.0.to_ascii_lowercase());
     let mut block = Vec::new();
     for (name, value) in variables {
         block.extend(name.encode_utf16().chain([u16::from(b'=')]));
@@ -769,6 +814,7 @@ fn with_verified_image(
     let job_handle = job.as_raw_handle();
     let wide_sid: Vec<_> = sid.encode_utf16().chain(Some(0)).collect();
     let mut container = ptr::null_mut();
+    // SAFETY: `wide_sid` is NUL-terminated UTF-16 and `container` is writable output storage.
     if unsafe { ConvertStringSidToSidW(wide_sid.as_ptr(), &mut container) } == 0 {
         return Err(io::Error::last_os_error());
     }
@@ -780,10 +826,12 @@ fn with_verified_image(
         // denial.
         let null = std::fs::OpenOptions::new().read(true).write(true).open("NUL")?;
         let (output_read, output_write) = create_worker_pipe()?;
+        // SAFETY: `output_read` is a live owned pipe handle that must remain private to the parent.
         if unsafe { SetHandleInformation(output_read.as_raw_handle(), HANDLE_FLAG_INHERIT, 0) } == 0
         {
             return Err(io::Error::last_os_error());
         }
+        // SAFETY: the NUL handle is live and is intentionally inherited as a standard handle.
         if unsafe {
             SetHandleInformation(null.as_raw_handle(), HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT)
         } == 0
@@ -792,12 +840,14 @@ fn with_verified_image(
         }
         let inherited_handles = [null.as_raw_handle(), output_write.as_raw_handle()];
         let mut bytes = 0;
+        // SAFETY: null list is the documented size-query form; `bytes` is writable output storage.
         unsafe { InitializeProcThreadAttributeList(ptr::null_mut(), 4, 0, &mut bytes) };
         if bytes == 0 {
             return Err(io::Error::last_os_error());
         }
         let mut storage = vec![0usize; bytes.div_ceil(size_of::<usize>())];
         let list = storage.as_mut_ptr().cast();
+        // SAFETY: `storage` is aligned and large enough for the queried attribute-list size.
         if unsafe { InitializeProcThreadAttributeList(list, 4, 0, &mut bytes) } == 0 {
             return Err(io::Error::last_os_error());
         }
@@ -824,6 +874,7 @@ fn with_verified_image(
                     size_of_val(&inherited_handles),
                 ),
             ] {
+                // SAFETY: `list` is initialized and each value pointer and length match its live input.
                 if unsafe {
                     UpdateProcThreadAttribute(
                         list,
@@ -859,6 +910,7 @@ fn with_verified_image(
                     .extend(key.encode_utf16().chain([61]).chain(value.encode_wide()).chain([0]));
             }
             environment.push(0);
+            // SAFETY: command, environment, startup fields, inherited handles, and output storage remain valid through the call.
             if unsafe {
                 CreateProcessW(
                     executable.as_ptr(),
@@ -882,11 +934,14 @@ fn with_verified_image(
                     io::Error::last_os_error()
                 )));
             }
+            // SAFETY: successful CreateProcessW returned this owned process handle.
             let child = unsafe { OwnedHandle::from_raw_handle(process.hProcess) };
+            // SAFETY: successful CreateProcessW returned this distinct owned primary-thread handle.
             let thread = unsafe { OwnedHandle::from_raw_handle(process.hThread) };
             drop(output_write);
             let mut assigned = 0;
             let verification =
+                // SAFETY: `child` is live and `assigned` is writable BOOL storage.
                 if unsafe { IsProcessInJob(child.as_raw_handle(), job_handle, &mut assigned) } == 0
                 {
                     Err(io::Error::last_os_error())
@@ -903,11 +958,14 @@ fn with_verified_image(
                     )
                 };
             let outcome = verification.and_then(|()| verified(&child, &thread));
+            // SAFETY: `child` is a live owned process handle.
             if unsafe { WaitForSingleObject(child.as_raw_handle(), 0) } != WAIT_OBJECT_0
+                // SAFETY: the same owned process handle is valid for termination.
                 && unsafe { TerminateProcess(child.as_raw_handle(), 0) } == 0
             {
                 return Err(io::Error::last_os_error());
             }
+            // SAFETY: `child` remains owned while this bounded wait checks its termination.
             if unsafe { WaitForSingleObject(child.as_raw_handle(), 5000) } != WAIT_OBJECT_0 {
                 return Err(io::Error::other("worker probe did not terminate"));
             }
@@ -919,9 +977,11 @@ fn with_verified_image(
                 Err(error) => Err(io::Error::other(format!("{error}; worker output: {output}"))),
             }
         })();
+        // SAFETY: the attribute list was initialized and `storage` is still alive.
         unsafe { DeleteProcThreadAttributeList(list) };
         launched
     })();
+    // SAFETY: ConvertStringSidToSidW allocated `container` for LocalFree.
     unsafe { LocalFree(container) };
     result
 }
@@ -937,16 +997,19 @@ fn verify_container_token(
     use windows_sys::Win32::Security::*;
     use windows_sys::Win32::System::Threading::OpenProcessToken;
     let mut token = ptr::null_mut();
+    // SAFETY: `process` is a live owned process handle and `token` is writable output storage.
     if unsafe {
         OpenProcessToken(process.as_raw_handle(), TOKEN_QUERY | TOKEN_DUPLICATE, &mut token)
     } == 0
     {
         return Err(io::Error::last_os_error());
     }
+    // SAFETY: OpenProcessToken succeeded and transferred ownership of `token` to this scope.
     let token = unsafe { OwnedHandle::from_raw_handle(token) };
     let mut storage = [0usize; 128];
     for class in [TokenIsAppContainer, TokenAppContainerSid, TokenCapabilities] {
         let mut length = 0;
+        // SAFETY: `storage` is aligned writable memory sized for the bounded token records queried here.
         if unsafe {
             GetTokenInformation(
                 token.as_raw_handle(),
@@ -962,6 +1025,7 @@ fn verify_container_token(
                 io::Error::last_os_error()
             )));
         }
+        // SAFETY: successful output for `class` is initialized in `storage`; the SID is checked before EqualSid.
         let valid = unsafe {
             if class == TokenAppContainerSid {
                 let actual =
@@ -980,10 +1044,12 @@ fn verify_container_token(
         }
     }
     let mut duplicate = ptr::null_mut();
+    // SAFETY: `token` is live and `duplicate` is writable output storage.
     if unsafe { DuplicateToken(token.as_raw_handle(), SecurityIdentification, &mut duplicate) } == 0
     {
         return Err(io::Error::last_os_error());
     }
+    // SAFETY: DuplicateToken succeeded and returned a newly owned token handle.
     let duplicate = unsafe { OwnedHandle::from_raw_handle(duplicate) };
     let package_sid_access = package_read_allowed(&duplicate, sid)?;
     let all_packages_access = package_read_allowed(&duplicate, "AC")?;
@@ -1032,6 +1098,7 @@ fn verify_workspace_acl(
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
         .open(workspace)?;
     let mut descriptor = ptr::null_mut();
+    // SAFETY: `root` is a live file handle and `descriptor` is writable output storage.
     let status = unsafe {
         GetSecurityInfo(
             root.as_raw_handle(),
@@ -1057,6 +1124,7 @@ fn verify_workspace_acl(
             Ok(true)
         }
     });
+    // SAFETY: GetSecurityInfo allocated the descriptor returned in `descriptor`.
     unsafe { LocalFree(descriptor) };
     if !allowed? {
         return Err(io::Error::new(
@@ -1071,12 +1139,14 @@ fn verify_no_loopback_exemption(expected: windows_sys::Win32::Security::PSID) ->
     use windows_sys::Win32::NetworkManagement::WindowsFirewall::NetworkIsolationGetAppContainerConfig;
     use windows_sys::Win32::System::Memory::{GetProcessHeap, HeapFree};
 
+    // SAFETY: GetProcessHeap takes no pointers and returns this process's live heap handle.
     let heap = unsafe { GetProcessHeap() };
     if heap.is_null() {
         return Err(io::Error::last_os_error());
     }
     let mut count = 0;
     let mut entries = ptr::null_mut();
+    // SAFETY: both outputs are writable; the API's returned entries are later freed with this heap.
     let status = unsafe { NetworkIsolationGetAppContainerConfig(&mut count, &mut entries) };
     if status != 0 {
         return Err(io::Error::other(format!(
@@ -1089,15 +1159,18 @@ fn verify_no_loopback_exemption(expected: windows_sys::Win32::Security::PSID) ->
     }
     let mut result = Ok(());
     for index in 0..count as usize {
+        // SAFETY: the successful API response provides `count` initialized entries.
         let sid = unsafe { (*entries.add(index)).Sid };
         if result.is_ok() {
             result = check_exempt_sid(expected, sid);
         }
         if !sid.is_null() {
+            // SAFETY: each non-null SID entry is allocated from the process heap by the API.
             unsafe { HeapFree(heap, 0, sid) };
         }
     }
     if !entries.is_null() {
+        // SAFETY: `entries` is the process-heap array returned by NetworkIsolationGetAppContainerConfig.
         unsafe { HeapFree(heap, 0, entries.cast()) };
     }
     result
@@ -1108,9 +1181,11 @@ fn check_exempt_sid(
     exempt: windows_sys::Win32::Security::PSID,
 ) -> io::Result<()> {
     use windows_sys::Win32::Security::{EqualSid, IsValidSid};
+    // SAFETY: null is rejected first; IsValidSid accepts the caller-supplied SID pointer for validation.
     if exempt.is_null() || unsafe { IsValidSid(exempt) } == 0 {
         return Err(io::Error::other("invalid SID in Windows loopback exemption list"));
     }
+    // SAFETY: both SIDs are validated by their trusted API origins before comparison.
     if unsafe { EqualSid(exempt, expected) } != 0 {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
@@ -1166,6 +1241,7 @@ fn verify_no_directory_access(token: &OwnedHandle, workspace: &std::path::Path) 
             ));
         }
         let mut descriptor = ptr::null_mut();
+        // SAFETY: `handle` is live and `descriptor` is writable output storage.
         let status = unsafe {
             GetSecurityInfo(
                 handle.as_raw_handle(),
@@ -1183,6 +1259,7 @@ fn verify_no_directory_access(token: &OwnedHandle, workspace: &std::path::Path) 
         }
         let read_allowed = descriptor_allows(token, descriptor, FILE_GENERIC_READ);
         let write_allowed = descriptor_allows(token, descriptor, FILE_GENERIC_WRITE);
+        // SAFETY: GetSecurityInfo allocated the descriptor returned in `descriptor`.
         unsafe { LocalFree(descriptor) };
         if read_allowed? || write_allowed? {
             return Err(io::Error::new(
@@ -1213,6 +1290,7 @@ fn package_read_allowed(token: &OwnedHandle, trustee: &str) -> io::Result<bool> 
         .chain(Some(0))
         .collect();
     let mut descriptor = ptr::null_mut();
+    // SAFETY: `sddl` is NUL-terminated UTF-16 and both output pointers are valid writable storage.
     if unsafe {
         ConvertStringSecurityDescriptorToSecurityDescriptorW(
             sddl.as_ptr(),
@@ -1225,6 +1303,7 @@ fn package_read_allowed(token: &OwnedHandle, trustee: &str) -> io::Result<bool> 
         return Err(io::Error::last_os_error());
     }
     let allowed = descriptor_allows(token, descriptor, 1);
+    // SAFETY: the conversion API allocated `descriptor` for LocalFree.
     unsafe { LocalFree(descriptor) };
     allowed
 }
@@ -1248,6 +1327,7 @@ fn descriptor_allows(
         GenericExecute: FILE_GENERIC_EXECUTE,
         GenericAll: FILE_ALL_ACCESS,
     };
+    // SAFETY: `descriptor` and `token` are live API-owned objects; all output structures are writable.
     let ok = unsafe {
         AccessCheck(
             descriptor,
@@ -1372,13 +1452,16 @@ mod tests {
         let mut command: Vec<_> = format!("worker-probe --ignored --exact windows_worker::tests::loopback_probe_child -- probe_port_{port}")
             .encode_utf16().chain(Some(0)).collect();
         with_verified_image(sid, &image, workspace, Some(&mut command), |child, thread| {
+            // SAFETY: `thread` is the suspended primary thread returned by CreateProcessW.
             if unsafe { ResumeThread(thread.as_raw_handle()) } != 1 {
                 return Err(io::Error::other("could not resume loopback probe"));
             }
+            // SAFETY: `child` is a live owned process handle returned by CreateProcessW.
             if unsafe { WaitForSingleObject(child.as_raw_handle(), 8000) } != WAIT_OBJECT_0 {
                 return Err(io::Error::other("loopback probe did not exit"));
             }
             let mut code = 0;
+            // SAFETY: `child` is live and `code` is writable exit-code storage.
             if unsafe { GetExitCodeProcess(child.as_raw_handle(), &mut code) } == 0 {
                 return Err(io::Error::last_os_error());
             }
@@ -1400,6 +1483,7 @@ mod tests {
         let workspace = tempfile::tempdir().unwrap();
         let name = profile_name(workspace.path()).unwrap();
         let mut sid = ptr::null_mut();
+        // SAFETY: profile strings are NUL-terminated UTF-16; `sid` is writable output storage.
         let result = unsafe {
             CreateAppContainerProfile(
                 name.as_ptr(),
@@ -1412,6 +1496,7 @@ mod tests {
         };
         assert_eq!(result, 0, "cannot create disposable profile: {result:#x}");
         let exempt = check_exempt_sid(sid, sid);
+        // SAFETY: CreateAppContainerProfile returned this owned SID on success.
         unsafe { FreeSid(sid) };
         let image = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap())
             .join("System32")
@@ -1435,6 +1520,7 @@ mod tests {
             }
             Ok(())
         });
+        // SAFETY: `name` is NUL-terminated and identifies the disposable profile created above.
         let removed = unsafe { DeleteAppContainerProfile(name.as_ptr()) };
         assert_eq!(removed, 0, "cannot remove disposable profile: {removed:#x}");
         assert_eq!(exempt.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
@@ -1462,10 +1548,13 @@ mod tests {
             .stderr(Stdio::null())
             .spawn()
             .unwrap();
+        // SAFETY: both handles are live; the job and child are owned by this test scope.
         let assigned =
             unsafe { AssignProcessToJobObject(job.as_raw_handle(), child.as_raw_handle()) };
+        // SAFETY: `child` is a live process handle and the wait is bounded.
         let running = unsafe { WaitForSingleObject(child.as_raw_handle(), 100) } == WAIT_TIMEOUT;
         drop(job);
+        // SAFETY: `child` remains live while the closed job is expected to terminate it.
         let stopped = unsafe { WaitForSingleObject(child.as_raw_handle(), 3000) } == WAIT_OBJECT_0;
         if !stopped {
             let _ = child.kill();
@@ -1489,6 +1578,7 @@ mod tests {
         let workspace = tempfile::tempdir().expect("workspace directory");
         let name = profile_name(workspace.path()).expect("profile name");
         let mut profile_sid = ptr::null_mut();
+        // SAFETY: `name` is NUL-terminated UTF-16 and `profile_sid` is writable output storage.
         let created = unsafe {
             CreateAppContainerProfile(
                 name.as_ptr(),
@@ -1500,6 +1590,7 @@ mod tests {
             )
         };
         assert_eq!(created, 0, "cannot create worker profile: {created:#x}");
+        // SAFETY: the successful profile creation returned this owned SID.
         unsafe { FreeSid(profile_sid) };
         struct ProfileCleanup(Vec<u16>);
         impl Drop for ProfileCleanup {
@@ -1529,6 +1620,7 @@ mod tests {
             .expect("worker workspace pipes");
         let WindowsWorkerProcess { process, job, stdin, stdout, stderr, .. } = worker;
         drop(stdin);
+        // SAFETY: `process` remains a live owned process handle during this bounded wait.
         let stopped = unsafe { WaitForSingleObject(process.as_raw_handle(), 5000) };
         if stopped != WAIT_OBJECT_0 {
             // SAFETY: `job` is the verified job that owns this worker tree.
@@ -1546,12 +1638,9 @@ mod tests {
             );
         }
         let mut exit_code = 0;
-        // SAFETY: the process has signalled exit and the output pointer is valid.
-        assert_ne!(
-            unsafe { GetExitCodeProcess(process.as_raw_handle(), &mut exit_code) },
-            0,
-            "cannot read worker exit code"
-        );
+        // SAFETY: the process has signalled exit and `exit_code` is writable output storage.
+        let exit_code_read = unsafe { GetExitCodeProcess(process.as_raw_handle(), &mut exit_code) };
+        assert_ne!(exit_code_read, 0, "cannot read worker exit code");
         let mut stdout = std::fs::File::from(stdout);
         let mut stderr = std::fs::File::from(stderr);
         let mut output = String::new();
@@ -1575,6 +1664,7 @@ mod tests {
         std::fs::write(&protected_file, b"private").expect("workspace file");
         let name = profile_name(workspace.path()).expect("profile name");
         let mut profile_sid = ptr::null_mut();
+        // SAFETY: `name` is NUL-terminated UTF-16 and `profile_sid` is writable output storage.
         let created = unsafe {
             CreateAppContainerProfile(
                 name.as_ptr(),
@@ -1586,6 +1676,7 @@ mod tests {
             )
         };
         assert_eq!(created, 0, "cannot create worker profile: {created:#x}");
+        // SAFETY: the successful profile creation returned this owned SID.
         unsafe { FreeSid(profile_sid) };
         struct ProfileCleanup(Vec<u16>);
         impl Drop for ProfileCleanup {
@@ -1639,6 +1730,7 @@ mod tests {
         let workspace = tempfile::tempdir().expect("workspace directory");
         let name = profile_name(workspace.path()).expect("profile name");
         let mut profile_sid = ptr::null_mut();
+        // SAFETY: `name` is NUL-terminated UTF-16 and `profile_sid` is writable output storage.
         let created = unsafe {
             CreateAppContainerProfile(
                 name.as_ptr(),
@@ -1650,6 +1742,7 @@ mod tests {
             )
         };
         assert_eq!(created, 0, "cannot create worker profile: {created:#x}");
+        // SAFETY: the successful profile creation returned this owned SID.
         unsafe { FreeSid(profile_sid) };
         struct ProfileCleanup(Vec<u16>);
         impl Drop for ProfileCleanup {
@@ -1672,6 +1765,7 @@ mod tests {
         )
         .expect("start worker without a workspace ACL grant");
         drop(worker.stdin.take());
+        // SAFETY: the worker owns this live process handle while waiting for the child to exit.
         if unsafe { WaitForSingleObject(worker.process.as_raw_handle(), 5000) } != WAIT_OBJECT_0 {
             worker.terminate_and_reap().expect("terminate and reap worker");
             panic!("worker did not stop after stdin closed");
@@ -1691,6 +1785,7 @@ mod tests {
         let workspace = tempfile::tempdir().expect("workspace directory");
         let name = profile_name(workspace.path()).expect("profile name");
         let mut profile_sid = ptr::null_mut();
+        // SAFETY: `name` is NUL-terminated UTF-16 and `profile_sid` is writable output storage.
         let created = unsafe {
             CreateAppContainerProfile(
                 name.as_ptr(),
@@ -1702,6 +1797,7 @@ mod tests {
             )
         };
         assert_eq!(created, 0, "cannot create worker profile: {created:#x}");
+        // SAFETY: the successful profile creation returned this owned SID.
         unsafe { FreeSid(profile_sid) };
         struct ProfileCleanup(Vec<u16>);
         impl Drop for ProfileCleanup {
@@ -1735,6 +1831,7 @@ mod tests {
         )
         .expect("start worker under the explicitly granted degraded profile");
         drop(worker.stdin.take());
+        // SAFETY: the worker owns this live process handle while waiting for the child to exit.
         if unsafe { WaitForSingleObject(worker.process.as_raw_handle(), 5000) } != WAIT_OBJECT_0 {
             worker.terminate_and_reap().expect("terminate and reap worker");
             panic!("worker did not stop after stdin closed");

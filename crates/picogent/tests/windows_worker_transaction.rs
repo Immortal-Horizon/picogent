@@ -32,24 +32,23 @@ fn register_workspace_profile(workspace: &Path, executable: &Path) -> Registered
     let workspace = workspace.canonicalize().unwrap();
     let mut token = ptr::null_mut();
     // SAFETY: the current process pseudo-handle is valid and `token` is writable.
-    assert_ne!(unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) }, 0);
+    let token_opened = unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) };
+    assert_ne!(token_opened, 0);
     // SAFETY: OpenProcessToken returned an owned token handle on success.
     let token = unsafe { OwnedHandle::from_raw_handle(token) };
     let mut storage = [0usize; 128];
     let mut length = 0;
     // SAFETY: storage is writable and large enough for TOKEN_USER; the API reports its size.
-    assert_ne!(
-        unsafe {
-            GetTokenInformation(
-                token.as_raw_handle(),
-                TokenUser,
-                storage.as_mut_ptr().cast(),
-                size_of_val(&storage) as u32,
-                &mut length,
-            )
-        },
-        0
-    );
+    let token_information_read = unsafe {
+        GetTokenInformation(
+            token.as_raw_handle(),
+            TokenUser,
+            storage.as_mut_ptr().cast(),
+            size_of_val(&storage) as u32,
+            &mut length,
+        )
+    };
+    assert_ne!(token_information_read, 0);
     // SAFETY: GetTokenInformation populated storage with a valid TOKEN_USER record.
     let user = unsafe { (*storage.as_ptr().cast::<TOKEN_USER>()).User.Sid };
     let mut digest = Sha256::new();

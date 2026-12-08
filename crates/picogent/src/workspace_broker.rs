@@ -170,6 +170,12 @@ impl WindowsWorkerRuntimeHost {
     }
 }
 
+impl Default for WindowsWorkerRuntimeHost {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl WorkerRuntimeHost for WindowsWorkerRuntimeHost {
     fn prepare_broker_network(&self) -> Result<(), String> {
         Ok(())
@@ -204,6 +210,8 @@ impl WorkerRuntimeHost for WindowsWorkerRuntimeHost {
         if *claimed {
             return Err("Windows workspace broker is one-shot; launch a fresh worker".into());
         }
+        // SAFETY: the private worker entrypoint is called only after the launcher inherited the
+        // broker pipe handles; the mutex makes claiming those one-shot handles exclusive.
         let filesystem = unsafe { inherited_workspace_filesystem()? };
         *claimed = true;
         Ok(Some(filesystem))
