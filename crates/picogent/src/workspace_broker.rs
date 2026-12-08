@@ -144,16 +144,29 @@ impl BrokeredWorkspaceFs {
     }
 }
 
+impl Drop for BrokeredWorkspaceFs {
+    fn drop(&mut self) {
+        let Ok(io) = self.0.get_mut() else {
+            return;
+        };
+        let request = Request { protocol: PROTOCOL_VERSION, operation: Operation::Close };
+        let Ok(bytes) = serde_json::to_vec(&request) else {
+            return;
+        };
+        let _ = write_frame(&mut *io.request_writer, &bytes);
+    }
+}
+
 /// Worker-side host adapter backed only by the inherited workspace pipe pair.
 pub struct WindowsWorkerRuntimeHost {
-    scope: Mutex<Option<(WorkspaceFsRequest, Arc<dyn WorkspaceFs>)>>,
+    workspace_claimed: Mutex<bool>,
 }
 
 impl WindowsWorkerRuntimeHost {
     /// Build the host adapter used by Picogent's internal Windows worker entrypoint.
     #[must_use]
     pub fn new() -> Self {
-        Self { scope: Mutex::new(None) }
+        Self { workspace_claimed: Mutex::new(false) }
     }
 }
 
@@ -164,17 +177,15 @@ impl WorkerRuntimeHost for WindowsWorkerRuntimeHost {
 
     fn open_workspace_filesystem(
         &self,
-        request: &WorkspaceFsRequest,
+        _request: &WorkspaceFsRequest,
     ) -> Result<Option<std::sync::Arc<dyn WorkspaceFs>>, String> {
-        let mut scope = self.scope.lock().map_err(|_| "workspace scope lock poisoned")?;
-        if let Some((previous, filesystem)) = scope.as_ref() {
-            if same_scope(previous, request) {
-                return Ok(Some(Arc::clone(filesystem)));
-            }
-            return Err("Windows worker cannot change its brokered workspace scope".into());
+        let mut claimed =
+            self.workspace_claimed.lock().map_err(|_| "workspace scope lock poisoned")?;
+        if *claimed {
+            return Err("Windows workspace broker is one-shot; launch a fresh worker".into());
         }
         let filesystem = unsafe { inherited_workspace_filesystem()? };
-        *scope = Some((request.clone(), Arc::clone(&filesystem)));
+        *claimed = true;
         Ok(Some(filesystem))
     }
 
@@ -185,16 +196,6 @@ impl WorkerRuntimeHost for WindowsWorkerRuntimeHost {
     fn worker_scratch_directory(&self) -> Option<std::path::PathBuf> {
         std::env::var_os("NEURUST_WORKER_SCRATCH").map(std::path::PathBuf::from)
     }
-}
-
-fn same_scope(left: &WorkspaceFsRequest, right: &WorkspaceFsRequest) -> bool {
-    left.workspace_root == right.workspace_root
-        && left.workspace_origin == right.workspace_origin
-        && left.access == right.access
-        && left.target == right.target
-        && left.sensitive_read_paths == right.sensitive_read_paths
-        && left.external_roots == right.external_roots
-        && left.allow_hardlink_writes == right.allow_hardlink_writes
 }
 
 /// Adopt the two anonymous-pipe handles inserted by the trusted AppContainer
@@ -299,6 +300,9 @@ where
         let response = match decode_json::<Request>(&bytes) {
             Ok(request) if request.protocol == PROTOCOL_VERSION => {
                 let close = matches!(&request.operation, Operation::Close);
+                if close {
+                    return Ok(());
+                }
                 let result = apply(filesystem, request.operation);
                 let response = Response {
                     protocol: PROTOCOL_VERSION,
@@ -308,9 +312,6 @@ where
                     },
                 };
                 write_response(response_writer, &response)?;
-                if close {
-                    return Ok(());
-                }
                 continue;
             }
             Ok(_) => Response {
@@ -581,7 +582,7 @@ mod tests {
             client.write_atomic(&visible, b"changed").unwrap_err().kind(),
             io::ErrorKind::PermissionDenied
         );
-        expect_unit(client.call(Operation::Close).expect("close broker")).expect("close response");
+        drop(client);
         broker.join().expect("workspace broker thread").expect("workspace broker result");
         assert_eq!(
             std::fs::read(workspace.path().join("visible.txt")).expect("read source file"),
