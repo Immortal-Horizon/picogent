@@ -56,6 +56,8 @@ mod worker_executor;
 // Linux namespace setup uses `pre_exec`; keep that FFI inside this boundary.
 #[allow(unsafe_code)]
 mod worker_sandbox;
+#[cfg(target_os = "linux")]
+pub use worker_sandbox::LinuxWorkerRuntimeHost;
 
 use cli::Cli;
 use runtime::FrontEnd;

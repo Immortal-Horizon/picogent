@@ -17,6 +17,63 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+/// Host setup required by workers launched in Bubblewrap's private network
+/// namespace. The only interface enabled here is namespace-local loopback for
+/// the daemon's broker proxy; workers still have no direct network route.
+#[cfg(target_os = "linux")]
+pub struct LinuxWorkerRuntimeHost;
+
+#[cfg(target_os = "linux")]
+impl neurust_tools::worker_runtime::WorkerRuntimeHost for LinuxWorkerRuntimeHost {
+    fn prepare_broker_network(&self) -> Result<(), String> {
+        enable_worker_loopback()
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[allow(unsafe_code)]
+fn enable_worker_loopback() -> Result<(), String> {
+    // SAFETY: this opens a datagram socket solely for namespace-local ioctl;
+    // the returned descriptor is checked and closed on all result paths.
+    let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
+    if fd < 0 {
+        return Err("cannot open a socket to configure sandbox loopback".into());
+    }
+    let result = (|| {
+        // SAFETY: an all-zero `ifreq` is initialized before its name and flags
+        // are populated for the interface ioctls below.
+        let mut request: libc::ifreq = unsafe { std::mem::zeroed() };
+        let interface = c"lo";
+        // SAFETY: `ifr_name` is a fixed-size array large enough for this
+        // static NUL-terminated interface name; the ranges do not overlap.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                interface.as_ptr(),
+                request.ifr_name.as_mut_ptr(),
+                interface.to_bytes_with_nul().len(),
+            );
+        }
+        if unsafe { libc::ioctl(fd, libc::SIOCGIFFLAGS, &mut request) } < 0 {
+            return Err("cannot inspect sandbox loopback interface".into());
+        }
+        // SAFETY: successful SIOCGIFFLAGS initialized the flags union field,
+        // which we update and pass back to SIOCSIFFLAGS.
+        unsafe {
+            request.ifr_ifru.ifru_flags |= (libc::IFF_UP | libc::IFF_RUNNING) as libc::c_short;
+        }
+        // SAFETY: the request contains the interface name and initialized
+        // flags and remains valid for the duration of the ioctl.
+        if unsafe { libc::ioctl(fd, libc::SIOCSIFFLAGS, &request) } < 0 {
+            return Err("cannot enable sandbox loopback interface".into());
+        }
+        Ok(())
+    })();
+    // SAFETY: `fd` is the live descriptor returned above and this is its
+    // single close site, reached regardless of the ioctl result.
+    unsafe { libc::close(fd) };
+    result
+}
+
 const MIN_MEMORY_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_MEMORY_BYTES: u64 = 16 * 1024 * 1024 * 1024;
 const MAX_PROCESS_COUNT: u32 = 256;
