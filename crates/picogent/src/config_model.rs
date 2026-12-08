@@ -42,6 +42,24 @@ pub struct ConfigSnapshotAsset {
 const MAX_CONFIG_ASSET_COUNT: usize = 128;
 const MAX_CONFIG_ASSET_BYTES: usize = 64 * 1024;
 const MAX_CONFIG_ASSETS_BYTES: usize = 512 * 1024;
+const MAX_CONFIG_SOURCE_BYTES: usize = neurust::config::MAX_CONFIG_DOCUMENT_BYTES as usize;
+
+pub(crate) fn read_text_bounded(path: &Path, max_bytes: usize) -> std::io::Result<String> {
+    use std::io::Read;
+
+    let file = fs::File::open(path)?;
+    let mut bytes = Vec::new();
+    file.take((max_bytes as u64).saturating_add(1)).read_to_end(&mut bytes)?;
+    if bytes.len() > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("file exceeds the {max_bytes} byte limit"),
+        ));
+    }
+    String::from_utf8(bytes).map_err(|error| {
+        std::io::Error::new(std::io::ErrorKind::InvalidData, format!("file is not UTF-8: {error}"))
+    })
+}
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct ConfigSnapshotLayer {
@@ -363,7 +381,7 @@ impl ConfigWalk {
         let mut layers = Vec::new();
         let mut tree = Map::new();
         for path in &config.sources {
-            let text = fs::read_to_string(path)
+            let text = read_text_bounded(path, MAX_CONFIG_SOURCE_BYTES)
                 .map_err(|e| format!("cannot read config {}: {e}", path.display()))?;
             let values = parse_toml_config(&text)
                 .map_err(|e| format!("cannot parse config {}: {e}", path.display()))?;
@@ -608,7 +626,7 @@ impl ConfigWalk {
         })?;
         let area = layer.area;
         ensure_writable_area(area)?;
-        let original = fs::read_to_string(path).map_err(|error| {
+        let original = read_text_bounded(path, MAX_CONFIG_SOURCE_BYTES).map_err(|error| {
             ConfigEditError::Other(format!("cannot read {}: {error}", path.display()))
         })?;
         let mut provider = layer
@@ -657,7 +675,7 @@ impl ConfigWalk {
         ensure_writable_area(area)?;
         let path = self.target_for(area);
         let cached = self.layers.iter().find(|layer| layer.path == path);
-        let original = match fs::read_to_string(&path) {
+        let original = match read_text_bounded(&path, MAX_CONFIG_SOURCE_BYTES) {
             Ok(text) => text,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound && cached.is_some() => {
                 return Err(ConfigEditError::MissingFile(PendingConfigEdit {
@@ -690,7 +708,7 @@ impl ConfigWalk {
         ensure_writable_area(area)?;
         let path = self.target_for(area);
         let cached = self.layers.iter().find(|layer| layer.path == path);
-        let original = match fs::read_to_string(&path) {
+        let original = match read_text_bounded(&path, MAX_CONFIG_SOURCE_BYTES) {
             Ok(text) => text,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound && cached.is_some() => {
                 let (key, value) = &updates[0];
@@ -721,7 +739,7 @@ impl ConfigWalk {
         ensure_writable_area(area)?;
         let path = self.target_for(area);
         let cached = self.layers.iter().find(|layer| layer.path == path);
-        let original = match fs::read_to_string(&path) {
+        let original = match read_text_bounded(&path, MAX_CONFIG_SOURCE_BYTES) {
             Ok(text) => text,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound && cached.is_some() => {
                 return Err(ConfigEditError::MissingFile(PendingConfigEdit {
@@ -753,7 +771,7 @@ impl ConfigWalk {
     /// current contents win and receive only the requested key change.
     pub fn restore_and_set(&mut self, edit: &PendingConfigEdit) -> Result<(), String> {
         ensure_writable_area(edit.area).map_err(|error| error.to_string())?;
-        let original = match fs::read_to_string(&edit.path) {
+        let original = match read_text_bounded(&edit.path, MAX_CONFIG_SOURCE_BYTES) {
             Ok(text) => text,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => self
                 .layers
@@ -939,7 +957,7 @@ fn collect_client_config_assets(
                 path.display()
             ));
         }
-        let contents = fs::read_to_string(&path).map_err(|error| {
+        let contents = read_text_bounded(&path, MAX_CONFIG_ASSET_BYTES).map_err(|error| {
             format!("cannot read user config asset {}: {error}", path.display())
         })?;
         total = total.saturating_add(contents.len());
@@ -1300,7 +1318,7 @@ fn load_system_config_layer(identity: &neurust::Identity) -> Result<Option<Confi
             return Err(format!("system config {} exceeds the size limit", path.display()));
         }
         validate_system_config_source(&path, &directory)?;
-        let contents = fs::read_to_string(&path)
+        let contents = read_text_bounded(&path, MAX_CONFIG_SNAPSHOT_BYTES)
             .map_err(|error| format!("cannot read system config {}: {error}", path.display()))?;
         let values = parse_toml_config(&contents)
             .map_err(|error| format!("cannot parse system config {}: {error}", path.display()))?;
@@ -1693,6 +1711,18 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn bounded_config_reads_accept_the_limit_and_reject_growth_past_it() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("config.toml");
+        std::fs::write(&path, "x = '1234'").unwrap();
+        assert_eq!(read_text_bounded(&path, 10).unwrap(), "x = '1234'");
+
+        std::fs::write(&path, "x = '12345'").unwrap();
+        let error = read_text_bounded(&path, 10).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+    }
 
     #[test]
     fn repository_configuration_is_valid_toml() {

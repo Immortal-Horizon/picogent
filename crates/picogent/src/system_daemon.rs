@@ -20,6 +20,9 @@ const fn default_max_scheduled_runs() -> usize {
 
 impl SystemDaemonConfig {
     pub fn parse(contents: &str) -> Result<Self, String> {
+        if contents.len() > 16 * 1024 {
+            return Err("system daemon config exceeds the 16 KiB limit".to_owned());
+        }
         let config: Self = toml::from_str(contents)
             .map_err(|error| format!("invalid system daemon configuration: {error}"))?;
         if config.allowed_group.trim().is_empty()
@@ -43,9 +46,10 @@ impl SystemDaemonConfig {
         if metadata.len() > 16 * 1024 {
             return Err("system daemon config exceeds the 16 KiB limit".to_owned());
         }
-        let contents = std::fs::read_to_string(&path).map_err(|error| {
-            format!("cannot read system daemon config {}: {error}", path.display())
-        })?;
+        let contents =
+            crate::config_model::read_text_bounded(&path, 16 * 1024).map_err(|error| {
+                format!("cannot read system daemon config {}: {error}", path.display())
+            })?;
         Self::parse(&contents)
     }
 }
@@ -171,6 +175,14 @@ mod tests {
                 .expect("valid global cap")
                 .max_scheduled_runs,
             8
+        );
+        assert!(
+            SystemDaemonConfig::parse(&format!(
+                "allowed_group = \"picogent\"\nunknown = \"{}\"",
+                "x".repeat(16 * 1024)
+            ))
+            .unwrap_err()
+            .contains("16 KiB limit")
         );
     }
 }
