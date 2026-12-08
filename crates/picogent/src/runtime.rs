@@ -10,15 +10,30 @@
 
 use crate::config_model::ConfigWalk;
 use crate::settings::Settings;
-#[cfg(all(not(target_os = "linux"), not(target_os = "freebsd"), not(target_os = "openbsd")))]
+#[cfg(all(
+    not(target_os = "linux"),
+    not(target_os = "freebsd"),
+    not(target_os = "openbsd"),
+    not(windows)
+))]
 use crate::worker_sandbox::{ToolExecutionRoute, execution_route};
-#[cfg(all(not(target_os = "linux"), not(target_os = "freebsd"), not(target_os = "openbsd")))]
+#[cfg(all(
+    not(target_os = "linux"),
+    not(target_os = "freebsd"),
+    not(target_os = "openbsd"),
+    not(windows)
+))]
 use futures_util::future::BoxFuture;
 use neurust::bus::Bus;
 use neurust::catalog::Catalog;
 use neurust::command::Command;
 use neurust::config::Config;
-#[cfg(all(not(target_os = "linux"), not(target_os = "freebsd"), not(target_os = "openbsd")))]
+#[cfg(all(
+    not(target_os = "linux"),
+    not(target_os = "freebsd"),
+    not(target_os = "openbsd"),
+    not(windows)
+))]
 use neurust::error::Error;
 use neurust::mcp::McpRegistry;
 use neurust::permission::{Mode, Permissions};
@@ -27,11 +42,21 @@ use neurust::registry::{ReloadReport, ToolEdit};
 use neurust::session::{Recovery, SessionManager, discover_commands, discover_skills};
 use neurust::skill::Skill;
 use neurust::tool::ToolRegistry;
-#[cfg(all(not(target_os = "linux"), not(target_os = "freebsd"), not(target_os = "openbsd")))]
+#[cfg(all(
+    not(target_os = "linux"),
+    not(target_os = "freebsd"),
+    not(target_os = "openbsd"),
+    not(windows)
+))]
 use neurust::tool::{Tool, ToolContext, ToolExecutionCapabilities, ToolExecutor, ToolOutput};
 use neurust_store::Store;
 use neurust_tools::search::consent::ConsentGate;
-#[cfg(all(not(target_os = "linux"), not(target_os = "freebsd"), not(target_os = "openbsd")))]
+#[cfg(all(
+    not(target_os = "linux"),
+    not(target_os = "freebsd"),
+    not(target_os = "openbsd"),
+    not(windows)
+))]
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -531,6 +556,8 @@ impl Runtime {
         let sandbox_executor = Arc::new(crate::freebsd_worker::CapsicumExecutor);
         #[cfg(target_os = "openbsd")]
         let sandbox_executor = Arc::new(crate::openbsd_worker::OpenBsdExecutor);
+        #[cfg(windows)]
+        let sandbox_executor = Arc::new(crate::windows_executor::WindowsSandboxExecutor::new());
 
         let mcp_registry = if connect_mcp {
             #[cfg(target_os = "linux")]
@@ -630,10 +657,15 @@ impl Runtime {
         let manager = manager
             .with_tool_executor(sandbox_executor)
             .with_repo_state_provider(Arc::new(neurust::vcs::UnavailableRepoStateProvider));
+        #[cfg(windows)]
+        let manager = manager
+            .with_tool_executor(sandbox_executor)
+            .with_repo_state_provider(Arc::new(neurust::vcs::UnavailableRepoStateProvider));
         #[cfg(all(
             not(target_os = "linux"),
             not(target_os = "freebsd"),
-            not(target_os = "openbsd")
+            not(target_os = "openbsd"),
+            not(windows)
         ))]
         let manager = manager
             .with_tool_executor(Arc::new(UnsupportedSandboxExecutor))
@@ -1081,10 +1113,20 @@ impl neurust::mcp::transport::HttpEgressAuthorizer for PicogentMcpEgressAuthoriz
     }
 }
 
-#[cfg(all(not(target_os = "linux"), not(target_os = "freebsd"), not(target_os = "openbsd")))]
+#[cfg(all(
+    not(target_os = "linux"),
+    not(target_os = "freebsd"),
+    not(target_os = "openbsd"),
+    not(windows)
+))]
 struct UnsupportedSandboxExecutor;
 
-#[cfg(all(not(target_os = "linux"), not(target_os = "freebsd"), not(target_os = "openbsd")))]
+#[cfg(all(
+    not(target_os = "linux"),
+    not(target_os = "freebsd"),
+    not(target_os = "openbsd"),
+    not(windows)
+))]
 impl ToolExecutor for UnsupportedSandboxExecutor {
     fn execute<'a>(
         &'a self,

@@ -590,6 +590,60 @@ mod tests {
         );
     }
 
+    #[test]
+    fn broker_keeps_target_write_scope_at_the_daemon_boundary() {
+        let workspace = tempfile::tempdir().expect("workspace directory");
+        std::fs::write(workspace.path().join("allowed.txt"), b"before")
+            .expect("write admitted target");
+        std::fs::write(workspace.path().join("other.txt"), b"unchanged")
+            .expect("write second file");
+        let origin = workspace.path().canonicalize().expect("canonical workspace");
+        let filesystem = neurust_tools::tool::open_workspace_fs(
+            &origin,
+            &origin,
+            neurust::tool::worker::WorkspaceAccess::TargetWrite,
+            Some(WorkspacePath::new("allowed.txt").expect("target path")),
+            Vec::new(),
+            Vec::new(),
+            false,
+        )
+        .expect("open target-write filesystem capability");
+        let (server_request, client_request) =
+            crate::windows_worker::create_worker_pipe().expect("create worker request pipe");
+        let (client_response, server_response) =
+            crate::windows_worker::create_worker_pipe().expect("create worker response pipe");
+        let broker = std::thread::spawn(move || {
+            let mut server_request = std::fs::File::from(server_request);
+            let mut server_response = std::fs::File::from(server_response);
+            serve_workspace_fs(&mut server_request, &mut server_response, filesystem.as_ref())
+        });
+        let client = BrokeredWorkspaceFs::new(
+            std::fs::File::from(client_request),
+            std::fs::File::from(client_response),
+        );
+
+        client
+            .write_atomic(&WorkspacePath::new("allowed.txt").expect("target path"), b"after")
+            .expect("write admitted target through broker");
+        assert_eq!(
+            client
+                .write_atomic(&WorkspacePath::new("other.txt").expect("other path"), b"attack")
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        drop(client);
+        broker.join().expect("WorkspaceFs broker thread").expect("WorkspaceFs broker result");
+        assert_eq!(
+            std::fs::read(workspace.path().join("allowed.txt")).expect("read target"),
+            b"after"
+        );
+        assert_eq!(
+            std::fs::read(workspace.path().join("other.txt")).expect("read second file"),
+            b"unchanged"
+        );
+    }
+
     struct EmptyFs;
 
     impl WorkspaceFs for EmptyFs {

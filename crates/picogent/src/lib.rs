@@ -52,6 +52,8 @@ pub mod tui;
 mod worker_broker;
 pub use worker_broker::PicogentWorkerBrokerConnector;
 #[cfg(windows)]
+mod windows_executor;
+#[cfg(windows)]
 #[allow(unsafe_code)]
 mod windows_worker;
 #[cfg(target_os = "linux")]

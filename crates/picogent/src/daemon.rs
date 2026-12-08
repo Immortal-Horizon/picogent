@@ -470,9 +470,7 @@ async fn verified_worker_backend_status() -> Result<(), String> {
     }
     #[cfg(windows)]
     {
-        crate::windows_worker::create_worker_job(256 * 1024 * 1024, 1)
-            .map_err(|error| format!("Windows worker job limits are unavailable: {error}"))?;
-        Err("Windows worker job limits verified; AppContainer launch is unavailable".into())
+        crate::windows_executor::WindowsSandboxExecutor::new().verify_backend().await
     }
     #[cfg(not(any(windows, target_os = "linux", target_os = "freebsd", target_os = "openbsd")))]
     {
@@ -495,9 +493,7 @@ async fn verified_interactive_worker_backend_status() -> Result<(), String> {
     }
     #[cfg(windows)]
     {
-        crate::windows_worker::create_worker_job(256 * 1024 * 1024, 1)
-            .map_err(|error| format!("Windows worker job limits are unavailable: {error}"))?;
-        Err("Windows worker job limits verified; AppContainer launch is unavailable".into())
+        crate::windows_executor::WindowsSandboxExecutor::new().verify_backend().await
     }
     #[cfg(not(any(windows, target_os = "linux", target_os = "freebsd", target_os = "openbsd")))]
     {

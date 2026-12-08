@@ -1,0 +1,631 @@
+//! Windows AppContainer executor for workspace tools whose filesystem access
+//! is provided through the daemon-owned `WorkspaceFs` broker.
+
+use crate::worker_sandbox::{ToolExecutionRoute, execution_route};
+use futures_util::future::BoxFuture;
+use neurust::error::Error;
+use neurust::sandbox::{
+    SandboxAttestation, SandboxBackend, SandboxCallAttestation, SandboxCallRequirements,
+    SandboxControl, SandboxLaunchSpec, SandboxRequirements, SandboxWorkerKind, SandboxWorkerLease,
+    SandboxedWorker,
+};
+use neurust::tool::worker::{
+    WorkerOutcome, WorkerRequest, WorkspaceAccess, read_response, write_request,
+};
+use neurust::tool::{
+    ApprovedExternalPath, Tool, ToolContext, ToolExecutionCapabilities, ToolExecutor, ToolOutput,
+};
+use serde_json::Value;
+use std::io;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::io::AsyncWriteExt;
+
+const BACKEND_ID: &str = "windows.appcontainer-workspace-broker";
+const SUPPORTED_WORKERS: &[&str] = &[
+    neurust_tools::worker::READ,
+    neurust_tools::worker::GLOB,
+    neurust_tools::worker::GREP,
+    neurust_tools::worker::WRITE,
+    neurust_tools::worker::EDIT,
+    neurust_tools::worker::PATCH,
+    neurust_tools::worker::FORMATTER,
+];
+
+pub(crate) struct WindowsSandboxExecutor;
+
+struct WindowsSandboxBackend;
+
+struct WindowsSandboxedWorker {
+    attestation: SandboxAttestation,
+    process: Option<crate::windows_worker::WindowsWorkerProcess>,
+    broker: Option<std::thread::JoinHandle<io::Result<()>>>,
+    stderr_task: Option<tokio::task::JoinHandle<Vec<u8>>>,
+    executed: bool,
+}
+
+impl WindowsSandboxExecutor {
+    pub(crate) fn new() -> Self {
+        Self
+    }
+
+    pub(crate) async fn verify_backend(&self) -> Result<(), String> {
+        let limits = limits(256 * 1024 * 1024, 1, 30_000, 64 * 1024)?;
+        let job =
+            crate::windows_worker::create_worker_job(limits.memory_bytes, limits.process_count)
+                .map_err(|error| format!("Windows job limits are unavailable: {error}"))?;
+        drop(job);
+        let workspace = tempfile::tempdir().map_err(|error| error.to_string())?;
+        crate::windows_worker::workspace_sid(workspace.path())
+            .map_err(|error| format!("AppContainer identity support is unavailable: {error}"))?;
+        tracing::debug!(
+            target: "picogent::sandbox",
+            "Windows job limits and AppContainer identity support are available; each workspace still requires explicit profile registration"
+        );
+        Ok(())
+    }
+}
+
+impl ToolExecutor for WindowsSandboxExecutor {
+    fn execute<'a>(
+        &'a self,
+        tool: Arc<dyn Tool>,
+        context: &'a ToolContext,
+        input: Value,
+        capabilities: ToolExecutionCapabilities,
+    ) -> BoxFuture<'a, neurust::Result<ToolOutput>> {
+        Box::pin(async move {
+            match execution_route(tool.as_ref(), &input) {
+                ToolExecutionRoute::DaemonService => {
+                    return tool.execute_with_capabilities(context, input, capabilities).await;
+                }
+                ToolExecutionRoute::Worker => {}
+                ToolExecutionRoute::ContainerService => {
+                    return Err(Error::tool(
+                        tool.name(),
+                        "container execution is unavailable on the Windows worker backend",
+                    ));
+                }
+                ToolExecutionRoute::Reject => {
+                    return Err(Error::tool(tool.name(), "has no isolated worker contract"));
+                }
+            }
+            if tool.worker_spec().is_none_or(|spec| !SUPPORTED_WORKERS.contains(&spec.id.as_str()))
+            {
+                return Err(Error::tool(
+                    tool.name(),
+                    "this Windows backend supports only brokered workspace tools; shell, network, browser, and MCP workers are unavailable",
+                ));
+            }
+
+            crate::worker_sandbox::verify_hardlink_write_snapshot(
+                tool.as_ref(),
+                context,
+                &input,
+                &capabilities,
+            )
+            .map_err(|error| Error::tool(tool.name(), error))?;
+
+            let execution_id = format!("exec_{}", neurust::id::ascending());
+            let mut request = capabilities
+                .worker_request(
+                    tool.as_ref(),
+                    input,
+                    neurust::tool::WorkerCallIdentity {
+                        execution_id,
+                        fence_generation: 1,
+                        session_id: context.session_id.clone(),
+                        policy_generation: capabilities.policy_generation,
+                        call_id: context.call_id.clone(),
+                    },
+                )
+                .map_err(|error| Error::tool(tool.name(), error))?;
+            if !request.capabilities.egress.is_empty() {
+                return Err(Error::tool(
+                    tool.name(),
+                    "Windows workers cannot receive network grants until brokered egress is implemented",
+                ));
+            }
+            let root = context.workspace_root.canonicalize().map_err(|error| {
+                Error::tool(tool.name(), format!("cannot resolve workspace: {error}"))
+            })?;
+            request.capabilities.workspace_origin = Some(root.clone());
+            request.capabilities.external_workspace_roots =
+                external_workspace_roots(&capabilities.approved_external_paths)?;
+            if request.tool.id != neurust_tools::worker::FORMATTER
+                && request.tool.config.get("formatter").is_some_and(formatter_is_enabled)
+            {
+                return Err(Error::tool(
+                    tool.name(),
+                    "configured formatters require the separate target-write worker route, which is not available on Windows yet",
+                ));
+            }
+
+            let spec = SandboxLaunchSpec {
+                kind: SandboxWorkerKind::Tool {
+                    session_id: request.session_id.clone(),
+                    worker: request.tool.clone(),
+                },
+                capabilities: request.capabilities.clone(),
+                executable: std::env::current_exe()
+                    .map_err(|error| Error::tool(tool.name(), error.to_string()))?,
+                arguments: vec!["__worker".to_owned()],
+                environment: Vec::new(),
+                executable_paths: Vec::new(),
+                working_directory: None,
+                allowed_unavailable_controls: Default::default(),
+            };
+            let backend = WindowsSandboxBackend;
+            let requirements = SandboxRequirements::for_worker(&request);
+            backend
+                .verify_backend(&requirements)
+                .await
+                .map_err(|error| Error::tool(tool.name(), error))?;
+            let mut lease =
+                backend.launch(spec).await.map_err(|error| Error::tool(tool.name(), error))?;
+            let call_requirements = SandboxCallRequirements::for_worker(&request, Vec::new());
+            let backend_id = backend.backend_id().to_owned();
+            let verify = move |attestation: &SandboxCallAttestation| {
+                if attestation.backend_id == backend_id {
+                    Ok(())
+                } else {
+                    Err("sandbox call attests an unexpected backend".to_owned())
+                }
+            };
+            let deadline = tokio::time::Instant::now()
+                + Duration::from_millis(request.capabilities.timeout_ms);
+            let outcome = {
+                let exchange = lease.execute(&request, &call_requirements, &verify);
+                tokio::pin!(exchange);
+                tokio::select! {
+                    response = &mut exchange => response,
+                    () = tokio::time::sleep_until(deadline) => Err("Windows worker timed out".to_owned()),
+                    () = wait_interrupt(context.interrupt.as_deref()) => Err("Windows worker was cancelled".to_owned()),
+                }
+            };
+            let cleanup = lease.stop().await;
+            let response = match outcome {
+                Ok(response) => {
+                    cleanup.map_err(|error| Error::tool(tool.name(), error))?;
+                    response
+                }
+                Err(error) => {
+                    let message = match cleanup {
+                        Ok(()) => error,
+                        Err(cleanup) => format!("{error}; worker cleanup failed: {cleanup}"),
+                    };
+                    return Err(Error::tool(tool.name(), message));
+                }
+            };
+            match response.outcome {
+                WorkerOutcome::Completed { output } => Ok(output),
+                WorkerOutcome::Failed { kind, message } => {
+                    Err(Error::tool(tool.name(), format!("{kind:?}: {message}")))
+                }
+            }
+        })
+    }
+}
+
+impl SandboxBackend for WindowsSandboxBackend {
+    fn backend_id(&self) -> &'static str {
+        BACKEND_ID
+    }
+
+    fn verify_backend<'a>(
+        &'a self,
+        requirements: &'a SandboxRequirements,
+    ) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(async move {
+            limits(
+                requirements.memory_bytes,
+                requirements.process_count,
+                requirements.timeout_ms,
+                requirements.output_bytes,
+            )?;
+            if requirements.controls.contains(&SandboxControl::BrokeredEgress) {
+                return Err("Windows AppContainer egress broker is not implemented".to_owned());
+            }
+            if requirements.workspace == WorkspaceAccess::None {
+                return Err("Windows worker backend currently requires a brokered workspace".into());
+            }
+            Ok(())
+        })
+    }
+
+    fn launch<'a>(
+        &'a self,
+        spec: SandboxLaunchSpec,
+    ) -> BoxFuture<'a, Result<SandboxWorkerLease, String>> {
+        Box::pin(async move { self.launch_worker(spec).await })
+    }
+}
+
+impl WindowsSandboxBackend {
+    async fn launch_worker(&self, spec: SandboxLaunchSpec) -> Result<SandboxWorkerLease, String> {
+        match &spec.kind {
+            SandboxWorkerKind::Tool { session_id, worker }
+                if !session_id.is_empty()
+                    && SUPPORTED_WORKERS.contains(&worker.id.as_str())
+                    && spec.arguments == ["__worker"] => {}
+            _ => return Err("Windows worker launch identity or entrypoint is invalid".into()),
+        }
+        if spec.capabilities.workspace == WorkspaceAccess::None
+            || !spec.capabilities.egress.is_empty()
+            || !spec.environment.is_empty()
+            || !spec.executable_paths.is_empty()
+            || spec.working_directory.is_some()
+            || !spec.allowed_unavailable_controls.is_empty()
+        {
+            return Err("Windows launch exceeds the brokered workspace-only worker profile".into());
+        }
+        let root = spec
+            .capabilities
+            .workspace_origin
+            .as_deref()
+            .ok_or("Windows worker is missing its workspace origin")?;
+        let canonical_root = root.canonicalize().map_err(|error| error.to_string())?;
+        if canonical_root != root {
+            return Err("Windows workspace identity changed after admission".into());
+        }
+        if !spec.capabilities.external_workspace_roots.is_empty()
+            && spec.capabilities.external_workspace_roots.iter().any(|external| {
+                !external.origin.is_absolute()
+                    || external.alias.as_os_str().is_empty()
+                    || external.exact_file
+                        != external.origin.metadata().is_ok_and(|metadata| metadata.is_file())
+            })
+        {
+            return Err("Windows external workspace roots changed after admission".into());
+        }
+        let executable = spec.executable.canonicalize().map_err(|error| error.to_string())?;
+        let current = std::env::current_exe()
+            .and_then(|path| path.canonicalize())
+            .map_err(|error| error.to_string())?;
+        if executable != current {
+            return Err("Windows backend only launches its verified worker executable".into());
+        }
+        let effective = limits(
+            spec.capabilities.memory_bytes,
+            spec.capabilities.process_count,
+            spec.capabilities.timeout_ms,
+            spec.capabilities.output_bytes,
+        )?;
+        let sid = crate::windows_worker::workspace_sid(&canonical_root)
+            .map_err(|error| format!("cannot derive the AppContainer identity: {error}"))?;
+        let scratch = std::env::temp_dir();
+        let process = crate::windows_worker::spawn_worker(
+            &sid,
+            &canonical_root,
+            spec.capabilities.workspace,
+            &scratch,
+            None,
+            effective.memory_bytes,
+            effective.process_count,
+        )
+        .map_err(|error| {
+            if error.raw_os_error() == Some(2) {
+                format!(
+                    "cannot start the AppContainer worker; register this workspace first with `picogent worker register`: {error}"
+                )
+            } else {
+                format!("cannot start verified AppContainer worker: {error}")
+            }
+        })?;
+        let attestation = windows_attestation(&spec.capabilities, effective);
+        let sandboxed = WindowsSandboxedWorker {
+            attestation,
+            process: Some(process),
+            broker: None,
+            stderr_task: None,
+            executed: false,
+        };
+        SandboxWorkerLease::establish(&spec, self.backend_id(), Box::new(sandboxed)).await
+    }
+}
+
+impl SandboxedWorker for WindowsSandboxedWorker {
+    fn attestation(&self) -> &SandboxAttestation {
+        &self.attestation
+    }
+
+    fn execute<'a>(
+        &'a mut self,
+        request: &'a WorkerRequest,
+        requirements: &'a SandboxCallRequirements,
+        verify_call: &'a (dyn Fn(&SandboxCallAttestation) -> Result<(), String> + Send + Sync),
+    ) -> BoxFuture<'a, Result<neurust::tool::worker::WorkerResponse, String>> {
+        Box::pin(async move {
+            if self.executed {
+                return Err("Windows worker leases accept one call only".into());
+            }
+            requirements.verify_request(request)?;
+            if !request.capabilities.egress.is_empty() {
+                return Err("Windows worker does not support brokered egress".into());
+            }
+            let call = SandboxCallAttestation {
+                backend_id: BACKEND_ID.to_owned(),
+                session_id: request.session_id.clone(),
+                execution_id: request.execution_id.clone(),
+                fence_generation: request.fence_generation,
+                call_id: request.call_id.clone(),
+                tool: request.tool.id.clone(),
+                controls: [
+                    SandboxControl::NoDirectNetwork,
+                    SandboxControl::Timeout,
+                    SandboxControl::OutputLimit,
+                ]
+                .into_iter()
+                .collect(),
+                egress: Vec::new(),
+                timeout_ms: request.capabilities.timeout_ms,
+                output_bytes: request.capabilities.output_bytes,
+            };
+            verify_call(&call)?;
+
+            let process = self.process.as_mut().ok_or("Windows worker process is unavailable")?;
+            if request.capabilities.workspace != WorkspaceAccess::None {
+                let filesystem = workspace_filesystem(request)?;
+                self.broker = process
+                    .start_workspace_broker(filesystem)
+                    .map_err(|error| format!("cannot start WorkspaceFs broker: {error}"))?;
+            }
+            let stdin = process.stdin.take().ok_or("Windows worker stdin is unavailable")?;
+            let (output_handle, stderr_handle) = process
+                .duplicate_output_handles()
+                .map_err(|error| format!("cannot duplicate worker output handles: {error}"))?;
+            let output = std::fs::File::from(output_handle);
+            let stderr = std::fs::File::from(stderr_handle);
+            let mut input = tokio::fs::File::from_std(std::fs::File::from(stdin));
+            let mut output = tokio::fs::File::from_std(output);
+            let mut stderr = tokio::fs::File::from_std(stderr);
+            let stderr_task = tokio::spawn(async move {
+                let mut captured = Vec::new();
+                let mut buffer = [0_u8; 4096];
+                loop {
+                    match tokio::io::AsyncReadExt::read(&mut stderr, &mut buffer).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(count) => {
+                            let remaining = 64 * 1024usize.saturating_sub(captured.len());
+                            captured.extend_from_slice(&buffer[..count.min(remaining)]);
+                        }
+                    }
+                }
+                captured
+            });
+            write_request(&mut input, request).await?;
+            input.shutdown().await.map_err(|error| error.to_string())?;
+            drop(input);
+            let response = read_response(&mut output, request).await?;
+            self.stderr_task = Some(stderr_task);
+            self.executed = true;
+            Ok(response)
+        })
+    }
+
+    fn stop<'a>(&'a mut self) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(async move {
+            let process_cleanup = match self.process.take() {
+                Some(process) => tokio::task::spawn_blocking(move || process.terminate_and_reap())
+                    .await
+                    .map_err(|error| error.to_string())
+                    .and_then(|result| result.map_err(|error| error.to_string())),
+                None => Ok(()),
+            };
+            let broker_cleanup = match self.broker.take() {
+                Some(broker) => tokio::task::spawn_blocking(move || broker.join())
+                    .await
+                    .map_err(|error| error.to_string())
+                    .and_then(|result| {
+                        result
+                            .map_err(|_| "WorkspaceFs broker thread panicked".to_owned())?
+                            .map_err(|error| error.to_string())
+                    }),
+                None => Ok(()),
+            };
+            if let Some(stderr_task) = self.stderr_task.take() {
+                let _ = stderr_task.await;
+            }
+            match (process_cleanup, broker_cleanup) {
+                (Ok(()), Ok(())) => Ok(()),
+                (Err(error), Ok(())) | (Ok(()), Err(error)) => Err(error),
+                (Err(process), Err(broker)) => Err(format!("{process}; {broker}")),
+            }
+        })
+    }
+}
+
+fn workspace_filesystem(
+    request: &WorkerRequest,
+) -> Result<Arc<dyn neurust::tool::WorkspaceFs>, String> {
+    let root = request
+        .capabilities
+        .workspace_origin
+        .as_deref()
+        .ok_or("WorkspaceFs request has no admitted workspace root")?;
+    let target = if request.capabilities.workspace == WorkspaceAccess::TargetWrite {
+        Some(
+            neurust::tool::WorkspacePath::new(
+                request
+                    .input
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .ok_or("target-write request has no target path")?,
+            )
+            .map_err(|error| format!("invalid target-write path: {error}"))?,
+        )
+    } else {
+        None
+    };
+    let sensitive = request
+        .capabilities
+        .sensitive_read_paths
+        .iter()
+        .map(neurust::tool::WorkspacePath::new)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| format!("invalid sensitive path grant: {error}"))?;
+    neurust_tools::tool::open_workspace_fs(
+        root,
+        root,
+        request.capabilities.workspace,
+        target,
+        sensitive,
+        request.capabilities.external_workspace_roots.clone(),
+        request.capabilities.allow_hardlink_writes,
+    )
+    .map_err(|error| format!("cannot open admitted WorkspaceFs capability: {error}"))
+}
+
+fn external_workspace_roots(
+    approved: &[ApprovedExternalPath],
+) -> Result<Vec<neurust::tool::worker::ExternalWorkspaceRoot>, Error> {
+    approved
+        .iter()
+        .map(|grant| {
+            let origin = grant.host_path.canonicalize().map_err(|error| {
+                Error::msg(format!("cannot resolve approved external root: {error}"))
+            })?;
+            let metadata = origin.metadata().map_err(|error| {
+                Error::msg(format!("cannot inspect approved external root: {error}"))
+            })?;
+            let alias = grant
+                .tool_path
+                .strip_prefix(Path::new("/workspace"))
+                .map_err(|_| Error::msg("external root alias is outside the workspace namespace"))?
+                .to_path_buf();
+            Ok(neurust::tool::worker::ExternalWorkspaceRoot {
+                origin,
+                alias,
+                exact_file: metadata.is_file(),
+            })
+        })
+        .collect()
+}
+
+fn formatter_is_enabled(value: &Value) -> bool {
+    serde_json::from_value::<neurust::config::FormatterConfig>(value.clone())
+        .is_ok_and(|formatter| !formatter.is_off())
+}
+
+struct WorkerLimits {
+    memory_bytes: u64,
+    process_count: u32,
+    timeout_ms: u64,
+    output_bytes: u32,
+}
+
+fn limits(
+    memory_bytes: u64,
+    process_count: u32,
+    timeout_ms: u64,
+    output_bytes: u32,
+) -> Result<WorkerLimits, String> {
+    if memory_bytes == 0
+        || process_count == 0
+        || timeout_ms == 0
+        || !(1..=16 * 1024 * 1024).contains(&output_bytes)
+    {
+        return Err("Windows worker resource limits are outside supported bounds".into());
+    }
+    Ok(WorkerLimits { memory_bytes, process_count, timeout_ms, output_bytes })
+}
+
+fn windows_attestation(
+    capabilities: &neurust::tool::worker::CapabilityManifest,
+    limits: WorkerLimits,
+) -> SandboxAttestation {
+    let mut controls = vec![
+        SandboxControl::WorkspaceBoundary,
+        SandboxControl::SecretMasking,
+        SandboxControl::NoDirectNetwork,
+        SandboxControl::MemoryLimit,
+        SandboxControl::ProcessLimit,
+        SandboxControl::Timeout,
+        SandboxControl::ProcessTreeTermination,
+        SandboxControl::OutputLimit,
+    ];
+    if matches!(capabilities.workspace, WorkspaceAccess::ReadWrite | WorkspaceAccess::TargetWrite)
+        && !capabilities.allow_hardlink_writes
+    {
+        controls.push(SandboxControl::HardlinkWriteGuard);
+    }
+    SandboxAttestation {
+        backend_id: BACKEND_ID.to_owned(),
+        controls: controls.into_iter().collect(),
+        unavailable_controls: Default::default(),
+        workspace: capabilities.workspace,
+        workspace_origin: capabilities.workspace_origin.clone(),
+        external_workspace_roots: capabilities.external_workspace_roots.clone(),
+        sensitive_read_paths: capabilities.sensitive_read_paths.clone(),
+        allow_hardlink_writes: capabilities.allow_hardlink_writes,
+        memory_bytes: limits.memory_bytes,
+        process_count: Some(limits.process_count),
+        timeout_ms: limits.timeout_ms,
+        output_bytes: limits.output_bytes,
+    }
+}
+
+async fn wait_interrupt(interrupt: Option<&std::sync::atomic::AtomicBool>) {
+    use std::sync::atomic::Ordering;
+    loop {
+        if interrupt.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    #[test]
+    fn windows_attestation_covers_workspace_broker_and_kernel_limits() {
+        let root = PathBuf::from(r"C:\work");
+        let capabilities = neurust::tool::worker::CapabilityManifest {
+            workspace: WorkspaceAccess::ReadWrite,
+            workspace_origin: Some(root.clone()),
+            external_workspace_roots: Vec::new(),
+            sensitive_read_paths: Vec::new(),
+            allow_hardlink_writes: false,
+            egress: Vec::new(),
+            timeout_ms: 30_000,
+            memory_bytes: 256 * 1024 * 1024,
+            process_count: 1,
+            output_bytes: 64 * 1024,
+        };
+        let limits = limits(
+            capabilities.memory_bytes,
+            capabilities.process_count,
+            capabilities.timeout_ms,
+            capabilities.output_bytes,
+        )
+        .expect("valid resource limits");
+        let attestation = windows_attestation(&capabilities, limits);
+
+        SandboxRequirements::for_capabilities(&capabilities)
+            .verify(&attestation)
+            .expect("Windows worker attests every required control");
+        assert!(attestation.controls.contains(&SandboxControl::SecretMasking));
+        assert!(attestation.controls.contains(&SandboxControl::HardlinkWriteGuard));
+        assert_eq!(attestation.workspace_origin, Some(root));
+    }
+
+    #[test]
+    fn windows_backend_rejects_invalid_limits() {
+        assert!(limits(0, 1, 1_000, 1).is_err());
+        assert!(limits(1024, 0, 1_000, 1).is_err());
+        assert!(limits(1024, 1, 0, 1).is_err());
+        assert!(limits(1024, 1, 1_000, 16 * 1024 * 1024 + 1).is_err());
+    }
+
+    #[tokio::test]
+    async fn backend_health_checks_job_and_appcontainer_primitives() {
+        WindowsSandboxExecutor::new()
+            .verify_backend()
+            .await
+            .expect("Windows AppContainer backend health probe");
+    }
+}

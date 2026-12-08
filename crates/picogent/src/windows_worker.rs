@@ -224,6 +224,35 @@ pub(crate) struct WindowsWorkerProcess {
 }
 
 impl WindowsWorkerProcess {
+    pub(crate) fn duplicate_output_handles(&self) -> io::Result<(OwnedHandle, OwnedHandle)> {
+        fn duplicate(handle: &OwnedHandle) -> io::Result<OwnedHandle> {
+            use windows_sys::Win32::Foundation::{DUPLICATE_SAME_ACCESS, DuplicateHandle};
+            use windows_sys::Win32::System::Threading::GetCurrentProcess;
+            let current = unsafe { GetCurrentProcess() };
+            let mut copy = ptr::null_mut();
+            // SAFETY: both process handles are pseudo-handles for the current
+            // process and `copy` points to writable HANDLE storage.
+            if unsafe {
+                DuplicateHandle(
+                    current,
+                    handle.as_raw_handle(),
+                    current,
+                    &mut copy,
+                    0,
+                    0,
+                    DUPLICATE_SAME_ACCESS,
+                )
+            } == 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            // SAFETY: DuplicateHandle returned a new owned handle.
+            Ok(unsafe { OwnedHandle::from_raw_handle(copy) })
+        }
+
+        Ok((duplicate(&self.stdout)?, duplicate(&self.stderr)?))
+    }
+
     pub(crate) fn start_workspace_broker(
         &mut self,
         filesystem: std::sync::Arc<dyn neurust::tool::WorkspaceFs>,
@@ -243,11 +272,19 @@ impl WindowsWorkerProcess {
     }
 
     pub(crate) fn terminate_and_reap(self) -> io::Result<()> {
-        use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
+        use windows_sys::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
         use windows_sys::Win32::System::Threading::WaitForSingleObject;
 
         if unsafe { TerminateJobObject(self.job.as_raw_handle(), 1) } == 0 {
-            return Err(io::Error::last_os_error());
+            let error = io::Error::last_os_error();
+            match unsafe { WaitForSingleObject(self.job.as_raw_handle(), 0) } {
+                WAIT_OBJECT_0 => {}
+                WAIT_TIMEOUT => return Err(error),
+                _ => return Err(io::Error::last_os_error()),
+            }
+        }
+        if unsafe { WaitForSingleObject(self.job.as_raw_handle(), 5000) } != WAIT_OBJECT_0 {
+            return Err(io::Error::other("Windows worker process tree did not stop"));
         }
         if unsafe { WaitForSingleObject(self.process.as_raw_handle(), 5000) } != WAIT_OBJECT_0 {
             return Err(io::Error::other("Windows worker process tree did not stop"));
@@ -268,12 +305,6 @@ pub(crate) fn spawn_worker(
     memory_bytes: u64,
     process_count: u32,
 ) -> io::Result<WindowsWorkerProcess> {
-    if access == neurust::tool::worker::WorkspaceAccess::TargetWrite {
-        return Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "Windows AppContainer target writes require exact-target ACL verification",
-        ));
-    }
     let workspace = workspace.canonicalize()?;
     let scratch = scratch.canonicalize()?;
     if !workspace.is_dir() || !scratch.is_dir() {
