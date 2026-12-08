@@ -162,9 +162,365 @@ pub(crate) fn create_worker_job(memory_bytes: u64, process_count: u32) -> io::Re
 }
 
 pub(crate) fn verify_launch(sid: &str, workspace: &std::path::Path) -> io::Result<()> {
-    probe_suspended_image(sid, &std::env::current_exe()?, workspace)
+    use std::io::Read;
+    use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
+    use windows_sys::Win32::System::Threading::WaitForSingleObject;
+
+    let mut worker = spawn_worker(
+        sid,
+        workspace,
+        neurust::tool::worker::WorkspaceAccess::ReadOnly,
+        workspace,
+        None,
+        256 * 1024 * 1024,
+        1,
+    )?;
+    drop(worker.stdin.take());
+    let stopped = unsafe { WaitForSingleObject(worker.process.as_raw_handle(), 5000) };
+    if stopped != WAIT_OBJECT_0 {
+        worker.terminate_and_reap()?;
+        return Err(io::Error::other(format!(
+            "AppContainer worker did not stop after stdin closed: {stopped}"
+        )));
+    }
+    let mut exit_code = 0;
+    // SAFETY: the process has signalled exit and the output pointer is valid.
+    if unsafe {
+        windows_sys::Win32::System::Threading::GetExitCodeProcess(
+            worker.process.as_raw_handle(),
+            &mut exit_code,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    let mut stdout = std::fs::File::from(worker.stdout);
+    let mut stderr = std::fs::File::from(worker.stderr);
+    let mut output = String::new();
+    let mut errors = String::new();
+    stdout.read_to_string(&mut output)?;
+    stderr.read_to_string(&mut errors)?;
+    if exit_code != 0 {
+        return Err(io::Error::other(format!(
+            "AppContainer worker exited with status {exit_code}: {errors}\n{output}"
+        )));
+    }
+    Ok(())
 }
 
+pub(crate) struct WindowsWorkerProcess {
+    pub(crate) process: OwnedHandle,
+    pub(crate) job: OwnedHandle,
+    pub(crate) stdin: Option<OwnedHandle>,
+    pub(crate) stdout: OwnedHandle,
+    pub(crate) stderr: OwnedHandle,
+}
+
+impl WindowsWorkerProcess {
+    pub(crate) fn terminate_and_reap(self) -> io::Result<()> {
+        use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
+        use windows_sys::Win32::System::Threading::WaitForSingleObject;
+
+        if unsafe { TerminateJobObject(self.job.as_raw_handle(), 1) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if unsafe { WaitForSingleObject(self.process.as_raw_handle(), 5000) } != WAIT_OBJECT_0 {
+            return Err(io::Error::other("Windows worker process tree did not stop"));
+        }
+        Ok(())
+    }
+}
+
+/// Start Picogent's own worker executable suspended in the registered
+/// AppContainer, attach it to a kill-on-close job, and resume only after the
+/// token, workspace ACL, and loopback policy have been checked.
+pub(crate) fn spawn_worker(
+    sid: &str,
+    workspace: &std::path::Path,
+    access: neurust::tool::worker::WorkspaceAccess,
+    scratch: &std::path::Path,
+    broker_pipe: Option<&str>,
+    memory_bytes: u64,
+    process_count: u32,
+) -> io::Result<WindowsWorkerProcess> {
+    if access == neurust::tool::worker::WorkspaceAccess::None {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "Windows AppContainer worker launch requires an explicit workspace root",
+        ));
+    }
+    let workspace = workspace.canonicalize()?;
+    let scratch = scratch.canonicalize()?;
+    if !workspace.is_dir() || !scratch.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "worker workspace and scratch paths must be directories",
+        ));
+    }
+    if let Some(pipe) = broker_pipe
+        && (!pipe.starts_with(r"\\.\pipe\picogent\")
+            || pipe.chars().any(char::is_control)
+            || pipe.len() > 240)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "worker egress pipe must use Picogent's private named-pipe namespace",
+        ));
+    }
+    let image = std::env::current_exe()?.canonicalize()?;
+    let mut command_line = quote_worker_command_line(&image);
+    launch_appcontainer_image(
+        sid,
+        &image,
+        &workspace,
+        access,
+        &scratch,
+        broker_pipe,
+        memory_bytes,
+        process_count,
+        &mut command_line,
+    )
+}
+
+fn quote_worker_command_line(image: &std::path::Path) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+
+    let mut command = image.as_os_str().encode_wide().collect::<Vec<_>>();
+    let mut line = Vec::with_capacity(command.len() + 20);
+    line.push(u16::from(b'"'));
+    line.append(&mut command);
+    line.extend(['"' as u16, ' ' as u16]);
+    line.extend("__worker".encode_utf16());
+    line.push(0);
+    line
+}
+
+fn launch_appcontainer_image(
+    sid: &str,
+    image: &std::path::Path,
+    workspace: &std::path::Path,
+    access: neurust::tool::worker::WorkspaceAccess,
+    scratch: &std::path::Path,
+    broker_pipe: Option<&str>,
+    memory_bytes: u64,
+    process_count: u32,
+    command_line: &mut [u16],
+) -> io::Result<WindowsWorkerProcess> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::{HANDLE_FLAG_INHERIT, LocalFree, SetHandleInformation};
+    use windows_sys::Win32::Security::{
+        Authorization::ConvertStringSidToSidW, SECURITY_CAPABILITIES,
+    };
+    use windows_sys::Win32::System::Threading::*;
+
+    let job = create_worker_job(memory_bytes, process_count)?;
+    let job_handle = job.as_raw_handle();
+    let (child_stdin, mut parent_stdin) = create_worker_pipe()?;
+    let (mut parent_stdout, child_stdout) = create_worker_pipe()?;
+    let (mut parent_stderr, child_stderr) = create_worker_pipe()?;
+    for handle in [&mut parent_stdin, &mut parent_stdout, &mut parent_stderr] {
+        if unsafe { SetHandleInformation(handle.as_raw_handle(), HANDLE_FLAG_INHERIT, 0) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+
+    let wide_sid: Vec<_> = sid.encode_utf16().chain(Some(0)).collect();
+    let mut container = ptr::null_mut();
+    if unsafe { ConvertStringSidToSidW(wide_sid.as_ptr(), &mut container) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let capabilities = SECURITY_CAPABILITIES { AppContainerSid: container, ..Default::default() };
+    let package_policy =
+        windows_sys::Win32::System::WindowsProgramming::PROCESS_CREATION_ALL_APPLICATION_PACKAGES_OPT_OUT;
+    let launch_result = (|| {
+        let mut bytes = 0;
+        unsafe { InitializeProcThreadAttributeList(ptr::null_mut(), 4, 0, &mut bytes) };
+        if bytes == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut storage = vec![0usize; bytes.div_ceil(size_of::<usize>())];
+        let list = storage.as_mut_ptr().cast();
+        if unsafe { InitializeProcThreadAttributeList(list, 4, 0, &mut bytes) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let process_result = (|| {
+            let inherited_handles = [
+                child_stdin.as_raw_handle(),
+                child_stdout.as_raw_handle(),
+                child_stderr.as_raw_handle(),
+            ];
+            for (attribute, value, len) in [
+                (
+                    PROC_THREAD_ATTRIBUTE_ALL_APPLICATION_PACKAGES_POLICY,
+                    (&raw const package_policy).cast(),
+                    size_of_val(&package_policy),
+                ),
+                (
+                    PROC_THREAD_ATTRIBUTE_JOB_LIST,
+                    (&raw const job_handle).cast(),
+                    size_of_val(&job_handle),
+                ),
+                (
+                    PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
+                    (&raw const capabilities).cast(),
+                    size_of_val(&capabilities),
+                ),
+                (
+                    PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                    inherited_handles.as_ptr().cast(),
+                    size_of_val(&inherited_handles),
+                ),
+            ] {
+                if unsafe {
+                    UpdateProcThreadAttribute(
+                        list,
+                        0,
+                        attribute as usize,
+                        value,
+                        len,
+                        ptr::null_mut(),
+                        ptr::null(),
+                    )
+                } == 0
+                {
+                    return Err(io::Error::other(format!(
+                        "cannot set Windows worker attribute {attribute:#x}: {}",
+                        io::Error::last_os_error()
+                    )));
+                }
+            }
+
+            let mut startup = STARTUPINFOEXW::default();
+            startup.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
+            startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+            startup.StartupInfo.hStdInput = child_stdin.as_raw_handle();
+            startup.StartupInfo.hStdOutput = child_stdout.as_raw_handle();
+            startup.StartupInfo.hStdError = child_stderr.as_raw_handle();
+            startup.lpAttributeList = list;
+            let mut process_info = PROCESS_INFORMATION::default();
+            let executable: Vec<_> = image.as_os_str().encode_wide().chain(Some(0)).collect();
+            let environment = worker_environment(workspace, scratch, broker_pipe)?;
+            if unsafe {
+                CreateProcessW(
+                    executable.as_ptr(),
+                    command_line.as_mut_ptr(),
+                    ptr::null(),
+                    ptr::null(),
+                    1,
+                    EXTENDED_STARTUPINFO_PRESENT
+                        | CREATE_NO_WINDOW
+                        | CREATE_SUSPENDED
+                        | CREATE_UNICODE_ENVIRONMENT,
+                    environment.as_ptr().cast(),
+                    ptr::null(),
+                    &startup.StartupInfo,
+                    &mut process_info,
+                )
+            } == 0
+            {
+                return Err(io::Error::other(format!(
+                    "cannot create suspended AppContainer worker: {}",
+                    io::Error::last_os_error()
+                )));
+            }
+            let process = unsafe { OwnedHandle::from_raw_handle(process_info.hProcess) };
+            let thread = unsafe { OwnedHandle::from_raw_handle(process_info.hThread) };
+            let mut assigned = 0;
+            let verification =
+                if unsafe { IsProcessInJob(process.as_raw_handle(), job_handle, &mut assigned) }
+                    == 0
+                {
+                    Err(io::Error::last_os_error())
+                } else if assigned == 0 {
+                    Err(io::Error::other("worker created outside its job"))
+                } else {
+                    verify_container_token(&process, container, sid, workspace, access)
+                };
+            if let Err(error) = verification {
+                unsafe { TerminateProcess(process.as_raw_handle(), 1) };
+                unsafe { WaitForSingleObject(process.as_raw_handle(), 5000) };
+                return Err(error);
+            }
+            if unsafe { ResumeThread(thread.as_raw_handle()) } == u32::MAX {
+                let error = io::Error::last_os_error();
+                unsafe { TerminateProcess(process.as_raw_handle(), 1) };
+                unsafe { WaitForSingleObject(process.as_raw_handle(), 5000) };
+                return Err(error);
+            }
+            drop(thread);
+            drop(child_stdin);
+            drop(child_stdout);
+            drop(child_stderr);
+            Ok(WindowsWorkerProcess {
+                process,
+                job,
+                stdin: Some(parent_stdin),
+                stdout: parent_stdout,
+                stderr: parent_stderr,
+            })
+        })();
+        unsafe { DeleteProcThreadAttributeList(list) };
+        process_result
+    })();
+    unsafe { LocalFree(container) };
+    launch_result
+}
+
+fn create_worker_pipe() -> io::Result<(OwnedHandle, OwnedHandle)> {
+    use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
+    use windows_sys::Win32::System::Pipes::CreatePipe;
+
+    let mut security = SECURITY_ATTRIBUTES {
+        nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: ptr::null_mut(),
+        bInheritHandle: 1,
+    };
+    let mut read = ptr::null_mut();
+    let mut write = ptr::null_mut();
+    // SAFETY: both outputs point to writable HANDLE storage and the security
+    // attributes remain alive for the duration of CreatePipe.
+    if unsafe { CreatePipe(&mut read, &mut write, &raw mut security, 0) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: CreatePipe returned two distinct owned handles, one for each end.
+    Ok(unsafe { (OwnedHandle::from_raw_handle(read), OwnedHandle::from_raw_handle(write)) })
+}
+
+fn worker_environment(
+    workspace: &std::path::Path,
+    scratch: &std::path::Path,
+    broker_pipe: Option<&str>,
+) -> io::Result<Vec<u16>> {
+    use std::os::windows::ffi::OsStrExt;
+
+    let mut variables = vec![
+        (
+            "LOCALAPPDATA".to_owned(),
+            std::env::var_os("LOCALAPPDATA")
+                .ok_or_else(|| io::Error::other("Windows LOCALAPPDATA is unavailable"))?,
+        ),
+        (
+            "SystemRoot".to_owned(),
+            std::env::var_os("SystemRoot")
+                .ok_or_else(|| io::Error::other("Windows SystemRoot is unavailable"))?,
+        ),
+        ("NEURUST_WORKSPACE_ROOT".to_owned(), workspace.as_os_str().to_owned()),
+        ("NEURUST_WORKER_SCRATCH".to_owned(), scratch.as_os_str().to_owned()),
+    ];
+    if let Some(pipe) = broker_pipe {
+        variables.push(("NEURUST_EGRESS_PIPE".to_owned(), pipe.into()));
+    }
+    variables.sort_by(|left, right| left.0.to_ascii_lowercase().cmp(&right.0.to_ascii_lowercase()));
+    let mut block = Vec::new();
+    for (name, value) in variables {
+        block.extend(name.encode_utf16().chain([u16::from(b'=')]));
+        block.extend(value.encode_wide().chain([0]));
+    }
+    block.push(0);
+    Ok(block)
+}
+
+#[cfg(test)]
 fn probe_suspended_image(
     sid: &str,
     image: &std::path::Path,
@@ -173,6 +529,7 @@ fn probe_suspended_image(
     with_verified_image(sid, image, workspace, None, |_, _| Ok(()))
 }
 
+#[cfg(test)]
 fn with_verified_image(
     sid: &str,
     image: &std::path::Path,
@@ -289,7 +646,13 @@ fn with_verified_image(
                 } else if assigned == 0 {
                     Err(io::Error::other("worker created outside its job"))
                 } else {
-                    verify_container_token(&child, container, sid, workspace)
+                    verify_container_token(
+                        &child,
+                        container,
+                        sid,
+                        workspace,
+                        neurust::tool::worker::WorkspaceAccess::ReadOnly,
+                    )
                 };
             let outcome = verification.and_then(|()| verified(&child, &thread));
             if unsafe { WaitForSingleObject(child.as_raw_handle(), 0) } != WAIT_OBJECT_0
@@ -314,6 +677,7 @@ fn verify_container_token(
     expected: windows_sys::Win32::Security::PSID,
     sid: &str,
     workspace: &std::path::Path,
+    access: neurust::tool::worker::WorkspaceAccess,
 ) -> io::Result<()> {
     use windows_sys::Win32::Security::*;
     use windows_sys::Win32::System::Threading::OpenProcessToken;
@@ -369,7 +733,7 @@ fn verify_container_token(
     if !package_read_allowed(&duplicate, sid)? || package_read_allowed(&duplicate, "AC")? {
         return Err(io::Error::other("worker token does not isolate package-specific ACL grants"));
     }
-    verify_directory_read(&duplicate, workspace)?;
+    verify_directory_access(&duplicate, workspace, access)?;
     verify_no_loopback_exemption(expected)
 }
 
@@ -426,16 +790,18 @@ fn check_exempt_sid(
     Ok(())
 }
 
-fn verify_directory_read(token: &OwnedHandle, workspace: &std::path::Path) -> io::Result<()> {
+fn verify_directory_access(
+    token: &OwnedHandle,
+    workspace: &std::path::Path,
+    access: neurust::tool::worker::WorkspaceAccess,
+) -> io::Result<()> {
     use std::os::windows::fs::OpenOptionsExt;
     use windows_sys::Win32::Foundation::LocalFree;
     use windows_sys::Win32::Security::{
         Authorization::{GetSecurityInfo, SE_FILE_OBJECT},
         DACL_SECURITY_INFORMATION, GROUP_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION,
     };
-    use windows_sys::Win32::Storage::FileSystem::{
-        FILE_FLAG_BACKUP_SEMANTICS, FILE_GENERIC_READ, READ_CONTROL,
-    };
+    use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_BACKUP_SEMANTICS, READ_CONTROL};
     let directory = std::fs::OpenOptions::new()
         .access_mode(READ_CONTROL)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
@@ -456,12 +822,22 @@ fn verify_directory_read(token: &OwnedHandle, workspace: &std::path::Path) -> io
     if status != 0 {
         return Err(io::Error::from_raw_os_error(status as i32));
     }
-    let allowed = descriptor_allows(token, descriptor, FILE_GENERIC_READ);
+    use windows_sys::Win32::Storage::FileSystem::{FILE_GENERIC_READ, FILE_GENERIC_WRITE};
+    let read_allowed = descriptor_allows(token, descriptor, FILE_GENERIC_READ);
+    let write_allowed = descriptor_allows(token, descriptor, FILE_GENERIC_WRITE);
     unsafe { LocalFree(descriptor) };
-    if !allowed? {
+    let read_allowed = read_allowed?;
+    let write_allowed = write_allowed?;
+    let valid = match access {
+        neurust::tool::worker::WorkspaceAccess::ReadOnly => read_allowed && !write_allowed,
+        neurust::tool::worker::WorkspaceAccess::ReadWrite
+        | neurust::tool::worker::WorkspaceAccess::TargetWrite => read_allowed && write_allowed,
+        neurust::tool::worker::WorkspaceAccess::None => !read_allowed && !write_allowed,
+    };
+    if !valid {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
-            "workspace directory ACL does not grant read access to the worker",
+            "workspace ACL does not match the worker's admitted access level",
         ));
     }
     Ok(())
@@ -652,5 +1028,96 @@ mod tests {
         assert_ne!(assigned, 0);
         assert!(stopped);
         assert!(running);
+    }
+
+    #[test]
+    fn appcontainer_worker_starts_and_exits_after_stdio_eof() {
+        use std::io::Read;
+        use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
+        use windows_sys::Win32::Security::{
+            FreeSid,
+            Isolation::{CreateAppContainerProfile, DeleteAppContainerProfile},
+        };
+        use windows_sys::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject};
+
+        let workspace = tempfile::tempdir().expect("workspace directory");
+        let name = profile_name(workspace.path()).expect("profile name");
+        let mut profile_sid = ptr::null_mut();
+        let created = unsafe {
+            CreateAppContainerProfile(
+                name.as_ptr(),
+                name.as_ptr(),
+                name.as_ptr(),
+                ptr::null(),
+                0,
+                &mut profile_sid,
+            )
+        };
+        assert_eq!(created, 0, "cannot create worker profile: {created:#x}");
+        unsafe { FreeSid(profile_sid) };
+        struct ProfileCleanup(Vec<u16>);
+        impl Drop for ProfileCleanup {
+            fn drop(&mut self) {
+                // SAFETY: this NUL-terminated name belongs to the profile
+                // created by the test and remains allocated for this call.
+                unsafe { DeleteAppContainerProfile(self.0.as_ptr()) };
+            }
+        }
+        let _profile_cleanup = ProfileCleanup(name.clone());
+        let sid = workspace_sid(workspace.path()).expect("worker SID");
+        let grant = Command::new(
+            std::path::PathBuf::from(std::env::var_os("SystemRoot").expect("SystemRoot"))
+                .join("System32")
+                .join("icacls.exe"),
+        )
+        .arg(workspace.path())
+        .args(["/grant", &format!("*{sid}:(OI)(CI)(RX)")])
+        .output()
+        .expect("grant read-only workspace access");
+        assert!(grant.status.success(), "{}", String::from_utf8_lossy(&grant.stderr));
+
+        let worker = spawn_worker(
+            &sid,
+            workspace.path(),
+            neurust::tool::worker::WorkspaceAccess::ReadOnly,
+            workspace.path(),
+            None,
+            256 * 1024 * 1024,
+            1,
+        )
+        .expect("start suspended and verified AppContainer worker");
+        let WindowsWorkerProcess { process, job, stdin, stdout, stderr } = worker;
+        drop(stdin);
+        let stopped = unsafe { WaitForSingleObject(process.as_raw_handle(), 5000) };
+        if stopped != WAIT_OBJECT_0 {
+            // SAFETY: `job` is the verified job that owns this worker tree.
+            unsafe { TerminateJobObject(job.as_raw_handle(), 1) };
+            // SAFETY: the process handle remains owned until after this wait.
+            unsafe { WaitForSingleObject(process.as_raw_handle(), 5000) };
+            let mut stdout = std::fs::File::from(stdout);
+            let mut stderr = std::fs::File::from(stderr);
+            let mut output = String::new();
+            let mut errors = String::new();
+            let _ = stdout.read_to_string(&mut output);
+            let _ = stderr.read_to_string(&mut errors);
+            panic!(
+                "AppContainer worker did not stop after stdio EOF: {stopped}; {errors}\n{output}"
+            );
+        }
+        let mut exit_code = 0;
+        // SAFETY: the process has signalled exit and the output pointer is valid.
+        assert_ne!(
+            unsafe { GetExitCodeProcess(process.as_raw_handle(), &mut exit_code) },
+            0,
+            "cannot read worker exit code"
+        );
+        let mut stdout = std::fs::File::from(stdout);
+        let mut stderr = std::fs::File::from(stderr);
+        let mut output = String::new();
+        let mut errors = String::new();
+        stdout.read_to_string(&mut output).expect("read worker stdout");
+        stderr.read_to_string(&mut errors).expect("read worker stderr");
+        assert_eq!(exit_code, 0, "worker failed: {errors}\n{output}");
+        drop(job);
     }
 }
