@@ -223,6 +223,12 @@ pub(crate) struct WindowsWorkerProcess {
     workspace_broker: Option<(OwnedHandle, OwnedHandle)>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WorkspaceIsolation {
+    Brokered,
+    DirectAcl,
+}
+
 impl WindowsWorkerProcess {
     pub(crate) fn duplicate_output_handles(&self) -> io::Result<(OwnedHandle, OwnedHandle)> {
         fn duplicate(handle: &OwnedHandle) -> io::Result<OwnedHandle> {
@@ -328,6 +334,30 @@ pub(crate) fn spawn_worker_for_image(
     memory_bytes: u64,
     process_count: u32,
 ) -> io::Result<WindowsWorkerProcess> {
+    spawn_worker_for_image_with_workspace_isolation(
+        image,
+        sid,
+        workspace,
+        access,
+        scratch,
+        broker_pipe,
+        memory_bytes,
+        process_count,
+        WorkspaceIsolation::Brokered,
+    )
+}
+
+pub(crate) fn spawn_worker_for_image_with_workspace_isolation(
+    image: &std::path::Path,
+    sid: &str,
+    workspace: &std::path::Path,
+    access: neurust::tool::worker::WorkspaceAccess,
+    scratch: &std::path::Path,
+    broker_pipe: Option<&str>,
+    memory_bytes: u64,
+    process_count: u32,
+    workspace_isolation: WorkspaceIsolation,
+) -> io::Result<WindowsWorkerProcess> {
     let workspace = workspace.canonicalize()?;
     let scratch = scratch.canonicalize()?;
     let image = image.canonicalize()?;
@@ -357,6 +387,7 @@ pub(crate) fn spawn_worker_for_image(
         broker_pipe,
         memory_bytes,
         process_count,
+        workspace_isolation,
         &mut command_line,
     )
 }
@@ -383,6 +414,7 @@ fn launch_appcontainer_image(
     broker_pipe: Option<&str>,
     memory_bytes: u64,
     process_count: u32,
+    workspace_isolation: WorkspaceIsolation,
     command_line: &mut [u16],
 ) -> io::Result<WindowsWorkerProcess> {
     use std::os::windows::ffi::OsStrExt;
@@ -397,7 +429,9 @@ fn launch_appcontainer_image(
     let (child_stdin, mut parent_stdin) = create_worker_pipe()?;
     let (mut parent_stdout, child_stdout) = create_worker_pipe()?;
     let (mut parent_stderr, child_stderr) = create_worker_pipe()?;
-    let workspace_broker = if access == neurust::tool::worker::WorkspaceAccess::None {
+    let workspace_broker = if access == neurust::tool::worker::WorkspaceAccess::None
+        || workspace_isolation == WorkspaceIsolation::DirectAcl
+    {
         None
     } else {
         let (request_reader, request_writer) = create_worker_pipe()?;
@@ -425,8 +459,11 @@ fn launch_appcontainer_image(
         return Err(io::Error::last_os_error());
     }
     let capabilities = SECURITY_CAPABILITIES { AppContainerSid: container, ..Default::default() };
-    let package_policy =
-        windows_sys::Win32::System::WindowsProgramming::PROCESS_CREATION_ALL_APPLICATION_PACKAGES_OPT_OUT;
+    let package_policy = if workspace_isolation == WorkspaceIsolation::DirectAcl {
+        0
+    } else {
+        windows_sys::Win32::System::WindowsProgramming::PROCESS_CREATION_ALL_APPLICATION_PACKAGES_OPT_OUT
+    };
     let launch_result = (|| {
         let mut bytes = 0;
         unsafe { InitializeProcThreadAttributeList(ptr::null_mut(), 4, 0, &mut bytes) };
@@ -502,7 +539,22 @@ fn launch_appcontainer_image(
                 workspace_broker.as_ref().map(|((_, request), (response, _))| {
                     (request.as_raw_handle() as usize, response.as_raw_handle() as usize)
                 });
-            let environment = worker_environment(scratch, broker_pipe, workspace_handles)?;
+            let working_directory =
+                (workspace_isolation == WorkspaceIsolation::DirectAcl).then(|| {
+                    appcontainer_workspace_path(workspace)
+                        .as_os_str()
+                        .encode_wide()
+                        .chain(Some(0))
+                        .collect::<Vec<_>>()
+                });
+            let working_directory_ptr =
+                working_directory.as_ref().map_or(ptr::null(), |directory| directory.as_ptr());
+            let environment = worker_environment(
+                scratch,
+                broker_pipe,
+                workspace_handles,
+                (workspace_isolation == WorkspaceIsolation::DirectAcl).then_some(workspace),
+            )?;
             if unsafe {
                 CreateProcessW(
                     executable.as_ptr(),
@@ -515,7 +567,7 @@ fn launch_appcontainer_image(
                         | CREATE_SUSPENDED
                         | CREATE_UNICODE_ENVIRONMENT,
                     environment.as_ptr().cast(),
-                    ptr::null(),
+                    working_directory_ptr,
                     &startup.StartupInfo,
                     &mut process_info,
                 )
@@ -537,7 +589,14 @@ fn launch_appcontainer_image(
                 } else if assigned == 0 {
                     Err(io::Error::other("worker created outside its job"))
                 } else {
-                    verify_container_token(&process, container, sid, workspace)
+                    verify_container_token(
+                        &process,
+                        container,
+                        sid,
+                        workspace,
+                        access,
+                        workspace_isolation,
+                    )
                 };
             if let Err(error) = verification {
                 unsafe { TerminateProcess(process.as_raw_handle(), 1) };
@@ -596,6 +655,7 @@ fn worker_environment(
     scratch: &std::path::Path,
     broker_pipe: Option<&str>,
     workspace_handles: Option<(usize, usize)>,
+    direct_workspace_root: Option<&std::path::Path>,
 ) -> io::Result<Vec<u16>> {
     use std::os::windows::ffi::OsStrExt;
 
@@ -625,6 +685,11 @@ fn worker_environment(
             response.to_string().into(),
         ));
     }
+    if let Some(root) = direct_workspace_root {
+        variables.push(("PICOGENT_WORKER_DIRECT_WORKSPACE".to_owned(), "1".into()));
+        let root = appcontainer_workspace_path(root);
+        variables.push(("NEURUST_WORKSPACE_ROOT".to_owned(), root.into_os_string()));
+    }
     variables.sort_by(|left, right| left.0.to_ascii_lowercase().cmp(&right.0.to_ascii_lowercase()));
     let mut block = Vec::new();
     for (name, value) in variables {
@@ -633,6 +698,35 @@ fn worker_environment(
     }
     block.push(0);
     Ok(block)
+}
+
+fn appcontainer_workspace_path(path: &std::path::Path) -> std::path::PathBuf {
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+
+    let wide = path.as_os_str().encode_wide().collect::<Vec<_>>();
+    let extended_prefix = [b'\\' as u16, b'\\' as u16, b'?' as u16, b'\\' as u16];
+    let unc_prefix = [
+        b'\\' as u16,
+        b'\\' as u16,
+        b'?' as u16,
+        b'\\' as u16,
+        b'U' as u16,
+        b'N' as u16,
+        b'C' as u16,
+        b'\\' as u16,
+    ];
+    if wide.starts_with(&unc_prefix) {
+        let mut normalized = vec![b'\\' as u16, b'\\' as u16];
+        normalized.extend_from_slice(&wide[unc_prefix.len()..]);
+        return std::path::PathBuf::from(std::ffi::OsString::from_wide(&normalized));
+    }
+    if wide.starts_with(&extended_prefix)
+        && wide.get(5) == Some(&(b':' as u16))
+        && wide.get(6) == Some(&(b'\\' as u16))
+    {
+        return std::path::PathBuf::from(std::ffi::OsString::from_wide(&wide[4..]));
+    }
+    path.to_path_buf()
 }
 
 #[cfg(test)]
@@ -790,7 +884,14 @@ fn with_verified_image(
                 } else if assigned == 0 {
                     Err(io::Error::other("worker created outside its job"))
                 } else {
-                    verify_container_token(&child, container, sid, workspace)
+                    verify_container_token(
+                        &child,
+                        container,
+                        sid,
+                        workspace,
+                        neurust::tool::worker::WorkspaceAccess::None,
+                        WorkspaceIsolation::Brokered,
+                    )
                 };
             let outcome = verification.and_then(|()| verified(&child, &thread));
             if unsafe { WaitForSingleObject(child.as_raw_handle(), 0) } != WAIT_OBJECT_0
@@ -821,6 +922,8 @@ fn verify_container_token(
     expected: windows_sys::Win32::Security::PSID,
     sid: &str,
     workspace: &std::path::Path,
+    access: neurust::tool::worker::WorkspaceAccess,
+    workspace_isolation: WorkspaceIsolation,
 ) -> io::Result<()> {
     use windows_sys::Win32::Security::*;
     use windows_sys::Win32::System::Threading::OpenProcessToken;
@@ -873,11 +976,86 @@ fn verify_container_token(
         return Err(io::Error::last_os_error());
     }
     let duplicate = unsafe { OwnedHandle::from_raw_handle(duplicate) };
-    if !package_read_allowed(&duplicate, sid)? || package_read_allowed(&duplicate, "AC")? {
+    let package_sid_access = package_read_allowed(&duplicate, sid)?;
+    let all_packages_access = package_read_allowed(&duplicate, "AC")?;
+    if !package_sid_access
+        || (workspace_isolation == WorkspaceIsolation::Brokered && all_packages_access)
+        || (workspace_isolation == WorkspaceIsolation::DirectAcl && !all_packages_access)
+    {
         return Err(io::Error::other("worker token does not isolate package-specific ACL grants"));
     }
-    verify_no_directory_access(&duplicate, workspace)?;
+    match workspace_isolation {
+        WorkspaceIsolation::Brokered => verify_no_directory_access(&duplicate, workspace)?,
+        WorkspaceIsolation::DirectAcl => {
+            if !matches!(
+                access,
+                neurust::tool::worker::WorkspaceAccess::ReadOnly
+                    | neurust::tool::worker::WorkspaceAccess::ReadWrite
+            ) {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "direct AppContainer workspace access requires a read-only or read-write grant",
+                ));
+            }
+            verify_workspace_acl(&duplicate, workspace, access)?;
+        }
+    }
     verify_no_loopback_exemption(expected)
+}
+
+fn verify_workspace_acl(
+    token: &OwnedHandle,
+    workspace: &std::path::Path,
+    access: neurust::tool::worker::WorkspaceAccess,
+) -> io::Result<()> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::Authorization::{GetSecurityInfo, SE_FILE_OBJECT};
+    use windows_sys::Win32::Security::{
+        DACL_SECURITY_INFORMATION, GROUP_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION,
+    };
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_GENERIC_READ, FILE_GENERIC_WRITE, READ_CONTROL,
+    };
+
+    let root = std::fs::OpenOptions::new()
+        .access_mode(READ_CONTROL)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(workspace)?;
+    let mut descriptor = ptr::null_mut();
+    let status = unsafe {
+        GetSecurityInfo(
+            root.as_raw_handle(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION | OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            ptr::null_mut(),
+            ptr::null_mut(),
+            &mut descriptor,
+        )
+    };
+    if status != 0 {
+        return Err(io::Error::from_raw_os_error(status as i32));
+    }
+    let allowed = descriptor_allows(token, descriptor, FILE_GENERIC_READ).and_then(|read| {
+        if !read {
+            return Ok(false);
+        }
+        if access == neurust::tool::worker::WorkspaceAccess::ReadWrite {
+            descriptor_allows(token, descriptor, FILE_GENERIC_WRITE)
+        } else {
+            Ok(true)
+        }
+    });
+    unsafe { LocalFree(descriptor) };
+    if !allowed? {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "AppContainer lacks the pre-granted workspace ACL required by the selected degraded profile",
+        ));
+    }
+    Ok(())
 }
 
 fn verify_no_loopback_exemption(expected: windows_sys::Win32::Security::PSID) -> io::Result<()> {
@@ -1090,6 +1268,7 @@ mod tests {
             workspace.path(),
             Some(r"\\.\pipe\picogent\worker-test"),
             Some((123, 456)),
+            None,
         )
         .unwrap();
         let decoded = String::from_utf16_lossy(&environment);
@@ -1098,6 +1277,21 @@ mod tests {
         assert!(!decoded.contains("NEURUST_EGRESS_PIPE="));
         assert!(decoded.contains("PICOGENT_WORKER_WORKSPACE_REQUEST_HANDLE=123"));
         assert!(decoded.contains("PICOGENT_WORKER_WORKSPACE_RESPONSE_HANDLE=456"));
+    }
+
+    #[test]
+    fn worker_environment_marks_direct_workspace_paths_explicitly() {
+        let scratch = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let environment =
+            worker_environment(scratch.path(), None, None, Some(workspace.path())).unwrap();
+        let decoded = String::from_utf16_lossy(&environment);
+        assert!(decoded.contains("PICOGENT_WORKER_DIRECT_WORKSPACE=1"));
+        assert!(
+            decoded.contains(&format!("NEURUST_WORKSPACE_ROOT={}", workspace.path().display()))
+        );
+        assert!(!decoded.contains("NEURUST_WORKSPACE_ROOT=\\\\?\\"));
+        assert!(!decoded.contains("PICOGENT_WORKER_WORKSPACE_REQUEST_HANDLE="));
     }
 
     #[test]
@@ -1458,6 +1652,69 @@ mod tests {
             1,
         )
         .expect("start worker without a workspace ACL grant");
+        drop(worker.stdin.take());
+        if unsafe { WaitForSingleObject(worker.process.as_raw_handle(), 5000) } != WAIT_OBJECT_0 {
+            worker.terminate_and_reap().expect("terminate and reap worker");
+            panic!("worker did not stop after stdin closed");
+        }
+        drop(worker);
+    }
+
+    #[test]
+    fn appcontainer_direct_acl_profile_requires_and_uses_workspace_grant() {
+        use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
+        use windows_sys::Win32::Security::{
+            FreeSid,
+            Isolation::{CreateAppContainerProfile, DeleteAppContainerProfile},
+        };
+        use windows_sys::Win32::System::Threading::WaitForSingleObject;
+
+        let workspace = tempfile::tempdir().expect("workspace directory");
+        let name = profile_name(workspace.path()).expect("profile name");
+        let mut profile_sid = ptr::null_mut();
+        let created = unsafe {
+            CreateAppContainerProfile(
+                name.as_ptr(),
+                name.as_ptr(),
+                name.as_ptr(),
+                ptr::null(),
+                0,
+                &mut profile_sid,
+            )
+        };
+        assert_eq!(created, 0, "cannot create worker profile: {created:#x}");
+        unsafe { FreeSid(profile_sid) };
+        struct ProfileCleanup(Vec<u16>);
+        impl Drop for ProfileCleanup {
+            fn drop(&mut self) {
+                // SAFETY: this test owns the profile identified by this name.
+                unsafe { DeleteAppContainerProfile(self.0.as_ptr()) };
+            }
+        }
+        let _profile_cleanup = ProfileCleanup(name);
+        let sid = workspace_sid(workspace.path()).expect("worker SID");
+        let icacls = std::path::PathBuf::from(std::env::var_os("SystemRoot").expect("SystemRoot"))
+            .join("System32")
+            .join("icacls.exe");
+        let grant = Command::new(icacls)
+            .arg(workspace.path())
+            .args(["/grant", &format!("*{sid}:(OI)(CI)M")])
+            .output()
+            .expect("grant workspace access to the test AppContainer");
+        assert!(grant.status.success(), "{}", String::from_utf8_lossy(&grant.stderr));
+
+        let mut worker = spawn_worker_for_image_with_workspace_isolation(
+            &std::env::current_exe().expect("test executable"),
+            &sid,
+            workspace.path(),
+            neurust::tool::worker::WorkspaceAccess::ReadWrite,
+            workspace.path(),
+            None,
+            256 * 1024 * 1024,
+            1,
+            WorkspaceIsolation::DirectAcl,
+        )
+        .expect("start worker under the explicitly granted degraded profile");
         drop(worker.stdin.take());
         if unsafe { WaitForSingleObject(worker.process.as_raw_handle(), 5000) } != WAIT_OBJECT_0 {
             worker.terminate_and_reap().expect("terminate and reap worker");

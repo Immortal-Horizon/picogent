@@ -177,8 +177,28 @@ impl WorkerRuntimeHost for WindowsWorkerRuntimeHost {
 
     fn open_workspace_filesystem(
         &self,
-        _request: &WorkspaceFsRequest,
+        request: &WorkspaceFsRequest,
     ) -> Result<Option<std::sync::Arc<dyn WorkspaceFs>>, String> {
+        if std::env::var_os("PICOGENT_WORKER_DIRECT_WORKSPACE").as_deref()
+            == Some(std::ffi::OsStr::new("1"))
+        {
+            if !request.external_roots.is_empty() {
+                return Err(
+                    "direct AppContainer workspace access does not support external roots".into()
+                );
+            }
+            let filesystem = neurust_tools::tool::open_workspace_fs(
+                &request.workspace_origin,
+                &request.workspace_origin,
+                request.access,
+                request.target.clone(),
+                request.sensitive_read_paths.clone(),
+                request.external_roots.clone(),
+                request.allow_hardlink_writes,
+            )
+            .map_err(|error| format!("cannot open degraded AppContainer WorkspaceFs: {error}"))?;
+            return Ok(Some(filesystem));
+        }
         let mut claimed =
             self.workspace_claimed.lock().map_err(|_| "workspace scope lock poisoned")?;
         if *claimed {
@@ -190,7 +210,9 @@ impl WorkerRuntimeHost for WindowsWorkerRuntimeHost {
     }
 
     fn worker_workspace_root(&self) -> Option<std::path::PathBuf> {
-        Some(std::path::PathBuf::from(r"C:\picogent\workspace"))
+        std::env::var_os("NEURUST_WORKSPACE_ROOT")
+            .map(std::path::PathBuf::from)
+            .or_else(|| Some(std::path::PathBuf::from(r"C:\picogent\workspace")))
     }
 
     fn worker_scratch_directory(&self) -> Option<std::path::PathBuf> {

@@ -3,6 +3,7 @@
 
 use neurust::tool::{ToolContext, ToolExecutionCapabilities, ToolExecutor};
 use neurust_tools::tool::read::ReadTool;
+use neurust_tools::tool::shell::ShellTool;
 use neurust_tools::tool::write::WriteTool;
 use sha2::{Digest, Sha256};
 use std::mem::size_of_val;
@@ -162,4 +163,75 @@ async fn real_worker_reads_only_through_the_workspace_broker() {
         !format!("{error:?}").contains("escaped"),
         "rejected workspace escape disclosed the write payload: {error:?}"
     );
+}
+
+#[tokio::test]
+async fn degraded_shell_worker_uses_only_its_pregranted_workspace_acl() {
+    const SECRET: &str = "degraded-shell-can-read-workspace-secret";
+    let temporary = tempfile::tempdir().unwrap();
+    let workspace = temporary.path().join("workspace");
+    std::fs::create_dir(&workspace).unwrap();
+    std::fs::write(workspace.join(".env"), SECRET).unwrap();
+    let executable = Path::new(env!("CARGO_BIN_EXE_picogent"));
+    let _profile = register_workspace_profile(&workspace, executable);
+
+    let sid = Command::new(executable)
+        .arg("worker-sid")
+        .current_dir(&workspace)
+        .output()
+        .expect("read the registered AppContainer SID");
+    assert!(sid.status.success(), "{}", String::from_utf8_lossy(&sid.stderr));
+    let sid = String::from_utf8(sid.stdout).unwrap().trim().to_owned();
+    let icacls = std::path::PathBuf::from(std::env::var_os("SystemRoot").expect("SystemRoot"))
+        .join("System32")
+        .join("icacls.exe");
+    let grant = Command::new(icacls)
+        .arg(&workspace)
+        .args(["/grant", &format!("*{sid}:(OI)(CI)M")])
+        .output()
+        .expect("pre-grant the AppContainer workspace ACL");
+    assert!(grant.status.success(), "{}", String::from_utf8_lossy(&grant.stderr));
+
+    let identity = Arc::new(neurust::identity::Identity::anonymous());
+    let context = ToolContext {
+        workspace_fs: None,
+        identity: identity.clone(),
+        subagent: None,
+        interaction: None,
+        interrupt: None,
+        shell: None,
+        session_id: "ses_windows_degraded_shell".into(),
+        message_id: "msg_windows_degraded_shell".into(),
+        call_id: "call_windows_degraded_shell".into(),
+        agent: neurust::agent::builtins(&identity).into_iter().next().unwrap(),
+        cwd: workspace.clone(),
+        workspace_root: workspace.clone(),
+        bus: neurust::bus::Bus::new(8),
+        permissions: None,
+    };
+    let executor = picogent::WindowsSandboxExecutor::new().with_worker_executable(executable);
+    let shell = neurust::config::ShellConfig {
+        path: Some(
+            std::path::PathBuf::from(std::env::var_os("SystemRoot").expect("SystemRoot"))
+                .join("System32")
+                .join("cmd.exe")
+                .to_string_lossy()
+                .into_owned(),
+        ),
+        args: vec!["/d".into(), "/s".into(), "/c".into()],
+        ..Default::default()
+    };
+    let output = executor
+        .execute(
+            Arc::new(ShellTool::new(shell)),
+            &context,
+            serde_json::json!({
+                "command": "cd & type .env",
+            }),
+            ToolExecutionCapabilities::default(),
+        )
+        .await
+        .expect("execute a foreground command inside the degraded AppContainer");
+
+    assert!(output.text.contains(SECRET), "unexpected shell output: {output:?}");
 }

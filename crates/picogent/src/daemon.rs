@@ -6327,6 +6327,12 @@ fn print_capability_notice(response: &Response) {
     }
     #[cfg(not(any(target_os = "freebsd", target_os = "openbsd")))]
     let _ = response;
+    #[cfg(windows)]
+    if let Some(warning) =
+        response.data.get("worker_sandbox_warning").and_then(serde_json::Value::as_str)
+    {
+        eprintln!("warning: {warning}");
+    }
 }
 
 fn worker_sandbox_warning() -> Option<&'static str> {
@@ -6344,7 +6350,16 @@ fn worker_sandbox_warning() -> Option<&'static str> {
     }
     #[cfg(not(any(target_os = "freebsd", target_os = "openbsd")))]
     {
-        None
+        #[cfg(windows)]
+        {
+            Some(
+                "Windows uses brokered WorkspaceFs for built-in file tools. Interactive shell uses a degraded AppContainer profile with pre-granted workspace ACLs: shell can read or change workspace secrets, and workspace path restrictions are not enforced by the broker. This profile can also access other resources whose ACL grants ALL APPLICATION PACKAGES. Shell networking and background jobs are unavailable. Register the AppContainer profile and grant its SID only the intended workspace access.",
+            )
+        }
+        #[cfg(not(windows))]
+        {
+            None
+        }
     }
 }
 

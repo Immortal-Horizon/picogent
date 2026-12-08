@@ -31,6 +31,7 @@ const SUPPORTED_WORKERS: &[&str] = &[
     neurust_tools::worker::EDIT,
     neurust_tools::worker::PATCH,
     neurust_tools::worker::FORMATTER,
+    neurust_tools::worker::SHELL,
 ];
 
 pub struct WindowsSandboxExecutor {
@@ -48,6 +49,7 @@ struct WindowsSandboxedWorker {
     broker: Option<std::thread::JoinHandle<io::Result<()>>>,
     stderr_task: Option<tokio::task::JoinHandle<Vec<u8>>>,
     executed: bool,
+    direct_workspace: bool,
 }
 
 impl WindowsSandboxExecutor {
@@ -115,7 +117,16 @@ impl ToolExecutor for WindowsSandboxExecutor {
             {
                 return Err(Error::tool(
                     tool.name(),
-                    "this Windows backend supports only brokered workspace tools; shell, network, browser, and MCP workers are unavailable",
+                    "this Windows backend supports brokered workspace tools and the degraded direct-ACL shell profile; network, browser, and MCP workers are unavailable",
+                ));
+            }
+            let direct_workspace =
+                tool.worker_spec().is_some_and(|worker| worker.id == neurust_tools::worker::SHELL);
+            if direct_workspace && input.get("background").and_then(Value::as_bool).unwrap_or(false)
+            {
+                return Err(Error::tool(
+                    tool.name(),
+                    "Windows degraded shell calls cannot start background jobs",
                 ));
             }
 
@@ -145,6 +156,12 @@ impl ToolExecutor for WindowsSandboxExecutor {
                 return Err(Error::tool(
                     tool.name(),
                     "Windows workers cannot receive network grants until brokered egress is implemented",
+                ));
+            }
+            if direct_workspace && !request.capabilities.external_workspace_roots.is_empty() {
+                return Err(Error::tool(
+                    tool.name(),
+                    "Windows degraded shell access cannot include external workspace roots",
                 ));
             }
             let root = context.workspace_root.canonicalize().map_err(|error| {
@@ -178,7 +195,11 @@ impl ToolExecutor for WindowsSandboxExecutor {
                 environment: Vec::new(),
                 executable_paths: Vec::new(),
                 working_directory: None,
-                allowed_unavailable_controls: Default::default(),
+                allowed_unavailable_controls: if direct_workspace {
+                    [SandboxControl::SecretMasking].into_iter().collect()
+                } else {
+                    Default::default()
+                },
             };
             let backend = WindowsSandboxBackend { worker_executable: executable };
             let requirements = SandboxRequirements::for_worker(&request);
@@ -268,6 +289,11 @@ impl SandboxBackend for WindowsSandboxBackend {
 
 impl WindowsSandboxBackend {
     async fn launch_worker(&self, spec: SandboxLaunchSpec) -> Result<SandboxWorkerLease, String> {
+        let direct_workspace = matches!(
+            &spec.kind,
+            SandboxWorkerKind::Tool { worker, .. }
+                if worker.id == neurust_tools::worker::SHELL
+        );
         match &spec.kind {
             SandboxWorkerKind::Tool { session_id, worker }
                 if !session_id.is_empty()
@@ -280,9 +306,14 @@ impl WindowsSandboxBackend {
             || !spec.environment.is_empty()
             || !spec.executable_paths.is_empty()
             || spec.working_directory.is_some()
-            || !spec.allowed_unavailable_controls.is_empty()
+            || spec.allowed_unavailable_controls
+                != if direct_workspace {
+                    [SandboxControl::SecretMasking].into_iter().collect()
+                } else {
+                    Default::default()
+                }
         {
-            return Err("Windows launch exceeds the brokered workspace-only worker profile".into());
+            return Err("Windows launch exceeds its admitted workspace worker profile".into());
         }
         let root = spec
             .capabilities
@@ -303,6 +334,9 @@ impl WindowsSandboxBackend {
         {
             return Err("Windows external workspace roots changed after admission".into());
         }
+        if direct_workspace && !spec.capabilities.external_workspace_roots.is_empty() {
+            return Err("Windows degraded workspace access does not support external roots".into());
+        }
         let executable = spec.executable.canonicalize().map_err(|error| error.to_string())?;
         let approved_image =
             self.worker_executable.canonicalize().map_err(|error| error.to_string())?;
@@ -320,7 +354,12 @@ impl WindowsSandboxBackend {
         let sid = crate::windows_worker::workspace_sid(&canonical_root)
             .map_err(|error| format!("cannot derive the AppContainer identity: {error}"))?;
         let scratch = worker_scratch(&sid)?;
-        let process = crate::windows_worker::spawn_worker_for_image(
+        let workspace_isolation = if direct_workspace {
+            crate::windows_worker::WorkspaceIsolation::DirectAcl
+        } else {
+            crate::windows_worker::WorkspaceIsolation::Brokered
+        };
+        let process = crate::windows_worker::spawn_worker_for_image_with_workspace_isolation(
             &approved_image,
             &sid,
             &canonical_root,
@@ -329,6 +368,7 @@ impl WindowsSandboxBackend {
             None,
             effective.memory_bytes,
             effective.process_count,
+            workspace_isolation,
         )
         .map_err(|error| {
             if error.raw_os_error() == Some(2) {
@@ -339,7 +379,7 @@ impl WindowsSandboxBackend {
                 format!("cannot start verified AppContainer worker: {error}")
             }
         })?;
-        let attestation = windows_attestation(&spec.capabilities, effective);
+        let attestation = windows_attestation(&spec.capabilities, effective, direct_workspace);
         let sandboxed = WindowsSandboxedWorker {
             attestation,
             process: Some(process),
@@ -347,6 +387,7 @@ impl WindowsSandboxBackend {
             broker: None,
             stderr_task: None,
             executed: false,
+            direct_workspace,
         };
         SandboxWorkerLease::establish(&spec, self.backend_id(), Box::new(sandboxed)).await
     }
@@ -392,7 +433,7 @@ impl SandboxedWorker for WindowsSandboxedWorker {
             verify_call(&call)?;
 
             let process = self.process.as_mut().ok_or("Windows worker process is unavailable")?;
-            if request.capabilities.workspace != WorkspaceAccess::None {
+            if request.capabilities.workspace != WorkspaceAccess::None && !self.direct_workspace {
                 let filesystem = workspace_filesystem(request)?;
                 self.broker = process
                     .start_workspace_broker(filesystem)
@@ -421,13 +462,28 @@ impl SandboxedWorker for WindowsSandboxedWorker {
                 }
                 captured
             });
-            write_request(&mut input, request).await?;
-            input.shutdown().await.map_err(|error| error.to_string())?;
-            drop(input);
-            let response = read_response(&mut output, request).await?;
-            self.stderr_task = Some(stderr_task);
-            self.executed = true;
-            Ok(response)
+            let exchange = async {
+                write_request(&mut input, request).await?;
+                input.shutdown().await.map_err(|error| error.to_string())?;
+                drop(input);
+                read_response(&mut output, request).await
+            }
+            .await;
+            match exchange {
+                Ok(response) => {
+                    self.stderr_task = Some(stderr_task);
+                    self.executed = true;
+                    Ok(response)
+                }
+                Err(error) => {
+                    let stderr = stderr_task.await.unwrap_or_default();
+                    if stderr.is_empty() {
+                        Err(error)
+                    } else {
+                        Err(format!("{error}; worker stderr: {}", String::from_utf8_lossy(&stderr)))
+                    }
+                }
+            }
         })
     }
 
@@ -582,10 +638,10 @@ fn limits(
 fn windows_attestation(
     capabilities: &neurust::tool::worker::CapabilityManifest,
     limits: WorkerLimits,
+    direct_workspace: bool,
 ) -> SandboxAttestation {
     let mut controls = vec![
         SandboxControl::WorkspaceBoundary,
-        SandboxControl::SecretMasking,
         SandboxControl::NoDirectNetwork,
         SandboxControl::MemoryLimit,
         SandboxControl::ProcessLimit,
@@ -593,6 +649,12 @@ fn windows_attestation(
         SandboxControl::ProcessTreeTermination,
         SandboxControl::OutputLimit,
     ];
+    let unavailable_controls = if direct_workspace {
+        vec![SandboxControl::SecretMasking].into_iter().collect()
+    } else {
+        controls.push(SandboxControl::SecretMasking);
+        Default::default()
+    };
     if matches!(capabilities.workspace, WorkspaceAccess::ReadWrite | WorkspaceAccess::TargetWrite)
         && !capabilities.allow_hardlink_writes
     {
@@ -601,7 +663,7 @@ fn windows_attestation(
     SandboxAttestation {
         backend_id: BACKEND_ID.to_owned(),
         controls: controls.into_iter().collect(),
-        unavailable_controls: Default::default(),
+        unavailable_controls,
         workspace: capabilities.workspace,
         workspace_origin: capabilities.workspace_origin.clone(),
         external_workspace_roots: capabilities.external_workspace_roots.clone(),
@@ -651,7 +713,7 @@ mod tests {
             capabilities.output_bytes,
         )
         .expect("valid resource limits");
-        let attestation = windows_attestation(&capabilities, limits);
+        let attestation = windows_attestation(&capabilities, limits, false);
 
         SandboxRequirements::for_capabilities(&capabilities)
             .verify(&attestation)
@@ -659,6 +721,36 @@ mod tests {
         assert!(attestation.controls.contains(&SandboxControl::SecretMasking));
         assert!(attestation.controls.contains(&SandboxControl::HardlinkWriteGuard));
         assert_eq!(attestation.workspace_origin, Some(root));
+    }
+
+    #[test]
+    fn degraded_windows_attestation_discloses_missing_secret_masking() {
+        let capabilities = neurust::tool::worker::CapabilityManifest {
+            workspace: WorkspaceAccess::ReadWrite,
+            workspace_origin: Some(PathBuf::from(r"C:\work")),
+            external_workspace_roots: Vec::new(),
+            sensitive_read_paths: Vec::new(),
+            allow_hardlink_writes: false,
+            egress: Vec::new(),
+            timeout_ms: 30_000,
+            memory_bytes: 256 * 1024 * 1024,
+            process_count: 1,
+            output_bytes: 64 * 1024,
+        };
+        let limits = limits(
+            capabilities.memory_bytes,
+            capabilities.process_count,
+            capabilities.timeout_ms,
+            capabilities.output_bytes,
+        )
+        .expect("valid resource limits");
+        let attestation = windows_attestation(&capabilities, limits, true);
+        let mut requirements = SandboxRequirements::for_capabilities(&capabilities);
+        requirements.allowed_unavailable_controls.insert(SandboxControl::SecretMasking);
+
+        requirements.verify(&attestation).expect("degraded profile is explicitly attested");
+        assert!(!attestation.controls.contains(&SandboxControl::SecretMasking));
+        assert!(attestation.unavailable_controls.contains(&SandboxControl::SecretMasking));
     }
 
     #[test]
