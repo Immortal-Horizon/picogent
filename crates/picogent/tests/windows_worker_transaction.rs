@@ -210,23 +210,13 @@ async fn degraded_shell_worker_uses_only_its_pregranted_workspace_acl() {
         permissions: None,
     };
     let executor = picogent::WindowsSandboxExecutor::new().with_worker_executable(executable);
-    let shell = neurust::config::ShellConfig {
-        path: Some(
-            std::path::PathBuf::from(std::env::var_os("SystemRoot").expect("SystemRoot"))
-                .join("System32")
-                .join("cmd.exe")
-                .to_string_lossy()
-                .into_owned(),
-        ),
-        args: vec!["/d".into(), "/s".into(), "/c".into()],
-        ..Default::default()
-    };
+    let shell = neurust::config::ShellConfig::default();
     let output = executor
         .execute(
             Arc::new(ShellTool::new(shell)),
             &context,
             serde_json::json!({
-                "command": "cd & type .env",
+                "command": "Get-Content -Raw (Join-Path $env:NEURUST_WORKSPACE_ROOT '.env')",
             }),
             ToolExecutionCapabilities::default(),
         )

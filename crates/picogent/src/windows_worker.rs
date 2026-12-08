@@ -689,6 +689,15 @@ fn worker_environment(
         variables.push(("PICOGENT_WORKER_DIRECT_WORKSPACE".to_owned(), "1".into()));
         let root = appcontainer_workspace_path(root);
         variables.push(("NEURUST_WORKSPACE_ROOT".to_owned(), root.into_os_string()));
+        let system_root = std::env::var_os("SystemRoot")
+            .ok_or_else(|| io::Error::other("Windows SystemRoot is unavailable"))?;
+        let system_root = std::path::PathBuf::from(system_root);
+        let search_path = std::env::join_paths([
+            system_root.join("System32"),
+            system_root.join("System32").join("WindowsPowerShell").join("v1.0"),
+        ])
+        .map_err(|error| io::Error::other(format!("cannot construct worker PATH: {error}")))?;
+        variables.push(("Path".to_owned(), search_path));
     }
     variables.sort_by(|left, right| left.0.to_ascii_lowercase().cmp(&right.0.to_ascii_lowercase()));
     let mut block = Vec::new();
@@ -1290,6 +1299,16 @@ mod tests {
         assert!(
             decoded.contains(&format!("NEURUST_WORKSPACE_ROOT={}", workspace.path().display()))
         );
+        let system_root = std::env::var("SystemRoot").expect("SystemRoot");
+        assert!(decoded.contains(&format!(
+            "Path={};{}",
+            std::path::Path::new(&system_root).join("System32").display(),
+            std::path::Path::new(&system_root)
+                .join("System32")
+                .join("WindowsPowerShell")
+                .join("v1.0")
+                .display()
+        )));
         assert!(!decoded.contains("NEURUST_WORKSPACE_ROOT=\\\\?\\"));
         assert!(!decoded.contains("PICOGENT_WORKER_WORKSPACE_REQUEST_HANDLE="));
     }
