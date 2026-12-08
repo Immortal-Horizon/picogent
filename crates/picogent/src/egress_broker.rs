@@ -270,7 +270,7 @@ mod tests {
             .expect("literal IP grant authorizes its exact address");
         assert_eq!(admitted.addresses, [SocketAddr::from(([192, 168, 1, 20], 443))]);
         assert!(admit(&policy("192.168.1.21"), "webfetch", &destination).await.is_err());
-        assert!(admit(&policy("192.168.1.20"), "browser", &destination).await.is_err());
+        assert!(admit(&policy("192.168.1.20"), "network_tool", &destination).await.is_err());
 
         let ipv6 = NetworkDestination { host: "[fd00::2]".into(), port: 443 };
         let admitted = admit(&policy("fd00::2"), "webfetch", &ipv6)

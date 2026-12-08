@@ -2431,28 +2431,6 @@ fn append_runtime_mounts(args: &mut Vec<std::ffi::OsString>) {
             args.extend(["--ro-bind".into(), certs.into(), certs.into()]);
         }
     }
-    // Common Linux browser packages keep the actual executable and resources
-    // outside /usr/bin. These roots are fixed and read-only; no worker request
-    // can nominate another host mount.
-    let browser_roots = [
-        "/opt/google/chrome",
-        "/opt/microsoft/msedge",
-        "/opt/brave.com/brave",
-        "/usr/lib/chromium",
-        "/usr/lib/chromium-browser",
-        "/usr/lib64/chromium",
-    ];
-    if browser_roots.iter().any(|path| path.starts_with("/opt/") && Path::new(path).is_dir()) {
-        args.extend(["--dir".into(), "/opt".into()]);
-    }
-    if Path::new("/opt/brave.com/brave").is_dir() {
-        args.extend(["--dir".into(), "/opt/brave.com".into()]);
-    }
-    for browser_root in browser_roots {
-        if Path::new(browser_root).is_dir() {
-            args.extend(["--ro-bind".into(), browser_root.into(), browser_root.into()]);
-        }
-    }
 }
 
 #[cfg(target_os = "linux")]
@@ -2472,15 +2450,15 @@ mod tests {
     fn cleanup_failures_are_retained_with_the_original_worker_error() {
         assert_eq!(
             append_cleanup_failure(
-                "browser call timed out".into(),
+                "worker call timed out".into(),
                 Err("cgroup remained populated".into()),
-                "browser worker shutdown failed",
+                "worker shutdown failed",
             ),
-            "browser call timed out; browser worker shutdown failed: cgroup remained populated"
+            "worker call timed out; worker shutdown failed: cgroup remained populated"
         );
         assert_eq!(
-            append_cleanup_failure("browser call timed out".into(), Ok(()), "shutdown failed"),
-            "browser call timed out"
+            append_cleanup_failure("worker call timed out".into(), Ok(()), "shutdown failed"),
+            "worker call timed out"
         );
     }
 

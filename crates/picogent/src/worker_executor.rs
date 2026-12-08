@@ -42,7 +42,6 @@ use tokio::task::JoinSet;
 
 pub(crate) struct LinuxSandboxExecutor {
     bubblewrap: tokio::sync::OnceCell<VerifiedBubblewrap>,
-    browser_workers: tokio::sync::Mutex<HashMap<String, Arc<BrowserWorkerSlot>>>,
     containers: Arc<crate::container_sandbox::ContainerRegistry>,
 }
 
@@ -125,7 +124,6 @@ impl LinuxSandboxExecutor {
     pub(crate) fn new() -> Self {
         Self {
             bubblewrap: tokio::sync::OnceCell::new(),
-            browser_workers: tokio::sync::Mutex::new(HashMap::new()),
             containers: Arc::new(crate::container_sandbox::ContainerRegistry::default()),
         }
     }
@@ -377,12 +375,6 @@ impl LinuxSandboxExecutor {
         {
             return self.start_background_shell(tool, context, input, capabilities).await;
         }
-        if tool.worker_spec().is_some_and(|spec| spec.id == neurust_tools::worker::BROWSER)
-            && capabilities.task_policy.is_none()
-        {
-            return self.execute_persistent_browser(tool, context, input, capabilities).await;
-        }
-
         let execution_id = format!("exec_{}", neurust::id::ascending());
         let mut request = capabilities.worker_request(
             tool.as_ref(),
@@ -983,94 +975,6 @@ impl LinuxSandboxExecutor {
             ..ToolOutput::default()
         })
     }
-
-    async fn execute_persistent_browser(
-        &self,
-        tool: Arc<dyn Tool>,
-        context: &ToolContext,
-        input: Value,
-        capabilities: ToolExecutionCapabilities,
-    ) -> Result<ToolOutput, String> {
-        let execution_id = format!("exec_{}", neurust::id::ascending());
-        let request = capabilities.worker_request(
-            tool.as_ref(),
-            input,
-            neurust::tool::WorkerCallIdentity {
-                execution_id,
-                fence_generation: 1,
-                session_id: context.session_id.clone(),
-                policy_generation: capabilities.policy_generation,
-                call_id: context.call_id.clone(),
-            },
-        )?;
-        let limits = WorkerLimits {
-            memory_bytes: request.capabilities.memory_bytes,
-            process_count: request.capabilities.process_count,
-            timeout: Duration::from_millis(request.capabilities.timeout_ms),
-            output_bytes: request.capabilities.output_bytes as usize,
-        }
-        .validate()?;
-        let key = context.session_id.clone();
-        let slot = {
-            let mut workers = self.browser_workers.lock().await;
-            Arc::clone(
-                workers
-                    .entry(key.clone())
-                    .or_insert_with(|| Arc::new(BrowserWorkerSlot::default())),
-            )
-        };
-        let mut worker = slot.worker.lock().await;
-        if slot.closed.load(std::sync::atomic::Ordering::Acquire) {
-            return Err("browser worker is closed because the session is ending".to_owned());
-        }
-        if worker.is_none() {
-            *worker = Some(self.start_persistent_browser(&request, limits).await?);
-        }
-        let broker_egress =
-            broker_destinations(&capabilities.egress_policy(tool.name()), tool.name());
-        let result = worker
-            .as_mut()
-            .expect("persistent browser worker was initialized")
-            .execute_call(request, broker_egress, context)
-            .await;
-        match result {
-            Ok(output) => Ok(output),
-            Err(error) => {
-                let cleanup = match worker.take() {
-                    Some(worker) => worker.shutdown().await,
-                    None => Ok(()),
-                };
-                Err(append_cleanup_failure(error, cleanup, "browser worker shutdown failed"))
-            }
-        }
-    }
-
-    async fn start_persistent_browser(
-        &self,
-        request: &neurust::tool::worker::WorkerRequest,
-        limits: WorkerLimits,
-    ) -> Result<PersistentBrowserWorker, String> {
-        let backend = LinuxSandboxBackend { executor: self, tool: "browser".to_owned() };
-        let deadline = tokio::time::Instant::now() + limits.timeout;
-        let spec = SandboxLaunchSpec {
-            kind: SandboxWorkerKind::Tool {
-                session_id: request.session_id.clone(),
-                worker: request.tool.clone(),
-            },
-            capabilities: request.capabilities.clone(),
-            executable: std::env::current_exe()
-                .map_err(|error| format!("cannot resolve Picogent executable: {error}"))?,
-            arguments: vec!["__worker".to_owned()],
-            environment: Vec::new(),
-            executable_paths: Vec::new(),
-            working_directory: None,
-            allowed_unavailable_controls: Default::default(),
-        };
-        let lease = tokio::time::timeout_at(deadline, backend.launch(spec))
-            .await
-            .map_err(|_| "sandbox browser worker timed out during startup".to_owned())??;
-        Ok(PersistentBrowserWorker { lease, next_fence: 1 })
-    }
 }
 
 /// Verify the controls established by the verified Bubblewrap/cgroup launch
@@ -1625,61 +1529,6 @@ fn pin_formatter_executable(
     Ok(vec![canonical])
 }
 
-#[derive(Default)]
-struct BrowserWorkerSlot {
-    closed: std::sync::atomic::AtomicBool,
-    worker: tokio::sync::Mutex<Option<PersistentBrowserWorker>>,
-}
-
-struct PersistentBrowserWorker {
-    lease: SandboxWorkerLease,
-    next_fence: u64,
-}
-
-impl PersistentBrowserWorker {
-    async fn execute_call(
-        &mut self,
-        mut request: neurust::tool::worker::WorkerRequest,
-        broker_egress: Vec<NetworkDestination>,
-        context: &ToolContext,
-    ) -> Result<ToolOutput, String> {
-        request.fence_generation = self.next_fence;
-        self.next_fence = self
-            .next_fence
-            .checked_add(1)
-            .ok_or_else(|| "browser worker call fence exhausted".to_owned())?;
-        let call_requirements = SandboxCallRequirements::for_worker(&request, broker_egress);
-        let backend_id = self.lease.attestation().backend_id.clone();
-        let verify_call = move |attestation: &SandboxCallAttestation| {
-            if attestation.backend_id == backend_id {
-                Ok(())
-            } else {
-                Err("sandbox browser call attests an unexpected backend".to_owned())
-            }
-        };
-        let deadline =
-            tokio::time::Instant::now() + Duration::from_millis(request.capabilities.timeout_ms);
-        let outcome = {
-            let exchange = self.lease.execute(&request, &call_requirements, &verify_call);
-            tokio::pin!(exchange);
-            tokio::select! {
-                response = &mut exchange => response,
-                () = tokio::time::sleep_until(deadline) => Err("sandbox browser worker timed out".to_owned()),
-                () = wait_interrupt(context.interrupt.as_deref()) => Err("sandbox browser worker was cancelled".to_owned()),
-            }
-        };
-        let response = outcome?;
-        match response.outcome {
-            WorkerOutcome::Completed { output } => Ok(output),
-            WorkerOutcome::Failed { kind, message } => Err(format!("{kind:?}: {message}")),
-        }
-    }
-
-    async fn shutdown(mut self) -> Result<(), String> {
-        self.lease.stop().await
-    }
-}
-
 impl SandboxBackend for LinuxSandboxBackend<'_> {
     fn backend_id(&self) -> &'static str {
         "linux.bubblewrap-cgroup-v2"
@@ -2102,7 +1951,7 @@ fn start_dynamic_broker(
                                 biased;
                                 accepted = listener.accept() => match accepted {
                                     Ok((stream, _)) => drop(stream),
-                                    Err(error) => return Err(format!("browser broker accept failed: {error}")),
+                                    Err(error) => return Err(format!("egress broker accept failed: {error}")),
                                 },
                                 () = tokio::task::yield_now() => break,
                             }
@@ -2119,7 +1968,7 @@ fn start_dynamic_broker(
                     None => break,
                 },
                 accepted = listener.accept(), if active_grant.is_some() => {
-                    let (stream, _) = accepted.map_err(|error| format!("browser broker accept failed: {error}"))?;
+                    let (stream, _) = accepted.map_err(|error| format!("egress broker accept failed: {error}"))?;
                     let grant = active_grant.clone().expect("broker accepts only with an active grant");
                     connections.spawn(async move {
                         egress_broker::serve_connection(
@@ -2191,43 +2040,13 @@ impl ToolExecutor for LinuxSandboxExecutor {
 
     fn close_session<'a>(&'a self, session_id: &'a str) -> BoxFuture<'a, neurust::Result<()>> {
         Box::pin(async move {
-            let slot = {
-                let mut workers = self.browser_workers.lock().await;
-                let slot = workers.get(session_id).cloned();
-                if let Some(slot) = &slot {
-                    slot.closed.store(true, std::sync::atomic::Ordering::Release);
-                    workers.remove(session_id);
-                }
-                slot
-            };
-            if let Some(slot) = slot
-                && let Some(worker) = slot.worker.lock().await.take()
-            {
-                worker.shutdown().await.map_err(Error::msg)?;
-            }
+            let _ = session_id;
             Ok(())
         })
     }
 
     fn shutdown<'a>(&'a self) -> BoxFuture<'a, neurust::Result<()>> {
-        Box::pin(async move {
-            let slots: Vec<_> = {
-                let mut workers = self.browser_workers.lock().await;
-                workers
-                    .drain()
-                    .map(|(_, slot)| {
-                        slot.closed.store(true, std::sync::atomic::Ordering::Release);
-                        slot
-                    })
-                    .collect()
-            };
-            for slot in slots {
-                if let Some(worker) = slot.worker.lock().await.take() {
-                    worker.shutdown().await.map_err(Error::msg)?;
-                }
-            }
-            Ok(())
-        })
+        Box::pin(async move { Ok(()) })
     }
 }
 
@@ -2497,11 +2316,11 @@ mod tests {
             NetworkDestination { host: "127.0.0.1".into(), port: 8443 },
         ];
 
-        let policy = policy_for_destinations("browser", &destinations);
+        let policy = policy_for_destinations("network_tool", &destinations);
 
         assert!(policy.tools.is_empty());
         assert_eq!(policy.egress.len(), 2);
-        assert!(policy.egress.iter().all(|grant| grant.tool == "browser"));
+        assert!(policy.egress.iter().all(|grant| grant.tool == "network_tool"));
         assert!(
             policy
                 .egress

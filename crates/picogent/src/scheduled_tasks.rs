@@ -17,7 +17,6 @@ const VERIFIED_SCHEDULED_TOOLS: &[&str] = &[
     "shell",
     "webfetch",
     "websearch",
-    "browser",
     "sandbox",
 ];
 const FREEBSD_CAPSICUM_SCHEDULED_TOOLS: &[&str] =

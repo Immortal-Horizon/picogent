@@ -1657,8 +1657,8 @@ mod tests {
                     ports: vec![8443],
                 },
                 EgressGrant {
-                    tool: "browser".into(),
-                    host: "browser.example".into(),
+                    tool: "network_tool".into(),
+                    host: "example.test".into(),
                     ports: vec![443],
                 },
             ],
