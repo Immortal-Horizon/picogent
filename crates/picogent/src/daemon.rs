@@ -5148,7 +5148,7 @@ mod tests {
         let outcome =
             execute_claimed_task(&state, &claim, shutdown).await.expect("terminal result");
         assert_eq!(outcome.0, neurust_store::scheduled_tasks::RunState::Failed);
-        assert!(outcome.1.unwrap().contains("verified Linux worker sandbox"));
+        assert!(outcome.1.unwrap().contains("scheduled execution is available only"));
     }
 
     #[tokio::test]

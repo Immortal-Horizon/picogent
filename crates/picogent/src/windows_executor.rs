@@ -6,7 +6,8 @@ use futures_util::future::BoxFuture;
 use neurust::error::Error;
 use neurust::sandbox::{
     SandboxAttestation, SandboxBackend, SandboxCallAttestation, SandboxCallRequirements,
-    SandboxControl, SandboxLaunchSpec, SandboxRequirements, SandboxWorkerKind, SandboxedWorker,
+    SandboxControl, SandboxLaunchSpec, SandboxRequirements, SandboxWorkerKind, SandboxWorkerLease,
+    SandboxedWorker,
 };
 use neurust::tool::worker::{
     WorkerOutcome, WorkerRequest, WorkspaceAccess, read_response, write_request,
@@ -15,6 +16,7 @@ use neurust::tool::{
     ApprovedExternalPath, Tool, ToolContext, ToolExecutionCapabilities, ToolExecutor, ToolOutput,
 };
 use serde_json::Value;
+use std::collections::HashMap;
 use std::io;
 use std::path::Path;
 use std::sync::Arc;
@@ -32,11 +34,24 @@ const SUPPORTED_WORKERS: &[&str] = &[
     neurust_tools::worker::FORMATTER,
     neurust_tools::worker::WEBFETCH,
     neurust_tools::worker::WEBSEARCH,
+    neurust_tools::worker::BROWSER,
     neurust_tools::worker::SHELL,
 ];
 
 pub struct WindowsSandboxExecutor {
     worker_executable: Option<std::path::PathBuf>,
+    browser_workers: tokio::sync::Mutex<HashMap<String, Arc<WindowsBrowserSlot>>>,
+}
+
+#[derive(Default)]
+struct WindowsBrowserSlot {
+    closed: std::sync::atomic::AtomicBool,
+    worker: tokio::sync::Mutex<Option<WindowsPersistentBrowser>>,
+}
+
+struct WindowsPersistentBrowser {
+    lease: SandboxWorkerLease,
+    next_fence: u64,
 }
 
 struct WindowsSandboxBackend {
@@ -52,11 +67,28 @@ struct WindowsSandboxedWorker {
     stderr_task: Option<tokio::task::JoinHandle<Vec<u8>>>,
     executed: bool,
     direct_workspace: bool,
+    persistent: bool,
+    input: Option<tokio::fs::File>,
+    output: Option<tokio::fs::File>,
+    egress_scope: Option<tokio::sync::mpsc::UnboundedSender<WindowsEgressScopeCommand>>,
+}
+
+#[derive(Clone)]
+struct WindowsEgressGrant {
+    policy: neurust::permission::ToolAccessPolicy,
+    tool: String,
+    execution_id: String,
+    fence_generation: u64,
+}
+
+struct WindowsEgressScopeCommand {
+    grant: Option<WindowsEgressGrant>,
+    acknowledged: tokio::sync::oneshot::Sender<()>,
 }
 
 impl WindowsSandboxExecutor {
     pub fn new() -> Self {
-        Self { worker_executable: None }
+        Self { worker_executable: None, browser_workers: tokio::sync::Mutex::new(HashMap::new()) }
     }
 
     /// Select a host-owned worker executable. The backend validates its
@@ -91,6 +123,140 @@ impl Default for WindowsSandboxExecutor {
     }
 }
 
+impl WindowsSandboxExecutor {
+    async fn execute_persistent_browser(
+        &self,
+        tool: Arc<dyn Tool>,
+        context: &ToolContext,
+        input: Value,
+        capabilities: ToolExecutionCapabilities,
+    ) -> Result<ToolOutput, String> {
+        let mut request = capabilities.worker_request(
+            tool.as_ref(),
+            input,
+            neurust::tool::WorkerCallIdentity {
+                execution_id: format!("exec_{}", neurust::id::ascending()),
+                fence_generation: 1,
+                session_id: context.session_id.clone(),
+                policy_generation: capabilities.policy_generation,
+                call_id: context.call_id.clone(),
+            },
+        )?;
+        request.capabilities.workspace_origin = Some(
+            context
+                .workspace_root
+                .canonicalize()
+                .map_err(|error| format!("cannot resolve browser workspace: {error}"))?,
+        );
+        validate_egress_runtime(&request.tool.id, &request.capabilities.egress)?;
+        let key = context.session_id.clone();
+        let slot = {
+            let mut workers = self.browser_workers.lock().await;
+            Arc::clone(
+                workers
+                    .entry(key.clone())
+                    .or_insert_with(|| Arc::new(WindowsBrowserSlot::default())),
+            )
+        };
+        let mut worker = slot.worker.lock().await;
+        if slot.closed.load(std::sync::atomic::Ordering::Acquire) {
+            return Err("browser worker is closed because the session is ending".to_owned());
+        }
+        if worker.is_none() {
+            *worker = Some(self.start_persistent_browser(&request).await?);
+        }
+        let browser = worker.as_mut().expect("browser worker was initialized");
+        let result = browser.execute_call(request, context).await;
+        match result {
+            Ok(output) => Ok(output),
+            Err(error) => {
+                if let Some(browser) = worker.take()
+                    && let Err(cleanup) = browser.shutdown().await
+                {
+                    return Err(format!("{error}; browser worker shutdown failed: {cleanup}"));
+                }
+                Err(error)
+            }
+        }
+    }
+
+    async fn start_persistent_browser(
+        &self,
+        request: &WorkerRequest,
+    ) -> Result<WindowsPersistentBrowser, String> {
+        let root = request
+            .capabilities
+            .workspace_origin
+            .as_deref()
+            .ok_or("Windows browser worker is missing its workspace origin")?
+            .canonicalize()
+            .map_err(|error| format!("cannot resolve browser workspace: {error}"))?;
+        let mut capabilities = request.capabilities.clone();
+        capabilities.workspace_origin = Some(root);
+        let executable = match &self.worker_executable {
+            Some(executable) => executable.clone(),
+            None => std::env::current_exe().map_err(|error| error.to_string())?,
+        };
+        let spec = SandboxLaunchSpec {
+            kind: SandboxWorkerKind::Tool {
+                session_id: request.session_id.clone(),
+                worker: request.tool.clone(),
+            },
+            capabilities,
+            executable: executable.clone(),
+            arguments: vec!["__worker".to_owned()],
+            environment: Vec::new(),
+            executable_paths: Vec::new(),
+            working_directory: None,
+            allowed_unavailable_controls: Default::default(),
+        };
+        let backend = WindowsSandboxBackend { worker_executable: executable };
+        let lease = backend.launch(spec).await?;
+        Ok(WindowsPersistentBrowser { lease, next_fence: 1 })
+    }
+}
+
+impl WindowsPersistentBrowser {
+    async fn execute_call(
+        &mut self,
+        mut request: WorkerRequest,
+        context: &ToolContext,
+    ) -> Result<ToolOutput, String> {
+        request.fence_generation = self.next_fence;
+        self.next_fence = self
+            .next_fence
+            .checked_add(1)
+            .ok_or_else(|| "browser worker call fence exhausted".to_owned())?;
+        let egress = request.capabilities.egress.clone();
+        let requirements = SandboxCallRequirements::for_worker(&request, egress);
+        let backend_id = self.lease.attestation().backend_id.clone();
+        let verify = move |attestation: &SandboxCallAttestation| {
+            if attestation.backend_id == backend_id {
+                Ok(())
+            } else {
+                Err("sandbox browser call attests an unexpected backend".to_owned())
+            }
+        };
+        let deadline =
+            tokio::time::Instant::now() + Duration::from_millis(request.capabilities.timeout_ms);
+        let exchange = self.lease.execute(&request, &requirements, &verify);
+        tokio::pin!(exchange);
+        let response = tokio::select! {
+            response = &mut exchange => response?,
+            () = tokio::time::sleep_until(deadline) => return Err("Windows browser worker timed out".to_owned()),
+            () = wait_interrupt(context.interrupt.as_deref()) => return Err("Windows browser worker was cancelled".to_owned()),
+        };
+        match response.outcome {
+            WorkerOutcome::Completed { output } => Ok(output),
+            WorkerOutcome::Failed { kind, message } => Err(format!("{kind:?}: {message}")),
+        }
+    }
+
+    async fn shutdown(mut self) -> Result<(), String> {
+        self.lease.stop().await
+    }
+}
+
 impl ToolExecutor for WindowsSandboxExecutor {
     fn execute<'a>(
         &'a self,
@@ -119,8 +285,16 @@ impl ToolExecutor for WindowsSandboxExecutor {
             {
                 return Err(Error::tool(
                     tool.name(),
-                    "this Windows backend supports brokered workspace tools and the degraded direct-ACL shell profile; network, browser, and MCP workers are unavailable",
+                    "this Windows backend supports brokered workspace and browser tools plus the degraded direct-ACL shell profile; MCP workers are unavailable",
                 ));
+            }
+            if tool.worker_spec().is_some_and(|worker| worker.id == neurust_tools::worker::BROWSER)
+                && capabilities.task_policy.is_none()
+            {
+                return self
+                    .execute_persistent_browser(tool.clone(), context, input, capabilities)
+                    .await
+                    .map_err(|error| Error::tool(tool.name(), error));
             }
             let direct_workspace =
                 tool.worker_spec().is_some_and(|worker| worker.id == neurust_tools::worker::SHELL);
@@ -246,6 +420,47 @@ impl ToolExecutor for WindowsSandboxExecutor {
             }
         })
     }
+
+    fn close_session<'a>(&'a self, session_id: &'a str) -> BoxFuture<'a, neurust::Result<()>> {
+        Box::pin(async move {
+            let slot = {
+                let mut workers = self.browser_workers.lock().await;
+                let slot = workers.get(session_id).cloned();
+                if let Some(slot) = &slot {
+                    slot.closed.store(true, std::sync::atomic::Ordering::Release);
+                    workers.remove(session_id);
+                }
+                slot
+            };
+            if let Some(slot) = slot
+                && let Some(worker) = slot.worker.lock().await.take()
+            {
+                worker.shutdown().await.map_err(Error::msg)?;
+            }
+            Ok(())
+        })
+    }
+
+    fn shutdown<'a>(&'a self) -> BoxFuture<'a, neurust::Result<()>> {
+        Box::pin(async move {
+            let slots: Vec<_> = {
+                let mut workers = self.browser_workers.lock().await;
+                workers
+                    .drain()
+                    .map(|(_, slot)| {
+                        slot.closed.store(true, std::sync::atomic::Ordering::Release);
+                        slot
+                    })
+                    .collect()
+            };
+            for slot in slots {
+                if let Some(worker) = slot.worker.lock().await.take() {
+                    worker.shutdown().await.map_err(Error::msg)?;
+                }
+            }
+            Ok(())
+        })
+    }
 }
 
 impl SandboxBackend for WindowsSandboxBackend {
@@ -281,6 +496,11 @@ impl WindowsSandboxBackend {
         &self,
         spec: SandboxLaunchSpec,
     ) -> Result<Box<dyn SandboxedWorker>, String> {
+        let persistent = matches!(
+            &spec.kind,
+            SandboxWorkerKind::Tool { worker, .. }
+                if worker.id == neurust_tools::worker::BROWSER
+        );
         let direct_workspace = matches!(
             &spec.kind,
             SandboxWorkerKind::Tool { worker, .. }
@@ -356,7 +576,7 @@ impl WindowsSandboxBackend {
                 workspace: canonical_root,
                 access: spec.capabilities.workspace,
                 scratch: scratch.path().to_path_buf(),
-                egress_broker: !spec.capabilities.egress.is_empty(),
+                egress_broker: !spec.capabilities.egress.is_empty() || persistent,
                 memory_bytes: effective.memory_bytes,
                 process_count: effective.process_count,
                 workspace_isolation,
@@ -381,6 +601,10 @@ impl WindowsSandboxBackend {
             stderr_task: None,
             executed: false,
             direct_workspace,
+            persistent,
+            input: None,
+            output: None,
+            egress_scope: None,
         };
         Ok(Box::new(sandboxed))
     }
@@ -398,7 +622,7 @@ impl SandboxedWorker for WindowsSandboxedWorker {
         verify_call: &'a (dyn Fn(&SandboxCallAttestation) -> Result<(), String> + Send + Sync),
     ) -> BoxFuture<'a, Result<neurust::tool::worker::WorkerResponse, String>> {
         Box::pin(async move {
-            if self.executed {
+            if self.executed && !self.persistent {
                 return Err("Windows worker leases accept one call only".into());
             }
             requirements.verify_request(request)?;
@@ -426,7 +650,18 @@ impl SandboxedWorker for WindowsSandboxedWorker {
             verify_call(&call)?;
 
             let process = self.process.as_mut().ok_or("Windows worker process is unavailable")?;
-            if broker_egress {
+            if self.persistent {
+                if self.egress_scope.is_none() {
+                    let (reader, writer) = process
+                        .take_egress_broker()
+                        .ok_or("Windows browser egress pipes are unavailable")?;
+                    let mux = crate::worker_pipe_mux::WorkerPipeMux::server(reader, writer);
+                    let (scope, receiver) = tokio::sync::mpsc::unbounded_channel();
+                    self.egress_broker =
+                        Some(tokio::spawn(serve_windows_egress_dynamic(mux, receiver)));
+                    self.egress_scope = Some(scope);
+                }
+            } else if broker_egress {
                 let (reader, writer) = process
                     .take_egress_broker()
                     .ok_or("Windows worker egress pipes are unavailable")?;
@@ -455,50 +690,57 @@ impl SandboxedWorker for WindowsSandboxedWorker {
                     .start_workspace_broker(filesystem)
                     .map_err(|error| format!("cannot start WorkspaceFs broker: {error}"))?;
             }
-            let stdin = process.stdin.take().ok_or("Windows worker stdin is unavailable")?;
-            let (output_handle, stderr_handle) = process
-                .duplicate_output_handles()
-                .map_err(|error| format!("cannot duplicate worker output handles: {error}"))?;
-            let output = std::fs::File::from(output_handle);
-            let stderr = std::fs::File::from(stderr_handle);
-            let mut input = tokio::fs::File::from_std(std::fs::File::from(stdin));
-            let mut output = tokio::fs::File::from_std(output);
-            let mut stderr = tokio::fs::File::from_std(stderr);
-            let stderr_task = tokio::spawn(async move {
-                let mut captured = Vec::new();
-                let mut buffer = [0_u8; 4096];
-                loop {
-                    match tokio::io::AsyncReadExt::read(&mut stderr, &mut buffer).await {
-                        Ok(0) | Err(_) => break,
-                        Ok(count) => {
-                            let remaining = 64 * 1024usize.saturating_sub(captured.len());
-                            captured.extend_from_slice(&buffer[..count.min(remaining)]);
+            if self.input.is_none() {
+                let stdin = process.stdin.take().ok_or("Windows worker stdin is unavailable")?;
+                let (output_handle, stderr_handle) = process
+                    .duplicate_output_handles()
+                    .map_err(|error| format!("cannot duplicate worker output handles: {error}"))?;
+                let mut stderr = tokio::fs::File::from_std(std::fs::File::from(stderr_handle));
+                self.input = Some(tokio::fs::File::from_std(std::fs::File::from(stdin)));
+                self.output = Some(tokio::fs::File::from_std(std::fs::File::from(output_handle)));
+                self.stderr_task = Some(tokio::spawn(async move {
+                    let mut captured = Vec::new();
+                    let mut buffer = [0_u8; 4096];
+                    loop {
+                        match tokio::io::AsyncReadExt::read(&mut stderr, &mut buffer).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(count) => {
+                                let remaining = 64 * 1024usize.saturating_sub(captured.len());
+                                captured.extend_from_slice(&buffer[..count.min(remaining)]);
+                            }
                         }
                     }
-                }
-                captured
-            });
+                    captured
+                }));
+            }
+            if self.persistent {
+                set_windows_egress_scope(
+                    self.egress_scope.as_ref().expect("browser egress scope was initialized"),
+                    Some(windows_egress_grant(request)),
+                )
+                .await?;
+            }
             let exchange = async {
-                write_request(&mut input, request).await?;
-                input.shutdown().await.map_err(|error| error.to_string())?;
-                drop(input);
-                read_response(&mut output, request).await
+                let input = self.input.as_mut().ok_or("Windows worker stdin is unavailable")?;
+                let output = self.output.as_mut().ok_or("Windows worker stdout is unavailable")?;
+                write_request(input, request).await?;
+                if !self.persistent {
+                    input.shutdown().await.map_err(|error| error.to_string())?;
+                }
+                read_response(output, request).await
             }
             .await;
+            if self.persistent
+                && let Some(scope) = &self.egress_scope
+            {
+                set_windows_egress_scope(scope, None).await?;
+            }
             match exchange {
                 Ok(response) => {
-                    self.stderr_task = Some(stderr_task);
                     self.executed = true;
                     Ok(response)
                 }
-                Err(error) => {
-                    let stderr = stderr_task.await.unwrap_or_default();
-                    if stderr.is_empty() {
-                        Err(error)
-                    } else {
-                        Err(format!("{error}; worker stderr: {}", String::from_utf8_lossy(&stderr)))
-                    }
-                }
+                Err(error) => Err(error),
             }
         })
     }
@@ -512,6 +754,8 @@ impl SandboxedWorker for WindowsSandboxedWorker {
                     .and_then(|result| result.map_err(|error| error.to_string())),
                 None => Ok(()),
             };
+            self.input.take();
+            self.output.take();
             let broker_cleanup = match self.broker.take() {
                 Some(broker) => tokio::task::spawn_blocking(move || broker.join())
                     .await
@@ -672,9 +916,14 @@ fn validate_egress_runtime(
     tool: &str,
     destinations: &[neurust::tool::NetworkDestination],
 ) -> Result<(), String> {
-    if destinations.is_empty() {
-        Ok(())
-    } else if matches!(tool, neurust_tools::worker::WEBFETCH | neurust_tools::worker::WEBSEARCH) {
+    if destinations.is_empty()
+        || matches!(
+            tool,
+            neurust_tools::worker::WEBFETCH
+                | neurust_tools::worker::WEBSEARCH
+                | neurust_tools::worker::BROWSER
+        )
+    {
         Ok(())
     } else {
         Err(
@@ -726,6 +975,88 @@ async fn serve_windows_egress(
         }
     }
     Ok(())
+}
+
+fn windows_egress_grant(request: &WorkerRequest) -> WindowsEgressGrant {
+    WindowsEgressGrant {
+        policy: neurust::permission::ToolAccessPolicy {
+            egress: request
+                .capabilities
+                .egress
+                .iter()
+                .map(|destination| neurust::permission::EgressGrant {
+                    tool: request.tool.id.clone(),
+                    host: destination.host.clone(),
+                    ports: vec![destination.port],
+                })
+                .collect(),
+            ..neurust::permission::ToolAccessPolicy::default()
+        },
+        tool: request.tool.id.clone(),
+        execution_id: request.execution_id.clone(),
+        fence_generation: request.fence_generation,
+    }
+}
+
+async fn serve_windows_egress_dynamic(
+    mut mux: crate::worker_pipe_mux::WorkerPipeMux,
+    mut scope: tokio::sync::mpsc::UnboundedReceiver<WindowsEgressScopeCommand>,
+) -> Result<(), String> {
+    let mut connections = tokio::task::JoinSet::new();
+    let mut active_grant: Option<WindowsEgressGrant> = None;
+    loop {
+        tokio::select! {
+            accepted = mux.accept() => match accepted? {
+                Some(channel) => {
+                    let grant = active_grant.clone();
+                    connections.spawn(async move {
+                        if let Some(grant) = grant {
+                            crate::egress_broker::serve_connection(
+                                channel,
+                                crate::egress_broker::ExecutionGrant {
+                                    execution_id: &grant.execution_id,
+                                    fence_generation: grant.fence_generation,
+                                    tool: &grant.tool,
+                                    policy: &grant.policy,
+                                },
+                            ).await
+                        } else {
+                            Ok(())
+                        }
+                    });
+                }
+                None => break,
+            },
+            command = scope.recv() => {
+                let Some(command) = command else { break };
+                connections.abort_all();
+                while connections.join_next().await.is_some() {}
+                active_grant = command.grant;
+                let _ = command.acknowledged.send(());
+            }
+            Some(result) = connections.join_next(), if !connections.is_empty() => {
+                if let Err(error) = result {
+                    tracing::debug!(target: "picogent::worker", %error, "Windows egress broker stream task failed");
+                }
+            }
+        }
+    }
+    connections.abort_all();
+    while connections.join_next().await.is_some() {}
+    Ok(())
+}
+
+async fn set_windows_egress_scope(
+    sender: &tokio::sync::mpsc::UnboundedSender<WindowsEgressScopeCommand>,
+    grant: Option<WindowsEgressGrant>,
+) -> Result<(), String> {
+    let (acknowledged, receiver) = tokio::sync::oneshot::channel();
+    sender
+        .send(WindowsEgressScopeCommand { grant, acknowledged })
+        .map_err(|_| "Windows egress broker stopped before scope update".to_owned())?;
+    receiver
+        .await
+        .map_err(|_| "Windows egress broker stopped before acknowledging scope update".to_owned())
 }
 
 fn windows_attestation(
@@ -881,9 +1212,64 @@ mod tests {
             )
             .is_ok()
         );
+        assert!(
+            validate_egress_runtime(
+                neurust_tools::worker::BROWSER,
+                std::slice::from_ref(&destination)
+            )
+            .is_ok()
+        );
         let error = validate_egress_runtime(neurust_tools::worker::SHELL, &[destination])
             .expect_err("the built-in runtime still requires worker-local proxy sockets");
         assert!(error.contains("inherited broker streams directly"));
+    }
+
+    #[test]
+    fn browser_egress_grant_binds_one_call_and_its_destination_set() {
+        let request = WorkerRequest {
+            protocol: neurust::tool::worker::PROTOCOL_VERSION,
+            execution_id: "exec_browser_2".into(),
+            fence_generation: 2,
+            session_id: "session_a".into(),
+            call_id: "call_b".into(),
+            tool: neurust::tool::worker::WorkerSpec::new(
+                neurust_tools::worker::BROWSER,
+                Value::Null,
+                WorkspaceAccess::None,
+                neurust::tool::worker::DefaultResourceLimits {
+                    memory_bytes: 1024,
+                    process_count: 1,
+                    output_bytes: 1024,
+                },
+                1000,
+                1000,
+            ),
+            input: Value::Null,
+            policy_generation: 3,
+            capabilities: neurust::tool::worker::CapabilityManifest {
+                workspace: WorkspaceAccess::None,
+                workspace_origin: Some(PathBuf::from(r"C:\work")),
+                external_workspace_roots: Vec::new(),
+                sensitive_read_paths: Vec::new(),
+                allow_hardlink_writes: false,
+                egress: vec![neurust::tool::NetworkDestination {
+                    host: "docs.example.com".into(),
+                    port: 443,
+                }],
+                timeout_ms: 1000,
+                memory_bytes: 1024,
+                process_count: 1,
+                output_bytes: 1024,
+            },
+        };
+        let grant = windows_egress_grant(&request);
+
+        assert_eq!(grant.execution_id, "exec_browser_2");
+        assert_eq!(grant.fence_generation, 2);
+        assert_eq!(grant.tool, neurust_tools::worker::BROWSER);
+        assert_eq!(grant.policy.egress.len(), 1);
+        assert_eq!(grant.policy.egress[0].host, "docs.example.com");
+        assert_eq!(grant.policy.egress[0].ports, [443]);
     }
 
     #[tokio::test]
@@ -946,6 +1332,41 @@ mod tests {
             .unwrap();
         assert_eq!(reply, b"pong");
         echo.await.unwrap();
+        drop(worker_mux);
+        broker.abort();
+        let _ = broker.await;
+    }
+
+    #[tokio::test]
+    async fn persistent_browser_egress_is_closed_between_calls() {
+        let (daemon_to_worker, worker_from_daemon) = tokio::io::duplex(4096);
+        let (worker_to_daemon, daemon_from_worker) = tokio::io::duplex(4096);
+        let (_scope, receiver) = tokio::sync::mpsc::unbounded_channel();
+        let broker = tokio::spawn(serve_windows_egress_dynamic(
+            crate::worker_pipe_mux::WorkerPipeMux::server(worker_to_daemon, daemon_to_worker),
+            receiver,
+        ));
+        let mut worker_mux =
+            crate::worker_pipe_mux::WorkerPipeMux::client(worker_from_daemon, daemon_from_worker);
+        let mut stream = worker_mux.open().await.unwrap();
+        let open = neurust::tool::worker::EgressOpenRequest {
+            protocol: neurust::tool::worker::PROTOCOL_VERSION,
+            execution_id: "exec_previous_call".into(),
+            fence_generation: 4,
+            request_id: "request_after_revocation".into(),
+            destination: neurust::tool::NetworkDestination {
+                host: "example.com".into(),
+                port: 443,
+            },
+        };
+        neurust::tool::worker::write_egress_open(&mut stream, &open).await.unwrap();
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            neurust::tool::worker::read_egress_open_response(&mut stream, &open),
+        )
+        .await
+        .expect("revoked egress channel closes promptly");
+        assert!(result.is_err());
         drop(worker_mux);
         broker.abort();
         let _ = broker.await;
