@@ -24,7 +24,6 @@ path = "src/bin/sandbox_proxy.rs"
 neurust.workspace = true
 neurust-store.workspace = true
 neurust-tools.workspace = true
-anyhow.workspace = true
 arboard.workspace = true
 base64.workspace = true
 clap.workspace = true
