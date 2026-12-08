@@ -137,14 +137,14 @@ impl ConfigWalk {
     #[must_use]
     pub fn redacted_snapshot(&self) -> ConfigSnapshot {
         ConfigSnapshot {
-            tree: redact_provider_secrets(&toml_json_value(&self.tree)),
+            tree: toml_json_value(&redact_provider_secrets(&self.tree)),
             layers: self
                 .layers
                 .iter()
                 .map(|layer| ConfigSnapshotLayer {
                     area: layer.area,
                     path: layer.path.clone(),
-                    values: redact_provider_secrets(&toml_json_value(&layer.values)),
+                    values: toml_json_value(&redact_provider_secrets(&layer.values)),
                 })
                 .collect(),
             assets: Vec::new(),
@@ -153,18 +153,17 @@ impl ConfigWalk {
     }
 
     pub fn redacted_document(&self) -> Result<TomlValue, String> {
-        let redacted = redact_provider_secrets(&toml_json_value(&self.tree));
-        toml_config_value(&neurust_config_projection(&redacted))
+        Ok(neurust_config_projection(&redact_provider_secrets(&self.tree)))
     }
 
     /// Redacts provider credentials from the typed config exposed to the UI.
     /// Raw source layers remain client-owned so an edit can preserve secrets.
     pub fn redact_for_presentation(&mut self) -> Result<(), String> {
-        let document = redact_provider_secrets(&toml_json_value(&self.tree));
+        let document = redact_provider_secrets(&self.tree);
+        let projected = neurust_config_projection(&document);
         let mut structured: neurust::config::Config =
-            serde_json::from_value(neurust_config_projection(&document))
-                .map_err(|error| error.to_string())?;
-        structured.document = toml_config_value(&document)?;
+            projected.try_into().map_err(|error: toml::de::Error| error.to_string())?;
+        structured.document = document;
         structured.sources = self.structured.sources.clone();
         structured.dirs = self.structured.dirs.clone();
         self.structured = structured;
@@ -200,8 +199,9 @@ impl ConfigWalk {
         let mut values = BTreeMap::new();
         flatten("", &tree, &mut values);
         let mut structured: neurust::config::Config =
-            serde_json::from_value(neurust_config_projection(&snapshot.tree))
-                .map_err(|error| error.to_string())?;
+            neurust_config_projection(&tree)
+                .try_into()
+                .map_err(|error: toml::de::Error| error.to_string())?;
         structured.document = tree.clone();
         structured.sources = layers.iter().map(|layer| layer.path.clone()).collect();
         let system_security_policy = system_security_policy(&layers)?;
@@ -238,7 +238,8 @@ impl ConfigWalk {
                         identity.config_files().iter().any(|candidate| candidate == name)
                     })
                 });
-            if !expected || contains_provider_secret(&layer.values) {
+            let values = toml_config_value(&layer.values)?;
+            if !expected || contains_provider_secret(&values) {
                 return Err("daemon returned an invalid system config layer".into());
             }
         }
@@ -261,8 +262,9 @@ impl ConfigWalk {
         let tree = TomlValue::Table(merged);
         let dirs = self.structured.dirs.clone();
         let mut structured: neurust::config::Config =
-            serde_json::from_value(neurust_config_projection(&toml_json_value(&tree)))
-                .map_err(|error| error.to_string())?;
+            neurust_config_projection(&tree)
+                .try_into()
+                .map_err(|error: toml::de::Error| error.to_string())?;
         structured.document = tree.clone();
         structured.sources = layers.iter().map(|layer| layer.path.clone()).collect();
         structured.dirs = dirs;
@@ -418,7 +420,7 @@ impl ConfigWalk {
             } else {
                 ConfigArea::Project
             };
-            if area == ConfigArea::System && contains_provider_secret(&toml_json_value(&values)) {
+            if area == ConfigArea::System && contains_provider_secret(&values) {
                 return Err(format!(
                     "system config {} cannot contain per-user provider credentials",
                     path.display()
@@ -867,8 +869,9 @@ impl ConfigWalk {
         }
         let tree = TomlValue::Table(merged);
         let mut structured: neurust::config::Config =
-            serde_json::from_value(neurust_config_projection(&toml_json_value(&tree)))
-                .map_err(|e| format!("updated config is invalid: {e}"))?;
+            neurust_config_projection(&tree)
+                .try_into()
+                .map_err(|error: toml::de::Error| format!("updated config is invalid: {error}"))?;
         structured.document = tree.clone();
         structured.sources = layers.iter().map(|layer| layer.path.clone()).collect();
         let mut values = BTreeMap::new();
@@ -1347,7 +1350,7 @@ fn load_system_config_layer(identity: &neurust::Identity) -> Result<Option<Confi
             .map_err(|error| format!("cannot read system config {}: {error}", path.display()))?;
         let values = parse_toml_config(&contents)
             .map_err(|error| format!("cannot parse system config {}: {error}", path.display()))?;
-        if contains_provider_secret(&toml_json_value(&values)) {
+        if contains_provider_secret(&values) {
             return Err(format!(
                 "system config {} cannot contain per-user provider credentials",
                 path.display()
@@ -1444,27 +1447,29 @@ pub fn validate_provider_secret_header(name: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn redact_provider_secrets(config: &Value) -> Value {
+fn redact_provider_secrets(config: &TomlValue) -> TomlValue {
     let mut safe = config.clone();
-    let Some(providers) = safe.get_mut("provider").and_then(Value::as_object_mut) else {
+    let Some(providers) = safe.get_mut("provider").and_then(TomlValue::as_table_mut) else {
         return safe;
     };
-    for provider in providers.values_mut() {
+    for (_, provider) in providers.iter_mut() {
         let presence = provider_secret_presence(provider);
         redact_provider_value(provider);
-        if let Some(provider) = provider.as_object_mut() {
+        if let Some(provider) = provider.as_table_mut() {
             provider.insert("_picogentSecretPresence".into(), presence);
         }
     }
     safe
 }
 
-fn contains_provider_secret(config: &Value) -> bool {
-    config.get("provider").and_then(Value::as_object).is_some_and(|providers| {
+fn contains_provider_secret(config: &TomlValue) -> bool {
+    config.get("provider").and_then(TomlValue::as_table).is_some_and(|providers| {
         providers.values().any(|provider| {
-            provider_secret_presence(provider)
-                .as_object()
-                .is_some_and(|presence| presence.values().any(|value| value == true))
+            provider_secret_presence(provider).as_table().is_some_and(|presence| {
+                ["apiKey", "authorization", "otherHeaders"]
+                    .iter()
+                    .any(|name| presence.get(*name).and_then(TomlValue::as_bool) == Some(true))
+            })
         })
     })
 }
@@ -1480,12 +1485,12 @@ fn system_security_policy(
     crate::security_policy::SystemSecurityPolicy::from_config(&document)
 }
 
-fn provider_secret_presence(provider: &Value) -> Value {
+fn provider_secret_presence(provider: &TomlValue) -> TomlValue {
     let key_configured =
-        provider.get("apiKey").and_then(Value::as_str).is_some_and(|secret| !secret.is_empty());
+        provider.get("apiKey").and_then(TomlValue::as_str).is_some_and(|secret| !secret.is_empty());
     let headers = provider
         .get("headers")
-        .and_then(Value::as_object)
+        .and_then(TomlValue::as_table)
         .into_iter()
         .flat_map(|headers| headers.iter());
     let mut authorization = false;
@@ -1494,37 +1499,39 @@ fn provider_secret_presence(provider: &Value) -> Value {
     for (name, value) in headers {
         if is_secret_header(name) {
             secret_headers.insert(name.clone());
-            if value.as_str().is_some_and(|secret| !secret.is_empty())
-                && name.eq_ignore_ascii_case("authorization")
-            {
+            let configured = value.as_str().is_some_and(|secret| !secret.is_empty());
+            if configured && name.eq_ignore_ascii_case("authorization") {
                 authorization = true;
-            } else if value.as_str().is_some_and(|secret| !secret.is_empty()) {
+            } else if configured {
                 other_headers = true;
             }
         }
     }
-    serde_json::json!({
-        "apiKey": key_configured,
-        "authorization": authorization,
-        "otherHeaders": other_headers,
-        "headers": secret_headers,
-    })
+    let mut presence = TomlMap::new();
+    presence.insert("apiKey".into(), TomlValue::Boolean(key_configured));
+    presence.insert("authorization".into(), TomlValue::Boolean(authorization));
+    presence.insert("otherHeaders".into(), TomlValue::Boolean(other_headers));
+    presence.insert(
+        "headers".into(),
+        TomlValue::Array(secret_headers.into_iter().map(TomlValue::String).collect()),
+    );
+    TomlValue::Table(presence)
 }
 
-fn redact_provider_value(value: &mut Value) {
+fn redact_provider_value(value: &mut TomlValue) {
     match value {
-        Value::Object(object) => {
-            object.retain(|name, _| !is_secret_field(name));
-            for (name, value) in object.iter_mut() {
+        TomlValue::Table(table) => {
+            table.retain(|name, _| !is_secret_field(name));
+            for (name, value) in table.iter_mut() {
                 if name.eq_ignore_ascii_case("headers")
-                    && let Some(headers) = value.as_object_mut()
+                    && let Some(headers) = value.as_table_mut()
                 {
                     headers.retain(|key, _| !is_secret_header(key));
                 }
                 redact_provider_value(value);
             }
         }
-        Value::Array(items) => items.iter_mut().for_each(redact_provider_value),
+        TomlValue::Array(items) => items.iter_mut().for_each(redact_provider_value),
         _ => {}
     }
 }
@@ -1589,11 +1596,11 @@ pub(crate) fn toml_json_value(value: &TomlValue) -> Value {
 
 /// Removes Picogent-only presentation metadata before typed settings cross into
 /// Neurust. The redacted UI document retains the marker for credential status.
-fn neurust_config_projection(config: &Value) -> Value {
+fn neurust_config_projection(config: &TomlValue) -> TomlValue {
     let mut projected = config.clone();
-    if let Some(providers) = projected.get_mut("provider").and_then(Value::as_object_mut) {
-        for provider in providers.values_mut() {
-            if let Some(provider) = provider.as_object_mut() {
+    if let Some(providers) = projected.get_mut("provider").and_then(TomlValue::as_table_mut) {
+        for (_, provider) in providers.iter_mut() {
+            if let Some(provider) = provider.as_table_mut() {
                 provider.remove("_picogentSecretPresence");
             }
         }
@@ -2208,17 +2215,14 @@ mod tests {
 
     #[test]
     fn system_config_rejects_provider_secrets() {
-        let config = json!({
-            "provider": {
-                "example": {
-                    "apiKey": "per-user-secret",
-                    "headers": {"Authorization": "Bearer token"}
-                }
-            }
-        });
+        let config: TomlValue = toml::from_str(
+            "[provider.example]\napiKey = 'per-user-secret'\n[provider.example.headers]\nAuthorization = 'Bearer token'",
+        )
+        .unwrap();
+        let shared: TomlValue = toml::from_str("[provider.example]\nname = 'Shared'").unwrap();
 
         assert!(contains_provider_secret(&config));
-        assert!(!contains_provider_secret(&json!({"provider":{"example":{"name":"Shared"}}})));
+        assert!(!contains_provider_secret(&shared));
     }
 
     #[test]
