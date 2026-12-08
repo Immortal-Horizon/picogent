@@ -2285,7 +2285,7 @@ fn bubblewrap_arguments_with_entrypoint(
         args.extend([
             "--bind".into(),
             broker.0.as_os_str().into(),
-            neurust::tool::worker::linux_runtime::EGRESS_BROKER_SOCKET.into(),
+            crate::worker_broker::WORKER_BROKER_SOCKET.into(),
         ]);
     }
     args.extend([
@@ -3011,7 +3011,7 @@ mod tests {
             Path::new("workspace/file.txt"),
             Path::new("/workspace/../../etc/passwd"),
             Path::new("/tmp/worker-file"),
-            Path::new(neurust::tool::worker::linux_runtime::EGRESS_BROKER_SOCKET),
+            Path::new(crate::worker_broker::WORKER_BROKER_SOCKET),
         ] {
             assert!(
                 validated_external_mount_path(invalid).is_err(),
@@ -3164,9 +3164,9 @@ mod tests {
                 triple == ["--bind", workspace.to_str().unwrap(), workspace.to_str().unwrap()]
             }));
             assert!(
-                !checkpoint_args.iter().any(|arg| {
-                    arg == neurust::tool::worker::linux_runtime::EGRESS_BROKER_SOCKET
-                })
+                !checkpoint_args
+                    .iter()
+                    .any(|arg| { arg == crate::worker_broker::WORKER_BROKER_SOCKET })
             );
             assert!(checkpoint_args.ends_with(&[
                 neurust::tool::worker::linux_runtime::WORKER_EXECUTABLE.to_owned(),

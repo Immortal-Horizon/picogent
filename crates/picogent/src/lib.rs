@@ -48,6 +48,8 @@ pub mod settings;
 mod system_daemon;
 pub mod theme;
 pub mod tui;
+mod worker_broker;
+pub use worker_broker::PicogentWorkerBrokerConnector;
 #[cfg(windows)]
 #[allow(unsafe_code)]
 mod windows_worker;

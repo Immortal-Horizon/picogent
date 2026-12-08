@@ -508,7 +508,7 @@ fn worker_environment(
         ("NEURUST_WORKER_SCRATCH".to_owned(), scratch.as_os_str().to_owned()),
     ];
     if let Some(pipe) = broker_pipe {
-        variables.push(("NEURUST_EGRESS_PIPE".to_owned(), pipe.into()));
+        variables.push(("PICOGENT_WORKER_EGRESS_PIPE".to_owned(), pipe.into()));
     }
     variables.sort_by(|left, right| left.0.to_ascii_lowercase().cmp(&right.0.to_ascii_lowercase()));
     let mut block = Vec::new();
@@ -909,6 +909,20 @@ mod tests {
     use std::process::{Command, Stdio};
     use windows_sys::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
     use windows_sys::Win32::System::Threading::WaitForSingleObject;
+
+    #[test]
+    fn worker_environment_uses_picogent_broker_key() {
+        let workspace = tempfile::tempdir().unwrap();
+        let environment = worker_environment(
+            workspace.path(),
+            workspace.path(),
+            Some(r"\\.\pipe\picogent\worker-test"),
+        )
+        .unwrap();
+        let decoded = String::from_utf16_lossy(&environment);
+        assert!(decoded.contains("PICOGENT_WORKER_EGRESS_PIPE="));
+        assert!(!decoded.contains("NEURUST_EGRESS_PIPE="));
+    }
 
     #[test]
     #[ignore = "invoked inside the verified AppContainer with a live listener"]
