@@ -3,6 +3,7 @@
 
 use neurust::tool::{ToolContext, ToolExecutionCapabilities, ToolExecutor};
 use neurust_tools::tool::read::ReadTool;
+use neurust_tools::tool::write::WriteTool;
 use sha2::{Digest, Sha256};
 use std::mem::size_of_val;
 use std::os::windows::ffi::OsStrExt;
@@ -78,11 +79,13 @@ fn register_workspace_profile(workspace: &Path, executable: &Path) -> Registered
 #[tokio::test]
 async fn real_worker_reads_only_through_the_workspace_broker() {
     const SECRET: &str = "integration-secret-must-not-be-readable";
-    let workspace = tempfile::tempdir().unwrap();
-    std::fs::write(workspace.path().join("visible.txt"), "brokered Windows read").unwrap();
-    std::fs::write(workspace.path().join(".env"), SECRET).unwrap();
+    let temporary = tempfile::tempdir().unwrap();
+    let workspace = temporary.path().join("workspace");
+    std::fs::create_dir(&workspace).unwrap();
+    std::fs::write(workspace.join("visible.txt"), "brokered Windows read").unwrap();
+    std::fs::write(workspace.join(".env"), SECRET).unwrap();
     let executable = Path::new(env!("CARGO_BIN_EXE_picogent"));
-    let _profile = register_workspace_profile(workspace.path(), executable);
+    let _profile = register_workspace_profile(&workspace, executable);
 
     let identity = Arc::new(neurust::identity::Identity::anonymous());
     let mut context = ToolContext {
@@ -96,8 +99,8 @@ async fn real_worker_reads_only_through_the_workspace_broker() {
         message_id: "msg_windows_integration".into(),
         call_id: "call_windows_integration".into(),
         agent: neurust::agent::builtins(&identity).into_iter().next().unwrap(),
-        cwd: workspace.path().to_path_buf(),
-        workspace_root: workspace.path().to_path_buf(),
+        cwd: workspace.clone(),
+        workspace_root: workspace.clone(),
         bus: neurust::bus::Bus::new(8),
         permissions: None,
     };
@@ -127,5 +130,36 @@ async fn real_worker_reads_only_through_the_workspace_broker() {
     assert!(
         !format!("{error:?}").contains(SECRET),
         "secret contents appeared in the denied result: {error:?}"
+    );
+
+    context.call_id = "call_windows_brokered_write".into();
+    executor
+        .execute(
+            Arc::new(WriteTool::new(Default::default())),
+            &context,
+            serde_json::json!({"path": "created.txt", "content": "brokered write"}),
+            ToolExecutionCapabilities::default(),
+        )
+        .await
+        .expect("the read-write capability must permit workspace writes");
+    assert_eq!(std::fs::read_to_string(workspace.join("created.txt")).unwrap(), "brokered write");
+
+    let sibling = workspace.parent().unwrap().join("outside.txt");
+    std::fs::write(&sibling, "outside remains unchanged").unwrap();
+    context.call_id = "call_windows_workspace_escape".into();
+    let error = executor
+        .execute(
+            Arc::new(WriteTool::new(Default::default())),
+            &context,
+            serde_json::json!({"path": "../outside.txt", "content": "escaped"}),
+            ToolExecutionCapabilities::default(),
+        )
+        .await
+        .expect_err("the broker must reject writes outside the selected workspace");
+    assert_eq!(std::fs::read_to_string(&sibling).unwrap(), "outside remains unchanged");
+    let _ = std::fs::remove_file(sibling);
+    assert!(
+        !format!("{error:?}").contains("escaped"),
+        "rejected workspace escape disclosed the write payload: {error:?}"
     );
 }
