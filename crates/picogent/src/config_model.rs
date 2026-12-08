@@ -138,7 +138,8 @@ impl ConfigWalk {
     pub fn redact_for_presentation(&mut self) -> Result<(), String> {
         let document = redact_provider_secrets(&self.tree);
         let mut structured: neurust::config::Config =
-            serde_json::from_value(document.clone()).map_err(|error| error.to_string())?;
+            serde_json::from_value(neurust_config_projection(&document))
+                .map_err(|error| error.to_string())?;
         structured.document = config_document(&document)?;
         structured.sources = self.structured.sources.clone();
         structured.dirs = self.structured.dirs.clone();
@@ -172,7 +173,8 @@ impl ConfigWalk {
         let mut values = BTreeMap::new();
         flatten("", &snapshot.tree, &mut values);
         let mut structured: neurust::config::Config =
-            serde_json::from_value(snapshot.tree.clone()).map_err(|error| error.to_string())?;
+            serde_json::from_value(neurust_config_projection(&snapshot.tree))
+                .map_err(|error| error.to_string())?;
         structured.document = config_document(&snapshot.tree)?;
         structured.sources = layers.iter().map(|layer| layer.path.clone()).collect();
         let system_security_policy = system_security_policy(&layers)?;
@@ -230,7 +232,8 @@ impl ConfigWalk {
         let tree = Value::Object(merged);
         let dirs = self.structured.dirs.clone();
         let mut structured: neurust::config::Config =
-            serde_json::from_value(tree.clone()).map_err(|error| error.to_string())?;
+            serde_json::from_value(neurust_config_projection(&tree))
+                .map_err(|error| error.to_string())?;
         structured.document = config_document(&tree)?;
         structured.sources = layers.iter().map(|layer| layer.path.clone()).collect();
         structured.dirs = dirs;
@@ -820,8 +823,9 @@ impl ConfigWalk {
             neurust::config::merge_into(&mut merged, layer.values.clone());
         }
         let tree = Value::Object(merged);
-        let mut structured: neurust::config::Config = serde_json::from_value(tree.clone())
-            .map_err(|e| format!("updated config is invalid: {e}"))?;
+        let mut structured: neurust::config::Config =
+            serde_json::from_value(neurust_config_projection(&tree))
+                .map_err(|e| format!("updated config is invalid: {e}"))?;
         structured.document = config_document(&tree)?;
         structured.sources = layers.iter().map(|layer| layer.path.clone()).collect();
         let mut values = BTreeMap::new();
@@ -1534,6 +1538,20 @@ fn config_document(value: &Value) -> Result<toml::Value, String> {
     }
     Ok(document)
 }
+
+/// Removes Picogent-only presentation metadata before typed settings cross into
+/// Neurust. The redacted UI document retains the marker for credential status.
+fn neurust_config_projection(config: &Value) -> Value {
+    let mut projected = config.clone();
+    if let Some(providers) = projected.get_mut("provider").and_then(Value::as_object_mut) {
+        for provider in providers.values_mut() {
+            if let Some(provider) = provider.as_object_mut() {
+                provider.remove("_picogentSecretPresence");
+            }
+        }
+    }
+    projected
+}
 fn parse_toml_config(source: &str) -> Result<Value, String> {
     let parsed = neurust::config::parse_document(source)?;
     serde_json::to_value(parsed).map_err(|error| format!("cannot represent TOML values: {error}"))
@@ -2061,6 +2079,11 @@ mod tests {
         assert_eq!(
             restored.provider_secret_source("example", "header:x-api-key"),
             Some(path.as_path())
+        );
+        assert!(
+            restored.structured.document["provider"]["example"]
+                .get("_picogentSecretPresence")
+                .is_some()
         );
     }
 
