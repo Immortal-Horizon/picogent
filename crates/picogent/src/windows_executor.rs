@@ -359,16 +359,18 @@ impl WindowsSandboxBackend {
         } else {
             crate::windows_worker::WorkspaceIsolation::Brokered
         };
-        let process = crate::windows_worker::spawn_worker_for_image_with_workspace_isolation(
-            &approved_image,
-            &sid,
-            &canonical_root,
-            spec.capabilities.workspace,
-            scratch.path(),
-            None,
-            effective.memory_bytes,
-            effective.process_count,
-            workspace_isolation,
+        let process = crate::windows_worker::spawn_worker_for_image(
+            crate::windows_worker::WindowsWorkerLaunch {
+                image: approved_image,
+                sid,
+                workspace: canonical_root,
+                access: spec.capabilities.workspace,
+                scratch: scratch.path().to_path_buf(),
+                broker_pipe: None,
+                memory_bytes: effective.memory_bytes,
+                process_count: effective.process_count,
+                workspace_isolation,
+            },
         )
         .map_err(|error| {
             if error.raw_os_error() == Some(2) {

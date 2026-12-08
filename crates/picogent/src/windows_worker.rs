@@ -247,6 +247,18 @@ pub(crate) enum WorkspaceIsolation {
     DirectAcl,
 }
 
+pub(crate) struct WindowsWorkerLaunch {
+    pub(crate) image: std::path::PathBuf,
+    pub(crate) sid: String,
+    pub(crate) workspace: std::path::PathBuf,
+    pub(crate) access: neurust::tool::worker::WorkspaceAccess,
+    pub(crate) scratch: std::path::PathBuf,
+    pub(crate) broker_pipe: Option<String>,
+    pub(crate) memory_bytes: u64,
+    pub(crate) process_count: u32,
+    pub(crate) workspace_isolation: WorkspaceIsolation,
+}
+
 impl WindowsWorkerProcess {
     pub(crate) fn duplicate_output_handles(&self) -> io::Result<(OwnedHandle, OwnedHandle)> {
         fn duplicate(handle: &OwnedHandle) -> io::Result<OwnedHandle> {
@@ -335,62 +347,32 @@ pub(crate) fn spawn_worker(
     process_count: u32,
 ) -> io::Result<WindowsWorkerProcess> {
     let image = std::env::current_exe()?.canonicalize()?;
-    spawn_worker_for_image(
-        &image,
-        sid,
-        workspace,
+    spawn_worker_for_image(WindowsWorkerLaunch {
+        image,
+        sid: sid.to_owned(),
+        workspace: workspace.to_path_buf(),
         access,
-        scratch,
-        broker_pipe,
+        scratch: scratch.to_path_buf(),
+        broker_pipe: broker_pipe.map(str::to_owned),
         memory_bytes,
         process_count,
-    )
+        workspace_isolation: WorkspaceIsolation::Brokered,
+    })
 }
 
 pub(crate) fn spawn_worker_for_image(
-    image: &std::path::Path,
-    sid: &str,
-    workspace: &std::path::Path,
-    access: neurust::tool::worker::WorkspaceAccess,
-    scratch: &std::path::Path,
-    broker_pipe: Option<&str>,
-    memory_bytes: u64,
-    process_count: u32,
+    mut launch: WindowsWorkerLaunch,
 ) -> io::Result<WindowsWorkerProcess> {
-    spawn_worker_for_image_with_workspace_isolation(
-        image,
-        sid,
-        workspace,
-        access,
-        scratch,
-        broker_pipe,
-        memory_bytes,
-        process_count,
-        WorkspaceIsolation::Brokered,
-    )
-}
-
-pub(crate) fn spawn_worker_for_image_with_workspace_isolation(
-    image: &std::path::Path,
-    sid: &str,
-    workspace: &std::path::Path,
-    access: neurust::tool::worker::WorkspaceAccess,
-    scratch: &std::path::Path,
-    broker_pipe: Option<&str>,
-    memory_bytes: u64,
-    process_count: u32,
-    workspace_isolation: WorkspaceIsolation,
-) -> io::Result<WindowsWorkerProcess> {
-    let workspace = workspace.canonicalize()?;
-    let scratch = scratch.canonicalize()?;
-    let image = image.canonicalize()?;
-    if !workspace.is_dir() || !scratch.is_dir() {
+    launch.workspace = launch.workspace.canonicalize()?;
+    launch.scratch = launch.scratch.canonicalize()?;
+    launch.image = launch.image.canonicalize()?;
+    if !launch.workspace.is_dir() || !launch.scratch.is_dir() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "worker workspace and scratch paths must be directories",
         ));
     }
-    if let Some(pipe) = broker_pipe
+    if let Some(pipe) = launch.broker_pipe.as_deref()
         && (!pipe.starts_with(r"\\.\pipe\picogent\")
             || pipe.chars().any(char::is_control)
             || pipe.len() > 240)
@@ -400,19 +382,8 @@ pub(crate) fn spawn_worker_for_image_with_workspace_isolation(
             "worker egress pipe must use Picogent's private named-pipe namespace",
         ));
     }
-    let mut command_line = quote_worker_command_line(&image);
-    launch_appcontainer_image(
-        sid,
-        &image,
-        &workspace,
-        access,
-        &scratch,
-        broker_pipe,
-        memory_bytes,
-        process_count,
-        workspace_isolation,
-        &mut command_line,
-    )
+    let mut command_line = quote_worker_command_line(&launch.image);
+    launch_appcontainer_image(&launch, &mut command_line)
 }
 
 fn quote_worker_command_line(image: &std::path::Path) -> Vec<u16> {
@@ -429,15 +400,7 @@ fn quote_worker_command_line(image: &std::path::Path) -> Vec<u16> {
 }
 
 fn launch_appcontainer_image(
-    sid: &str,
-    image: &std::path::Path,
-    workspace: &std::path::Path,
-    access: neurust::tool::worker::WorkspaceAccess,
-    scratch: &std::path::Path,
-    broker_pipe: Option<&str>,
-    memory_bytes: u64,
-    process_count: u32,
-    workspace_isolation: WorkspaceIsolation,
+    launch: &WindowsWorkerLaunch,
     command_line: &mut [u16],
 ) -> io::Result<WindowsWorkerProcess> {
     use std::os::windows::ffi::OsStrExt;
@@ -447,7 +410,14 @@ fn launch_appcontainer_image(
     };
     use windows_sys::Win32::System::Threading::*;
 
-    let job = create_worker_job(memory_bytes, process_count)?;
+    let sid = launch.sid.as_str();
+    let image = launch.image.as_path();
+    let workspace = launch.workspace.as_path();
+    let access = launch.access;
+    let scratch = launch.scratch.as_path();
+    let broker_pipe = launch.broker_pipe.as_deref();
+    let workspace_isolation = launch.workspace_isolation;
+    let job = create_worker_job(launch.memory_bytes, launch.process_count)?;
     let job_handle = job.as_raw_handle();
     let (child_stdin, mut parent_stdin) = create_worker_pipe()?;
     let (mut parent_stdout, child_stdout) = create_worker_pipe()?;
@@ -1818,17 +1788,17 @@ mod tests {
             .expect("grant workspace access to the test AppContainer");
         assert!(grant.status.success(), "{}", String::from_utf8_lossy(&grant.stderr));
 
-        let mut worker = spawn_worker_for_image_with_workspace_isolation(
-            &std::env::current_exe().expect("test executable"),
-            &sid,
-            workspace.path(),
-            neurust::tool::worker::WorkspaceAccess::ReadWrite,
-            workspace.path(),
-            None,
-            256 * 1024 * 1024,
-            1,
-            WorkspaceIsolation::DirectAcl,
-        )
+        let mut worker = spawn_worker_for_image(WindowsWorkerLaunch {
+            image: std::env::current_exe().expect("test executable"),
+            sid,
+            workspace: workspace.path().to_path_buf(),
+            access: neurust::tool::worker::WorkspaceAccess::ReadWrite,
+            scratch: workspace.path().to_path_buf(),
+            broker_pipe: None,
+            memory_bytes: 256 * 1024 * 1024,
+            process_count: 1,
+            workspace_isolation: WorkspaceIsolation::DirectAcl,
+        })
         .expect("start worker under the explicitly granted degraded profile");
         drop(worker.stdin.take());
         // SAFETY: the worker owns this live process handle while waiting for the child to exit.
