@@ -119,7 +119,7 @@ impl ToolExecutor for WindowsSandboxExecutor {
             {
                 return Err(Error::tool(
                     tool.name(),
-                    "this Windows backend supports brokered workspace tools and the degraded direct-ACL shell profile; network and MCP workers are unavailable",
+                    "this Windows backend supports brokered workspace tools, brokered webfetch/websearch, and the documented degraded direct-ACL shell profile; MCP and other networked workers are unavailable",
                 ));
             }
             let direct_workspace =
