@@ -56,6 +56,10 @@ pub use worker_broker::PicogentWorkerBrokerConnector;
 mod windows_worker;
 #[cfg(target_os = "linux")]
 mod worker_executor;
+#[cfg(windows)]
+mod workspace_broker;
+#[cfg(windows)]
+pub use workspace_broker::WindowsWorkerRuntimeHost;
 // Linux namespace setup uses `pre_exec`; keep that FFI inside this boundary.
 #[allow(unsafe_code)]
 mod worker_sandbox;

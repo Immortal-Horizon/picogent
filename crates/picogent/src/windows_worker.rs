@@ -175,10 +175,15 @@ pub(crate) fn verify_launch(sid: &str, workspace: &std::path::Path) -> io::Resul
         256 * 1024 * 1024,
         1,
     )?;
+    let workspace_fs = neurust_tools::tool::open_read_only_workspace_fs(workspace)?;
+    let broker = worker
+        .start_workspace_broker(workspace_fs)?
+        .ok_or_else(|| io::Error::other("workspace worker did not receive private broker pipes"))?;
     drop(worker.stdin.take());
     let stopped = unsafe { WaitForSingleObject(worker.process.as_raw_handle(), 5000) };
     if stopped != WAIT_OBJECT_0 {
         worker.terminate_and_reap()?;
+        broker.join().map_err(|_| io::Error::other("workspace broker thread panicked"))??;
         return Err(io::Error::other(format!(
             "AppContainer worker did not stop after stdin closed: {stopped}"
         )));
@@ -205,6 +210,7 @@ pub(crate) fn verify_launch(sid: &str, workspace: &std::path::Path) -> io::Resul
             "AppContainer worker exited with status {exit_code}: {errors}\n{output}"
         )));
     }
+    broker.join().map_err(|_| io::Error::other("workspace broker thread panicked"))??;
     Ok(())
 }
 
@@ -214,9 +220,28 @@ pub(crate) struct WindowsWorkerProcess {
     pub(crate) stdin: Option<OwnedHandle>,
     pub(crate) stdout: OwnedHandle,
     pub(crate) stderr: OwnedHandle,
+    workspace_broker: Option<(OwnedHandle, OwnedHandle)>,
 }
 
 impl WindowsWorkerProcess {
+    pub(crate) fn start_workspace_broker(
+        &mut self,
+        filesystem: std::sync::Arc<dyn neurust::tool::WorkspaceFs>,
+    ) -> io::Result<Option<std::thread::JoinHandle<io::Result<()>>>> {
+        let Some((request_reader, response_writer)) = self.workspace_broker.take() else {
+            return Ok(None);
+        };
+        let mut request_reader = std::fs::File::from(request_reader);
+        let mut response_writer = std::fs::File::from(response_writer);
+        Ok(Some(std::thread::spawn(move || {
+            crate::workspace_broker::serve_workspace_fs(
+                &mut request_reader,
+                &mut response_writer,
+                filesystem.as_ref(),
+            )
+        })))
+    }
+
     pub(crate) fn terminate_and_reap(self) -> io::Result<()> {
         use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
         use windows_sys::Win32::System::Threading::WaitForSingleObject;
@@ -273,6 +298,7 @@ pub(crate) fn spawn_worker(
         sid,
         &image,
         &workspace,
+        access,
         &scratch,
         broker_pipe,
         memory_bytes,
@@ -298,6 +324,7 @@ fn launch_appcontainer_image(
     sid: &str,
     image: &std::path::Path,
     workspace: &std::path::Path,
+    access: neurust::tool::worker::WorkspaceAccess,
     scratch: &std::path::Path,
     broker_pipe: Option<&str>,
     memory_bytes: u64,
@@ -316,10 +343,26 @@ fn launch_appcontainer_image(
     let (child_stdin, mut parent_stdin) = create_worker_pipe()?;
     let (mut parent_stdout, child_stdout) = create_worker_pipe()?;
     let (mut parent_stderr, child_stderr) = create_worker_pipe()?;
+    let workspace_broker = if access == neurust::tool::worker::WorkspaceAccess::None {
+        None
+    } else {
+        let (request_reader, request_writer) = create_worker_pipe()?;
+        let (response_reader, response_writer) = create_worker_pipe()?;
+        Some(((request_reader, request_writer), (response_reader, response_writer)))
+    };
     for handle in [&mut parent_stdin, &mut parent_stdout, &mut parent_stderr] {
         if unsafe { SetHandleInformation(handle.as_raw_handle(), HANDLE_FLAG_INHERIT, 0) } == 0 {
             return Err(io::Error::last_os_error());
         }
+    }
+    if let Some(((request_reader, _), (_, response_writer))) = workspace_broker.as_ref()
+        && (unsafe { SetHandleInformation(request_reader.as_raw_handle(), HANDLE_FLAG_INHERIT, 0) }
+            == 0
+            || unsafe {
+                SetHandleInformation(response_writer.as_raw_handle(), HANDLE_FLAG_INHERIT, 0)
+            } == 0)
+    {
+        return Err(io::Error::last_os_error());
     }
 
     let wide_sid: Vec<_> = sid.encode_utf16().chain(Some(0)).collect();
@@ -342,11 +385,15 @@ fn launch_appcontainer_image(
             return Err(io::Error::last_os_error());
         }
         let process_result = (|| {
-            let inherited_handles = [
+            let mut inherited_handles = vec![
                 child_stdin.as_raw_handle(),
                 child_stdout.as_raw_handle(),
                 child_stderr.as_raw_handle(),
             ];
+            if let Some(((_, request_writer), (response_reader, _))) = workspace_broker.as_ref() {
+                inherited_handles.push(request_writer.as_raw_handle());
+                inherited_handles.push(response_reader.as_raw_handle());
+            }
             for (attribute, value, len) in [
                 (
                     PROC_THREAD_ATTRIBUTE_ALL_APPLICATION_PACKAGES_POLICY,
@@ -366,7 +413,7 @@ fn launch_appcontainer_image(
                 (
                     PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
                     inherited_handles.as_ptr().cast(),
-                    size_of_val(&inherited_handles),
+                    (inherited_handles.len() * size_of::<*mut std::ffi::c_void>()) as usize,
                 ),
             ] {
                 if unsafe {
@@ -397,7 +444,11 @@ fn launch_appcontainer_image(
             startup.lpAttributeList = list;
             let mut process_info = PROCESS_INFORMATION::default();
             let executable: Vec<_> = image.as_os_str().encode_wide().chain(Some(0)).collect();
-            let environment = worker_environment(scratch, broker_pipe)?;
+            let workspace_handles =
+                workspace_broker.as_ref().map(|((_, request), (response, _))| {
+                    (request.as_raw_handle() as usize, response.as_raw_handle() as usize)
+                });
+            let environment = worker_environment(scratch, broker_pipe, workspace_handles)?;
             if unsafe {
                 CreateProcessW(
                     executable.as_ptr(),
@@ -455,6 +506,9 @@ fn launch_appcontainer_image(
                 stdin: Some(parent_stdin),
                 stdout: parent_stdout,
                 stderr: parent_stderr,
+                workspace_broker: workspace_broker.map(
+                    |((request_reader, _), (_, response_writer))| (request_reader, response_writer),
+                ),
             })
         })();
         unsafe { DeleteProcThreadAttributeList(list) };
@@ -464,7 +518,7 @@ fn launch_appcontainer_image(
     launch_result
 }
 
-fn create_worker_pipe() -> io::Result<(OwnedHandle, OwnedHandle)> {
+pub(crate) fn create_worker_pipe() -> io::Result<(OwnedHandle, OwnedHandle)> {
     use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
     use windows_sys::Win32::System::Pipes::CreatePipe;
 
@@ -487,6 +541,7 @@ fn create_worker_pipe() -> io::Result<(OwnedHandle, OwnedHandle)> {
 fn worker_environment(
     scratch: &std::path::Path,
     broker_pipe: Option<&str>,
+    workspace_handles: Option<(usize, usize)>,
 ) -> io::Result<Vec<u16>> {
     use std::os::windows::ffi::OsStrExt;
 
@@ -505,6 +560,16 @@ fn worker_environment(
     ];
     if let Some(pipe) = broker_pipe {
         variables.push(("PICOGENT_WORKER_EGRESS_PIPE".to_owned(), pipe.into()));
+    }
+    if let Some((request, response)) = workspace_handles {
+        variables.push((
+            crate::workspace_broker::REQUEST_HANDLE_ENV.to_owned(),
+            request.to_string().into(),
+        ));
+        variables.push((
+            crate::workspace_broker::RESPONSE_HANDLE_ENV.to_owned(),
+            response.to_string().into(),
+        ));
     }
     variables.sort_by(|left, right| left.0.to_ascii_lowercase().cmp(&right.0.to_ascii_lowercase()));
     let mut block = Vec::new();
@@ -826,19 +891,39 @@ fn verify_no_directory_access(token: &OwnedHandle, workspace: &std::path::Path) 
         FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
         FILE_GENERIC_READ, FILE_GENERIC_WRITE, READ_CONTROL,
     };
+    const MAX_ENTRIES: usize = 250_000;
+    const MAX_DEPTH: usize = 128;
 
-    fn check_path(token: &OwnedHandle, path: &std::path::Path, directory: bool) -> io::Result<()> {
-        let metadata = std::fs::symlink_metadata(path)?;
-        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+    fn check_path(
+        token: &OwnedHandle,
+        path: &std::path::Path,
+        directory: bool,
+        depth: usize,
+        visited: &mut usize,
+    ) -> io::Result<()> {
+        if depth > MAX_DEPTH {
             return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "workspace reparse points require brokered resolution",
+                io::ErrorKind::InvalidData,
+                "workspace ACL scan exceeds the supported directory depth",
+            ));
+        }
+        *visited = (*visited).saturating_add(1);
+        if *visited > MAX_ENTRIES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "workspace ACL scan exceeds the supported entry count",
             ));
         }
         let flags =
             FILE_FLAG_OPEN_REPARSE_POINT | if directory { FILE_FLAG_BACKUP_SEMANTICS } else { 0 };
         let handle =
             std::fs::OpenOptions::new().access_mode(READ_CONTROL).custom_flags(flags).open(path)?;
+        if handle.metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "workspace reparse points require brokered resolution",
+            ));
+        }
         let mut descriptor = ptr::null_mut();
         let status = unsafe {
             GetSecurityInfo(
@@ -869,13 +954,14 @@ fn verify_no_directory_access(token: &OwnedHandle, workspace: &std::path::Path) 
             for entry in std::fs::read_dir(path)? {
                 let entry = entry?;
                 let entry_type = entry.file_type()?;
-                check_path(token, &entry.path(), entry_type.is_dir())?;
+                check_path(token, &entry.path(), entry_type.is_dir(), depth + 1, visited)?;
             }
         }
         Ok(())
     }
 
-    check_path(token, workspace, true)
+    let mut visited = 0;
+    check_path(token, workspace, true, 0, &mut visited)
 }
 
 fn package_read_allowed(token: &OwnedHandle, trustee: &str) -> io::Result<bool> {
@@ -946,12 +1032,18 @@ mod tests {
     #[test]
     fn worker_environment_uses_picogent_broker_key() {
         let workspace = tempfile::tempdir().unwrap();
-        let environment =
-            worker_environment(workspace.path(), Some(r"\\.\pipe\picogent\worker-test")).unwrap();
+        let environment = worker_environment(
+            workspace.path(),
+            Some(r"\\.\pipe\picogent\worker-test"),
+            Some((123, 456)),
+        )
+        .unwrap();
         let decoded = String::from_utf16_lossy(&environment);
         assert!(decoded.contains("PICOGENT_WORKER_EGRESS_PIPE="));
         assert!(!decoded.contains("NEURUST_WORKSPACE_ROOT="));
         assert!(!decoded.contains("NEURUST_EGRESS_PIPE="));
+        assert!(decoded.contains("PICOGENT_WORKER_WORKSPACE_REQUEST_HANDLE=123"));
+        assert!(decoded.contains("PICOGENT_WORKER_WORKSPACE_RESPONSE_HANDLE=456"));
     }
 
     #[test]
@@ -996,8 +1088,20 @@ mod tests {
         use windows_sys::Win32::System::Threading::{GetExitCodeProcess, ResumeThread};
         let listener = std::net::TcpListener::bind(("127.0.0.1", 0))?;
         let port = listener.local_addr()?.port();
-        let image = workspace.join("worker-probe.exe");
+        let image_directory = tempfile::tempdir()?;
+        let image = image_directory.path().join("worker-probe.exe");
         std::fs::copy(std::env::current_exe()?, &image)?;
+        let grant = Command::new(
+            std::path::PathBuf::from(std::env::var_os("SystemRoot").expect("SystemRoot"))
+                .join("System32")
+                .join("icacls.exe"),
+        )
+        .arg(&image)
+        .args(["/grant", &format!("*{sid}:R")])
+        .output()?;
+        if !grant.status.success() {
+            return Err(io::Error::other(String::from_utf8_lossy(&grant.stderr).into_owned()));
+        }
         let mut command: Vec<_> = format!("worker-probe --ignored --exact windows_worker::tests::loopback_probe_child -- probe_port_{port}")
             .encode_utf16().chain(Some(0)).collect();
         with_verified_image(sid, &image, workspace, Some(&mut command), |child, thread| {
@@ -1047,9 +1151,10 @@ mod tests {
             .join("cmd.exe");
         let probe = workspace_sid(workspace.path()).and_then(|sid| {
             let before = probe_suspended_image(&sid, &image, workspace.path());
-            if !before.is_err_and(|error| error.kind() == io::ErrorKind::PermissionDenied) {
-                return Err(io::Error::other("expected ungranted workspace read denial"));
+            if before.is_err() {
+                return Err(io::Error::other("worker was rejected without a workspace ACL"));
             }
+            verify_loopback_probe(&sid, workspace.path())?;
             let grant = Command::new(image.with_file_name("icacls.exe"))
                 .arg(workspace.path())
                 .args(["/grant", &format!("*{sid}:(OI)(CI)(RX)")])
@@ -1057,8 +1162,11 @@ mod tests {
             if !grant.status.success() {
                 return Err(io::Error::other(String::from_utf8_lossy(&grant.stderr).into_owned()));
             }
-            probe_suspended_image(&sid, &image, workspace.path())?;
-            verify_loopback_probe(&sid, workspace.path())
+            let after = probe_suspended_image(&sid, &image, workspace.path());
+            if !after.is_err_and(|error| error.kind() == io::ErrorKind::PermissionDenied) {
+                return Err(io::Error::other("expected nested workspace ACL rejection"));
+            }
+            Ok(())
         });
         let removed = unsafe { DeleteAppContainerProfile(name.as_ptr()) };
         assert_eq!(removed, 0, "cannot remove disposable profile: {removed:#x}");
@@ -1136,7 +1244,7 @@ mod tests {
         }
         let _profile_cleanup = ProfileCleanup(name.clone());
         let sid = workspace_sid(workspace.path()).expect("worker SID");
-        let worker = spawn_worker(
+        let mut worker = spawn_worker(
             &sid,
             workspace.path(),
             neurust::tool::worker::WorkspaceAccess::ReadOnly,
@@ -1146,7 +1254,13 @@ mod tests {
             1,
         )
         .expect("start suspended and verified AppContainer worker");
-        let WindowsWorkerProcess { process, job, stdin, stdout, stderr } = worker;
+        let workspace_fs = neurust_tools::tool::open_read_only_workspace_fs(workspace.path())
+            .expect("open daemon-side workspace capability");
+        let broker = worker
+            .start_workspace_broker(workspace_fs)
+            .expect("start workspace broker")
+            .expect("worker workspace pipes");
+        let WindowsWorkerProcess { process, job, stdin, stdout, stderr, .. } = worker;
         drop(stdin);
         let stopped = unsafe { WaitForSingleObject(process.as_raw_handle(), 5000) };
         if stopped != WAIT_OBJECT_0 {
@@ -1179,6 +1293,7 @@ mod tests {
         stderr.read_to_string(&mut errors).expect("read worker stderr");
         assert_eq!(exit_code, 0, "worker failed: {errors}\n{output}");
         drop(job);
+        broker.join().expect("workspace broker thread").expect("workspace broker closes cleanly");
     }
 
     #[test]
