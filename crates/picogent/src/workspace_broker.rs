@@ -183,6 +183,10 @@ impl WorkerRuntimeHost for WindowsWorkerRuntimeHost {
         )
     }
 
+    fn supports_intercepted_http_egress(&self) -> bool {
+        true
+    }
+
     fn open_workspace_filesystem(
         &self,
         request: &WorkspaceFsRequest,
@@ -575,6 +579,7 @@ mod tests {
             .prepare_broker_network()
             .expect_err("AppContainer workers cannot bind the local proxy listener");
         assert!(error.contains("inherited broker streams directly"));
+        assert!(WindowsWorkerRuntimeHost::new().supports_intercepted_http_egress());
     }
 
     #[test]
