@@ -77,13 +77,15 @@ fn register_workspace_profile(workspace: &Path, executable: &Path) -> Registered
 
 #[tokio::test]
 async fn real_worker_reads_only_through_the_workspace_broker() {
+    const SECRET: &str = "integration-secret-must-not-be-readable";
     let workspace = tempfile::tempdir().unwrap();
     std::fs::write(workspace.path().join("visible.txt"), "brokered Windows read").unwrap();
+    std::fs::write(workspace.path().join(".env"), SECRET).unwrap();
     let executable = Path::new(env!("CARGO_BIN_EXE_picogent"));
     let _profile = register_workspace_profile(workspace.path(), executable);
 
     let identity = Arc::new(neurust::identity::Identity::anonymous());
-    let context = ToolContext {
+    let mut context = ToolContext {
         workspace_fs: None,
         identity: identity.clone(),
         subagent: None,
@@ -111,4 +113,19 @@ async fn real_worker_reads_only_through_the_workspace_broker() {
         .expect("execute the real Picogent worker and WorkspaceFs transaction");
 
     assert!(output.text.contains("brokered Windows read"), "unexpected worker output: {output:?}");
+
+    context.call_id = "call_windows_secret_denial".into();
+    let error = executor
+        .execute(
+            Arc::new(ReadTool),
+            &context,
+            serde_json::json!({"path": ".env"}),
+            ToolExecutionCapabilities::default(),
+        )
+        .await
+        .expect_err("the broker must hide common secret files from the worker");
+    assert!(
+        !format!("{error:?}").contains(SECRET),
+        "secret contents appeared in the denied result: {error:?}"
+    );
 }
