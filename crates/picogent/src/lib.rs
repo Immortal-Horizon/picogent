@@ -35,6 +35,7 @@ pub mod egress_broker;
 #[doc(hidden)]
 pub mod freebsd_worker;
 pub mod identity;
+mod openbsd_policy;
 #[cfg(target_os = "openbsd")]
 #[allow(unsafe_code)]
 #[doc(hidden)]

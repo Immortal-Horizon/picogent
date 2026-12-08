@@ -6,6 +6,10 @@
 //! path and stdio promises needed for that access. This omits network, Unix
 //! sockets, process creation, and exec promises.
 
+use crate::openbsd_policy::{
+    SUPPORTED_WORKERS, WORKSPACE_ACCESS_ENV, parse_workspace_access, policy_for,
+    workspace_access_value,
+};
 use futures_util::future::BoxFuture;
 use neurust::error::Error;
 use neurust::sandbox::{
@@ -19,7 +23,7 @@ use neurust::tool::{
     Tool, ToolContext, ToolExecutionCapabilities, ToolExecutor, ToolOutput, WorkerCallIdentity,
 };
 use std::collections::BTreeSet;
-use std::ffi::{CStr, CString};
+use std::ffi::CString;
 use std::fs::File;
 use std::io::{self, Write};
 use std::mem::ManuallyDrop;
@@ -36,19 +40,6 @@ use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 const BACKEND_ID: &str = "openbsd.pledge-unveil";
 const WORKSPACE_FD: RawFd = 3;
 const READY_FD: RawFd = 4;
-const WORKSPACE_ACCESS_ENV: &str = "NEURUST_OPENBSD_WORKSPACE_ACCESS";
-const READ_ONLY_PROMISES: &CStr = c"stdio rpath";
-const READ_WRITE_PROMISES: &CStr = c"stdio rpath wpath cpath";
-const READ_ONLY_UNVEIL: &CStr = c"r";
-const READ_WRITE_UNVEIL: &CStr = c"rwc";
-const SUPPORTED_WORKERS: [&str; 6] = [
-    neurust_tools::worker::READ,
-    neurust_tools::worker::GLOB,
-    neurust_tools::worker::GREP,
-    neurust_tools::worker::WRITE,
-    neurust_tools::worker::EDIT,
-    neurust_tools::worker::PATCH,
-];
 
 /// Apply the worker's filesystem and syscall policy before runtime setup or
 /// request parsing. The launcher pins the workspace descriptor as fd 3 and
@@ -63,11 +54,8 @@ pub fn enter_worker_capability_mode() -> Result<(), String> {
     {
         return Err("OpenBSD worker launch descriptors are invalid".into());
     }
-    let workspace_access = match std::env::var(WORKSPACE_ACCESS_ENV).as_deref() {
-        Ok("read-only") => WorkspaceAccess::ReadOnly,
-        Ok("read-write") => WorkspaceAccess::ReadWrite,
-        _ => return Err("OpenBSD worker workspace access declaration is invalid".into()),
-    };
+    let workspace_access =
+        parse_workspace_access(std::env::var(WORKSPACE_ACCESS_ENV).ok().as_deref())?;
 
     let workspace = ManuallyDrop::new(unsafe {
         // SAFETY: only the Picogent launcher selects fd 3, and this wrapper
@@ -106,16 +94,6 @@ pub fn enter_worker_capability_mode() -> Result<(), String> {
         .write_all(&[1])
         .map_err(|error| format!("cannot report OpenBSD worker readiness: {error}"))?;
     Ok(())
-}
-
-fn policy_for(access: WorkspaceAccess) -> Result<(&'static CStr, &'static CStr), String> {
-    match access {
-        WorkspaceAccess::ReadOnly => Ok((READ_ONLY_PROMISES, READ_ONLY_UNVEIL)),
-        WorkspaceAccess::ReadWrite => Ok((READ_WRITE_PROMISES, READ_WRITE_UNVEIL)),
-        WorkspaceAccess::None | WorkspaceAccess::TargetWrite => {
-            Err("OpenBSD workers require read-only or read-write workspace access".into())
-        }
-    }
 }
 
 /// Check host limits used by the OpenBSD worker profile.
@@ -398,16 +376,7 @@ impl OpenBsdBackend {
             .env_clear()
             .env("NEURUST_CAPABILITY_MODE", "openbsd")
             .env("NEURUST_WORKSPACE_FD", WORKSPACE_FD.to_string())
-            .env(
-                WORKSPACE_ACCESS_ENV,
-                match spec.capabilities.workspace {
-                    WorkspaceAccess::ReadOnly => "read-only",
-                    WorkspaceAccess::ReadWrite => "read-write",
-                    WorkspaceAccess::None | WorkspaceAccess::TargetWrite => {
-                        return Err("OpenBSD worker workspace access is invalid".into());
-                    }
-                },
-            )
+            .env(WORKSPACE_ACCESS_ENV, workspace_access_value(spec.capabilities.workspace)?)
             .env("NEURUST_WORKER_NO_AMBIENT_FILESYSTEM", "1")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -722,61 +691,5 @@ async fn wait_interrupt(interrupt: Option<&std::sync::atomic::AtomicBool>) {
     };
     while !interrupt.load(std::sync::atomic::Ordering::Acquire) {
         tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{
-        READ_ONLY_PROMISES, READ_WRITE_PROMISES, SUPPORTED_WORKERS, WorkspaceAccess, policy_for,
-    };
-
-    #[test]
-    fn pledge_profile_has_no_network_or_process_creation_promises() {
-        let promises = READ_ONLY_PROMISES
-            .to_str()
-            .expect("pledge promises are UTF-8")
-            .split_ascii_whitespace()
-            .collect::<Vec<_>>();
-        for forbidden in ["inet", "unix", "proc", "exec"] {
-            assert!(!promises.contains(&forbidden));
-        }
-        assert!(promises.contains(&"stdio"));
-        assert!(promises.contains(&"rpath"));
-    }
-
-    #[test]
-    fn read_write_profile_allows_workspace_changes_without_network_or_exec() {
-        let promises = READ_WRITE_PROMISES
-            .to_str()
-            .expect("pledge promises are UTF-8")
-            .split_ascii_whitespace()
-            .collect::<Vec<_>>();
-        for forbidden in ["inet", "unix", "proc", "exec"] {
-            assert!(!promises.contains(&forbidden));
-        }
-        for required in ["stdio", "rpath", "wpath", "cpath"] {
-            assert!(promises.contains(&required));
-        }
-        let (promises, veil) = policy_for(WorkspaceAccess::ReadWrite).expect("read-write policy");
-        assert_eq!(promises, READ_WRITE_PROMISES);
-        assert_eq!(veil.to_bytes(), b"rwc");
-        assert!(policy_for(WorkspaceAccess::None).is_err());
-        assert!(policy_for(WorkspaceAccess::TargetWrite).is_err());
-    }
-
-    #[test]
-    fn worker_set_is_confined_to_workspace_file_tools() {
-        assert_eq!(
-            SUPPORTED_WORKERS,
-            [
-                neurust_tools::worker::READ,
-                neurust_tools::worker::GLOB,
-                neurust_tools::worker::GREP,
-                neurust_tools::worker::WRITE,
-                neurust_tools::worker::EDIT,
-                neurust_tools::worker::PATCH,
-            ]
-        );
     }
 }
