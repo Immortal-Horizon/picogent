@@ -1338,35 +1338,64 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn persistent_browser_egress_is_closed_between_calls() {
+    async fn persistent_browser_egress_revocation_closes_active_streams_before_ack() {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accepted = tokio::spawn(async move { listener.accept().await.unwrap().0 });
         let (daemon_to_worker, worker_from_daemon) = tokio::io::duplex(4096);
         let (worker_to_daemon, daemon_from_worker) = tokio::io::duplex(4096);
-        let (_scope, receiver) = tokio::sync::mpsc::unbounded_channel();
+        let (scope, receiver) = tokio::sync::mpsc::unbounded_channel();
         let broker = tokio::spawn(serve_windows_egress_dynamic(
             crate::worker_pipe_mux::WorkerPipeMux::server(worker_to_daemon, daemon_to_worker),
             receiver,
         ));
+        let destination = neurust::tool::NetworkDestination { host: "127.0.0.1".into(), port };
+        set_windows_egress_scope(
+            &scope,
+            Some(WindowsEgressGrant {
+                policy: neurust::permission::ToolAccessPolicy {
+                    egress: vec![neurust::permission::EgressGrant {
+                        tool: neurust_tools::worker::BROWSER.into(),
+                        host: destination.host.clone(),
+                        ports: vec![destination.port],
+                    }],
+                    ..neurust::permission::ToolAccessPolicy::default()
+                },
+                tool: neurust_tools::worker::BROWSER.into(),
+                execution_id: "exec_active_call".into(),
+                fence_generation: 5,
+            }),
+        )
+        .await
+        .unwrap();
         let mut worker_mux =
             crate::worker_pipe_mux::WorkerPipeMux::client(worker_from_daemon, daemon_from_worker);
         let mut stream = worker_mux.open().await.unwrap();
         let open = neurust::tool::worker::EgressOpenRequest {
             protocol: neurust::tool::worker::PROTOCOL_VERSION,
-            execution_id: "exec_previous_call".into(),
-            fence_generation: 4,
-            request_id: "request_after_revocation".into(),
-            destination: neurust::tool::NetworkDestination {
-                host: "example.com".into(),
-                port: 443,
-            },
+            execution_id: "exec_active_call".into(),
+            fence_generation: 5,
+            request_id: "request_in_active_call".into(),
+            destination,
         };
         neurust::tool::worker::write_egress_open(&mut stream, &open).await.unwrap();
-        let result = tokio::time::timeout(
-            Duration::from_secs(2),
-            neurust::tool::worker::read_egress_open_response(&mut stream, &open),
-        )
-        .await
-        .expect("revoked egress channel closes promptly");
-        assert!(result.is_err());
+        let response =
+            neurust::tool::worker::read_egress_open_response(&mut stream, &open).await.unwrap();
+        assert_eq!(response.status, neurust::tool::worker::EgressOpenStatus::Connected);
+        let mut upstream = accepted.await.unwrap();
+
+        tokio::time::timeout(Duration::from_secs(2), set_windows_egress_scope(&scope, None))
+            .await
+            .expect("revocation waits for active stream teardown")
+            .unwrap();
+        let mut after_revoke = Vec::new();
+        tokio::time::timeout(Duration::from_secs(2), stream.read_to_end(&mut after_revoke))
+            .await
+            .expect("revoked worker stream closes promptly")
+            .unwrap();
+        assert!(after_revoke.is_empty());
+        let mut extra = [0_u8; 1];
+        assert_eq!(upstream.read(&mut extra).await.unwrap(), 0);
         drop(worker_mux);
         broker.abort();
         let _ = broker.await;
