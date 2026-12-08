@@ -38,8 +38,15 @@ use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 const BACKEND_ID: &str = "freebsd.capsicum-only";
 const WORKSPACE_FD: RawFd = 3;
 const READY_FD: RawFd = 4;
-const SUPPORTED_WORKERS: [&str; 3] =
-    [neurust_tools::worker::READ, neurust_tools::worker::GLOB, neurust_tools::worker::GREP];
+const WORKSPACE_ACCESS_ENV: &str = "NEURUST_CAPSICUM_WORKSPACE_ACCESS";
+const SUPPORTED_WORKERS: [&str; 6] = [
+    neurust_tools::worker::READ,
+    neurust_tools::worker::GLOB,
+    neurust_tools::worker::GREP,
+    neurust_tools::worker::WRITE,
+    neurust_tools::worker::EDIT,
+    neurust_tools::worker::PATCH,
+];
 static PID_LIMIT_WARNING_EMITTED: AtomicBool = AtomicBool::new(false);
 static CAPSICUM_PROFILE_WARNING_EMITTED: AtomicBool = AtomicBool::new(false);
 
@@ -54,6 +61,11 @@ pub fn enter_worker_capability_mode() -> Result<(), String> {
     {
         return Err("Capsicum worker launch descriptors are invalid".into());
     }
+    let workspace_access = match std::env::var(WORKSPACE_ACCESS_ENV).as_deref() {
+        Ok("read-only") => WorkspaceAccess::ReadOnly,
+        Ok("read-write") => WorkspaceAccess::ReadWrite,
+        _ => return Err("Capsicum worker workspace access declaration is invalid".into()),
+    };
 
     rustix::process::set_reaper_status(true)
         .map_err(|error| format!("cannot acquire FreeBSD process reaper status: {error}"))?;
@@ -76,7 +88,7 @@ pub fn enter_worker_capability_mode() -> Result<(), String> {
         return Err("Capsicum workspace descriptor is not a directory".into());
     }
 
-    limit_descriptor(WORKSPACE_FD, &workspace_rights())?;
+    limit_descriptor(WORKSPACE_FD, &workspace_rights(workspace_access)?)?;
     limit_descriptor(libc::STDIN_FILENO, &[capsicum::Right::Read])?;
     limit_descriptor(libc::STDOUT_FILENO, &[capsicum::Right::Write])?;
     limit_descriptor(libc::STDERR_FILENO, &[capsicum::Right::Write])?;
@@ -100,9 +112,9 @@ pub fn enter_worker_capability_mode() -> Result<(), String> {
     Ok(())
 }
 
-fn workspace_rights() -> Vec<capsicum::Right> {
+fn workspace_rights(access: WorkspaceAccess) -> Result<Vec<capsicum::Right>, String> {
     use capsicum::Right;
-    vec![
+    let mut rights = vec![
         Right::Lookup,
         Right::Read,
         Right::Pread,
@@ -111,7 +123,25 @@ fn workspace_rights() -> Vec<capsicum::Right> {
         Right::Fstatat,
         Right::Fstatfs,
         Right::Fcntl,
-    ]
+    ];
+    match access {
+        WorkspaceAccess::ReadOnly => {}
+        WorkspaceAccess::ReadWrite => rights.extend([
+            Right::Write,
+            Right::Pwrite,
+            Right::Create,
+            Right::Fsync,
+            Right::Ftruncate,
+            Right::Mkdirat,
+            Right::RenameatSource,
+            Right::RenameatTarget,
+            Right::Unlinkat,
+        ]),
+        WorkspaceAccess::None | WorkspaceAccess::TargetWrite => {
+            return Err("Capsicum workers require read-only or read-write workspace access".into());
+        }
+    }
+    Ok(rights)
 }
 
 fn limit_descriptor(fd: RawFd, allowed: &[capsicum::Right]) -> Result<(), String> {
@@ -174,6 +204,12 @@ impl CapsicumExecutor {
         if !SUPPORTED_WORKERS.contains(&worker.id.as_str()) {
             return Err(format!("FreeBSD Capsicum does not support the `{}` worker", worker.id));
         }
+        crate::worker_sandbox::verify_hardlink_write_snapshot(
+            tool.as_ref(),
+            context,
+            &input,
+            &capabilities,
+        )?;
 
         let execution_id = format!("exec_{}", neurust::id::ascending());
         let mut request = capabilities.worker_request(
@@ -192,20 +228,27 @@ impl CapsicumExecutor {
             .canonicalize()
             .map_err(|error| format!("cannot resolve worker workspace: {error}"))?;
         request.capabilities.workspace_origin = Some(workspace_origin);
-        if request.capabilities.workspace != WorkspaceAccess::ReadOnly
-            || !request.capabilities.external_workspace_roots.is_empty()
+        if !matches!(
+            request.capabilities.workspace,
+            WorkspaceAccess::ReadOnly | WorkspaceAccess::ReadWrite
+        ) || !request.capabilities.external_workspace_roots.is_empty()
             || !request.capabilities.egress.is_empty()
             || !capabilities.approved_external_paths.is_empty()
         {
             return Err(
-                "FreeBSD Capsicum read-only workers require one workspace root and no network grant"
-                    .into(),
+                "FreeBSD Capsicum workers require one workspace root and no network grant".into()
             );
         }
 
         if let Some(output) = tool.prepare_worker(context, &request.input, &capabilities).await? {
             return Ok(output);
         }
+        crate::worker_sandbox::verify_hardlink_write_snapshot(
+            tool.as_ref(),
+            context,
+            &request.input,
+            &capabilities,
+        )?;
         let limits = crate::worker_sandbox::WorkerLimits {
             memory_bytes: request.capabilities.memory_bytes,
             process_count: request.capabilities.process_count,
@@ -371,8 +414,10 @@ impl CapsicumBackend {
                 return Err("FreeBSD Capsicum does not yet support MCP workers".into());
             }
         };
-        if spec.capabilities.workspace != WorkspaceAccess::ReadOnly
-            || spec.capabilities.workspace_origin.is_none()
+        if !matches!(
+            spec.capabilities.workspace,
+            WorkspaceAccess::ReadOnly | WorkspaceAccess::ReadWrite
+        ) || spec.capabilities.workspace_origin.is_none()
             || !spec.capabilities.external_workspace_roots.is_empty()
             || !spec.capabilities.egress.is_empty()
             || !spec.environment.is_empty()
@@ -381,8 +426,15 @@ impl CapsicumBackend {
             || spec.allowed_unavailable_controls
                 != BTreeSet::from([SandboxControl::ProcessLimit, SandboxControl::NoDirectNetwork])
         {
-            return Err("Capsicum launch exceeds the read-only worker profile".into());
+            return Err("Capsicum launch exceeds the workspace-only worker profile".into());
         }
+        let workspace_access = match spec.capabilities.workspace {
+            WorkspaceAccess::ReadOnly => "read-only",
+            WorkspaceAccess::ReadWrite => "read-write",
+            WorkspaceAccess::None | WorkspaceAccess::TargetWrite => {
+                return Err("Capsicum launch workspace access is invalid".into());
+            }
+        };
         let executable = spec
             .executable
             .canonicalize()
@@ -424,6 +476,7 @@ impl CapsicumBackend {
             .env("NEURUST_CAPABILITY_MODE", "capsicum")
             .env("NEURUST_WORKER_NO_AMBIENT_FILESYSTEM", "1")
             .env("NEURUST_WORKSPACE_FD", WORKSPACE_FD.to_string())
+            .env(WORKSPACE_ACCESS_ENV, workspace_access)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -753,5 +806,46 @@ async fn wait_interrupt(interrupt: Option<&std::sync::atomic::AtomicBool>) {
     };
     while !interrupt.load(Ordering::Acquire) {
         tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn capsicum_workspace_rights_match_requested_access() {
+        use capsicum::Right;
+
+        let read_only = workspace_rights(WorkspaceAccess::ReadOnly).expect("read-only rights");
+        assert!(read_only.contains(&Right::Read));
+        assert!(read_only.contains(&Right::Lookup));
+        assert!(!read_only.contains(&Right::Write));
+        assert!(!read_only.contains(&Right::Create));
+        assert!(!read_only.contains(&Right::RenameatTarget));
+        assert!(!read_only.contains(&Right::Unlinkat));
+
+        let read_write = workspace_rights(WorkspaceAccess::ReadWrite).expect("read-write rights");
+        for right in [
+            Right::Read,
+            Right::Lookup,
+            Right::Write,
+            Right::Pwrite,
+            Right::Create,
+            Right::Fsync,
+            Right::Ftruncate,
+            Right::Mkdirat,
+            Right::RenameatSource,
+            Right::RenameatTarget,
+            Right::Unlinkat,
+        ] {
+            assert!(read_write.contains(&right), "missing {right:?}");
+        }
+        assert!(!read_write.contains(&Right::LinkatSource));
+        assert!(!read_write.contains(&Right::LinkatTarget));
+        assert!(!read_write.contains(&Right::Symlinkat));
+
+        assert!(workspace_rights(WorkspaceAccess::None).is_err());
+        assert!(workspace_rights(WorkspaceAccess::TargetWrite).is_err());
     }
 }

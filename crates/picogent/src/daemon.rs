@@ -6337,7 +6337,7 @@ fn worker_sandbox_warning() -> Option<&'static str> {
     #[cfg(target_os = "freebsd")]
     {
         Some(
-            "FreeBSD is using the limited Capsicum-only profile: only read, glob, and grep workers run; direct worker-created network sockets are not blocked, brokered egress and scheduled worker tasks are unavailable, and per-worker PID ceilings are unavailable.",
+            "FreeBSD is using the limited Capsicum-only profile: read, glob, grep, write, edit, and patch workers are confined to one workspace capability; hard-link writes require approval. Direct worker-created network sockets are not blocked, brokered egress and scheduled worker tasks are unavailable, and per-worker PID ceilings are unavailable.",
         )
     }
     #[cfg(target_os = "openbsd")]
