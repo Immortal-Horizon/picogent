@@ -875,17 +875,6 @@ impl Runtime {
         .await?;
         let before = neurust::registry::tool_names(&self.tools.scope());
 
-        // Remove first, or a reload is a union of everything ever configured and
-        // never a subtraction. Skills go with the MCP tools so a `SKILL.md` that
-        // was deleted stops being offered — overwriting the tool would leave the
-        // previous list in place whenever the new discovery found nothing.
-        self.tools.register(ToolEdit::Apply(Arc::new(neurust::registry::remove_mcp_tools)));
-        *self.skills.lock().unwrap_or_else(|err| err.into_inner()) = skills;
-        *self.commands.lock().unwrap_or_else(|err| err.into_inner()) =
-            discover_commands(&self.cwd, &self.cwd, &self.identity);
-        let skills = self.skills.lock().unwrap_or_else(|err| err.into_inner()).clone();
-        register_skill_tool(&self.tools, &skills);
-
         #[cfg(target_os = "linux")]
         let reconnected = {
             let executor = Arc::clone(&self.mcp_executor);
@@ -923,9 +912,15 @@ impl Runtime {
                 .collect(),
             ..Default::default()
         };
-        for tool in reconnected.tools() {
-            self.tools.register(ToolEdit::add(tool));
-        }
+        let replacement_tools = reconnected.tools().to_vec();
+        self.tools.register(ToolEdit::Apply(Arc::new(move |set| {
+            replace_mcp_tools(set, &replacement_tools);
+        })));
+        *self.skills.lock().unwrap_or_else(|err| err.into_inner()) = skills;
+        *self.commands.lock().unwrap_or_else(|err| err.into_inner()) =
+            discover_commands(&self.cwd, &self.cwd, &self.identity);
+        let skills = self.skills.lock().unwrap_or_else(|err| err.into_inner()).clone();
+        register_skill_tool(&self.tools, &skills);
 
         *self.system_allowed_tools.write().unwrap_or_else(std::sync::PoisonError::into_inner) =
             config_walk.system_security_policy.allowed_tools.clone();
@@ -987,6 +982,16 @@ fn apply_system_tool_filter(set: &mut neurust::registry::ToolSet, allowed: Optio
         if !allowed.iter().any(|allowed| allowed == name) {
             set.remove(name);
         }
+    }
+}
+
+fn replace_mcp_tools(
+    set: &mut neurust::registry::ToolSet,
+    replacement: &[Arc<dyn neurust::tool::Tool>],
+) {
+    set.remove_mcp();
+    for tool in replacement {
+        set.add(Arc::clone(tool));
     }
 }
 
@@ -1283,7 +1288,50 @@ async fn provider_registry(
 
 #[cfg(test)]
 mod system_tool_filter_tests {
-    use super::apply_system_tool_filter;
+    use super::{apply_system_tool_filter, replace_mcp_tools};
+    use futures_util::future::BoxFuture;
+    use neurust::tool::{Tool, ToolContext, ToolOutput};
+    use serde_json::{Value, json};
+    use std::sync::Arc;
+
+    struct NamedTool(&'static str);
+
+    impl Tool for NamedTool {
+        fn name(&self) -> &'static str {
+            self.0
+        }
+
+        fn description(&self) -> &'static str {
+            "registry test tool"
+        }
+
+        fn schema(&self) -> Value {
+            json!({"type": "object"})
+        }
+
+        fn execute<'a>(
+            &'a self,
+            _context: &'a ToolContext,
+            _input: Value,
+        ) -> BoxFuture<'a, neurust::error::Result<ToolOutput>> {
+            Box::pin(async { Ok(ToolOutput::default()) })
+        }
+    }
+
+    #[test]
+    fn mcp_tool_replacement_keeps_builtin_tools_and_replaces_the_old_set() {
+        let registry = neurust_tools::toolbox::builtin();
+        let mut set = registry.scope();
+        set.add(Arc::new(NamedTool("mcp__old__search")));
+        let replacement: Vec<Arc<dyn Tool>> = vec![Arc::new(NamedTool("mcp__new__search"))];
+
+        replace_mcp_tools(&mut set, &replacement);
+
+        let names = set.names();
+        assert!(names.contains(&"read"));
+        assert!(!names.contains(&"mcp__old__search"));
+        assert!(names.contains(&"mcp__new__search"));
+    }
 
     #[test]
     fn administrator_allowlist_filters_tools_from_discovery() {
