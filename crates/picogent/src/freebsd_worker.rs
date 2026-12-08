@@ -10,8 +10,7 @@ use futures_util::future::BoxFuture;
 use neurust::error::Error;
 use neurust::sandbox::{
     SandboxAttestation, SandboxBackend, SandboxCallAttestation, SandboxCallRequirements,
-    SandboxControl, SandboxLaunchSpec, SandboxRequirements, SandboxWorkerKind, SandboxWorkerLease,
-    SandboxedWorker,
+    SandboxControl, SandboxLaunchSpec, SandboxRequirements, SandboxWorkerKind, SandboxedWorker,
 };
 use neurust::tool::worker::{
     WorkerRequest, WorkerResponse, WorkspaceAccess, read_response, write_request,
