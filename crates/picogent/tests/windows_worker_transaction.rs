@@ -1,0 +1,114 @@
+#![cfg(windows)]
+#![allow(unsafe_code)]
+
+use neurust::tool::{ToolContext, ToolExecutionCapabilities, ToolExecutor};
+use neurust_tools::tool::read::ReadTool;
+use sha2::{Digest, Sha256};
+use std::mem::size_of_val;
+use std::os::windows::ffi::OsStrExt;
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::path::Path;
+use std::process::Command;
+use std::ptr;
+use std::sync::Arc;
+use windows_sys::Win32::Security::Isolation::DeleteAppContainerProfile;
+use windows_sys::Win32::Security::{
+    GetLengthSid, GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenUser,
+};
+use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+struct RegisteredProfile(Vec<u16>);
+
+impl Drop for RegisteredProfile {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` is the nul-terminated name of this test's registered profile.
+        unsafe { DeleteAppContainerProfile(self.0.as_ptr()) };
+    }
+}
+
+fn register_workspace_profile(workspace: &Path, executable: &Path) -> RegisteredProfile {
+    let workspace = workspace.canonicalize().unwrap();
+    let mut token = ptr::null_mut();
+    // SAFETY: the current process pseudo-handle is valid and `token` is writable.
+    assert_ne!(unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) }, 0);
+    // SAFETY: OpenProcessToken returned an owned token handle on success.
+    let token = unsafe { OwnedHandle::from_raw_handle(token) };
+    let mut storage = [0usize; 128];
+    let mut length = 0;
+    // SAFETY: storage is writable and large enough for TOKEN_USER; the API reports its size.
+    assert_ne!(
+        unsafe {
+            GetTokenInformation(
+                token.as_raw_handle(),
+                TokenUser,
+                storage.as_mut_ptr().cast(),
+                size_of_val(&storage) as u32,
+                &mut length,
+            )
+        },
+        0
+    );
+    // SAFETY: GetTokenInformation populated storage with a valid TOKEN_USER record.
+    let user = unsafe { (*storage.as_ptr().cast::<TOKEN_USER>()).User.Sid };
+    let mut digest = Sha256::new();
+    // SAFETY: the SID pointer is owned by the live token and GetLengthSid returns its byte size.
+    digest.update(unsafe {
+        std::slice::from_raw_parts(user.cast::<u8>(), GetLengthSid(user) as usize)
+    });
+    for unit in workspace.as_os_str().encode_wide() {
+        digest.update(unit.to_le_bytes());
+    }
+    let digest = format!("{:x}", digest.finalize());
+    let name: Vec<u16> =
+        format!("picogent.v1.{}", &digest[..40]).encode_utf16().chain(Some(0)).collect();
+
+    let output = Command::new(executable)
+        .arg("worker-register")
+        .current_dir(&workspace)
+        .output()
+        .expect("run AppContainer profile registration command");
+    assert!(
+        output.status.success(),
+        "profile registration failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    RegisteredProfile(name)
+}
+
+#[tokio::test]
+async fn real_worker_reads_only_through_the_workspace_broker() {
+    let workspace = tempfile::tempdir().unwrap();
+    std::fs::write(workspace.path().join("visible.txt"), "brokered Windows read").unwrap();
+    let executable = Path::new(env!("CARGO_BIN_EXE_picogent"));
+    let _profile = register_workspace_profile(workspace.path(), executable);
+
+    let identity = Arc::new(neurust::identity::Identity::anonymous());
+    let context = ToolContext {
+        workspace_fs: None,
+        identity: identity.clone(),
+        subagent: None,
+        interaction: None,
+        interrupt: None,
+        shell: None,
+        session_id: "ses_windows_integration".into(),
+        message_id: "msg_windows_integration".into(),
+        call_id: "call_windows_integration".into(),
+        agent: neurust::agent::builtins(&identity).into_iter().next().unwrap(),
+        cwd: workspace.path().to_path_buf(),
+        workspace_root: workspace.path().to_path_buf(),
+        bus: neurust::bus::Bus::new(8),
+        permissions: None,
+    };
+    let executor = picogent::WindowsSandboxExecutor::new().with_worker_executable(executable);
+    let output = executor
+        .execute(
+            Arc::new(ReadTool),
+            &context,
+            serde_json::json!({"path": "visible.txt"}),
+            ToolExecutionCapabilities::default(),
+        )
+        .await
+        .expect("execute the real Picogent worker and WorkspaceFs transaction");
+
+    assert!(output.text.contains("brokered Windows read"), "unexpected worker output: {output:?}");
+}

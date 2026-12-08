@@ -33,21 +33,35 @@ const SUPPORTED_WORKERS: &[&str] = &[
     neurust_tools::worker::FORMATTER,
 ];
 
-pub(crate) struct WindowsSandboxExecutor;
+pub struct WindowsSandboxExecutor {
+    worker_executable: Option<std::path::PathBuf>,
+}
 
-struct WindowsSandboxBackend;
+struct WindowsSandboxBackend {
+    worker_executable: std::path::PathBuf,
+}
 
 struct WindowsSandboxedWorker {
     attestation: SandboxAttestation,
     process: Option<crate::windows_worker::WindowsWorkerProcess>,
+    scratch: Option<tempfile::TempDir>,
     broker: Option<std::thread::JoinHandle<io::Result<()>>>,
     stderr_task: Option<tokio::task::JoinHandle<Vec<u8>>>,
     executed: bool,
 }
 
 impl WindowsSandboxExecutor {
-    pub(crate) fn new() -> Self {
-        Self
+    pub fn new() -> Self {
+        Self { worker_executable: None }
+    }
+
+    /// Select a host-owned worker executable. The backend validates its
+    /// canonical identity and always appends Picogent's fixed `__worker`
+    /// entrypoint; model input cannot select either value.
+    #[must_use]
+    pub fn with_worker_executable(mut self, executable: impl Into<std::path::PathBuf>) -> Self {
+        self.worker_executable = Some(executable.into());
+        self
     }
 
     pub(crate) async fn verify_backend(&self) -> Result<(), String> {
@@ -64,6 +78,12 @@ impl WindowsSandboxExecutor {
             "Windows job limits and AppContainer identity support are available; each workspace still requires explicit profile registration"
         );
         Ok(())
+    }
+}
+
+impl Default for WindowsSandboxExecutor {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -142,21 +162,25 @@ impl ToolExecutor for WindowsSandboxExecutor {
                 ));
             }
 
+            let executable = match &self.worker_executable {
+                Some(executable) => executable.clone(),
+                None => std::env::current_exe()
+                    .map_err(|error| Error::tool(tool.name(), error.to_string()))?,
+            };
             let spec = SandboxLaunchSpec {
                 kind: SandboxWorkerKind::Tool {
                     session_id: request.session_id.clone(),
                     worker: request.tool.clone(),
                 },
                 capabilities: request.capabilities.clone(),
-                executable: std::env::current_exe()
-                    .map_err(|error| Error::tool(tool.name(), error.to_string()))?,
+                executable: executable.clone(),
                 arguments: vec!["__worker".to_owned()],
                 environment: Vec::new(),
                 executable_paths: Vec::new(),
                 working_directory: None,
                 allowed_unavailable_controls: Default::default(),
             };
-            let backend = WindowsSandboxBackend;
+            let backend = WindowsSandboxBackend { worker_executable: executable };
             let requirements = SandboxRequirements::for_worker(&request);
             backend
                 .verify_backend(&requirements)
@@ -280,11 +304,12 @@ impl WindowsSandboxBackend {
             return Err("Windows external workspace roots changed after admission".into());
         }
         let executable = spec.executable.canonicalize().map_err(|error| error.to_string())?;
-        let current = std::env::current_exe()
-            .and_then(|path| path.canonicalize())
-            .map_err(|error| error.to_string())?;
-        if executable != current {
-            return Err("Windows backend only launches its verified worker executable".into());
+        let approved_image =
+            self.worker_executable.canonicalize().map_err(|error| error.to_string())?;
+        if executable != approved_image {
+            return Err(
+                "Windows launch image differs from the host-selected worker executable".into()
+            );
         }
         let effective = limits(
             spec.capabilities.memory_bytes,
@@ -294,12 +319,13 @@ impl WindowsSandboxBackend {
         )?;
         let sid = crate::windows_worker::workspace_sid(&canonical_root)
             .map_err(|error| format!("cannot derive the AppContainer identity: {error}"))?;
-        let scratch = std::env::temp_dir();
-        let process = crate::windows_worker::spawn_worker(
+        let scratch = worker_scratch(&sid)?;
+        let process = crate::windows_worker::spawn_worker_for_image(
+            &approved_image,
             &sid,
             &canonical_root,
             spec.capabilities.workspace,
-            &scratch,
+            scratch.path(),
             None,
             effective.memory_bytes,
             effective.process_count,
@@ -317,6 +343,7 @@ impl WindowsSandboxBackend {
         let sandboxed = WindowsSandboxedWorker {
             attestation,
             process: Some(process),
+            scratch: Some(scratch),
             broker: None,
             stderr_task: None,
             executed: false,
@@ -427,6 +454,7 @@ impl SandboxedWorker for WindowsSandboxedWorker {
             if let Some(stderr_task) = self.stderr_task.take() {
                 let _ = stderr_task.await;
             }
+            self.scratch.take();
             match (process_cleanup, broker_cleanup) {
                 (Ok(()), Ok(())) => Ok(()),
                 (Err(error), Ok(())) | (Ok(()), Err(error)) => Err(error),
@@ -434,6 +462,26 @@ impl SandboxedWorker for WindowsSandboxedWorker {
             }
         })
     }
+}
+
+fn worker_scratch(sid: &str) -> Result<tempfile::TempDir, String> {
+    let scratch =
+        tempfile::tempdir().map_err(|error| format!("cannot create worker scratch: {error}"))?;
+    let system_root = std::env::var_os("SystemRoot").ok_or("Windows SystemRoot is unavailable")?;
+    let icacls = std::path::PathBuf::from(system_root).join("System32").join("icacls.exe");
+    let principal = format!("*{sid}:(OI)(CI)M");
+    let output = std::process::Command::new(icacls)
+        .arg(scratch.path())
+        .args(["/grant", &principal])
+        .output()
+        .map_err(|error| format!("cannot grant AppContainer access to private scratch: {error}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "cannot grant AppContainer access to private scratch: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    Ok(scratch)
 }
 
 fn workspace_filesystem(

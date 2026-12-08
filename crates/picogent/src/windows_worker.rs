@@ -305,8 +305,32 @@ pub(crate) fn spawn_worker(
     memory_bytes: u64,
     process_count: u32,
 ) -> io::Result<WindowsWorkerProcess> {
+    let image = std::env::current_exe()?.canonicalize()?;
+    spawn_worker_for_image(
+        &image,
+        sid,
+        workspace,
+        access,
+        scratch,
+        broker_pipe,
+        memory_bytes,
+        process_count,
+    )
+}
+
+pub(crate) fn spawn_worker_for_image(
+    image: &std::path::Path,
+    sid: &str,
+    workspace: &std::path::Path,
+    access: neurust::tool::worker::WorkspaceAccess,
+    scratch: &std::path::Path,
+    broker_pipe: Option<&str>,
+    memory_bytes: u64,
+    process_count: u32,
+) -> io::Result<WindowsWorkerProcess> {
     let workspace = workspace.canonicalize()?;
     let scratch = scratch.canonicalize()?;
+    let image = image.canonicalize()?;
     if !workspace.is_dir() || !scratch.is_dir() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -323,7 +347,6 @@ pub(crate) fn spawn_worker(
             "worker egress pipe must use Picogent's private named-pipe namespace",
         ));
     }
-    let image = std::env::current_exe()?.canonicalize()?;
     let mut command_line = quote_worker_command_line(&image);
     launch_appcontainer_image(
         sid,

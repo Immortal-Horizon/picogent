@@ -54,6 +54,8 @@ pub use worker_broker::PicogentWorkerBrokerConnector;
 #[cfg(windows)]
 mod windows_executor;
 #[cfg(windows)]
+pub use windows_executor::WindowsSandboxExecutor;
+#[cfg(windows)]
 #[allow(unsafe_code)]
 mod windows_worker;
 #[cfg(target_os = "linux")]
