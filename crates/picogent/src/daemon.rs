@@ -3774,19 +3774,19 @@ async fn session_shell_egress_in_daemon(
         destinations.dedup();
         runtime
             .store
-            .set_session_shell_egress(session_id, destinations.clone())
+            .set_session_egress_allowlist(session_id, destinations.clone())
             .map_err(|error| error.to_string())?;
         runtime
             .manager
-            .set_session_shell_egress(session_id, destinations.clone())
+            .set_session_egress_allowlist(session_id, destinations.clone())
             .await
             .map_err(|error| error.to_string())?;
     }
     let destinations =
-        runtime.store.session_shell_egress(session_id).map_err(|error| error.to_string())?;
+        runtime.store.session_egress_allowlist(session_id).map_err(|error| error.to_string())?;
     runtime
         .manager
-        .set_session_shell_egress(session_id, destinations.clone())
+        .set_session_egress_allowlist(session_id, destinations.clone())
         .await
         .map_err(|error| error.to_string())?;
     serde_json::to_value(destinations).map_err(|error| error.to_string())
@@ -4085,10 +4085,10 @@ async fn prompt_session_in_daemon(
     let runtime = state.runtime(workspace, mode).await?;
     let session = session_in_workspace(&runtime, session_id)?;
     let shell_egress =
-        runtime.store.session_shell_egress(session_id).map_err(|error| error.to_string())?;
+        runtime.store.session_egress_allowlist(session_id).map_err(|error| error.to_string())?;
     runtime
         .manager
-        .set_session_shell_egress(session_id, shell_egress)
+        .set_session_egress_allowlist(session_id, shell_egress)
         .await
         .map_err(|error| error.to_string())?;
     runtime
@@ -4119,10 +4119,10 @@ async fn expand_command_in_daemon(
     let runtime = state.runtime(workspace, mode).await?;
     let session = session_in_workspace(&runtime, session_id)?;
     let shell_egress =
-        runtime.store.session_shell_egress(session_id).map_err(|error| error.to_string())?;
+        runtime.store.session_egress_allowlist(session_id).map_err(|error| error.to_string())?;
     runtime
         .manager
-        .set_session_shell_egress(session_id, shell_egress)
+        .set_session_egress_allowlist(session_id, shell_egress)
         .await
         .map_err(|error| error.to_string())?;
     let commands = runtime.commands.lock().unwrap_or_else(|error| error.into_inner()).clone();
