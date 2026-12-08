@@ -729,10 +729,7 @@ fn handle_settings_key(
                         .lock()
                         .ok()
                         .and_then(|walk| {
-                            walk.tree
-                                .get(name)
-                                .and_then(serde_json::Value::as_str)
-                                .map(str::to_owned)
+                            walk.tree.get(name).and_then(toml::Value::as_str).map(str::to_owned)
                         })
                         .unwrap_or_default(),
                 );
@@ -1009,9 +1006,9 @@ fn handle_provider_setup_key(
                 .layers
                 .iter()
                 .find(|layer| layer.path == target)
-                .map(|layer| layer.values.clone())
+                .map(|layer| crate::config_model::toml_json_value(&layer.values))
                 .unwrap_or(serde_json::Value::Null);
-            (walk.tree.clone(), scoped)
+            (crate::config_model::toml_json_value(&walk.tree), scoped)
         })
         .unwrap_or((serde_json::Value::Null, serde_json::Value::Null));
     let choices = crate::tui::providers::choices(&config, &scoped_config);

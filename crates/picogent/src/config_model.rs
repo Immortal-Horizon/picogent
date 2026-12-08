@@ -8,6 +8,7 @@ use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use toml::{Value as TomlValue, map::Map as TomlMap};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -72,7 +73,7 @@ pub struct ConfigSnapshotLayer {
 pub struct ConfigLayer {
     pub area: ConfigArea,
     pub path: PathBuf,
-    pub values: Value,
+    pub values: TomlValue,
     /// Exact source text cached at load time for recovery if the file vanishes.
     pub contents: String,
 }
@@ -116,9 +117,9 @@ impl std::fmt::Display for ConfigEditError {
 pub struct ConfigWalk {
     pub layers: Vec<ConfigLayer>,
     /// Effective config used as the operational key/value tree.
-    pub tree: Value,
+    pub tree: TomlValue,
     /// Flattened leaf keys for editors and lookup without losing the tree shape.
-    pub values: BTreeMap<String, Value>,
+    pub values: BTreeMap<String, TomlValue>,
     /// Typed projection of `tree` for code that consumes structured settings.
     pub structured: neurust::config::Config,
     /// Administrator policy parsed only from system-owned config layers.
@@ -136,14 +137,14 @@ impl ConfigWalk {
     #[must_use]
     pub fn redacted_snapshot(&self) -> ConfigSnapshot {
         ConfigSnapshot {
-            tree: redact_provider_secrets(&self.tree),
+            tree: redact_provider_secrets(&toml_json_value(&self.tree)),
             layers: self
                 .layers
                 .iter()
                 .map(|layer| ConfigSnapshotLayer {
                     area: layer.area,
                     path: layer.path.clone(),
-                    values: redact_provider_secrets(&layer.values),
+                    values: redact_provider_secrets(&toml_json_value(&layer.values)),
                 })
                 .collect(),
             assets: Vec::new(),
@@ -151,14 +152,19 @@ impl ConfigWalk {
         }
     }
 
+    pub fn redacted_document(&self) -> Result<TomlValue, String> {
+        let redacted = redact_provider_secrets(&toml_json_value(&self.tree));
+        toml_config_value(&neurust_config_projection(&redacted))
+    }
+
     /// Redacts provider credentials from the typed config exposed to the UI.
     /// Raw source layers remain client-owned so an edit can preserve secrets.
     pub fn redact_for_presentation(&mut self) -> Result<(), String> {
-        let document = redact_provider_secrets(&self.tree);
+        let document = redact_provider_secrets(&toml_json_value(&self.tree));
         let mut structured: neurust::config::Config =
             serde_json::from_value(neurust_config_projection(&document))
                 .map_err(|error| error.to_string())?;
-        structured.document = config_document(&document)?;
+        structured.document = toml_config_value(&document)?;
         structured.sources = self.structured.sources.clone();
         structured.dirs = self.structured.dirs.clone();
         self.structured = structured;
@@ -181,24 +187,27 @@ impl ConfigWalk {
         let layers = snapshot
             .layers
             .into_iter()
-            .map(|layer| ConfigLayer {
-                area: layer.area,
-                path: layer.path,
-                contents: String::new(),
-                values: layer.values,
+            .map(|layer| {
+                Ok(ConfigLayer {
+                    area: layer.area,
+                    path: layer.path,
+                    contents: String::new(),
+                    values: toml_config_value(&layer.values)?,
+                })
             })
-            .collect::<Vec<_>>();
+            .collect::<Result<Vec<_>, String>>()?;
+        let tree = toml_config_value(&snapshot.tree)?;
         let mut values = BTreeMap::new();
-        flatten("", &snapshot.tree, &mut values);
+        flatten("", &tree, &mut values);
         let mut structured: neurust::config::Config =
             serde_json::from_value(neurust_config_projection(&snapshot.tree))
                 .map_err(|error| error.to_string())?;
-        structured.document = config_document(&snapshot.tree)?;
+        structured.document = tree.clone();
         structured.sources = layers.iter().map(|layer| layer.path.clone()).collect();
         let system_security_policy = system_security_policy(&layers)?;
         Ok(Self {
             layers,
-            tree: snapshot.tree,
+            tree,
             values,
             structured,
             system_security_policy,
@@ -235,24 +244,26 @@ impl ConfigWalk {
         }
         let mut layers = system_layers
             .into_iter()
-            .map(|layer| ConfigLayer {
-                area: layer.area,
-                path: layer.path,
-                contents: String::new(),
-                values: layer.values,
+            .map(|layer| {
+                Ok(ConfigLayer {
+                    area: layer.area,
+                    path: layer.path,
+                    contents: String::new(),
+                    values: toml_config_value(&layer.values)?,
+                })
             })
-            .collect::<Vec<_>>();
+            .collect::<Result<Vec<_>, String>>()?;
         layers.extend(self.layers.iter().filter(|layer| layer.area != ConfigArea::System).cloned());
-        let mut merged = Map::new();
+        let mut merged = TomlMap::new();
         for layer in &layers {
-            merge_json_config_layer(&mut merged, layer.values.clone())?;
+            neurust::config::merge_into(&mut merged, layer.values.clone());
         }
-        let tree = Value::Object(merged);
+        let tree = TomlValue::Table(merged);
         let dirs = self.structured.dirs.clone();
         let mut structured: neurust::config::Config =
-            serde_json::from_value(neurust_config_projection(&tree))
+            serde_json::from_value(neurust_config_projection(&toml_json_value(&tree)))
                 .map_err(|error| error.to_string())?;
-        structured.document = config_document(&tree)?;
+        structured.document = tree.clone();
         structured.sources = layers.iter().map(|layer| layer.path.clone()).collect();
         structured.dirs = dirs;
         self.system_security_policy = system_security_policy(&layers)?;
@@ -287,7 +298,7 @@ impl ConfigWalk {
         let mut snapshot = walk.redacted_snapshot();
         snapshot.credential_backend =
             crate::credential_store::backend(&identity.paths().config_dir)?;
-        snapshot.assets = collect_client_config_assets(identity, &walk.tree)?;
+        snapshot.assets = collect_client_config_assets(identity, &toml_json_value(&walk.tree))?;
         checked_config_snapshot(snapshot)
     }
 
@@ -318,14 +329,17 @@ impl ConfigWalk {
             &snapshot.tree,
             &identity.paths().config_dir,
         )?;
-        let mut merged = Map::new();
+        let mut merged = TomlMap::new();
         for layer in &snapshot.layers {
             let values = layer.values.as_object().ok_or_else(|| {
                 format!("config layer {} must be an object", layer.path.display())
             })?;
-            merge_json_config_layer(&mut merged, Value::Object(values.clone()))?;
+            neurust::config::merge_into(
+                &mut merged,
+                toml_config_value(&Value::Object(values.clone()))?,
+            );
         }
-        if Value::Object(merged) != snapshot.tree {
+        if toml_json_value(&TomlValue::Table(merged)) != snapshot.tree {
             return Err("client config snapshot tree does not match its ordered layers".into());
         }
         let mut layers = Vec::new();
@@ -333,21 +347,24 @@ impl ConfigWalk {
             layers.push(ConfigSnapshotLayer {
                 area: ConfigArea::System,
                 path: system.path,
-                values: system.values,
+                values: toml_json_value(&system.values),
             });
         }
         layers.extend(snapshot.layers);
-        let mut merged = Map::new();
+        let mut merged = TomlMap::new();
         for layer in &layers {
             let values = layer.values.as_object().ok_or_else(|| {
                 format!("config layer {} must be an object", layer.path.display())
             })?;
-            merge_json_config_layer(&mut merged, Value::Object(values.clone()))?;
+            neurust::config::merge_into(
+                &mut merged,
+                toml_config_value(&Value::Object(values.clone()))?,
+            );
         }
         let asset_dir = materialize_client_config_assets(identity, cwd, &snapshot.assets)?;
         let mut walk = Self::from_snapshot(
             checked_config_snapshot(ConfigSnapshot {
-                tree: Value::Object(merged),
+                tree: toml_json_value(&TomlValue::Table(merged)),
                 layers,
                 assets: Vec::new(),
                 credential_backend: snapshot.credential_backend,
@@ -379,7 +396,7 @@ impl ConfigWalk {
             .unwrap_or_else(|| cwd.to_path_buf());
         let project_dir = project_root.join(identity.project_dir());
         let mut layers = Vec::new();
-        let mut tree = Map::new();
+        let mut tree = TomlMap::new();
         for path in &config.sources {
             let text = read_text_bounded(path, MAX_CONFIG_SOURCE_BYTES)
                 .map_err(|e| format!("cannot read config {}: {e}", path.display()))?;
@@ -401,20 +418,17 @@ impl ConfigWalk {
             } else {
                 ConfigArea::Project
             };
-            if area == ConfigArea::System && contains_provider_secret(&values) {
+            if area == ConfigArea::System && contains_provider_secret(&toml_json_value(&values)) {
                 return Err(format!(
                     "system config {} cannot contain per-user provider credentials",
                     path.display()
                 ));
             }
-            merge_json_config_layer(&mut tree, values.clone())?;
+            neurust::config::merge_into(&mut tree, values.clone());
             layers.push(ConfigLayer { area, path: path.clone(), values, contents: text });
         }
-        let tree = Value::Object(tree);
-        if tree
-            != serde_json::to_value(&config.document)
-                .map_err(|error| format!("cannot encode TOML config document: {error}"))?
-        {
+        let tree = TomlValue::Table(tree);
+        if tree != config.document {
             return Err("config walk does not match the runtime's merged config document".into());
         }
         let system_security_policy = system_security_policy(&layers)?;
@@ -475,8 +489,8 @@ impl ConfigWalk {
             .find(|layer| layer.path == target)
             .and_then(|layer| layer.values.get("provider"))
             .and_then(|providers| providers.get(provider_id))
-            .and_then(Value::as_object)
-            .cloned()
+            .map(toml_json_value)
+            .and_then(|provider| provider.as_object().cloned())
             .unwrap_or_default();
         let updated = value.as_object();
         let merged = merge_provider_update(existing, updated);
@@ -548,22 +562,22 @@ impl ConfigWalk {
             .find(|layer| layer.path == target)
             .and_then(|layer| layer.values.get("provider"))
             .and_then(|providers| providers.get(provider_id))
-            .and_then(Value::as_object)
-            .cloned()
+            .map(toml_json_value)
+            .and_then(|provider| provider.as_object().cloned())
             .unwrap_or_default()
     }
 
     pub fn provider_secrets(&self) -> Vec<(PathBuf, String, String, String)> {
         let mut secrets = Vec::new();
         for layer in &self.layers {
-            let Some(providers) = layer.values.get("provider").and_then(Value::as_object) else {
+            let Some(providers) = layer.values.get("provider").and_then(TomlValue::as_table) else {
                 continue;
             };
             for (provider_id, provider) in providers {
-                let Some(provider) = provider.as_object() else { continue };
+                let Some(provider) = provider.as_table() else { continue };
                 let api_key = provider
                     .get("apiKey")
-                    .and_then(Value::as_str)
+                    .and_then(TomlValue::as_str)
                     .filter(|value| !value.is_empty());
                 if let Some(value) = api_key {
                     secrets.push((
@@ -573,7 +587,7 @@ impl ConfigWalk {
                         value.into(),
                     ));
                 }
-                if let Some(headers) = provider.get("headers").and_then(Value::as_object) {
+                if let Some(headers) = provider.get("headers").and_then(TomlValue::as_table) {
                     for (name, value) in headers {
                         if is_secret_header(name)
                             && let Some(value) = value.as_str().filter(|v| !v.is_empty())
@@ -594,20 +608,31 @@ impl ConfigWalk {
 
     pub fn provider_secret_source(&self, provider_id: &str, field: &str) -> Option<&Path> {
         self.layers.iter().rev().find_map(|layer| {
-            let provider = layer.values.get("provider")?.get(provider_id)?.as_object()?;
+            let provider = layer.values.get("provider")?.get(provider_id)?.as_table()?;
             let present = match field {
-                "api_key" => provider.contains_key("apiKey"),
+                "api_key" => {
+                    provider.contains_key("apiKey")
+                        || provider
+                            .get("_picogentSecretPresence")
+                            .and_then(TomlValue::as_table)
+                            .and_then(|presence| presence.get("apiKey"))
+                            .and_then(TomlValue::as_bool)
+                            == Some(true)
+                }
                 header if header.starts_with("header:") => {
-                    provider.get("headers").and_then(Value::as_object).is_some_and(|headers| {
+                    provider.get("headers").and_then(TomlValue::as_table).is_some_and(|headers| {
                         headers.keys().any(|name| name.eq_ignore_ascii_case(&header[7..]))
-                    }) || provider["_picogentSecretPresence"]["headers"].as_array().is_some_and(
-                        |headers| {
-                            headers.iter().any(|name| {
-                                name.as_str()
-                                    .is_some_and(|name| name.eq_ignore_ascii_case(&header[7..]))
-                            })
-                        },
-                    )
+                    }) || provider
+                        .get("_picogentSecretPresence")
+                        .and_then(TomlValue::as_table)
+                        .and_then(|presence| presence.get("headers"))
+                        .and_then(TomlValue::as_array)
+                        .is_some_and(|headers| {
+                            headers
+                                .iter()
+                                .filter_map(TomlValue::as_str)
+                                .any(|name| name.eq_ignore_ascii_case(&header[7..]))
+                        })
                 }
                 _ => false,
             };
@@ -633,8 +658,8 @@ impl ConfigWalk {
             .values
             .get("provider")
             .and_then(|providers| providers.get(provider_id))
-            .and_then(Value::as_object)
-            .cloned()
+            .map(toml_json_value)
+            .and_then(|provider| provider.as_object().cloned())
             .ok_or_else(|| {
                 ConfigEditError::Other(format!("provider `{provider_id}` disappeared"))
             })?;
@@ -836,15 +861,15 @@ impl ConfigWalk {
                 layers.push(layer);
             }
         }
-        let mut merged = Map::new();
+        let mut merged = TomlMap::new();
         for layer in &layers {
-            merge_json_config_layer(&mut merged, layer.values.clone())?;
+            neurust::config::merge_into(&mut merged, layer.values.clone());
         }
-        let tree = Value::Object(merged);
+        let tree = TomlValue::Table(merged);
         let mut structured: neurust::config::Config =
-            serde_json::from_value(neurust_config_projection(&tree))
+            serde_json::from_value(neurust_config_projection(&toml_json_value(&tree)))
                 .map_err(|e| format!("updated config is invalid: {e}"))?;
-        structured.document = config_document(&tree)?;
+        structured.document = tree.clone();
         structured.sources = layers.iter().map(|layer| layer.path.clone()).collect();
         let mut values = BTreeMap::new();
         flatten("", &tree, &mut values);
@@ -1322,7 +1347,7 @@ fn load_system_config_layer(identity: &neurust::Identity) -> Result<Option<Confi
             .map_err(|error| format!("cannot read system config {}: {error}", path.display()))?;
         let values = parse_toml_config(&contents)
             .map_err(|error| format!("cannot parse system config {}: {error}", path.display()))?;
-        if contains_provider_secret(&values) {
+        if contains_provider_secret(&toml_json_value(&values)) {
             return Err(format!(
                 "system config {} cannot contain per-user provider credentials",
                 path.display()
@@ -1447,11 +1472,11 @@ fn contains_provider_secret(config: &Value) -> bool {
 fn system_security_policy(
     layers: &[ConfigLayer],
 ) -> Result<crate::security_policy::SystemSecurityPolicy, String> {
-    let mut system = Map::new();
+    let mut system = TomlMap::new();
     for layer in layers.iter().filter(|layer| layer.area == ConfigArea::System) {
-        merge_json_config_layer(&mut system, layer.values.clone())?;
+        neurust::config::merge_into(&mut system, layer.values.clone());
     }
-    let document = config_document(&Value::Object(system))?;
+    let document = TomlValue::Table(system);
     crate::security_policy::SystemSecurityPolicy::from_config(&document)
 }
 
@@ -1532,9 +1557,9 @@ pub(crate) fn checked_config_snapshot(snapshot: ConfigSnapshot) -> Result<Config
     Ok(snapshot)
 }
 
-fn flatten(prefix: &str, value: &Value, out: &mut BTreeMap<String, Value>) {
+fn flatten(prefix: &str, value: &TomlValue, out: &mut BTreeMap<String, TomlValue>) {
     match value {
-        Value::Object(map) if !map.is_empty() => {
+        TomlValue::Table(map) if !map.is_empty() => {
             for (key, value) in map {
                 let path = if prefix.is_empty() { key.clone() } else { format!("{prefix}.{key}") };
                 flatten(&path, value, out);
@@ -1546,10 +1571,10 @@ fn flatten(prefix: &str, value: &Value, out: &mut BTreeMap<String, Value>) {
         _ => {}
     }
 }
-fn get_path<'a>(root: &'a Value, key: &str) -> Option<&'a Value> {
+fn get_path<'a>(root: &'a TomlValue, key: &str) -> Option<&'a TomlValue> {
     key.split('.').try_fold(root, |v, part| v.get(part))
 }
-fn config_document(value: &Value) -> Result<toml::Value, String> {
+fn toml_config_value(value: &Value) -> Result<TomlValue, String> {
     let document = toml::Value::try_from(value.clone())
         .map_err(|error| format!("cannot convert JSON config snapshot to TOML values: {error}"))?;
     if !document.is_table() {
@@ -1558,22 +1583,8 @@ fn config_document(value: &Value) -> Result<toml::Value, String> {
     Ok(document)
 }
 
-/// Applies the ordered snapshot layers through Neurust's TOML merge API.
-/// JSON is kept only because this tree currently crosses the daemon IPC boundary.
-fn merge_json_config_layer(base: &mut Map<String, Value>, overlay: Value) -> Result<(), String> {
-    let mut document = config_document(&Value::Object(base.clone()))?;
-    let overlay = config_document(&overlay)?;
-    let table = document
-        .as_table_mut()
-        .ok_or_else(|| "configuration layer must be a TOML table".to_owned())?;
-    neurust::config::merge_into(table, overlay);
-    let merged = serde_json::to_value(document)
-        .map_err(|error| format!("cannot encode merged config snapshot: {error}"))?;
-    *base = merged
-        .as_object()
-        .cloned()
-        .ok_or_else(|| "merged config snapshot must be an object".to_owned())?;
-    Ok(())
+pub(crate) fn toml_json_value(value: &TomlValue) -> Value {
+    serde_json::to_value(value).expect("TOML configuration values serialize as JSON")
 }
 
 /// Removes Picogent-only presentation metadata before typed settings cross into
@@ -1589,9 +1600,8 @@ fn neurust_config_projection(config: &Value) -> Value {
     }
     projected
 }
-fn parse_toml_config(source: &str) -> Result<Value, String> {
-    let parsed = neurust::config::parse_document(source)?;
-    serde_json::to_value(parsed).map_err(|error| format!("cannot represent TOML values: {error}"))
+fn parse_toml_config(source: &str) -> Result<TomlValue, String> {
+    neurust::config::parse_document(source)
 }
 
 fn patch_toml(source: &str, key: &str, value: &Value) -> Result<String, String> {
@@ -1746,8 +1756,8 @@ mod tests {
     #[test]
     fn repository_configuration_is_valid_toml() {
         let config = parse_toml_config(include_str!("../../../picogent.toml")).unwrap();
-        assert_eq!(config["model"], "anthropic/claude-sonnet-4-6");
-        assert_eq!(config["agent"]["primary"]["tools"]["read"], true);
+        assert_eq!(config["model"].as_str(), Some("anthropic/claude-sonnet-4-6"));
+        assert_eq!(config["agent"]["primary"]["tools"]["read"].as_bool(), Some(true));
     }
 
     #[test]
@@ -1772,10 +1782,10 @@ mod tests {
             layers: vec![ConfigLayer {
                 area: ConfigArea::Project,
                 path: PathBuf::from("config.toml"),
-                values: config.clone(),
+                values: toml_config_value(&config).unwrap(),
                 contents: "raw secret-bearing source".into(),
             }],
-            tree: config.clone(),
+            tree: toml_config_value(&config).unwrap(),
             values: BTreeMap::new(),
             structured: neurust::config::Config::default(),
             system_security_policy: crate::security_policy::SystemSecurityPolicy::default(),
@@ -1809,6 +1819,12 @@ mod tests {
             serde_json::json!(["Authorization", "Proxy-Authorization", "X-Subscription-Key"])
         );
         assert_eq!(snapshot.tree["provider"]["example"]["headers"]["X-Tenant"], "tenant-a");
+
+        let document = walk.redacted_document().unwrap();
+        let text = toml::to_string_pretty(&document).unwrap();
+        assert!(!text.contains("top-key"));
+        assert!(!text.contains("auth-value"));
+        assert!(!text.contains("_picogentSecretPresence"));
     }
 
     #[test]
@@ -2211,13 +2227,14 @@ mod tests {
             ConfigLayer {
                 area: ConfigArea::System,
                 path: PathBuf::from("/etc/picogent/picogent.toml"),
-                values: json!({"security":{"allowedTools":["read"]}}),
+                values: toml_config_value(&json!({"security":{"allowedTools":["read"]}})).unwrap(),
                 contents: String::new(),
             },
             ConfigLayer {
                 area: ConfigArea::Global,
                 path: PathBuf::from("/home/user/.config/picogent/picogent.toml"),
-                values: json!({"security":{"allowedTools":["read", "shell"]}}),
+                values: toml_config_value(&json!({"security":{"allowedTools":["read", "shell"]}}))
+                    .unwrap(),
                 contents: String::new(),
             },
         ];

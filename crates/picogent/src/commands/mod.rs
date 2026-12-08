@@ -152,7 +152,8 @@ fn config(
             .map_err(|error| error.to_string())?;
     }
     if show {
-        println!("{}", serde_json::to_string_pretty(&walk.tree).map_err(|err| err.to_string())?);
+        let document = walk.redacted_document()?;
+        println!("{}", toml::to_string_pretty(&document).map_err(|error| error.to_string())?);
     }
     Ok(())
 }

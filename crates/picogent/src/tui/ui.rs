@@ -2003,12 +2003,12 @@ fn draw_settings(
                 (
                     walk.tree
                         .get("model")
-                        .and_then(serde_json::Value::as_str)
+                        .and_then(toml::Value::as_str)
                         .unwrap_or("(unset)")
                         .to_owned(),
                     walk.tree
                         .get("defaultAgent")
-                        .and_then(serde_json::Value::as_str)
+                        .and_then(toml::Value::as_str)
                         .unwrap_or("(unset)")
                         .to_owned(),
                 )
@@ -2050,8 +2050,8 @@ fn draw_settings(
                 runtime.config_walk.lock().ok().map(|walk| {
                     walk.tree
                         .get("provider")
-                        .and_then(serde_json::Value::as_object)
-                        .map_or(0, serde_json::Map::len)
+                        .and_then(toml::Value::as_table)
+                        .map_or(0, toml::map::Map::len)
                         .to_string()
                         + " configured"
                 })
@@ -2251,9 +2251,9 @@ fn draw_provider_setup(
                         .layers
                         .iter()
                         .find(|layer| layer.path == target)
-                        .map(|layer| layer.values.clone())
+                        .map(|layer| crate::config_model::toml_json_value(&layer.values))
                         .unwrap_or(serde_json::Value::Null);
-                    (walk.tree.clone(), scoped)
+                    (crate::config_model::toml_json_value(&walk.tree), scoped)
                 })
             })
             .unwrap_or((serde_json::Value::Null, serde_json::Value::Null));

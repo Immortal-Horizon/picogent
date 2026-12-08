@@ -3591,7 +3591,7 @@ fn runtime_config_snapshot(
         runtime.config_walk.lock().map_err(|_| "workspace config is unavailable".to_string())?;
     let mut snapshot = walk.redacted_snapshot();
     if backend == crate::credential_store::Backend::Keyring
-        && let Some(providers) = walk.tree.get("provider").and_then(serde_json::Value::as_object)
+        && let Some(providers) = walk.tree.get("provider").and_then(toml::Value::as_table)
     {
         for (provider_id, provider) in providers {
             let fallback =
@@ -3605,7 +3605,7 @@ fn runtime_config_snapshot(
             .is_some();
             let mut authorization = false;
             let mut other_headers = false;
-            if let Some(headers) = provider.get("headers").and_then(serde_json::Value::as_object) {
+            if let Some(headers) = provider.get("headers").and_then(toml::Value::as_table) {
                 for name in headers.keys().filter(|name| {
                     crate::config_model::validate_provider_secret_header(name).is_ok()
                 }) {
