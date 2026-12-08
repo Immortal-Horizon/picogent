@@ -1,0 +1,173 @@
+#![cfg(any(target_os = "freebsd", target_os = "openbsd"))]
+
+use std::fs::File;
+use std::io::{self, Read};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::net::UnixStream;
+use std::os::unix::process::CommandExt;
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::time::{Duration, Instant};
+
+struct ReapOnDrop(Option<Child>);
+
+impl ReapOnDrop {
+    fn wait(mut self, timeout: Duration) -> io::Result<ExitStatus> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let child = self.0.as_mut().expect("child remains owned until it exits");
+            if let Some(status) = child.try_wait()? {
+                self.0.take();
+                return Ok(status);
+            }
+            if Instant::now() >= deadline {
+                child.kill()?;
+                let _ = child.wait();
+                self.0.take();
+                return Err(io::Error::new(io::ErrorKind::TimedOut, "BSD sandbox probe timed out"));
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+impl Drop for ReapOnDrop {
+    fn drop(&mut self) {
+        if let Some(child) = &mut self.0 {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+#[allow(unsafe_code, reason = "the BSD worker test must pass fixed descriptors across exec")]
+fn inheritable_source(fd: RawFd) -> io::Result<OwnedFd> {
+    // SAFETY: F_DUPFD_CLOEXEC duplicates the supplied live descriptor to a new
+    // descriptor number above the worker's reserved descriptors 3 and 4.
+    let duplicated = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 10) };
+    if duplicated < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: fcntl returned a new descriptor owned by this function.
+    Ok(unsafe { OwnedFd::from_raw_fd(duplicated) })
+}
+
+#[test]
+#[allow(
+    unsafe_code,
+    reason = "the BSD worker test must install its launch descriptors before exec"
+)]
+fn bsd_worker_boundary_denies_absolute_host_paths() {
+    let workspace = tempfile::tempdir().expect("workspace");
+    std::fs::write(workspace.path().join("inside.txt"), b"workspace data")
+        .expect("seed workspace file");
+    let workspace_dir = File::open(workspace.path()).expect("open workspace directory");
+    let workspace_fd =
+        inheritable_source(workspace_dir.as_raw_fd()).expect("duplicate workspace fd");
+    let (mut readiness_reader, readiness_writer) = UnixStream::pair().expect("readiness pair");
+    readiness_reader
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .expect("set readiness timeout");
+    let readiness_fd =
+        inheritable_source(readiness_writer.as_raw_fd()).expect("duplicate readiness descriptor");
+    let executable = std::env::current_exe().expect("integration test executable");
+    let mut command = Command::new(executable);
+    command
+        .args(["--exact", "sandbox_child_probe", "--nocapture", "--test-threads=1"])
+        .env("PICOGENT_BSD_SANDBOX_CHILD", "1")
+        .env("NEURUST_WORKSPACE_FD", "3")
+        .env_remove("NEURUST_EXTERNAL_WORKSPACE_FDS")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    #[cfg(target_os = "freebsd")]
+    command
+        .env("NEURUST_CAPABILITY_MODE", "capsicum")
+        .env("NEURUST_CAPSICUM_WORKSPACE_ACCESS", "read-only");
+    #[cfg(target_os = "openbsd")]
+    command
+        .env("NEURUST_CAPABILITY_MODE", "openbsd")
+        .env("NEURUST_OPENBSD_WORKSPACE_ACCESS", "read-only")
+        .env("NEURUST_WORKER_NO_AMBIENT_FILESYSTEM", "1");
+
+    let workspace_source = workspace_fd.as_raw_fd();
+    let readiness_source = readiness_fd.as_raw_fd();
+    // SAFETY: the pre-exec closure uses only async-signal-safe descriptor and
+    // directory operations. Both source descriptors are duplicated above 9,
+    // so dup2 cannot collide with the worker's fixed descriptors 3 and 4.
+    unsafe {
+        command.pre_exec(move || {
+            if libc::dup2(workspace_source, 3) < 0 || libc::dup2(readiness_source, 4) < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if libc::fchdir(3) < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+
+    let child = command.spawn().expect("start sandbox probe child");
+    drop(readiness_writer);
+    let mut child = ReapOnDrop(Some(child));
+    let mut ready = [0_u8; 1];
+    readiness_reader.read_exact(&mut ready).expect("worker sandbox readiness");
+    assert_eq!(ready, [1]);
+
+    let child_process = child.0.as_mut().expect("child remains running");
+    let stdout = child_process.stdout.take().expect("child stdout");
+    let stderr = child_process.stderr.take().expect("child stderr");
+    let stdout_task = std::thread::spawn(move || {
+        let mut output = Vec::new();
+        let mut stdout = stdout;
+        let _ = stdout.read_to_end(&mut output);
+        output
+    });
+    let stderr_task = std::thread::spawn(move || {
+        let mut output = Vec::new();
+        let mut stderr = stderr;
+        let _ = stderr.read_to_end(&mut output);
+        output
+    });
+    let status = child.wait(Duration::from_secs(10)).expect("wait for sandbox probe");
+    let stdout = stdout_task.join().expect("join stdout reader");
+    let stderr = stderr_task.join().expect("join stderr reader");
+    assert!(
+        status.success(),
+        "sandbox probe failed ({status}); stdout: {}; stderr: {}",
+        String::from_utf8_lossy(&stdout),
+        String::from_utf8_lossy(&stderr)
+    );
+}
+
+#[test]
+#[allow(
+    unsafe_code,
+    reason = "the BSD worker test probes the kernel-enforced workspace descriptor"
+)]
+fn sandbox_child_probe() {
+    if std::env::var_os("PICOGENT_BSD_SANDBOX_CHILD").as_deref() != Some(std::ffi::OsStr::new("1"))
+    {
+        return;
+    }
+
+    #[cfg(target_os = "freebsd")]
+    picogent::freebsd_worker::enter_worker_capability_mode().expect("enter Capsicum mode");
+    #[cfg(target_os = "openbsd")]
+    picogent::openbsd_worker::enter_worker_capability_mode().expect("enter pledge/unveil mode");
+
+    let inside_fd = unsafe {
+        // SAFETY: descriptor 3 is the launcher's read-only workspace root and
+        // the path is a static NUL-terminated relative filename.
+        libc::openat(3, c"inside.txt".as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC)
+    };
+    assert!(inside_fd >= 0, "worker could not read through its workspace capability");
+    let mut inside = unsafe {
+        // SAFETY: openat returned a new descriptor owned by this process.
+        File::from_raw_fd(inside_fd)
+    };
+    let mut contents = Vec::new();
+    inside.read_to_end(&mut contents).expect("read workspace file");
+    assert_eq!(contents, b"workspace data");
+    assert!(std::fs::read("/etc/passwd").is_err(), "sandboxed worker read an absolute host path");
+}
