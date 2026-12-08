@@ -17,6 +17,13 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+/// Mount layout selected by Picogent's Linux Bubblewrap backend.
+mod linux_runtime {
+    pub const DIRECTORY: &str = "/run/agent";
+    pub const WORKER_EXECUTABLE: &str = "/run/agent/worker";
+    pub const EXECUTABLES_DIRECTORY: &str = "/run/agent/executables";
+}
+
 /// Host setup required by workers launched in Bubblewrap's private network
 /// namespace. The only interface enabled here is namespace-local loopback for
 /// the daemon's broker proxy; workers still have no direct network route.
@@ -2049,7 +2056,7 @@ pub(crate) fn bubblewrap_git_status_arguments(
         "--dir",
         "/run",
         "--dir",
-        neurust::tool::worker::linux_runtime::DIRECTORY,
+        linux_runtime::DIRECTORY,
     ]
     .into_iter()
     .map(Into::into)
@@ -2061,7 +2068,7 @@ pub(crate) fn bubblewrap_git_status_arguments(
         root.as_os_str().to_owned(),
         "/workspace".into(),
         "--dir".into(),
-        neurust::tool::worker::linux_runtime::EXECUTABLES_DIRECTORY.into(),
+        linux_runtime::EXECUTABLES_DIRECTORY.into(),
         "--ro-bind-fd".into(),
         workspace.executable_files[0].source.as_raw_fd().to_string().into(),
         workspace.executable_files[0].mount_path.as_os_str().to_owned(),
@@ -2137,7 +2144,7 @@ fn bubblewrap_arguments_with_entrypoint(
         "--dir",
         "/run",
         "--dir",
-        neurust::tool::worker::linux_runtime::DIRECTORY,
+        linux_runtime::DIRECTORY,
     ]
     .into_iter()
     .map(Into::into)
@@ -2147,7 +2154,7 @@ fn bubblewrap_arguments_with_entrypoint(
     args.extend([
         "--ro-bind".into(),
         worker.0.as_os_str().into(),
-        neurust::tool::worker::linux_runtime::WORKER_EXECUTABLE.into(),
+        linux_runtime::WORKER_EXECUTABLE.into(),
     ]);
     match (workspace.access, workspace.root.as_ref()) {
         (WorkspaceAccess::ReadOnly, Some(root)) => {
@@ -2301,7 +2308,7 @@ fn bubblewrap_arguments_with_entrypoint(
         "--chdir".into(),
         if workspace.access == WorkspaceAccess::None { "/tmp" } else { "/workspace" }.into(),
         "--".into(),
-        neurust::tool::worker::linux_runtime::WORKER_EXECUTABLE.into(),
+        linux_runtime::WORKER_EXECUTABLE.into(),
         entrypoint.into(),
     ]);
     #[cfg(target_os = "linux")]
@@ -3108,10 +3115,9 @@ mod tests {
                 .any(|triple| triple == ["--bind", workspace.to_str().unwrap(), "/workspace"]),
             "a read-only capability must never create a writable workspace bind"
         );
-        assert!(args.ends_with(&[
-            neurust::tool::worker::linux_runtime::WORKER_EXECUTABLE.to_owned(),
-            "__worker".to_owned()
-        ]));
+        assert!(
+            args.ends_with(&[linux_runtime::WORKER_EXECUTABLE.to_owned(), "__worker".to_owned()])
+        );
 
         let job_plan = bubblewrap_shell_job_arguments(
             &VerifiedBubblewrap(directory.path().join("bwrap")),
@@ -3122,10 +3128,12 @@ mod tests {
         .expect("fixed shell-job command plan");
         let job_args =
             job_plan.args.iter().map(|arg| arg.to_string_lossy().into_owned()).collect::<Vec<_>>();
-        assert!(job_args.ends_with(&[
-            neurust::tool::worker::linux_runtime::WORKER_EXECUTABLE.to_owned(),
-            "__shell_job".to_owned()
-        ]));
+        assert!(
+            job_args.ends_with(&[
+                linux_runtime::WORKER_EXECUTABLE.to_owned(),
+                "__shell_job".to_owned()
+            ])
+        );
 
         #[cfg(target_os = "linux")]
         {
@@ -3169,7 +3177,7 @@ mod tests {
                     .any(|arg| { arg == crate::worker_broker::WORKER_BROKER_SOCKET })
             );
             assert!(checkpoint_args.ends_with(&[
-                neurust::tool::worker::linux_runtime::WORKER_EXECUTABLE.to_owned(),
+                linux_runtime::WORKER_EXECUTABLE.to_owned(),
                 "__checkpoint_worker".to_owned(),
             ]));
         }
