@@ -243,10 +243,10 @@ pub(crate) fn spawn_worker(
     memory_bytes: u64,
     process_count: u32,
 ) -> io::Result<WindowsWorkerProcess> {
-    if access == neurust::tool::worker::WorkspaceAccess::None {
+    if access == neurust::tool::worker::WorkspaceAccess::TargetWrite {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
-            "Windows AppContainer worker launch requires an explicit workspace root",
+            "Windows AppContainer target writes require exact-target ACL verification",
         ));
     }
     let workspace = workspace.canonicalize()?;
@@ -830,8 +830,10 @@ fn verify_directory_access(
     let write_allowed = write_allowed?;
     let valid = match access {
         neurust::tool::worker::WorkspaceAccess::ReadOnly => read_allowed && !write_allowed,
-        neurust::tool::worker::WorkspaceAccess::ReadWrite
-        | neurust::tool::worker::WorkspaceAccess::TargetWrite => read_allowed && write_allowed,
+        neurust::tool::worker::WorkspaceAccess::ReadWrite => read_allowed && write_allowed,
+        // TargetWrite launch is rejected until the exact target ACL can be
+        // checked. The workspace root itself must not carry write access.
+        neurust::tool::worker::WorkspaceAccess::TargetWrite => read_allowed && !write_allowed,
         neurust::tool::worker::WorkspaceAccess::None => !read_allowed && !write_allowed,
     };
     if !valid {
@@ -1119,5 +1121,57 @@ mod tests {
         stderr.read_to_string(&mut errors).expect("read worker stderr");
         assert_eq!(exit_code, 0, "worker failed: {errors}\n{output}");
         drop(job);
+    }
+
+    #[test]
+    fn appcontainer_worker_without_workspace_access_starts_without_workspace_acl() {
+        use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
+        use windows_sys::Win32::Security::{
+            FreeSid,
+            Isolation::{CreateAppContainerProfile, DeleteAppContainerProfile},
+        };
+        use windows_sys::Win32::System::Threading::WaitForSingleObject;
+
+        let workspace = tempfile::tempdir().expect("workspace directory");
+        let name = profile_name(workspace.path()).expect("profile name");
+        let mut profile_sid = ptr::null_mut();
+        let created = unsafe {
+            CreateAppContainerProfile(
+                name.as_ptr(),
+                name.as_ptr(),
+                name.as_ptr(),
+                ptr::null(),
+                0,
+                &mut profile_sid,
+            )
+        };
+        assert_eq!(created, 0, "cannot create worker profile: {created:#x}");
+        unsafe { FreeSid(profile_sid) };
+        struct ProfileCleanup(Vec<u16>);
+        impl Drop for ProfileCleanup {
+            fn drop(&mut self) {
+                // SAFETY: this test owns the profile identified by this name.
+                unsafe { DeleteAppContainerProfile(self.0.as_ptr()) };
+            }
+        }
+        let _profile_cleanup = ProfileCleanup(name);
+        let sid = workspace_sid(workspace.path()).expect("worker SID");
+
+        let mut worker = spawn_worker(
+            &sid,
+            workspace.path(),
+            neurust::tool::worker::WorkspaceAccess::None,
+            workspace.path(),
+            None,
+            256 * 1024 * 1024,
+            1,
+        )
+        .expect("start worker without a workspace ACL grant");
+        drop(worker.stdin.take());
+        if unsafe { WaitForSingleObject(worker.process.as_raw_handle(), 5000) } != WAIT_OBJECT_0 {
+            worker.terminate_and_reap().expect("terminate and reap worker");
+            panic!("worker did not stop after stdin closed");
+        }
+        drop(worker);
     }
 }
