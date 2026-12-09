@@ -798,10 +798,11 @@ impl SandboxedWorker for CapsicumWorker {
 
     fn stop<'a>(&'a mut self) -> BoxFuture<'a, Result<(), String>> {
         Box::pin(async move {
-            match self.child.take() {
-                Some(mut child) => terminate_process_tree(&mut child, true).await,
-                None => Ok(()),
+            if let Some(child) = self.child.as_mut() {
+                terminate_process_tree(child, true).await?;
+                self.child.take();
             }
+            Ok(())
         })
     }
 }

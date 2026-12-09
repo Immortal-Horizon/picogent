@@ -671,10 +671,11 @@ impl SandboxedWorker for OpenBsdWorker {
 
     fn stop<'a>(&'a mut self) -> BoxFuture<'a, Result<(), String>> {
         Box::pin(async move {
-            match self.child.take() {
-                Some(mut child) => terminate_worker(&mut child).await,
-                None => Ok(()),
+            if let Some(child) = self.child.as_mut() {
+                terminate_worker(child).await?;
+                self.child.take();
             }
+            Ok(())
         })
     }
 }
