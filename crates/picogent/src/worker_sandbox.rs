@@ -2164,7 +2164,8 @@ pub(crate) fn bubblewrap_git_status_arguments(
         "-c".into(),
         "core.fsmonitor=false".into(),
         "status".into(),
-        "--porcelain".into(),
+        "--porcelain=v1".into(),
+        "--branch".into(),
         "-z".into(),
         "--untracked-files=normal".into(),
     ]);
@@ -2475,6 +2476,44 @@ mod tests {
             append_cleanup_failure("worker call timed out".into(), Ok(()), "shutdown failed"),
             "worker call timed out"
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn repository_status_query_includes_branch_inside_the_sandbox() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = tempfile::tempdir().expect("temporary root");
+        let workspace = directory.path().join("workspace");
+        std::fs::create_dir(&workspace).expect("workspace directory");
+        let git_path = directory.path().join("git");
+        std::fs::write(&git_path, b"git").expect("Git executable");
+        std::fs::set_permissions(&git_path, std::fs::Permissions::from_mode(0o700))
+            .expect("Git executable mode");
+        let grant = WorkspaceGrant::from_admitted_path_with_executables(
+            &workspace,
+            WorkspaceAccess::ReadOnly,
+            &[],
+            &[],
+            &[git_path.canonicalize().expect("canonical Git executable")],
+        )
+        .expect("read-only Git workspace grant");
+
+        let plan = bubblewrap_git_status_arguments(
+            &VerifiedBubblewrap(directory.path().join("bwrap")),
+            &grant,
+            Path::new("/workspace/project"),
+        )
+        .expect("sandboxed Git status plan");
+        let args = plan.args.iter().map(|arg| arg.to_string_lossy()).collect::<Vec<_>>();
+        let status_args =
+            args.windows(5).find(|window| window[0] == "status").expect("Git status arguments");
+
+        assert_eq!(
+            status_args,
+            ["status", "--porcelain=v1", "--branch", "-z", "--untracked-files=normal"]
+        );
+        assert!(args.iter().any(|arg| arg == "--unshare-all"));
     }
 
     #[test]

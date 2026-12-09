@@ -1403,7 +1403,7 @@ impl neurust::vcs::RepoStateProvider for LinuxSandboxExecutor {
     ) -> BoxFuture<'a, neurust::vcs::RepoState> {
         Box::pin(async move {
             let status = self.git_status_output(stop, start).await;
-            neurust::vcs::from_status_output(start, stop, status.as_deref())
+            neurust::vcs::from_porcelain_v1_status_output(status.as_deref())
         })
     }
 }
