@@ -49,6 +49,7 @@ mod sandbox_fd_manifest;
 pub mod scheduled_tasks;
 pub mod security_policy;
 pub mod settings;
+mod shell_policy;
 #[cfg(any(unix, test))]
 mod system_daemon;
 pub mod theme;

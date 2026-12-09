@@ -580,15 +580,18 @@ impl Runtime {
             register_mcp_tools(&tools, &registry, &skills);
         }
 
-        let permissions = Arc::new(Permissions::new_with_tool_access(
-            &config,
-            &project,
-            &cwd.to_string_lossy(),
-            front_end.mode(),
-            bus.clone(),
-            storage.state().clone(),
-            tool_access,
-        ));
+        let permissions = Arc::new(
+            Permissions::new_with_tool_access(
+                &config,
+                &project,
+                &cwd.to_string_lossy(),
+                front_end.mode(),
+                bus.clone(),
+                storage.state().clone(),
+                tool_access,
+            )
+            .with_rule_effect_policy(Arc::new(crate::shell_policy::ShellCommandPolicy)),
+        );
         permissions
             .set_system_tool_ceiling(config_walk.effective_security_policy.neurust_ceiling());
         let filter_state = Arc::clone(&system_allowed_tools);

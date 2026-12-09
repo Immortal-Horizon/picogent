@@ -3,7 +3,7 @@ set -eu
 
 # Keep Picogent CI on the committed SDK snapshot used by this development
 # branch until the matching Neurust release is published.
-NEURUST_REVISION=95c75960cf32969f392951a0f95150445f5db2b7
+NEURUST_REVISION=9ff83b3a74c6176f7ea4364016f89821c31ba770
 NEURUST_REPOSITORY=https://github.com/Immortal-Horizon/neurust.git
 
 temp_root=${TMPDIR:-${RUNNER_TEMP:-/tmp}}
@@ -22,6 +22,10 @@ if [ "$actual_revision" != "$NEURUST_REVISION" ]; then
     echo "Neurust checkout mismatch: expected $NEURUST_REVISION, got $actual_revision" >&2
     exit 1
 fi
+
+host_patch="$(pwd)/.github/patches/neurust-host-rule-policy.patch"
+git -C "$neurust_checkout" apply --unidiff-zero --check "$host_patch"
+git -C "$neurust_checkout" apply --unidiff-zero "$host_patch"
 
 neurust_path=$neurust_checkout
 if command -v cygpath >/dev/null 2>&1; then
