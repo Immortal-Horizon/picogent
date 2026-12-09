@@ -66,6 +66,16 @@ struct LinuxSandboxedWorker {
     stderr_task: Option<tokio::task::JoinHandle<()>>,
 }
 
+struct FormatAfterWrite<'a> {
+    tool: &'a dyn Tool,
+    context: &'a ToolContext,
+    input: &'a Value,
+    request: &'a WorkerRequest,
+    config: neurust::config::FormatterConfig,
+    output: ToolOutput,
+    deadline: tokio::time::Instant,
+}
+
 fn require_checkpoint_hardlink_approval(
     workspace_root: &Path,
     approved_paths: &[String],
@@ -503,30 +513,24 @@ impl LinuxSandboxExecutor {
             WorkerOutcome::Failed { kind, message } => Err(format!("{kind:?}: {message}")),
         }?;
         let Some(formatter_config) = formatter_config else { return Ok(output) };
-        self.format_after_write(
-            &tool,
+        self.format_after_write(FormatAfterWrite {
+            tool: tool.as_ref(),
             context,
-            &original_input,
-            &request,
-            &capabilities,
-            formatter_config,
+            input: &original_input,
+            request: &request,
+            config: formatter_config,
             output,
             deadline,
-        )
+        })
         .await
     }
 
     async fn format_after_write(
         &self,
-        tool: &Arc<dyn Tool>,
-        context: &ToolContext,
-        input: &Value,
-        request: &WorkerRequest,
-        _capabilities: &ToolExecutionCapabilities,
-        config: neurust::config::FormatterConfig,
-        mut output: ToolOutput,
-        deadline: tokio::time::Instant,
+        invocation: FormatAfterWrite<'_>,
     ) -> Result<ToolOutput, String> {
+        let FormatAfterWrite { tool, context, input, request, config, mut output, deadline } =
+            invocation;
         let workspace_root = context
             .workspace_root
             .canonicalize()
@@ -1382,10 +1386,10 @@ impl neurust::mcp::transport::Transport for SandboxedMcpTransport {
     fn close<'a>(&'a self) -> BoxFuture<'a, ()> {
         Box::pin(async move {
             self.closed.store(true, std::sync::atomic::Ordering::Release);
-            if let Some(mut lease) = self.lease.lock().await.take() {
-                if let Err(error) = lease.stop().await {
-                    tracing::error!(target: "picogent::sandbox", %error, "MCP worker cleanup failed during close");
-                }
+            if let Some(mut lease) = self.lease.lock().await.take()
+                && let Err(error) = lease.stop().await
+            {
+                tracing::error!(target: "picogent::sandbox", %error, "MCP worker cleanup failed during close");
             }
         })
     }

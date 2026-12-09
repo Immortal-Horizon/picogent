@@ -79,6 +79,8 @@ fn enable_worker_loopback() -> Result<(), String> {
                 interface.to_bytes_with_nul().len(),
             );
         }
+        // SAFETY: `request` is an initialized `ifreq`; ioctl writes the
+        // interface flags into that live value for the duration of this call.
         if unsafe { libc::ioctl(fd, libc::SIOCGIFFLAGS, &mut request) } < 0 {
             return Err("cannot inspect sandbox loopback interface".into());
         }

@@ -152,10 +152,10 @@ fn verified_proxy_helper() -> Result<PathBuf, String> {
     let mut candidates = vec![parent.join(helper_name)];
     // Cargo places unit-test executables in `target/<profile>/deps` while
     // sibling binaries, including the proxy helper, live one directory up.
-    if parent.file_name() == Some(std::ffi::OsStr::new("deps")) {
-        if let Some(profile_directory) = parent.parent() {
-            candidates.push(profile_directory.join(helper_name));
-        }
+    if parent.file_name() == Some(std::ffi::OsStr::new("deps"))
+        && let Some(profile_directory) = parent.parent()
+    {
+        candidates.push(profile_directory.join(helper_name));
     }
     let path = candidates
         .into_iter()
