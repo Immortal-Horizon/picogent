@@ -2029,7 +2029,7 @@ mod tests {
         .unwrap();
         std::fs::write(
             config_dir.join("agents/reviewer.md"),
-            "---\nname: Reviewer\n---\nReview code.",
+            "+++\nname = 'Reviewer'\n+++\nReview code.",
         )
         .unwrap();
         std::fs::write(config_dir.join("guidance/guide.md"), "Follow the local guide.").unwrap();

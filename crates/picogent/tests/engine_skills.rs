@@ -48,14 +48,14 @@ fn write_skill(root: &Path, name: &str, frontmatter: &str, body: &str) {
     // The closing delimiter is part of the format, not decoration: frontmatter
     // that never closes has no boundary, and a parser that guesses where it
     // ended is a parser whose guess a test should never depend on.
-    std::fs::write(directory.join("SKILL.md"), format!("{frontmatter}\n---\n\n{body}\n")).unwrap();
+    std::fs::write(directory.join("SKILL.md"), format!("{frontmatter}\n+++\n\n{body}\n")).unwrap();
 }
 
 fn release_skill(root: &Path) -> PathBuf {
     write_skill(
         root,
         "release",
-        "---\nname: release\ndescription: Cut a release",
+        "+++\nname = 'release'\ndescription = 'Cut a release'",
         "Bump the version before tagging.",
     );
     root.to_path_buf()
@@ -156,7 +156,7 @@ fn the_prompt_does_not_grow_with_the_number_of_skills() {
         write_skill(
             dir.path(),
             &format!("filler-{index}"),
-            &format!("---\ndescription: Filler number {index}"),
+            &format!("+++\ndescription = 'Filler number {index}'"),
             &"detailed guidance that costs a great deal to send. ".repeat(40),
         );
     }
@@ -194,7 +194,7 @@ fn autoinvoke_false_keeps_the_body_in_the_prompt() {
     write_skill(
         dir.path(),
         "deploy",
-        "---\ndescription: Deploy\nautoinvoke: false",
+        "+++\ndescription = 'Deploy'\nautoinvoke = false",
         "Run the pipeline.",
     );
     let skills = neurust::session::discover_skills(

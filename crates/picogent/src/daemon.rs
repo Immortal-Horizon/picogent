@@ -4761,8 +4761,11 @@ mod tests {
             "model = 'provider/model'\ninstructions = ['notes.md']",
         )
         .expect("user config");
-        std::fs::write(config_dir.join("agents/reviewer.md"), "---\nname: Reviewer\n---\nReview.")
-            .expect("user agent asset");
+        std::fs::write(
+            config_dir.join("agents/reviewer.md"),
+            "+++\nname = 'Reviewer'\n+++\nReview.",
+        )
+        .expect("user agent asset");
         std::fs::write(config_dir.join("notes.md"), "User-level instructions.")
             .expect("user instruction asset");
         let identity = Arc::new(crate::identity::system_user_identity_at(

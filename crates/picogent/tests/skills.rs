@@ -29,7 +29,7 @@ fn write_skill(root: &std::path::Path, name: &str, description: &str, body: &str
     std::fs::create_dir_all(&directory).expect("skill directory");
     std::fs::write(
         directory.join("SKILL.md"),
-        format!("---\ndescription: {description}\n---\n\n{body}\n"),
+        format!("+++\ndescription = '{description}'\n+++\n\n{body}\n"),
     )
     .expect("SKILL.md");
 }
