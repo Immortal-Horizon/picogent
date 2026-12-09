@@ -3128,6 +3128,9 @@ mod tests {
         std::fs::create_dir(&azure).expect("Azure credential directory");
         std::fs::write(azure.join("accessTokens.json"), "access token")
             .expect("Azure access token cache");
+        let aws_sso = directory.path().join(".aws/sso/cache");
+        std::fs::create_dir_all(&aws_sso).expect("AWS SSO cache directory");
+        std::fs::write(aws_sso.join("token.json"), "refresh token").expect("AWS SSO token cache");
         std::fs::write(directory.path().join("notes.txt"), "ordinary file").expect("ordinary file");
 
         let grant = WorkspaceGrant::from_admitted_path(
@@ -3145,6 +3148,7 @@ mod tests {
         assert!(masked.contains(Path::new("/workspace/.ssh/id_ed25519")));
         assert!(masked.contains(Path::new("/workspace/.gnupg/private-keys-v1.d/key")));
         assert!(masked.contains(Path::new("/workspace/.azure/accessTokens.json")));
+        assert!(masked.contains(Path::new("/workspace/.aws/sso/cache/token.json")));
         assert!(masked.contains(Path::new("/workspace/.env")));
         assert_eq!(grant.approved_sensitive_paths, [PathBuf::from(".env")]);
         let container_plan = grant.container_plan().expect("container workspace plan");
@@ -3160,6 +3164,11 @@ mod tests {
             container_plan
                 .secret_masks
                 .contains(&PathBuf::from("/workspace/.azure/accessTokens.json"))
+        );
+        assert!(
+            container_plan
+                .secret_masks
+                .contains(&PathBuf::from("/workspace/.aws/sso/cache/token.json"))
         );
 
         let writable_plan = WorkspaceGrant::from_admitted_path(
