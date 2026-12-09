@@ -90,6 +90,7 @@ const FROZEN_NESTED_2_0_0: &[(&str, &[&str])] = &[
             "default_max_output_tokens",
             "max_output_tokens",
             "history_page_size",
+            "cache_breakpoints",
         ],
     ),
     ("retry", &["max_attempts", "base_backoff_ms", "max_backoff_ms"]),
@@ -327,6 +328,53 @@ fn the_schema_version_is_not_the_crate_version() {
     // A compile-time fact, so clippy is right that this wants to be a const
     // assertion rather than a runtime one.
     const { assert!(DATA_VERSION > 0, "schema version 0 means no migrations at all") };
+}
+
+#[test]
+fn the_checked_in_config_schema_matches_the_frozen_key_manifest() {
+    let root = workspace_root();
+    let schema_text = read(&root.join("schema/v2.0.0.json"));
+    let schema: serde_json::Value =
+        serde_json::from_str(&schema_text).expect("the checked-in config schema is valid JSON");
+
+    assert_eq!(schema["$schema"], "https://json-schema.org/draft/2020-12/schema");
+    assert_eq!(schema["$id"], "https://picogent.dev/schema/v2.0.0.json");
+    assert_eq!(schema["type"], "object");
+    assert_eq!(schema["additionalProperties"], false);
+
+    let properties = schema["properties"].as_object().expect("root properties");
+    let mut schema_keys = properties.keys().map(String::as_str).collect::<Vec<_>>();
+    let mut stable_keys = STABLE_KEYS.to_vec();
+    schema_keys.sort_unstable();
+    stable_keys.sort_unstable();
+    assert_eq!(schema_keys, stable_keys, "schema root keys differ from the frozen config keys");
+
+    for (section, expected_keys) in STABLE_NESTED_KEYS {
+        let reference = properties[*section]["$ref"]
+            .as_str()
+            .unwrap_or_else(|| panic!("schema section `{section}` must reference its definition"));
+        let definition = reference
+            .strip_prefix("#/$defs/")
+            .and_then(|name| schema["$defs"].get(name))
+            .unwrap_or_else(|| {
+                panic!("schema section `{section}` has an unresolved local reference")
+            });
+        let nested = definition["properties"]
+            .as_object()
+            .unwrap_or_else(|| panic!("schema section `{section}` has no properties"));
+        let mut schema_keys = nested.keys().map(String::as_str).collect::<Vec<_>>();
+        let mut stable_keys = expected_keys.to_vec();
+        schema_keys.sort_unstable();
+        stable_keys.sort_unstable();
+        assert_eq!(
+            schema_keys, stable_keys,
+            "schema section `{section}` differs from the frozen nested config keys"
+        );
+    }
+
+    let sample: toml::Value =
+        toml::from_str(&read(&root.join("picogent.toml"))).expect("sample config is valid TOML");
+    assert_eq!(sample["$schema"].as_str(), schema["$id"].as_str());
 }
 
 // There is deliberately no test here for "the schema version matches the number
