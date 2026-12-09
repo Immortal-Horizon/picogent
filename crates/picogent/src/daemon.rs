@@ -5007,6 +5007,52 @@ mod tests {
             second.store.session(shared_session_id).unwrap().unwrap().title.as_deref(),
             Some("second user's session")
         );
+
+        let definition = |owner: &str| neurust_store::scheduled_tasks::Definition {
+            id: "task_shared".to_owned(),
+            enabled: true,
+            config_json: format!(r#"{{"owner":"{owner}"}}"#),
+            next_fire_utc: Some(100),
+        };
+        first
+            .store
+            .activate_task_generation(1, vec![definition("first")], 1)
+            .expect("activate first user's task generation");
+        second
+            .store
+            .activate_task_generation(1, vec![definition("second")], 1)
+            .expect("activate second user's task generation");
+        let first_task = first.store.active_task_generation().unwrap().1.remove(0);
+        let second_task = second.store.active_task_generation().unwrap().1.remove(0);
+        assert_ne!(first_task.config_json, second_task.config_json);
+
+        let run = |owner: &str| neurust_store::scheduled_tasks::Run {
+            id: "run_shared".to_owned(),
+            task_id: "task_shared".to_owned(),
+            generation: 1,
+            occurrence_utc: 100,
+            state: neurust_store::scheduled_tasks::RunState::Queued,
+            created_at: 1,
+            session_id: None,
+            effective_policy_json: Some(format!(r#"{{"owner":"{owner}"}}"#)),
+            error: None,
+        };
+        assert!(
+            first.store.record_task_occurrence(run("first"), Some(200)).unwrap(),
+            "first user's scheduled run is stored"
+        );
+        assert!(
+            second.store.task_run("run_shared").unwrap().is_none(),
+            "first user's run ID must not resolve in the second user's database"
+        );
+        assert!(
+            second.store.record_task_occurrence(run("second"), Some(200)).unwrap(),
+            "second user can use the same run ID"
+        );
+        assert_ne!(
+            first.store.task_run("run_shared").unwrap().unwrap().effective_policy_json,
+            second.store.task_run("run_shared").unwrap().unwrap().effective_policy_json
+        );
     }
 
     #[cfg(unix)]
