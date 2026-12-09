@@ -88,6 +88,92 @@ fn sessions_json_is_valid_json() {
     assert!(parsed.as_array().is_some(), "expected an array: {parsed}");
 }
 
+/// Owns the state namespace for a daemon that was started through normal
+/// first-use client startup rather than by the test harness.
+struct AutoStartedDaemon {
+    binary: std::path::PathBuf,
+    cwd: std::path::PathBuf,
+    environment: Vec<(std::ffi::OsString, std::ffi::OsString)>,
+    stopped: bool,
+}
+
+impl AutoStartedDaemon {
+    fn new(dir: &tempfile::TempDir) -> Self {
+        let data = dir.path().join("data");
+        let config = dir.path().join("config");
+        std::fs::create_dir_all(&data).expect("data directory");
+        std::fs::create_dir_all(&config).expect("config directory");
+        let environment = test_daemon::environment([
+            ("PICOGENT_DATA", data.into_os_string()),
+            ("PICOGENT_CONFIG", config.into_os_string()),
+            ("PICOGENT_STATE", dir.path().join("state").into_os_string()),
+            ("PICOGENT_DB", dir.path().join("picogent.db").into_os_string()),
+            ("PICOGENT_LOG", std::ffi::OsString::new()),
+        ]);
+        Self { binary: binary(), cwd: dir.path().to_path_buf(), environment, stopped: false }
+    }
+
+    fn command(&self, args: &[&str]) -> std::process::Command {
+        let mut command = std::process::Command::new(&self.binary);
+        command.args(args).current_dir(&self.cwd);
+        for (key, value) in &self.environment {
+            command.env(key, value);
+        }
+        command
+            .env_remove("ANTHROPIC_API_KEY")
+            .env_remove("OPENAI_API_KEY")
+            .env_remove("GEMINI_API_KEY");
+        command
+    }
+
+    fn stop(&mut self) -> std::io::Result<Output> {
+        let output = self.command(&["daemon-stop"]).output()?;
+        if output.status.success() {
+            self.stopped = true;
+        }
+        Ok(output)
+    }
+}
+
+impl Drop for AutoStartedDaemon {
+    fn drop(&mut self) {
+        if !self.stopped {
+            match self.stop() {
+                Ok(output) if output.status.success() => {}
+                Ok(output) => eprintln!(
+                    "could not stop auto-started test daemon: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                ),
+                Err(error) => eprintln!("could not stop auto-started test daemon: {error}"),
+            }
+        }
+    }
+}
+
+#[test]
+fn first_client_call_starts_a_daemon_that_stays_until_stopped() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut daemon = AutoStartedDaemon::new(&dir);
+
+    let sessions =
+        daemon.command(&["sessions", "--format", "json"]).output().expect("first client call");
+    assert!(sessions.status.success(), "{}", stderr(&sessions));
+    assert!(
+        serde_json::from_slice::<serde_json::Value>(&sessions.stdout)
+            .expect("JSON session list")
+            .is_array()
+    );
+
+    let status = daemon.command(&["daemon-status"]).output().expect("daemon status");
+    assert!(status.status.success(), "{}", stderr(&status));
+
+    let stopped = daemon.stop().expect("stop auto-started daemon");
+    assert!(stopped.status.success(), "{}", stderr(&stopped));
+
+    let status = daemon.command(&["daemon-status"]).output().expect("daemon status after stop");
+    assert!(!status.status.success(), "daemon remained reachable after daemon-stop");
+}
+
 #[test]
 fn unknown_session_is_an_error_not_a_panic() {
     let output = run(&["session", "ses_does_not_exist"]);
