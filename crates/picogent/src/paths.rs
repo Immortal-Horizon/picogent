@@ -47,13 +47,9 @@ pub fn config_dir_for_home(home: &std::path::Path) -> PathBuf {
 /// The administrator-owned configuration directory shared by Picogent users.
 #[must_use]
 pub fn system_config_dir() -> PathBuf {
-    #[cfg(target_os = "freebsd")]
+    #[cfg(unix)]
     {
         PathBuf::from("/usr/local/etc/picogent")
-    }
-    #[cfg(target_os = "macos")]
-    {
-        PathBuf::from("/Library/Application Support/picogent")
     }
     #[cfg(windows)]
     {
@@ -61,10 +57,6 @@ pub fn system_config_dir() -> PathBuf {
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"))
             .join("picogent")
-    }
-    #[cfg(all(unix, not(any(target_os = "freebsd", target_os = "macos"))))]
-    {
-        PathBuf::from("/etc/picogent")
     }
 }
 
@@ -196,9 +188,9 @@ mod tests {
         assert!(system_socket_path().ends_with(PathBuf::from("picogent").join("daemon.sock")));
     }
 
-    #[cfg(target_os = "freebsd")]
+    #[cfg(unix)]
     #[test]
-    fn freebsd_system_config_uses_local_etc() {
+    fn unix_system_config_uses_shared_local_etc() {
         assert_eq!(system_config_dir(), PathBuf::from("/usr/local/etc/picogent"));
     }
 

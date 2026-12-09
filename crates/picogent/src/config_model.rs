@@ -2299,7 +2299,7 @@ mod tests {
         let layers = vec![
             ConfigLayer {
                 area: ConfigArea::System,
-                path: PathBuf::from("/etc/picogent/picogent.toml"),
+                path: crate::paths::system_config_dir().join("picogent.toml"),
                 values: toml_config_value(&json!({"security":{"allowed_tools":["read"]}})).unwrap(),
                 contents: String::new(),
             },

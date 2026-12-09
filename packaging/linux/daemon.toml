@@ -1,4 +1,4 @@
-# Install as root at /etc/picogent/daemon.toml.
+# Install as root at /usr/local/etc/picogent/daemon.toml.
 # The group must exist and must match Group= in picogent.service.
 allowed_group = "picogent"
 

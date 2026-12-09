@@ -9,7 +9,7 @@ enabling either unit.
 
 Create the dedicated `picogent` service account and the `picogent` client
 group. Add only approved users to the client group. Install
-`packaging/linux/daemon.toml` as `/etc/picogent/daemon.toml`, owned by root and
+`packaging/linux/daemon.toml` as `/usr/local/etc/picogent/daemon.toml`, owned by root and
 not writable by group or other. The configured `allowed_group` must exist; the
 sample uses `picogent`, which must match `Group=` in `picogent.service`.
 
@@ -17,7 +17,7 @@ Install and start the unit:
 
 ```sh
 sudo install -D -m 0644 packaging/linux/picogent.service /etc/systemd/system/picogent.service
-sudo install -D -m 0644 packaging/linux/daemon.toml /etc/picogent/daemon.toml
+sudo install -D -m 0644 packaging/linux/daemon.toml /usr/local/etc/picogent/daemon.toml
 sudo systemctl daemon-reload
 sudo systemctl enable --now picogent.service
 ```
