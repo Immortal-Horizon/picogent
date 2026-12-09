@@ -1,12 +1,10 @@
-//! Process-wide wiring, shared by every front end.
+//! Runtime wiring for daemon-owned workspaces and UI clients.
 //!
-//! One config, one store handle, one event bus, one tool registry, one set of
-//! discovered skills and commands. The terminal interface and the headless
-//! commands are two views of this, not two wirings of it.
-//!
-//! Commands must not open their own database: two handles mean two databases,
-//! and saved permissions or sessions written through one are invisible to the
-//! other.
+//! [`Runtime`] is the agent runtime created and held by the daemon for each
+//! workspace. It owns the store handle, event bus, tool registry, sessions,
+//! permissions, and discovered agent assets. UI processes use [`UiRuntime`],
+//! which contains presentation state and communicates with the daemon through
+//! IPC; it does not construct an agent runtime or open the session database.
 
 use crate::config_model::ConfigWalk;
 use crate::settings::Settings;
@@ -119,32 +117,13 @@ impl FrontEnd {
     }
 }
 
-/// Everything a front end needs, and nothing it does not.
+/// The daemon-owned agent runtime for one workspace.
 ///
-/// One config, one store, one event bus, one tool registry, one set of
-/// discovered skills and commands. The terminal interface and the headless
-/// commands are two views of this, not two wirings of it — which is how the two
-/// came to disagree about the tool set before they shared one.
+/// The daemon builds one runtime per workspace and keeps it alive independently
+/// of attached UIs. It owns the session manager, permissions, tools, skills,
+/// commands, provider registry, and store handle. Client processes should use
+/// [`UiRuntime`] and daemon IPC instead of constructing this runtime.
 ///
-/// # Examples
-///
-/// The runtime opens the database Picogent uses, so this example is compiled
-/// but not run: a test must not touch the reader's own sessions.
-///
-/// ```no_run
-/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
-/// use picogent::runtime::{FrontEnd, Runtime};
-///
-/// let tokio = tokio::runtime::Runtime::new()?;
-/// let runtime = tokio.block_on(Runtime::new(
-///     std::path::PathBuf::from("/w"),
-///     FrontEnd::Headless(neurust::permission::Mode::DenyAll),
-/// ))?;
-///
-/// assert!(!runtime.skills().is_empty() || runtime.skills().is_empty());
-/// # Ok(())
-/// # }
-/// ```
 pub struct Runtime {
     /// The workspace this runtime acts on.
     pub cwd: PathBuf,
