@@ -24,6 +24,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Patch the pinned Neurust development snapshot
+        shell: bash
+        run: sh .github/scripts/patch-neurust.sh
+
       - name: Install the pinned toolchain
         # `rust-toolchain.toml` is not present, so CI exercises current stable.
         # The declared minimum is covered by the separate `msrv` job, which is
@@ -54,6 +58,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+
+      - name: Patch the pinned Neurust development snapshot
+        run: sh .github/scripts/patch-neurust.sh
 
       - name: Install the pinned toolchain
         run: |
@@ -103,9 +110,10 @@ jobs:
         with:
           release: "15.1"
           mem: 8192
-          prepare: pkg install -y rust
+          prepare: pkg install -y rust git
           run: |
             export RUSTFLAGS='-D warnings'
+            sh .github/scripts/patch-neurust.sh
             cargo check --workspace --all-targets --locked
             cargo test --workspace --locked --no-fail-fast
             cargo test -p picogent --test bsd_sandbox_boundary \
@@ -122,9 +130,10 @@ jobs:
         with:
           release: "8.0"
           mem: 8192
-          prepare: pkg_add rust
+          prepare: pkg_add rust git
           run: |
             export RUSTFLAGS='-D warnings'
+            sh .github/scripts/patch-neurust.sh
             cargo check --workspace --all-targets --locked
             cargo test --workspace --locked --no-fail-fast
 
@@ -180,6 +189,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Patch the pinned Neurust development snapshot
+        run: sh .github/scripts/patch-neurust.sh
       - name: Install the pinned toolchain
         run: |
           rustup toolchain install stable --profile minimal
@@ -197,6 +208,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Patch the pinned Neurust development snapshot
+        run: sh .github/scripts/patch-neurust.sh
       - name: Install the declared MSRV
         run: |
           rustup toolchain install 1.98 --profile minimal
