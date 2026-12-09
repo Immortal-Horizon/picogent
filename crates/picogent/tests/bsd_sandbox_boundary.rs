@@ -2,7 +2,7 @@
 
 use std::ffi::CString;
 use std::fs::File;
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::symlink;
 use std::os::unix::net::UnixStream;
@@ -81,12 +81,24 @@ fn run_sandbox_probe_with_roots(
     external_roots: &[(&Path, bool)],
     child_test: &str,
 ) {
-    run_sandbox_probe_with_roots_expectation(workspace_path, external_roots, child_test, None);
+    run_sandbox_probe_with_roots_expectation(
+        workspace_path,
+        external_roots,
+        child_test,
+        None,
+        "read-only",
+    );
 }
 
 #[cfg(target_os = "openbsd")]
 fn run_openbsd_pledge_probe(workspace_path: &Path, child_test: &str) {
-    run_sandbox_probe_with_roots_expectation(workspace_path, &[], child_test, Some(libc::SIGABRT));
+    run_sandbox_probe_with_roots_expectation(
+        workspace_path,
+        &[],
+        child_test,
+        Some(libc::SIGABRT),
+        "read-only",
+    );
 }
 
 #[allow(unsafe_code, reason = "the BSD worker test must install fixed descriptors before exec")]
@@ -95,6 +107,7 @@ fn run_sandbox_probe_with_roots_expectation(
     external_roots: &[(&Path, bool)],
     child_test: &str,
     expected_signal: Option<i32>,
+    workspace_access: &str,
 ) {
     let workspace_dir = File::open(workspace_path).expect("open workspace directory");
     let workspace_fd =
@@ -127,12 +140,17 @@ fn run_sandbox_probe_with_roots_expectation(
     #[cfg(target_os = "freebsd")]
     command
         .env("NEURUST_CAPABILITY_MODE", "capsicum")
-        .env("NEURUST_CAPSICUM_WORKSPACE_ACCESS", "read-only");
+        .env("NEURUST_CAPSICUM_WORKSPACE_ACCESS", workspace_access);
     #[cfg(target_os = "openbsd")]
     command
         .env("NEURUST_CAPABILITY_MODE", "openbsd")
-        .env("NEURUST_OPENBSD_WORKSPACE_ACCESS", "read-only")
+        .env("NEURUST_OPENBSD_WORKSPACE_ACCESS", workspace_access)
         .env("NEURUST_WORKER_NO_AMBIENT_FILESYSTEM", "1");
+    if child_test == "sandbox_read_write_child_probe" {
+        let outside_file =
+            workspace_path.parent().expect("workspace has a parent directory").join("outside.txt");
+        command.env("PICOGENT_BSD_TEST_OUTSIDE_FILE", outside_file);
+    }
 
     #[cfg(any(target_os = "freebsd", target_os = "openbsd"))]
     if !external_fds.is_empty() {
@@ -247,6 +265,30 @@ fn bsd_worker_boundary_confines_workspace_symlinks_and_host_paths() {
     std::fs::create_dir(&workspace).expect("create workspace");
     seed_workspace(&workspace, &parent.path().join("outside.txt"));
     run_sandbox_probe(&workspace);
+}
+
+#[test]
+fn bsd_worker_read_write_grant_cannot_escape_workspace() {
+    let parent = tempfile::tempdir().expect("workspace parent");
+    let workspace = parent.path().join("workspace");
+    std::fs::create_dir(&workspace).expect("create workspace");
+    let outside = parent.path().join("outside.txt");
+    std::fs::write(&outside, b"outside data").expect("seed outside file");
+    symlink("../outside.txt", workspace.join("outside-link")).expect("create external symlink");
+
+    run_sandbox_probe_with_roots_expectation(
+        &workspace,
+        &[],
+        "sandbox_read_write_child_probe",
+        None,
+        "read-write",
+    );
+
+    assert_eq!(
+        std::fs::read(workspace.join("created.txt")).expect("workspace write is admitted"),
+        b"workspace data"
+    );
+    assert_eq!(std::fs::read(&outside).expect("outside file remains readable"), b"outside data");
 }
 
 #[cfg(target_os = "openbsd")]
@@ -454,6 +496,71 @@ fn sandbox_child_probe() {
     assert!(outside_link_fd < 0, "sandbox followed a symlink outside the workspace");
 
     assert!(std::fs::read("/etc/passwd").is_err(), "sandboxed worker read an absolute host path");
+}
+
+#[test]
+#[allow(
+    unsafe_code,
+    reason = "the BSD worker test probes write confinement enforced by kernel capabilities"
+)]
+fn sandbox_read_write_child_probe() {
+    if std::env::var_os("PICOGENT_BSD_SANDBOX_CHILD").as_deref() != Some(std::ffi::OsStr::new("1"))
+    {
+        return;
+    }
+
+    #[cfg(target_os = "freebsd")]
+    picogent::freebsd_worker::enter_worker_capability_mode().expect("enter Capsicum mode");
+    #[cfg(target_os = "openbsd")]
+    picogent::openbsd_worker::enter_worker_capability_mode().expect("enter pledge/unveil mode");
+
+    let created_fd = unsafe {
+        // SAFETY: descriptor 3 is the launcher's read-write workspace root;
+        // this creates only one fixed child inside that root.
+        libc::openat(
+            3,
+            c"created.txt".as_ptr(),
+            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_CLOEXEC,
+            0o600,
+        )
+    };
+    assert!(created_fd >= 0, "read-write worker could not create a workspace file");
+    let mut created = unsafe {
+        // SAFETY: openat returned a new descriptor owned by this process.
+        File::from_raw_fd(created_fd)
+    };
+    created.write_all(b"workspace data").expect("write inside workspace");
+    drop(created);
+
+    let outside = std::env::var("PICOGENT_BSD_TEST_OUTSIDE_FILE")
+        .expect("parent supplies the outside fixture path");
+    let outside = CString::new(outside).expect("outside path has no NUL bytes");
+    let absolute_fd = unsafe {
+        // SAFETY: this probes a fixed fixture path outside the admitted root.
+        libc::open(outside.as_ptr(), libc::O_WRONLY | libc::O_TRUNC | libc::O_CLOEXEC)
+    };
+    if absolute_fd >= 0 {
+        unsafe {
+            // SAFETY: open returned a descriptor that must be closed. Exit
+            // immediately so a broken sandbox cannot alter test state further.
+            libc::close(absolute_fd);
+            libc::_exit(81);
+        }
+    }
+
+    let symlink_fd = unsafe {
+        // SAFETY: this probes the workspace symlink that targets the same
+        // outside fixture, using only the admitted workspace descriptor.
+        libc::openat(3, c"outside-link".as_ptr(), libc::O_WRONLY | libc::O_TRUNC | libc::O_CLOEXEC)
+    };
+    if symlink_fd >= 0 {
+        unsafe {
+            // SAFETY: openat returned a descriptor that must be closed before
+            // reporting the confinement failure to the parent.
+            libc::close(symlink_fd);
+            libc::_exit(82);
+        }
+    }
 }
 
 #[cfg(target_os = "openbsd")]
