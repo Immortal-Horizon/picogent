@@ -2812,6 +2812,117 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[ignore = "requires verified Bubblewrap and delegated cgroup v2 controllers"]
+    async fn bubblewrap_worker_is_cgroup_limited_and_descendants_are_reaped() {
+        use tokio::io::{AsyncBufReadExt, BufReader};
+
+        let bwrap = VerifiedBubblewrap::discover_and_verify()
+            .await
+            .expect("host must provide verified Bubblewrap namespaces");
+        let limits = WorkerLimits {
+            memory_bytes: 128 * 1024 * 1024,
+            process_count: 8,
+            timeout: Duration::from_secs(30),
+            output_bytes: 4096,
+        }
+        .validate()
+        .expect("integration limits are valid");
+        let cgroup = CgroupLease::create(limits).expect("delegated memory and pids cgroup");
+        let cgroup_path = cgroup.path.clone();
+
+        let host_temp =
+            tempfile::Builder::new().tempfile_in("/tmp").expect("host-only marker under host /tmp");
+        let marker_name = host_temp
+            .path()
+            .file_name()
+            .and_then(|name| name.to_str())
+            .expect("temporary file name is UTF-8");
+        let script = format!(
+            "test ! -r /tmp/{marker_name} || exit 41; echo WORKSPACE_HIDDEN; /usr/bin/sleep 60 & wait"
+        );
+        let mut args = [
+            "--die-with-parent",
+            "--new-session",
+            "--unshare-all",
+            "--clearenv",
+            "--proc",
+            "/proc",
+            "--dev",
+            "/dev",
+            "--tmpfs",
+            "/tmp",
+        ]
+        .into_iter()
+        .map(std::ffi::OsString::from)
+        .collect::<Vec<_>>();
+        append_runtime_mounts(&mut args);
+        args.extend(["--", "/usr/bin/sh", "-c", &script].into_iter().map(std::ffi::OsString::from));
+
+        let mut worker = spawn_gated(
+            SandboxCommand { program: bwrap.0.clone(), args, inherited_fds: Vec::new() },
+            cgroup,
+        )
+        .await
+        .expect("worker must enter its delegated cgroup before starting");
+        assert_eq!(
+            std::fs::read_to_string(cgroup_path.join("memory.max")).unwrap().trim(),
+            limits.memory_bytes.to_string()
+        );
+        assert_eq!(
+            std::fs::read_to_string(cgroup_path.join("pids.max")).unwrap().trim(),
+            limits.cgroup_process_limit().to_string()
+        );
+
+        let stdout = worker.take_stdout().expect("worker stdout pipe");
+        let mut stdout = BufReader::new(stdout);
+        let mut boundary_result = String::new();
+        tokio::time::timeout(Duration::from_secs(5), stdout.read_line(&mut boundary_result))
+            .await
+            .expect("worker boundary check deadline")
+            .expect("read worker boundary result");
+        assert_eq!(boundary_result.trim(), "WORKSPACE_HIDDEN");
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let sleeper = loop {
+            let process_ids = std::fs::read_to_string(cgroup_path.join("cgroup.procs"))
+                .expect("read worker cgroup membership")
+                .lines()
+                .map(str::to_owned)
+                .collect::<Vec<_>>();
+            assert!(!process_ids.is_empty(), "the worker and its descendant must be in the cgroup");
+            assert!(process_ids.len() <= limits.cgroup_process_limit() as usize);
+
+            if let Some(sleeper) = process_ids.iter().find(|pid| {
+                std::fs::read_to_string(format!("/proc/{pid}/comm"))
+                    .is_ok_and(|name| name.trim() == "sleep")
+            }) {
+                break sleeper.clone();
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the child process must appear inside the worker cgroup"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+
+        drop(stdout);
+        worker.terminate_and_reap().await.expect("termination must empty and remove the cgroup");
+        assert!(!cgroup_path.exists(), "the empty worker cgroup must be removed");
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while std::path::Path::new("/proc").join(&sleeper).exists()
+            && tokio::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            !std::path::Path::new("/proc").join(sleeper).exists(),
+            "sandbox descendants must not survive lease cleanup"
+        );
+    }
+
     #[test]
     fn cgroup_mount_parser_supports_delegated_mount_roots_and_escaped_paths() {
         let mountinfo = "29 23 0:26 /user.slice/user-1000.slice /sys/fs/cgroup/user.slice/user-1000.slice rw,nosuid,nodev - cgroup2 cgroup rw";
