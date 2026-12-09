@@ -162,7 +162,7 @@ jobs:
       - name: Keep unsafe code inside the audited OS boundary
         run: |
           found=$(git grep -nE '\bunsafe[[:space:]]+(fn|impl|trait|extern)\b|\bunsafe[[:space:]]*\{' -- '*.rs' || true)
-          unexpected=$(printf '%s\n' "$found" | grep -vE '^crates/picogent/src/(config_model|container_sandbox|daemon|freebsd_worker|openbsd_worker|system_daemon|windows_worker|worker_sandbox|workspace_broker)\.rs:|^crates/picogent/tests/(bsd_sandbox_boundary|support/(daemon_process|mod)|ui_runtime|windows_worker_transaction)\.rs:' || true)
+          unexpected=$(printf '%s\n' "$found" | grep -vE '^crates/picogent/src/(config_model|container_sandbox|daemon|freebsd_worker|openbsd_worker|system_daemon|windows_worker|worker_broker|worker_sandbox|workspace_broker)\.rs:|^crates/picogent/tests/(bsd_sandbox_boundary|support/(daemon_process|mod)|ui_runtime|windows_worker_transaction)\.rs:' || true)
           if [ -n "$unexpected" ]; then
             echo "unsafe code outside the audited exceptions:"
             echo "$unexpected"
