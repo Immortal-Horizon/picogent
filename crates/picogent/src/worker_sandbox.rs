@@ -1343,65 +1343,44 @@ pub(crate) async fn spawn_gated(
     command_plan: SandboxCommand,
     cgroup: CgroupLease,
 ) -> Result<GatedWorker, String> {
-    use std::io::{Read, Write};
-    use std::os::fd::{AsRawFd, FromRawFd};
-    use std::os::unix::net::UnixStream;
     use std::os::unix::process::CommandExt;
     use std::process::Stdio;
+    use tokio::io::AsyncWriteExt;
     use tokio::process::Command;
 
-    let (mut release, blocked) =
-        UnixStream::pair().map_err(|error| format!("cannot create worker start gate: {error}"))?;
-    let blocked_fd = blocked.as_raw_fd();
-    let release_fd = release.as_raw_fd();
-    let mut command = Command::new(command_plan.program);
+    let inherited_fds = command_plan.inherited_fds;
+    let mut command = Command::new("/bin/sh");
+    let gate_script = "IFS= read -r gate_release || exit 125; [ \"$gate_release\" = go ] || exit 125; exec \"$@\"";
     command
+        .arg("-c")
+        .arg(gate_script)
+        .arg("picogent-worker-gate")
+        .arg(command_plan.program)
         .args(command_plan.args)
         .env_clear()
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    if !command_plan.inherited_fds.is_empty() {
-        let inherited_fds = command_plan.inherited_fds.clone();
-        // SAFETY: the descriptor list contains only daemon-opened O_PATH file
-        // handles; setting FD_CLOEXEC on their duplicates preserves them across
-        // this launcher exec, while the worker process is placed in its cgroup
-        // before the gate releases. The hook only mutates those private flags.
-        unsafe {
-            command.as_std_mut().pre_exec(move || {
-                for fd in &inherited_fds {
-                    // SAFETY: each raw descriptor is owned by `command_plan`
-                    // and remains open through spawn; F_GETFD/F_SETFD operate
-                    // on that valid descriptor and do not retain the pointer.
-                    let flags = libc::fcntl(*fd, libc::F_GETFD);
-                    if flags < 0 || libc::fcntl(*fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) < 0 {
-                        return Err(std::io::Error::last_os_error());
-                    }
-                }
-                Ok(())
-            });
-        }
-    }
-    // SAFETY: this child hook performs one blocking read from an already-open
-    // private socket. It allocates no memory and does not access shared state.
+    // SAFETY: this child hook adjusts close-on-exec flags on daemon-owned file
+    // descriptors only. It performs no allocation and does not wait; the shell
+    // gate blocks on its piped stdin after exec returns control to the parent,
+    // which can then attach the process to its cgroup.
     unsafe {
         command.as_std_mut().pre_exec(move || {
-            // Close the child's copy of the writer so parent death becomes an
-            // EOF at the gate instead of leaving a blocked pre-exec child.
-            drop(UnixStream::from_raw_fd(release_fd));
-            let mut gate = std::mem::ManuallyDrop::new(UnixStream::from_raw_fd(blocked_fd));
-            let mut release_byte = [0_u8; 1];
-            match gate.read(&mut release_byte) {
-                Ok(1) if release_byte[0] == 1 => Ok(()),
-                _ => Err(std::io::Error::from_raw_os_error(125)),
+            for fd in &inherited_fds {
+                let flags = libc::fcntl(*fd, libc::F_GETFD);
+                if flags < 0 || libc::fcntl(*fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
             }
+
+            Ok(())
         });
     }
 
     let mut child =
         command.spawn().map_err(|error| format!("cannot start Bubblewrap worker: {error}"))?;
-    drop(blocked);
 
     let Some(pid) = child.id() else {
         let error =
@@ -1412,7 +1391,15 @@ pub(crate) async fn spawn_gated(
     if let Err(error) = cgroup.attach_gated_pid(pid) {
         return Err(cleanup_failed_spawn(&mut child, cgroup, error).await);
     }
-    if let Err(error) = release.write_all(&[1]) {
+    let Some(stdin) = child.stdin.as_mut() else {
+        return Err(cleanup_failed_spawn(
+            &mut child,
+            cgroup,
+            "sandbox worker start gate has no stdin pipe".to_owned(),
+        )
+        .await);
+    };
+    if let Err(error) = stdin.write_all(b"go\n").await {
         return Err(cleanup_failed_spawn(
             &mut child,
             cgroup,
@@ -1420,7 +1407,6 @@ pub(crate) async fn spawn_gated(
         )
         .await);
     }
-    drop(release);
     Ok(GatedWorker { child, cgroup: Some(cgroup) })
 }
 
@@ -2449,6 +2435,7 @@ fn append_runtime_mounts(args: &mut Vec<std::ffi::OsString>) {
     // layouts. Destinations are constants; callers cannot add mounts.
     for root in ["/usr", "/bin", "/sbin", "/lib", "/lib64"] {
         if Path::new(root).exists() {
+            args.extend(["--dir".into(), root.into()]);
             args.extend(["--ro-bind".into(), root.into(), root.into()]);
         }
     }
@@ -2493,6 +2480,30 @@ mod tests {
             append_cleanup_failure("worker call timed out".into(), Ok(()), "shutdown failed"),
             "worker call timed out"
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn bubblewrap_runtime_mountpoints_exist_before_binding() {
+        let mut args = Vec::new();
+        append_runtime_mounts(&mut args);
+
+        for root in ["/usr", "/bin", "/sbin", "/lib", "/lib64"] {
+            if !Path::new(root).exists() {
+                continue;
+            }
+            let directory = args
+                .windows(2)
+                .position(|pair| pair[0] == "--dir" && pair[1] == root)
+                .unwrap_or_else(|| panic!("Bubblewrap does not create mountpoint {root}"));
+            let bind = args
+                .windows(3)
+                .position(|triple| {
+                    triple[0] == "--ro-bind" && triple[1] == root && triple[2] == root
+                })
+                .unwrap_or_else(|| panic!("Bubblewrap does not bind runtime path {root}"));
+            assert!(directory < bind, "Bubblewrap binds {root} before creating its mountpoint");
+        }
     }
 
     #[cfg(target_os = "linux")]
@@ -2872,7 +2883,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires verified Bubblewrap and delegated cgroup v2 controllers"]
     async fn bubblewrap_worker_enforces_workspace_and_cgroup_limits_and_reaps_descendants() {
-        use tokio::io::{AsyncBufReadExt, BufReader};
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 
         let bwrap = VerifiedBubblewrap::discover_and_verify()
             .await
@@ -2911,6 +2922,7 @@ test "$(/usr/bin/cat /workspace/visible.txt)" = workspace-visible || exit 42
 test ! -r /workspace/escape || exit 43
 /usr/bin/touch /workspace/write-denied 2>/dev/null && exit 44
 echo WORKSPACE_BOUND
+/usr/bin/sleep 60 &
 /usr/bin/sh -c 'i=0; while [ "$i" -lt 32 ]; do /usr/bin/sleep 60 & i=$((i + 1)); done; wait' &
 wait"#
         );
@@ -2964,7 +2976,17 @@ wait"#
                 .lines()
                 .map(str::to_owned)
                 .collect::<Vec<_>>();
-            assert!(!process_ids.is_empty(), "the worker and its descendant must be in the cgroup");
+            if process_ids.is_empty() {
+                let status = worker.child.try_wait();
+                let mut stderr = String::new();
+                if let Some(mut reader) = worker.take_stderr() {
+                    let _ = reader.read_to_string(&mut stderr).await;
+                }
+                panic!(
+                    "worker cgroup is empty; events: {}; launcher status: {status:?}; stderr: {stderr}",
+                    std::fs::read_to_string(cgroup_path.join("cgroup.events")).unwrap_or_default(),
+                );
+            }
             assert!(process_ids.len() <= limits.cgroup_process_limit() as usize);
 
             let sleepers = process_ids
