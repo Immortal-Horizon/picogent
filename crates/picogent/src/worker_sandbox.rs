@@ -3002,6 +3002,74 @@ wait"#
         }
     }
 
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[ignore = "requires verified Bubblewrap and delegated cgroup v2 controllers"]
+    async fn bubblewrap_worker_is_killed_when_memory_limit_is_exceeded() {
+        let bwrap = VerifiedBubblewrap::discover_and_verify()
+            .await
+            .expect("host must provide verified Bubblewrap namespaces");
+        let limits = WorkerLimits {
+            memory_bytes: 128 * 1024 * 1024,
+            process_count: 8,
+            timeout: Duration::from_secs(30),
+            output_bytes: 4096,
+        }
+        .validate()
+        .expect("integration limits are valid");
+        let cgroup = CgroupLease::create(limits).expect("delegated memory and pids cgroup");
+        let cgroup_path = cgroup.path.clone();
+        let mut args = [
+            "--die-with-parent",
+            "--new-session",
+            "--unshare-all",
+            "--clearenv",
+            "--proc",
+            "/proc",
+            "--dev",
+            "/dev",
+            "--tmpfs",
+            "/tmp",
+        ]
+        .into_iter()
+        .map(std::ffi::OsString::from)
+        .collect::<Vec<_>>();
+        append_runtime_mounts(&mut args);
+        args.extend(
+            ["--", "/usr/bin/dd", "if=/dev/zero", "of=/tmp/memory-pressure", "bs=1M", "count=256"]
+                .into_iter()
+                .map(std::ffi::OsString::from),
+        );
+        let mut worker = spawn_gated(
+            SandboxCommand { program: bwrap.0.clone(), args, inherited_fds: Vec::new() },
+            cgroup,
+        )
+        .await
+        .expect("worker must enter its delegated cgroup before starting");
+
+        assert_eq!(
+            std::fs::read_to_string(cgroup_path.join("memory.max")).unwrap().trim(),
+            limits.memory_bytes.to_string()
+        );
+        let status = tokio::time::timeout(Duration::from_secs(10), worker.child.wait())
+            .await
+            .expect("memory pressure must resolve within the test deadline")
+            .expect("wait for the OOM-killed worker");
+        let oom_kills = std::fs::read_to_string(cgroup_path.join("memory.events"))
+            .expect("read memory-limit events")
+            .lines()
+            .find_map(|line| {
+                let (event, count) = line.split_once(' ')?;
+                if event == "oom_kill" { count.parse::<u64>().ok() } else { None }
+            })
+            .unwrap_or_default();
+        worker.terminate_and_reap().await.expect("OOM cleanup must empty and remove the cgroup");
+
+        assert!(!status.success(), "memory pressure must terminate the worker cgroup");
+        assert!(oom_kills > 0, "the kernel must record an OOM kill for the worker cgroup");
+        assert!(!cgroup_path.exists(), "the empty worker cgroup must be removed");
+    }
+
     #[test]
     fn cgroup_mount_parser_supports_delegated_mount_roots_and_escaped_paths() {
         let mountinfo = "29 23 0:26 /user.slice/user-1000.slice /sys/fs/cgroup/user.slice/user-1000.slice rw,nosuid,nodev - cgroup2 cgroup rw";
