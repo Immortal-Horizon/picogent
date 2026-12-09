@@ -74,7 +74,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y bubblewrap
 
-      - name: Exercise Bubblewrap and delegated cgroup cleanup
+      - name: Verify Bubblewrap workspace boundaries and delegated cgroup cleanup
         run: |
           sudo systemd-run --wait --pipe --collect \
             --property=Type=exec \
@@ -84,7 +84,7 @@ jobs:
             --setenv=HOME="$HOME" \
             --setenv=PATH="$PATH" \
             "$(command -v cargo)" test -p picogent --lib \
-            worker_sandbox::tests::bubblewrap_worker_is_cgroup_limited_and_descendants_are_reaped \
+            worker_sandbox::tests::bubblewrap_worker_enforces_workspace_and_cgroup_limits_and_reaps_descendants \
             -- --ignored --exact
 
       - name: Verify repository metadata stays inside Bubblewrap

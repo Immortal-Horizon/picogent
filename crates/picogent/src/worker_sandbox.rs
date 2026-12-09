@@ -2856,7 +2856,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[tokio::test]
     #[ignore = "requires verified Bubblewrap and delegated cgroup v2 controllers"]
-    async fn bubblewrap_worker_is_cgroup_limited_and_descendants_are_reaped() {
+    async fn bubblewrap_worker_enforces_workspace_and_cgroup_limits_and_reaps_descendants() {
         use tokio::io::{AsyncBufReadExt, BufReader};
 
         let bwrap = VerifiedBubblewrap::discover_and_verify()
@@ -2880,8 +2880,24 @@ mod tests {
             .file_name()
             .and_then(|name| name.to_str())
             .expect("temporary file name is UTF-8");
+        let host_workspace = tempfile::tempdir().expect("host workspace root");
+        let workspace = host_workspace.path().join("workspace");
+        std::fs::create_dir(&workspace).expect("create workspace");
+        std::fs::write(workspace.join("visible.txt"), "workspace-visible")
+            .expect("workspace marker");
+        let outside = host_workspace.path().join("outside-secret.txt");
+        std::fs::write(&outside, "outside-secret").expect("outside marker");
+        std::os::unix::fs::symlink(&outside, workspace.join("escape"))
+            .expect("workspace escape symlink");
+        let workspace = workspace.canonicalize().expect("canonical workspace");
         let script = format!(
-            "test ! -r /tmp/{marker_name} || exit 41; echo WORKSPACE_HIDDEN; /usr/bin/sleep 60 & wait"
+            r#"test ! -r /tmp/{marker_name} || exit 41
+test "$(/usr/bin/cat /workspace/visible.txt)" = workspace-visible || exit 42
+test ! -r /workspace/escape || exit 43
+/usr/bin/touch /workspace/write-denied 2>/dev/null && exit 44
+echo WORKSPACE_BOUND
+/usr/bin/sleep 60 &
+wait"#
         );
         let mut args = [
             "--die-with-parent",
@@ -2899,6 +2915,7 @@ mod tests {
         .map(std::ffi::OsString::from)
         .collect::<Vec<_>>();
         append_runtime_mounts(&mut args);
+        args.extend(["--ro-bind".into(), workspace.as_os_str().to_owned(), "/workspace".into()]);
         args.extend(["--", "/usr/bin/sh", "-c", &script].into_iter().map(std::ffi::OsString::from));
 
         let mut worker = spawn_gated(
@@ -2923,7 +2940,7 @@ mod tests {
             .await
             .expect("worker boundary check deadline")
             .expect("read worker boundary result");
-        assert_eq!(boundary_result.trim(), "WORKSPACE_HIDDEN");
+        assert_eq!(boundary_result.trim(), "WORKSPACE_BOUND");
 
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         let sleeper = loop {
@@ -2951,6 +2968,11 @@ mod tests {
         drop(stdout);
         worker.terminate_and_reap().await.expect("termination must empty and remove the cgroup");
         assert!(!cgroup_path.exists(), "the empty worker cgroup must be removed");
+        assert!(!workspace.join("write-denied").exists(), "read-only workspace was modified");
+        assert_eq!(
+            std::fs::read_to_string(&outside).expect("outside marker remains available"),
+            "outside-secret"
+        );
 
         let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
         while std::path::Path::new("/proc").join(&sleeper).exists()
