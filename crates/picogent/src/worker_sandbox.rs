@@ -1616,9 +1616,14 @@ fn create_registered_delegated_run_root() -> Result<(PathBuf, PathBuf), String> 
 /// The private recovery records bind cleanup to this Picogent state directory.
 #[cfg(target_os = "linux")]
 pub(crate) async fn recover_orphaned_worker_cgroups() -> Result<usize, String> {
+    recover_orphaned_worker_cgroups_for_state_dir(&crate::paths::state_dir()).await
+}
+
+#[cfg(target_os = "linux")]
+async fn recover_orphaned_worker_cgroups_for_state_dir(state_dir: &Path) -> Result<usize, String> {
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 
-    let marker_dir = worker_cgroup_record_dir()?;
+    let marker_dir = worker_cgroup_record_dir_for_state_dir(state_dir)?;
     let metadata = match std::fs::symlink_metadata(&marker_dir) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
@@ -1637,7 +1642,7 @@ pub(crate) async fn recover_orphaned_worker_cgroups() -> Result<usize, String> {
     std::fs::set_permissions(&marker_dir, std::fs::Permissions::from_mode(0o700))
         .map_err(|error| format!("cannot protect worker cgroup record directory: {error}"))?;
 
-    let scope = worker_cgroup_scope();
+    let scope = worker_cgroup_scope_for_state_dir(state_dir);
     let expected_prefix = format!("picogent-run-{scope}-");
     let mut records = std::fs::read_dir(&marker_dir)
         .map_err(|error| format!("cannot list worker cgroup recovery records: {error}"))?
@@ -1774,9 +1779,14 @@ fn validate_recorded_cgroup_root(
 
 #[cfg(target_os = "linux")]
 fn worker_cgroup_scope() -> String {
+    worker_cgroup_scope_for_state_dir(&crate::paths::state_dir())
+}
+
+#[cfg(target_os = "linux")]
+fn worker_cgroup_scope_for_state_dir(state_dir: &Path) -> String {
     use std::os::unix::ffi::OsStrExt;
 
-    let digest = Sha256::digest(crate::paths::state_dir().as_os_str().as_bytes());
+    let digest = Sha256::digest(state_dir.as_os_str().as_bytes());
     digest[..8].iter().fold(String::with_capacity(16), |mut scope, byte| {
         use std::fmt::Write as _;
         let _ = write!(scope, "{byte:02x}");
@@ -1786,9 +1796,14 @@ fn worker_cgroup_scope() -> String {
 
 #[cfg(target_os = "linux")]
 fn worker_cgroup_record_dir() -> Result<PathBuf, String> {
+    worker_cgroup_record_dir_for_state_dir(&crate::paths::state_dir())
+}
+
+#[cfg(target_os = "linux")]
+fn worker_cgroup_record_dir_for_state_dir(state_dir: &Path) -> Result<PathBuf, String> {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
-    let path = crate::paths::state_dir().join("runtime").join("worker-cgroups");
+    let path = state_dir.join("runtime").join("worker-cgroups");
     std::fs::create_dir_all(&path)
         .map_err(|error| format!("cannot create worker cgroup record directory: {error}"))?;
     let metadata = std::fs::symlink_metadata(&path)
@@ -3068,6 +3083,224 @@ wait"#
         assert!(!status.success(), "memory pressure must terminate the worker cgroup");
         assert!(oom_kills > 0, "the kernel must record an OOM kill for the worker cgroup");
         assert!(!cgroup_path.exists(), "the empty worker cgroup must be removed");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[ignore = "requires delegated cgroup v2 memory and pids controllers"]
+    async fn orphaned_worker_cgroup_is_killed_after_owner_death() {
+        use std::process::{Child, Command, Stdio};
+
+        struct ChildGuard(Option<Child>);
+
+        impl ChildGuard {
+            fn child(&mut self) -> &mut Child {
+                self.0.as_mut().expect("child remains owned until it exits")
+            }
+
+            fn kill_and_wait(&mut self) {
+                if let Some(mut child) = self.0.take() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+            }
+        }
+
+        impl Drop for ChildGuard {
+            fn drop(&mut self) {
+                self.kill_and_wait();
+            }
+        }
+
+        struct CgroupGuard {
+            root: PathBuf,
+            worker: PathBuf,
+            recovery_record: PathBuf,
+            armed: bool,
+        }
+
+        impl Drop for CgroupGuard {
+            fn drop(&mut self) {
+                if !self.armed {
+                    return;
+                }
+                let _ = write_cgroup_value(&self.root.join("cgroup.kill"), "1");
+                let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                while !cgroup_is_empty(&self.root).unwrap_or(false)
+                    && std::time::Instant::now() < deadline
+                {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                if cgroup_is_empty(&self.root).unwrap_or(false)
+                    && remove_cgroup_tree(&self.root, &self.worker).is_ok()
+                {
+                    let _ = std::fs::remove_file(&self.recovery_record);
+                }
+            }
+        }
+
+        let state_dir = tempfile::tempdir().expect("isolated state directory");
+        let ready_path = state_dir.path().join("orphaned-worker-ready");
+        let executable = std::env::current_exe().expect("test executable");
+        let child = Command::new(executable)
+            .args([
+                "--ignored",
+                "--exact",
+                "worker_sandbox::tests::orphaned_cgroup_owner_child",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("PICOGENT_STATE", state_dir.path())
+            .env("PICOGENT_ORPHAN_CGROUP_CHILD", "1")
+            .env("PICOGENT_ORPHAN_CGROUP_READY", &ready_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("start isolated daemon-owner process");
+        let mut child = ChildGuard(Some(child));
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let readiness = loop {
+            if let Some(status) = child.child().try_wait().expect("poll child process") {
+                break Err(format!("cgroup owner exited before readiness: {status}"));
+            }
+            match std::fs::read_to_string(&ready_path) {
+                Ok(ready) => break Ok(ready),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => break Err(format!("cannot read worker readiness record: {error}")),
+            }
+            if tokio::time::Instant::now() >= deadline {
+                break Err("cgroup owner did not publish readiness before the deadline".into());
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        let ready = match readiness {
+            Ok(ready) => ready,
+            Err(error) => {
+                child.kill_and_wait();
+                let recovery = recover_orphaned_worker_cgroups_for_state_dir(state_dir.path())
+                    .await
+                    .map_err(|cleanup| format!("; recovery failed: {cleanup}"));
+                panic!("{error}{}", recovery.err().unwrap_or_default());
+            }
+        };
+        let worker_cgroup = PathBuf::from(ready.trim());
+        let root_name = worker_cgroup
+            .file_name()
+            .expect("child publishes a cgroup directory name")
+            .to_string_lossy();
+        let cgroup_record_dir = state_dir.path().join("runtime/worker-cgroups");
+        let mut cgroup_guard = CgroupGuard {
+            root: worker_cgroup.clone(),
+            worker: worker_cgroup.join("worker"),
+            recovery_record: cgroup_record_dir.join(format!("{root_name}.record")),
+            armed: true,
+        };
+        assert!(worker_cgroup.is_absolute(), "child publishes an absolute cgroup path");
+        let worker_pid = std::fs::read_to_string(state_dir.path().join("orphaned-worker-pid"))
+            .expect("worker PID record")
+            .trim()
+            .parse::<u32>()
+            .expect("worker PID is numeric");
+        assert!(
+            Path::new("/proc").join(worker_pid.to_string()).exists(),
+            "worker is alive before daemon-owner death"
+        );
+
+        child.kill_and_wait();
+        assert!(
+            Path::new("/proc").join(worker_pid.to_string()).exists(),
+            "worker must outlive its daemon owner before recovery"
+        );
+        assert_eq!(
+            std::fs::read_dir(state_dir.path().join("runtime/worker-cgroups"))
+                .expect("worker recovery directory")
+                .count(),
+            1,
+            "abrupt owner death must leave its durable cgroup recovery record"
+        );
+
+        let recovered = recover_orphaned_worker_cgroups_for_state_dir(state_dir.path())
+            .await
+            .expect("daemon startup recovers the orphaned worker");
+        cgroup_guard.armed = false;
+        assert_eq!(recovered, 1);
+        assert!(!worker_cgroup.exists(), "recovery removes the empty cgroup subtree");
+        assert_eq!(
+            std::fs::read_dir(state_dir.path().join("runtime/worker-cgroups"))
+                .expect("worker recovery directory")
+                .count(),
+            0,
+            "successful recovery removes the durable record"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "launched as a child by orphaned_worker_cgroup_is_killed_after_owner_death"]
+    fn orphaned_cgroup_owner_child() {
+        if std::env::var_os("PICOGENT_ORPHAN_CGROUP_CHILD").as_deref()
+            != Some(std::ffi::OsStr::new("1"))
+        {
+            return;
+        }
+
+        struct WorkerProcess(Option<std::process::Child>);
+
+        impl WorkerProcess {
+            fn id(&self) -> u32 {
+                self.0.as_ref().expect("worker remains owned").id()
+            }
+
+            fn kill_and_wait(&mut self) {
+                if let Some(mut worker) = self.0.take() {
+                    let _ = worker.kill();
+                    let _ = worker.wait();
+                }
+            }
+        }
+
+        impl Drop for WorkerProcess {
+            fn drop(&mut self) {
+                self.kill_and_wait();
+            }
+        }
+
+        let limits = WorkerLimits {
+            memory_bytes: 64 * 1024 * 1024,
+            process_count: 1,
+            timeout: Duration::from_secs(30),
+            output_bytes: 4096,
+        }
+        .validate()
+        .expect("child limits are valid");
+        let cgroup = CgroupLease::create(limits).expect("create orphan recovery cgroup");
+        let root = cgroup.root.clone();
+        let state_dir = crate::paths::state_dir();
+        let worker = std::process::Command::new("/usr/bin/sleep")
+            .arg("600")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("start orphan worker");
+        let mut worker = WorkerProcess(Some(worker));
+        let worker_pid = worker.id();
+        if let Err(error) = cgroup.attach_gated_pid(worker_pid) {
+            worker.kill_and_wait();
+            panic!("attach worker to recovery cgroup: {error}");
+        }
+        std::fs::write(state_dir.join("orphaned-worker-pid"), worker_pid.to_string())
+            .expect("publish worker PID");
+        let ready_path = std::env::var_os("PICOGENT_ORPHAN_CGROUP_READY")
+            .map(PathBuf::from)
+            .expect("parent provides readiness path");
+        std::fs::write(ready_path, root.display().to_string()).expect("publish cgroup readiness");
+
+        loop {
+            std::thread::sleep(Duration::from_secs(60));
+        }
     }
 
     #[test]
