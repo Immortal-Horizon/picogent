@@ -161,8 +161,7 @@ impl ConfigWalk {
     pub fn redact_for_presentation(&mut self) -> Result<(), String> {
         let document = redact_provider_secrets(&self.tree);
         let projected = neurust_config_projection(&document);
-        let mut structured: neurust::config::Config =
-            projected.try_into().map_err(|error: toml::de::Error| error.to_string())?;
+        let mut structured = decode_config_projection(projected, "presentation config")?;
         structured.document = document;
         structured.sources = self.structured.sources.clone();
         structured.dirs = self.structured.dirs.clone();
@@ -198,10 +197,8 @@ impl ConfigWalk {
         let tree = toml_config_value(&snapshot.tree)?;
         let mut values = BTreeMap::new();
         flatten("", &tree, &mut values);
-        let mut structured: neurust::config::Config =
-            neurust_config_projection(&tree)
-                .try_into()
-                .map_err(|error: toml::de::Error| error.to_string())?;
+        let mut structured =
+            decode_config_projection(neurust_config_projection(&tree), "daemon config snapshot")?;
         structured.document = tree.clone();
         structured.sources = layers.iter().map(|layer| layer.path.clone()).collect();
         let effective_security_policy = effective_security_policy(&layers)?;
@@ -261,10 +258,8 @@ impl ConfigWalk {
         }
         let tree = TomlValue::Table(merged);
         let dirs = self.structured.dirs.clone();
-        let mut structured: neurust::config::Config =
-            neurust_config_projection(&tree)
-                .try_into()
-                .map_err(|error: toml::de::Error| error.to_string())?;
+        let mut structured =
+            decode_config_projection(neurust_config_projection(&tree), "reloaded config snapshot")?;
         structured.document = tree.clone();
         structured.sources = layers.iter().map(|layer| layer.path.clone()).collect();
         structured.dirs = dirs;
@@ -885,10 +880,8 @@ impl ConfigWalk {
             neurust::config::merge_into(&mut merged, layer.values.clone());
         }
         let tree = TomlValue::Table(merged);
-        let mut structured: neurust::config::Config =
-            neurust_config_projection(&tree)
-                .try_into()
-                .map_err(|error: toml::de::Error| format!("updated config is invalid: {error}"))?;
+        let mut structured =
+            decode_config_projection(neurust_config_projection(&tree), "updated config")?;
         structured.document = tree.clone();
         structured.sources = layers.iter().map(|layer| layer.path.clone()).collect();
         let mut values = BTreeMap::new();
@@ -1641,6 +1634,15 @@ fn neurust_config_projection(config: &TomlValue) -> TomlValue {
     }
     projected
 }
+
+fn decode_config_projection(
+    projected: TomlValue,
+    context: &str,
+) -> Result<neurust::config::Config, String> {
+    projected
+        .try_into()
+        .map_err(|_| format!("{context} values do not match the expected Neurust schema"))
+}
 fn parse_toml_config(source: &str) -> Result<TomlValue, String> {
     neurust::config::parse_document(source)
 }
@@ -2295,6 +2297,35 @@ mod tests {
         assert!(!missing.exists());
         assert_eq!(walk.structured.model.as_deref(), Some("example/model"));
         assert!(walk.layers[0].contents.is_empty());
+    }
+
+    #[test]
+    fn invalid_snapshot_types_do_not_echo_source_values() {
+        const SECRET: &str = "snapshot-secret-sentinel";
+        let root = tempfile::tempdir().unwrap();
+        let tree = json!({
+            "provider": {
+                "example": {
+                    "timeout_ms": SECRET
+                }
+            }
+        });
+        let snapshot = ConfigSnapshot {
+            tree: tree.clone(),
+            layers: vec![ConfigSnapshotLayer {
+                area: ConfigArea::Project,
+                path: root.path().join("picogent.toml"),
+                values: tree,
+            }],
+            assets: vec![],
+            credential_backend: crate::credential_store::Backend::Config,
+        };
+
+        let error = ConfigWalk::from_snapshot(snapshot, &crate::identity::identity(), root.path())
+            .expect_err("string timeout must not deserialize as an integer");
+
+        assert!(error.contains("schema"), "{error}");
+        assert!(!error.contains(SECRET), "diagnostic exposed snapshot value: {error}");
     }
 
     #[test]
