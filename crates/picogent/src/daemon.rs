@@ -4961,6 +4961,52 @@ mod tests {
                 & 0o777,
             0o700
         );
+
+        let first_project = first
+            .store
+            .ensure_project(first_home.path().to_str().expect("first home is UTF-8"))
+            .expect("first project");
+        let second_project = second
+            .store
+            .ensure_project(second_home.path().to_str().expect("second home is UTF-8"))
+            .expect("second project");
+        let shared_session_id = "ses_shared";
+        let session = |project_id: String, title: &str| neurust_store::Session {
+            id: shared_session_id.to_owned(),
+            parent_id: None,
+            forked_from: None,
+            project_id,
+            title: Some(title.to_owned()),
+            agent_id: None,
+            model_ref: None,
+            permission_mode: neurust::permission::Mode::DenyAll,
+            policy_generation: 0,
+            created_at: 1,
+            updated_at: 1,
+            archived_at: None,
+            tokens: neurust_store::TokenUsage::default(),
+            cost: 0.0,
+        };
+        first
+            .store
+            .create_session(&session(first_project, "first user's session"))
+            .expect("create first user's session");
+        assert!(
+            second.store.session(shared_session_id).expect("query second user's store").is_none(),
+            "first user's session ID must not resolve in the second user's database"
+        );
+        second
+            .store
+            .create_session(&session(second_project, "second user's session"))
+            .expect("create second user's session with the same ID");
+        assert_eq!(
+            first.store.session(shared_session_id).unwrap().unwrap().title.as_deref(),
+            Some("first user's session")
+        );
+        assert_eq!(
+            second.store.session(shared_session_id).unwrap().unwrap().title.as_deref(),
+            Some("second user's session")
+        );
     }
 
     #[cfg(unix)]
