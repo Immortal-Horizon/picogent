@@ -10,6 +10,10 @@ use crate::openbsd_policy::{
     SUPPORTED_WORKERS, WORKSPACE_ACCESS_ENV, call_access_matches_launch, parse_workspace_access,
     policy_for, workspace_access_value,
 };
+use crate::sandbox_fd_manifest::{
+    EXTERNAL_FD_KINDS_ENV, EXTERNAL_FD_START, EXTERNAL_FDS_ENV, ExternalDescriptorKind,
+    MAX_EXTERNAL_ROOTS, parse_external_descriptor_manifest,
+};
 use futures_util::future::BoxFuture;
 use neurust::error::Error;
 use neurust::sandbox::{
@@ -29,6 +33,7 @@ use std::io::{self, Write};
 use std::mem::ManuallyDrop;
 use std::os::fd::{AsRawFd, FromRawFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Component, Path};
 use std::process::Stdio;
@@ -48,12 +53,15 @@ pub fn enter_worker_capability_mode() -> Result<(), String> {
     if std::env::var_os("NEURUST_CAPABILITY_MODE").as_deref()
         != Some(std::ffi::OsStr::new("openbsd"))
         || std::env::var_os("NEURUST_WORKSPACE_FD").as_deref() != Some(std::ffi::OsStr::new("3"))
-        || std::env::var_os("NEURUST_EXTERNAL_WORKSPACE_FDS").is_some()
         || std::env::var_os("NEURUST_WORKER_NO_AMBIENT_FILESYSTEM").as_deref()
             != Some(std::ffi::OsStr::new("1"))
     {
         return Err("OpenBSD worker launch descriptors are invalid".into());
     }
+    let manifest = parse_external_descriptor_manifest(
+        std::env::var(EXTERNAL_FDS_ENV).ok().as_deref(),
+        std::env::var(EXTERNAL_FD_KINDS_ENV).ok().as_deref(),
+    )?;
     let workspace_access =
         parse_workspace_access(std::env::var(WORKSPACE_ACCESS_ENV).ok().as_deref())?;
 
@@ -73,8 +81,68 @@ pub fn enter_worker_capability_mode() -> Result<(), String> {
     // SAFETY: both arguments are static NUL-terminated C strings, and this
     // child has already changed directory to the pinned workspace descriptor.
     let (promises, unveil_permissions) = policy_for(workspace_access)?;
+    let mut external_unveil_paths = Vec::with_capacity(manifest.len());
+    for (index, (fd, kind)) in manifest.iter().copied().enumerate() {
+        let path = std::env::var_os(external_path_env(index))
+            .map(std::path::PathBuf::from)
+            .ok_or_else(|| "OpenBSD external root path is missing".to_owned())?;
+        if !path.is_absolute()
+            || path
+                .components()
+                .any(|component| matches!(component, Component::ParentDir | Component::CurDir))
+            || path
+                .canonicalize()
+                .map_err(|error| format!("cannot resolve OpenBSD external root: {error}"))?
+                != path
+        {
+            return Err("OpenBSD external root path is not canonical".into());
+        }
+        let descriptor = ManuallyDrop::new(unsafe {
+            // SAFETY: the launcher supplied each manifest descriptor in its
+            // assigned slot and the runtime adopts it after this function.
+            File::from_raw_fd(fd)
+        });
+        let descriptor_metadata = descriptor
+            .metadata()
+            .map_err(|error| format!("cannot inspect OpenBSD external descriptor: {error}"))?;
+        let path_metadata = std::fs::metadata(&path)
+            .map_err(|error| format!("cannot inspect OpenBSD external root path: {error}"))?;
+        if descriptor_metadata.dev() != path_metadata.dev()
+            || descriptor_metadata.ino() != path_metadata.ino()
+            || match kind {
+                ExternalDescriptorKind::File => !descriptor_metadata.is_file(),
+                ExternalDescriptorKind::Directory => !descriptor_metadata.is_dir(),
+            }
+        {
+            return Err("OpenBSD external root identity changed after admission".into());
+        }
+        let unveil_path = CString::new(path.as_os_str().as_bytes())
+            .map_err(|_| "OpenBSD external root path contains a NUL byte".to_owned())?;
+        external_unveil_paths.push((unveil_path, kind));
+    }
     if unsafe { libc::unveil(c".".as_ptr(), unveil_permissions.as_ptr()) } < 0 {
         return Err(format!("cannot unveil OpenBSD workspace: {}", io::Error::last_os_error()));
+    }
+    for (unveil_path, kind) in external_unveil_paths {
+        let permissions = if kind == ExternalDescriptorKind::File {
+            match workspace_access {
+                WorkspaceAccess::ReadOnly => c"r",
+                WorkspaceAccess::ReadWrite => c"rw",
+                WorkspaceAccess::None | WorkspaceAccess::TargetWrite => {
+                    return Err("OpenBSD external roots require workspace access".into());
+                }
+            }
+        } else {
+            unveil_permissions
+        };
+        // SAFETY: this path is canonical, identity-matched to a launcher-opened
+        // descriptor, and granted only the active workspace access.
+        if unsafe { libc::unveil(unveil_path.as_ptr(), permissions.as_ptr()) } < 0 {
+            return Err(format!(
+                "cannot unveil OpenBSD external root: {}",
+                io::Error::last_os_error()
+            ));
+        }
     }
     // SAFETY: OpenBSD uses two null pointers to lock the process unveil list.
     if unsafe { libc::unveil(std::ptr::null(), std::ptr::null()) } < 0 {
@@ -157,16 +225,16 @@ impl OpenBsdExecutor {
             .canonicalize()
             .map_err(|error| format!("cannot resolve worker workspace: {error}"))?;
         request.capabilities.workspace_origin = Some(workspace_origin);
+        request.capabilities.external_workspace_roots =
+            external_workspace_roots(&capabilities.approved_external_paths)?;
         if !matches!(
             request.capabilities.workspace,
             WorkspaceAccess::ReadOnly | WorkspaceAccess::ReadWrite
         ) || request.capabilities.process_count != 1
-            || !request.capabilities.external_workspace_roots.is_empty()
             || !request.capabilities.egress.is_empty()
-            || !capabilities.approved_external_paths.is_empty()
         {
             return Err(
-                "OpenBSD workers require one workspace root, one process, and no network grant"
+                "OpenBSD workers require workspace access, one process, and no network grant"
                     .into(),
             );
         }
@@ -332,7 +400,6 @@ impl OpenBsdBackend {
             WorkspaceAccess::ReadOnly | WorkspaceAccess::ReadWrite
         ) || spec.capabilities.process_count != 1
             || spec.capabilities.workspace_origin.is_none()
-            || !spec.capabilities.external_workspace_roots.is_empty()
             || !spec.capabilities.egress.is_empty()
             || !spec.environment.is_empty()
             || !spec.executable_paths.is_empty()
@@ -366,6 +433,17 @@ impl OpenBsdBackend {
             return Err("OpenBSD workspace identity changed after admission".into());
         }
         let root = open_canonical_directory(&canonical_origin)?;
+        if spec.capabilities.external_workspace_roots.len() > MAX_EXTERNAL_ROOTS {
+            return Err(format!(
+                "OpenBSD supports at most {MAX_EXTERNAL_ROOTS} approved external roots"
+            ));
+        }
+        let external_roots = spec
+            .capabilities
+            .external_workspace_roots
+            .iter()
+            .map(|external| open_external_root(external, spec.capabilities.workspace))
+            .collect::<Result<Vec<_>, _>>()?;
         let (data_bytes, stack_bytes) = effective_memory_limits(spec.capabilities.memory_bytes)?;
         let memory_bytes = data_bytes.saturating_add(stack_bytes);
         if memory_bytes == 0 {
@@ -374,9 +452,30 @@ impl OpenBsdBackend {
         let (ready_read, ready_write) = readiness_pipe()?;
         let root_fd = root.as_raw_fd();
         let ready_write_fd = ready_write.as_raw_fd();
-        if root_fd < 3 || ready_read.as_raw_fd() < 3 || ready_write_fd < 3 {
+        let external_source_fds = external_roots.iter().map(AsRawFd::as_raw_fd).collect::<Vec<_>>();
+        let mut source_fds = Vec::with_capacity(external_source_fds.len() + 2);
+        source_fds.push(root_fd);
+        source_fds.push(ready_write_fd);
+        source_fds.extend(external_source_fds.iter().copied());
+        if source_fds.iter().any(|fd| *fd < 3)
+            || ready_read.as_raw_fd() < 3
+            || source_fds.contains(&ready_read.as_raw_fd())
+            || source_fds.iter().enumerate().any(|(index, fd)| source_fds[..index].contains(fd))
+        {
             return Err("OpenBSD worker inherited descriptor overlaps standard I/O".into());
         }
+        let external_target_fds = (0..external_source_fds.len())
+            .map(|index| EXTERNAL_FD_START + index as RawFd)
+            .collect::<Vec<_>>();
+        let external_fds =
+            external_target_fds.iter().map(ToString::to_string).collect::<Vec<_>>().join(",");
+        let external_kinds = spec
+            .capabilities
+            .external_workspace_roots
+            .iter()
+            .map(|root| if root.exact_file { "file" } else { "directory" })
+            .collect::<Vec<_>>()
+            .join(",");
 
         let data_limit = data_bytes;
         let stack_limit = stack_bytes;
@@ -392,6 +491,13 @@ impl OpenBsdBackend {
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .kill_on_drop(true);
+        if !external_target_fds.is_empty() {
+            command.env(EXTERNAL_FDS_ENV, external_fds).env(EXTERNAL_FD_KINDS_ENV, external_kinds);
+            for (index, root) in spec.capabilities.external_workspace_roots.iter().enumerate() {
+                command.env(external_path_env(index), &root.origin);
+            }
+        }
+        let external_count = external_source_fds.len();
         unsafe {
             // SAFETY: setup uses async-signal-safe libc calls, only descriptors
             // opened by this launcher, and returns errors before exec.
@@ -402,18 +508,41 @@ impl OpenBsdBackend {
                 set_child_limit(libc::RLIMIT_DATA, data_limit)?;
                 set_child_limit(libc::RLIMIT_STACK, stack_limit)?;
                 set_child_limit(libc::RLIMIT_CORE, 0)?;
-                if libc::dup2(root_fd, WORKSPACE_FD) < 0 {
-                    return Err(io::Error::last_os_error());
+                let staged_start = EXTERNAL_FD_START + external_count as RawFd;
+                let mut source_fds = [-1; MAX_EXTERNAL_ROOTS + 2];
+                source_fds[0] = root_fd;
+                source_fds[1] = ready_write_fd;
+                for (index, fd) in external_source_fds.iter().copied().enumerate() {
+                    source_fds[index + 2] = fd;
                 }
-                if libc::dup2(ready_write_fd, READY_FD) < 0 {
-                    return Err(io::Error::last_os_error());
+                let source_count = external_count + 2;
+                let mut staged_fds = [-1; MAX_EXTERNAL_ROOTS + 2];
+                for index in 0..source_count {
+                    let staged =
+                        libc::fcntl(source_fds[index], libc::F_DUPFD_CLOEXEC, staged_start);
+                    if staged < 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                    staged_fds[index] = staged;
+                }
+                let mut target_fds = [-1; MAX_EXTERNAL_ROOTS + 2];
+                target_fds[0] = WORKSPACE_FD;
+                target_fds[1] = READY_FD;
+                for index in 0..external_count {
+                    target_fds[index + 2] = EXTERNAL_FD_START + index as RawFd;
+                }
+                for index in 0..source_count {
+                    if libc::dup2(staged_fds[index], target_fds[index]) < 0 {
+                        return Err(io::Error::last_os_error());
+                    }
                 }
                 if libc::fchdir(WORKSPACE_FD) < 0 {
                     return Err(io::Error::last_os_error());
                 }
-                clear_close_on_exec(WORKSPACE_FD)?;
-                clear_close_on_exec(READY_FD)?;
-                libc::closefrom(5);
+                for target in target_fds.iter().take(source_count).copied() {
+                    clear_close_on_exec(target)?;
+                }
+                libc::closefrom(EXTERNAL_FD_START + external_count as RawFd);
                 Ok(())
             });
         }
@@ -675,6 +804,90 @@ fn open_canonical_directory(path: &Path) -> Result<File, String> {
         current = unsafe { File::from_raw_fd(next_fd) };
     }
     Ok(current)
+}
+
+fn open_external_root(
+    root: &neurust::tool::worker::ExternalWorkspaceRoot,
+    access: WorkspaceAccess,
+) -> Result<File, String> {
+    let canonical = root
+        .origin
+        .canonicalize()
+        .map_err(|error| format!("cannot resolve approved external workspace root: {error}"))?;
+    if canonical != root.origin {
+        return Err("approved external workspace root changed after admission".into());
+    }
+    if root.exact_file {
+        open_canonical_file(&canonical, access)
+    } else {
+        open_canonical_directory(&canonical)
+    }
+}
+
+fn external_workspace_roots(
+    approved: &[neurust::tool::ApprovedExternalPath],
+) -> Result<Vec<neurust::tool::worker::ExternalWorkspaceRoot>, String> {
+    approved
+        .iter()
+        .map(|grant| {
+            let origin = grant
+                .host_path
+                .canonicalize()
+                .map_err(|error| format!("cannot resolve approved external root: {error}"))?;
+            let metadata = origin
+                .metadata()
+                .map_err(|error| format!("cannot inspect approved external root: {error}"))?;
+            let alias = grant
+                .tool_path
+                .strip_prefix(Path::new("/workspace"))
+                .map_err(|_| "external root alias is outside the workspace namespace".to_owned())?
+                .to_path_buf();
+            Ok(neurust::tool::worker::ExternalWorkspaceRoot {
+                origin,
+                alias,
+                exact_file: metadata.is_file(),
+            })
+        })
+        .collect()
+}
+
+fn open_canonical_file(path: &Path, access: WorkspaceAccess) -> Result<File, String> {
+    let parent =
+        path.parent().ok_or_else(|| "approved external file has no parent directory".to_owned())?;
+    let name =
+        path.file_name().ok_or_else(|| "approved external file has no basename".to_owned())?;
+    let parent = open_canonical_directory(parent)?;
+    let name = CString::new(name.as_bytes())
+        .map_err(|_| "approved external file path contains a NUL byte".to_owned())?;
+    let flags = match access {
+        WorkspaceAccess::ReadOnly => libc::O_RDONLY,
+        WorkspaceAccess::ReadWrite => libc::O_RDWR,
+        WorkspaceAccess::None | WorkspaceAccess::TargetWrite => {
+            return Err("OpenBSD external roots require read-only or read-write access".into());
+        }
+    };
+    // SAFETY: `parent` is a trusted, descriptor-walked directory and `name` is
+    // one component. O_NOFOLLOW prevents replacing the approved file with a symlink.
+    let fd = unsafe {
+        libc::openat(parent.as_raw_fd(), name.as_ptr(), flags | libc::O_CLOEXEC | libc::O_NOFOLLOW)
+    };
+    if fd < 0 {
+        return Err(format!("cannot open approved external file: {}", io::Error::last_os_error()));
+    }
+    // SAFETY: openat returned a new descriptor owned by this function.
+    let file = unsafe { File::from_raw_fd(fd) };
+    if !file
+        .metadata()
+        .map_err(|error| format!("cannot inspect approved external file: {error}"))?
+        .is_file()
+    {
+        return Err("approved external file is not a regular file".into());
+    }
+    Ok(file)
+}
+
+fn external_path_env(index: usize) -> String {
+    format!("NEURUST_OPENBSD_EXTERNAL_ROOT_{index}")
 }
 
 async fn terminate_worker(child: &mut Child) -> Result<(), String> {

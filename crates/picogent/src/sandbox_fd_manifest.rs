@@ -1,10 +1,10 @@
-//! Fixed inherited-descriptor manifest used by the FreeBSD Capsicum launcher.
+//! Fixed inherited-descriptor manifest used by the BSD sandbox launchers.
 
 pub(crate) const EXTERNAL_FD_START: i32 = 5;
 pub(crate) const MAX_EXTERNAL_ROOTS: usize = 32;
-#[cfg(target_os = "freebsd")]
+#[cfg(any(target_os = "freebsd", target_os = "openbsd"))]
 pub(crate) const EXTERNAL_FDS_ENV: &str = "NEURUST_EXTERNAL_WORKSPACE_FDS";
-#[cfg(target_os = "freebsd")]
+#[cfg(any(target_os = "freebsd", target_os = "openbsd"))]
 pub(crate) const EXTERNAL_FD_KINDS_ENV: &str = "NEURUST_EXTERNAL_WORKSPACE_FD_KINDS";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -21,18 +21,16 @@ pub(crate) fn parse_external_descriptor_manifest(
         return if descriptors.is_none() && kinds.is_none() {
             Ok(Vec::new())
         } else {
-            Err("Capsicum external descriptors and kinds must be supplied together".into())
+            Err("BSD external descriptors and kinds must be supplied together".into())
         };
     };
     if descriptors.is_empty() || kinds.is_empty() {
-        return Err("Capsicum external descriptor manifest is empty".into());
+        return Err("BSD external descriptor manifest is empty".into());
     }
     let descriptors = descriptors
         .split(',')
         .map(|value| {
-            value
-                .parse::<i32>()
-                .map_err(|_| "Capsicum external descriptor number is invalid".to_owned())
+            value.parse::<i32>().map_err(|_| "BSD external descriptor number is invalid".to_owned())
         })
         .collect::<Result<Vec<_>, _>>()?;
     let kinds = kinds
@@ -40,11 +38,11 @@ pub(crate) fn parse_external_descriptor_manifest(
         .map(|value| match value {
             "file" => Ok(ExternalDescriptorKind::File),
             "directory" => Ok(ExternalDescriptorKind::Directory),
-            _ => Err("Capsicum external descriptor kind is invalid".to_owned()),
+            _ => Err("BSD external descriptor kind is invalid".to_owned()),
         })
         .collect::<Result<Vec<_>, _>>()?;
     if descriptors.len() > MAX_EXTERNAL_ROOTS || descriptors.len() != kinds.len() {
-        return Err("Capsicum external descriptor manifest has an invalid size".into());
+        return Err("BSD external descriptor manifest has an invalid size".into());
     }
     descriptors
         .into_iter()
@@ -53,9 +51,9 @@ pub(crate) fn parse_external_descriptor_manifest(
         .map(|(index, (fd, kind))| {
             let expected = EXTERNAL_FD_START
                 .checked_add(index as i32)
-                .ok_or_else(|| "Capsicum external descriptor number overflowed".to_owned())?;
+                .ok_or_else(|| "BSD external descriptor number overflowed".to_owned())?;
             if fd != expected {
-                return Err("Capsicum external descriptors must use their assigned slots".into());
+                return Err("BSD external descriptors must use their assigned slots".into());
             }
             Ok((fd, kind))
         })

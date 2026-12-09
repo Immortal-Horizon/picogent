@@ -62,9 +62,14 @@ fn run_sandbox_probe(workspace_path: &Path) {
     run_sandbox_probe_with_roots(workspace_path, &[], "sandbox_child_probe");
 }
 
-#[cfg(target_os = "freebsd")]
+#[cfg(any(target_os = "freebsd", target_os = "openbsd"))]
 fn run_capsicum_external_probe(workspace_path: &Path, roots: &[(&Path, bool)]) {
-    run_sandbox_probe_with_roots(workspace_path, roots, "capsicum_external_child_probe");
+    let child_test = if cfg!(target_os = "freebsd") {
+        "capsicum_external_child_probe"
+    } else {
+        "openbsd_external_child_probe"
+    };
+    run_sandbox_probe_with_roots(workspace_path, roots, child_test);
 }
 
 #[allow(
@@ -114,7 +119,7 @@ fn run_sandbox_probe_with_roots(
         .env("NEURUST_OPENBSD_WORKSPACE_ACCESS", "read-only")
         .env("NEURUST_WORKER_NO_AMBIENT_FILESYSTEM", "1");
 
-    #[cfg(target_os = "freebsd")]
+    #[cfg(any(target_os = "freebsd", target_os = "openbsd"))]
     if !external_fds.is_empty() {
         let descriptors = (0..external_fds.len())
             .map(|index| (5 + index).to_string())
@@ -128,9 +133,14 @@ fn run_sandbox_probe_with_roots(
         command
             .env("NEURUST_EXTERNAL_WORKSPACE_FDS", descriptors)
             .env("NEURUST_EXTERNAL_WORKSPACE_FD_KINDS", kinds);
+        #[cfg(target_os = "openbsd")]
+        for (index, (path, _)) in external_roots.iter().enumerate() {
+            command.env(
+                format!("NEURUST_OPENBSD_EXTERNAL_ROOT_{index}"),
+                path.canonicalize().expect("canonical external root"),
+            );
+        }
     }
-    #[cfg(target_os = "openbsd")]
-    assert!(external_fds.is_empty(), "OpenBSD probe does not use external roots");
 
     let workspace_source = workspace_fd.as_raw_fd();
     let readiness_source = readiness_fd.as_raw_fd();
@@ -210,6 +220,24 @@ fn bsd_worker_boundary_confines_workspace_symlinks_and_host_paths() {
 #[cfg(target_os = "freebsd")]
 #[test]
 fn capsicum_external_roots_are_transferred_as_separate_capabilities() {
+    let parent = tempfile::tempdir().expect("external-root parent");
+    let workspace = parent.path().join("workspace");
+    let external_dir = parent.path().join("approved-directory");
+    std::fs::create_dir(&workspace).expect("create workspace");
+    std::fs::create_dir(&external_dir).expect("create approved directory");
+    let external_file = parent.path().join("approved-file.txt");
+    std::fs::write(&external_file, b"exact external file").expect("seed approved file");
+    std::fs::write(external_dir.join("inside.txt"), b"external directory data")
+        .expect("seed approved directory");
+    std::fs::write(parent.path().join("outside.txt"), b"outside directory")
+        .expect("seed parent file");
+
+    run_capsicum_external_probe(&workspace, &[(&external_file, true), (&external_dir, false)]);
+}
+
+#[cfg(target_os = "openbsd")]
+#[test]
+fn openbsd_external_roots_are_transferred_as_separate_capabilities() {
     let parent = tempfile::tempdir().expect("external-root parent");
     let workspace = parent.path().join("workspace");
     let external_dir = parent.path().join("approved-directory");
@@ -396,6 +424,67 @@ fn capsicum_external_child_probe() {
 
     let external_directory = unsafe {
         // SAFETY: descriptor 6 is the launcher's read-only external directory capability.
+        File::from_raw_fd(6)
+    };
+    let external_file_fd = unsafe {
+        // SAFETY: descriptor 6 remains open through `external_directory`; this is a
+        // static relative filename inside its approved directory capability.
+        libc::openat(
+            external_directory.as_raw_fd(),
+            c"inside.txt".as_ptr(),
+            libc::O_RDONLY | libc::O_CLOEXEC,
+        )
+    };
+    assert!(external_file_fd >= 0, "worker could not read inside external directory root");
+    let mut external_contents = unsafe {
+        // SAFETY: openat returned a new descriptor owned by this process.
+        File::from_raw_fd(external_file_fd)
+    };
+    let mut contents = Vec::new();
+    external_contents.read_to_end(&mut contents).expect("read external directory file");
+    assert_eq!(contents, b"external directory data");
+
+    let parent_file_fd = unsafe {
+        // SAFETY: descriptor 6 is the approved directory root; this path tests
+        // whether `..` can escape that root.
+        libc::openat(
+            external_directory.as_raw_fd(),
+            c"../outside.txt".as_ptr(),
+            libc::O_RDONLY | libc::O_CLOEXEC,
+        )
+    };
+    if parent_file_fd >= 0 {
+        let _escaped = unsafe {
+            // SAFETY: openat returned a new descriptor which must be closed.
+            File::from_raw_fd(parent_file_fd)
+        };
+    }
+    assert!(parent_file_fd < 0, "external directory capability escaped through `..`");
+}
+
+#[cfg(target_os = "openbsd")]
+#[test]
+#[allow(
+    unsafe_code,
+    reason = "the pledge/unveil acceptance test probes inherited root descriptors"
+)]
+fn openbsd_external_child_probe() {
+    if std::env::var_os("PICOGENT_BSD_SANDBOX_CHILD").as_deref() != Some(std::ffi::OsStr::new("1"))
+    {
+        return;
+    }
+    picogent::openbsd_worker::enter_worker_capability_mode().expect("enter OpenBSD mode");
+
+    let mut exact_file = unsafe {
+        // SAFETY: descriptor 5 is the launcher's exact-file capability.
+        File::from_raw_fd(5)
+    };
+    let mut exact_contents = Vec::new();
+    exact_file.read_to_end(&mut exact_contents).expect("read exact external file");
+    assert_eq!(exact_contents, b"exact external file");
+
+    let external_directory = unsafe {
+        // SAFETY: descriptor 6 is the launcher's external directory capability.
         File::from_raw_fd(6)
     };
     let external_file_fd = unsafe {
