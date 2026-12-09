@@ -179,12 +179,7 @@ impl Settings {
     #[must_use]
     pub fn from_config(config: &Config) -> (Settings, Vec<String>) {
         let (mut settings, problems) = Self::resolve(&config.tui, config.theme.as_deref());
-        settings.thinking_expanded = config
-            .document
-            .get("tui")
-            .and_then(|value| value.get("thinkingExpanded"))
-            .and_then(toml::Value::as_bool)
-            .unwrap_or(false);
+        settings.thinking_expanded = config.tui.thinking_expanded;
         (settings, problems)
     }
 
@@ -306,6 +301,17 @@ mod tests {
         assert!(!settings.mouse);
         assert!(!settings.show_thinking);
         assert_eq!(settings.sessions, 5);
+    }
+
+    #[test]
+    fn reasoning_expansion_comes_from_the_typed_config() {
+        let config =
+            Config { tui: TuiConfig { thinking_expanded: true, ..tui() }, ..Config::default() };
+
+        let (settings, problems) = Settings::from_config(&config);
+
+        assert!(problems.is_empty());
+        assert!(settings.thinking_expanded);
     }
 
     /// Zero sessions would be a sidebar that shows nothing and a `Tab` that

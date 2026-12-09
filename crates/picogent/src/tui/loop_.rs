@@ -790,7 +790,7 @@ fn handle_settings_key(
                 }
                 7 => {
                     app.settings.thinking_expanded = !app.settings.thinking_expanded;
-                    ("tui.thinkingExpanded", json!(app.settings.thinking_expanded))
+                    ("tui.thinking_expanded", json!(app.settings.thinking_expanded))
                 }
                 8 => {
                     app.settings.animations = !app.settings.animations;
@@ -805,7 +805,7 @@ fn handle_settings_key(
             let result = persist_config_setting(app, runtime, tokio, key, value);
             match result {
                 Ok(()) => {
-                    if key == "tui.thinkingExpanded" {
+                    if key == "tui.thinking_expanded" {
                         for row in &mut app.rows {
                             if let Row::Reasoning { expanded, .. } = row {
                                 *expanded = app.settings.thinking_expanded;

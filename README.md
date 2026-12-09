@@ -297,11 +297,13 @@ Choose a TUI palette with `tui.theme` (or the top-level `theme` key):
 `gruvbox-light`, `nord`, `solarized-dark`, or `solarized-light`. Short family
 names such as `ayu` and `gruvbox` select their dark variants. A non-`auto`
 `tui.theme_mode` takes precedence for compatibility; the interactive settings
-editor writes the selected palette there. For example:
+editor writes the selected palette there. Set `tui.thinking_expanded` to start
+reasoning blocks open. For example:
 
 ```toml
 [tui]
 theme_mode = "gruvbox-dark"
+thinking_expanded = true
 ```
 
 ## Providers and models

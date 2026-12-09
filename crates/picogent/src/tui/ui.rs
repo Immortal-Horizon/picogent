@@ -2066,7 +2066,7 @@ fn draw_settings(
         "tui.sidebar",
         "tui.diff_view",
         "tui.show_thinking",
-        "tui.thinkingExpanded",
+        "tui.thinking_expanded",
         "tui.animations",
         "tui.sessions",
         "provider",

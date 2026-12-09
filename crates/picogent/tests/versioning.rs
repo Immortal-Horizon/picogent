@@ -333,12 +333,12 @@ fn the_schema_version_is_not_the_crate_version() {
 #[test]
 fn the_checked_in_config_schema_matches_the_frozen_key_manifest() {
     let root = workspace_root();
-    let schema_text = read(&root.join("schema/v2.0.0.json"));
+    let schema_text = read(&root.join("schema/v2.1.0.json"));
     let schema: serde_json::Value =
         serde_json::from_str(&schema_text).expect("the checked-in config schema is valid JSON");
 
     assert_eq!(schema["$schema"], "https://json-schema.org/draft/2020-12/schema");
-    assert_eq!(schema["$id"], "https://picogent.dev/schema/v2.0.0.json");
+    assert_eq!(schema["$id"], "https://picogent.dev/schema/v2.1.0.json");
     assert_eq!(schema["type"], "object");
     assert_eq!(schema["unevaluatedProperties"], false);
 
@@ -356,7 +356,7 @@ fn the_checked_in_config_schema_matches_the_frozen_key_manifest() {
         schema["allOf"][1]["properties"]["$schema"].as_object().expect("common schema marker");
     assert_eq!(
         schema_marker.get("const").and_then(|value| value.as_str()),
-        Some("https://picogent.dev/schema/v2.0.0.json")
+        Some("https://picogent.dev/schema/v2.1.0.json")
     );
 
     for (section, expected_keys) in STABLE_NESTED_KEYS {
@@ -387,13 +387,13 @@ fn the_checked_in_config_schema_matches_the_frozen_key_manifest() {
     assert_eq!(sample["$schema"].as_str(), schema["$id"].as_str());
 
     let system_schema: serde_json::Value =
-        serde_json::from_str(&read(&root.join("schema/v2.0.0-system.json")))
+        serde_json::from_str(&read(&root.join("schema/v2.1.0-system.json")))
             .expect("the system config schema is valid JSON");
-    assert_eq!(system_schema["$id"], "https://picogent.dev/schema/v2.0.0-system.json");
+    assert_eq!(system_schema["$id"], "https://picogent.dev/schema/v2.1.0-system.json");
     assert_eq!(system_schema["unevaluatedProperties"], false);
     assert_eq!(
         system_schema["allOf"][0]["$ref"],
-        "https://picogent.dev/schema/v2.0.0.json#/$defs/config_properties"
+        "https://picogent.dev/schema/v2.1.0.json#/$defs/config_properties"
     );
     assert_eq!(system_schema["allOf"][1]["properties"]["$schema"]["const"], system_schema["$id"]);
     let security_reference = system_schema["allOf"][1]["properties"]["security"]["$ref"]

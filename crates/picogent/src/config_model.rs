@@ -1773,7 +1773,7 @@ mod tests {
     #[test]
     fn repository_configuration_is_valid_toml() {
         let config = parse_toml_config(include_str!("../../../picogent.toml")).unwrap();
-        assert_eq!(config["$schema"].as_str(), Some("https://picogent.dev/schema/v2.0.0.json"));
+        assert_eq!(config["$schema"].as_str(), Some("https://picogent.dev/schema/v2.1.0.json"));
         assert_eq!(config["model"].as_str(), Some("anthropic/claude-sonnet-4-6"));
         assert_eq!(config["agent"]["primary"]["tools"]["read"].as_bool(), Some(true));
     }
