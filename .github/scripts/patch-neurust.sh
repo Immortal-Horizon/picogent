@@ -3,7 +3,7 @@ set -eu
 
 # Keep Picogent CI on the committed SDK snapshot used by this development
 # branch until the matching Neurust release is published.
-NEURUST_REVISION=d72093772116f7ed4701f71ac91db60d34f3bb41
+NEURUST_REVISION=95c75960cf32969f392951a0f95150445f5db2b7
 NEURUST_REPOSITORY=https://github.com/Immortal-Horizon/neurust.git
 
 temp_root=${TMPDIR:-${RUNNER_TEMP:-/tmp}}
