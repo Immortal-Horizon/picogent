@@ -1,10 +1,12 @@
 #![cfg(any(target_os = "freebsd", target_os = "openbsd"))]
 
+use std::ffi::CString;
 use std::fs::File;
 use std::io::{self, Read};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
+use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
@@ -51,16 +53,12 @@ fn inheritable_source(fd: RawFd) -> io::Result<OwnedFd> {
     Ok(unsafe { OwnedFd::from_raw_fd(duplicated) })
 }
 
-#[test]
 #[allow(
     unsafe_code,
     reason = "the BSD worker test must install its launch descriptors before exec"
 )]
-fn bsd_worker_boundary_denies_absolute_host_paths() {
-    let workspace = tempfile::tempdir().expect("workspace");
-    std::fs::write(workspace.path().join("inside.txt"), b"workspace data")
-        .expect("seed workspace file");
-    let workspace_dir = File::open(workspace.path()).expect("open workspace directory");
+fn run_sandbox_probe(workspace_path: &Path) {
+    let workspace_dir = File::open(workspace_path).expect("open workspace directory");
     let workspace_fd =
         inheritable_source(workspace_dir.as_raw_fd()).expect("duplicate workspace fd");
     let (mut readiness_reader, readiness_writer) = UnixStream::pair().expect("readiness pair");
@@ -110,10 +108,6 @@ fn bsd_worker_boundary_denies_absolute_host_paths() {
     let child = command.spawn().expect("start sandbox probe child");
     drop(readiness_writer);
     let mut child = ReapOnDrop(Some(child));
-    let mut ready = [0_u8; 1];
-    readiness_reader.read_exact(&mut ready).expect("worker sandbox readiness");
-    assert_eq!(ready, [1]);
-
     let child_process = child.0.as_mut().expect("child remains running");
     let stdout = child_process.stdout.take().expect("child stdout");
     let stderr = child_process.stderr.take().expect("child stderr");
@@ -129,6 +123,20 @@ fn bsd_worker_boundary_denies_absolute_host_paths() {
         let _ = stderr.read_to_end(&mut output);
         output
     });
+
+    let mut ready = [0_u8; 1];
+    if let Err(error) = readiness_reader.read_exact(&mut ready) {
+        let status = child.wait(Duration::from_secs(10)).expect("reap failed sandbox probe");
+        let stdout = stdout_task.join().expect("join stdout reader");
+        let stderr = stderr_task.join().expect("join stderr reader");
+        panic!(
+            "sandbox worker failed before readiness ({status}, {error}); stdout: {}; stderr: {}",
+            String::from_utf8_lossy(&stdout),
+            String::from_utf8_lossy(&stderr)
+        );
+    }
+    assert_eq!(ready, [1], "sandbox worker sent an invalid readiness byte");
+
     let status = child.wait(Duration::from_secs(10)).expect("wait for sandbox probe");
     let stdout = stdout_task.join().expect("join stdout reader");
     let stderr = stderr_task.join().expect("join stderr reader");
@@ -138,6 +146,77 @@ fn bsd_worker_boundary_denies_absolute_host_paths() {
         String::from_utf8_lossy(&stdout),
         String::from_utf8_lossy(&stderr)
     );
+}
+
+#[test]
+fn bsd_worker_boundary_denies_absolute_host_paths() {
+    let workspace = tempfile::tempdir().expect("workspace");
+    std::fs::write(workspace.path().join("inside.txt"), b"workspace data")
+        .expect("seed workspace file");
+    run_sandbox_probe(workspace.path());
+}
+
+#[cfg(target_os = "freebsd")]
+struct TmpfsMount {
+    path: CString,
+    mounted: bool,
+}
+
+#[cfg(target_os = "freebsd")]
+#[allow(unsafe_code, reason = "the mount-root acceptance test must mount and unmount tmpfs")]
+impl TmpfsMount {
+    fn at(path: &Path) -> io::Result<Self> {
+        let path = CString::new(path.as_os_str().as_encoded_bytes())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "mount path contains NUL"))?;
+        // SAFETY: both strings are NUL-terminated and remain valid for the
+        // duration of the mount call; tmpfs accepts a null filesystem payload.
+        let result =
+            unsafe { libc::mount(c"tmpfs".as_ptr(), path.as_ptr(), 0, std::ptr::null_mut()) };
+        if result < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self { path, mounted: true })
+    }
+
+    fn unmount(mut self) -> io::Result<()> {
+        self.unmount_inner()?;
+        self.mounted = false;
+        Ok(())
+    }
+
+    fn unmount_inner(&self) -> io::Result<()> {
+        // SAFETY: `path` identifies the tmpfs mount installed by this value.
+        let result = unsafe { libc::unmount(self.path.as_ptr(), 0) };
+        if result < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "freebsd")]
+#[allow(unsafe_code, reason = "the mount-root acceptance test must unmount tmpfs on drop")]
+impl Drop for TmpfsMount {
+    fn drop(&mut self) {
+        if self.mounted {
+            let _ = self.unmount_inner();
+        }
+    }
+}
+
+#[cfg(target_os = "freebsd")]
+#[test]
+#[ignore = "requires root and permission to mount tmpfs"]
+fn freebsd_mount_root_workspace_cannot_escape_capsicum_boundary() {
+    let parent = tempfile::tempdir().expect("mount parent");
+    let workspace = parent.path().join("workspace-mount");
+    std::fs::create_dir(&workspace).expect("create mount point");
+    let mount = TmpfsMount::at(&workspace).expect("mount tmpfs workspace root");
+    std::fs::write(workspace.join("inside.txt"), b"workspace data")
+        .expect("seed mounted workspace");
+
+    run_sandbox_probe(&workspace);
+    mount.unmount().expect("unmount workspace tmpfs");
 }
 
 #[test]

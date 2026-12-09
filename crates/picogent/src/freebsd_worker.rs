@@ -100,6 +100,7 @@ pub fn enter_worker_capability_mode() -> Result<(), String> {
     {
         return Err("FreeBSD did not enter Capsicum capability mode".into());
     }
+    verify_workspace_parent_is_inaccessible()?;
 
     let mut ready = unsafe {
         // SAFETY: fd 4 is the dedicated readiness pipe installed by the
@@ -110,6 +111,47 @@ pub fn enter_worker_capability_mode() -> Result<(), String> {
         .write_all(&[1])
         .map_err(|error| format!("cannot report Capsicum worker readiness: {error}"))?;
     Ok(())
+}
+
+/// Verify that capability-mode path lookup cannot walk above the delegated root.
+///
+/// FreeBSD's `openat(2)` behavior for `..` has had a mount-root escape defect.
+/// Probe the exact workspace descriptor on every worker launch so an affected
+/// kernel cannot receive an untrusted tool request when the workspace is a
+/// mount point.
+fn verify_workspace_parent_is_inaccessible() -> Result<(), String> {
+    loop {
+        // SAFETY: fd 3 is the validated, rights-limited workspace directory;
+        // the path is a static NUL-terminated parent component. The returned
+        // descriptor is adopted and closed before this trusted bootstrap exits.
+        let parent = unsafe {
+            libc::openat(
+                WORKSPACE_FD,
+                c"..".as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            )
+        };
+        if parent >= 0 {
+            let _parent = unsafe {
+                // SAFETY: `openat` returned a new descriptor owned by this scope.
+                File::from_raw_fd(parent)
+            };
+            return Err(
+                "Capsicum allowed path lookup above the workspace root; refusing this kernel/workspace combination".into(),
+            );
+        }
+
+        let error = io::Error::last_os_error();
+        match error.raw_os_error() {
+            Some(libc::EINTR) => continue,
+            Some(libc::ENOTCAPABLE) => return Ok(()),
+            _ => {
+                return Err(format!(
+                    "cannot verify Capsicum workspace boundary: expected ENOTCAPABLE for `..`, got {error}"
+                ));
+            }
+        }
+    }
 }
 
 fn workspace_rights(access: WorkspaceAccess) -> Result<Vec<capsicum::Right>, String> {
@@ -196,18 +238,17 @@ impl CapsicumExecutor {
         if capabilities.system_tool_ceiling.require_strong_sandbox {
             return Err("administrator policy requires a strong sandbox; the FreeBSD Capsicum-only profile does not block worker-created network sockets or enforce per-worker PID ceilings".into());
         }
-        if let Some(policy) = &capabilities.task_policy {
-            if policy
+        if let Some(policy) = &capabilities.task_policy
+            && (policy
                 .tools
                 .iter()
                 .any(|grant| !crate::scheduled_tasks::is_bsd_filesystem_tool(&grant.name))
-                || !policy.egress.is_empty()
-            {
-                return Err(
-                    "FreeBSD scheduled runs support only built-in filesystem tools without egress"
-                        .into(),
-                );
-            }
+                || !policy.egress.is_empty())
+        {
+            return Err(
+                "FreeBSD scheduled runs support only built-in filesystem tools without egress"
+                    .into(),
+            );
         }
         let worker = tool
             .worker_spec()

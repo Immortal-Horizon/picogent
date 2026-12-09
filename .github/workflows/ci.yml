@@ -95,6 +95,9 @@ jobs:
             export RUSTFLAGS='-D warnings'
             cargo check --workspace --all-targets --locked
             cargo test --workspace --locked --no-fail-fast
+            cargo test -p picogent --test bsd_sandbox_boundary \
+              freebsd_mount_root_workspace_cannot_escape_capsicum_boundary \
+              -- --ignored --exact
 
   openbsd:
     runs-on: ubuntu-latest
