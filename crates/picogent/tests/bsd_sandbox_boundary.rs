@@ -2,7 +2,7 @@
 
 use std::ffi::CString;
 use std::fs::File;
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::symlink;
 use std::os::unix::net::UnixStream;
@@ -114,8 +114,13 @@ fn run_sandbox_probe_with_roots_expectation(
         inheritable_source(workspace_dir.as_raw_fd()).expect("duplicate workspace fd");
     let external_fds = external_roots
         .iter()
-        .map(|(path, _)| {
-            let file = File::open(path).expect("open approved external root");
+        .map(|(path, exact_file)| {
+            let file = if *exact_file && workspace_access == "read-write" {
+                let mut options = std::fs::OpenOptions::new();
+                options.read(true).write(true).open(path).expect("open exact file read-write")
+            } else {
+                File::open(path).expect("open approved external root")
+            };
             inheritable_source(file.as_raw_fd()).expect("duplicate external root fd")
         })
         .collect::<Vec<_>>();
@@ -345,6 +350,34 @@ fn openbsd_external_roots_are_transferred_as_separate_capabilities() {
         .expect("seed parent file");
 
     run_capsicum_external_probe(&workspace, &[(&external_file, true), (&external_dir, false)]);
+}
+
+#[test]
+fn bsd_exact_external_file_capability_allows_in_place_write() {
+    let parent = tempfile::tempdir().expect("external-file parent");
+    let workspace = parent.path().join("workspace");
+    std::fs::create_dir(&workspace).expect("create workspace");
+    let external_file = parent.path().join("approved-file.txt");
+    let sibling_file = parent.path().join("sibling.txt");
+    std::fs::write(&external_file, b"before edit").expect("seed approved file");
+    std::fs::write(&sibling_file, b"untouched sibling").expect("seed sibling file");
+
+    run_sandbox_probe_with_roots_expectation(
+        &workspace,
+        &[(&external_file, true)],
+        "bsd_external_file_write_child_probe",
+        None,
+        "read-write",
+    );
+
+    assert_eq!(
+        std::fs::read(&external_file).expect("approved file remains readable"),
+        b"after! edit"
+    );
+    assert_eq!(
+        std::fs::read(&sibling_file).expect("sibling remains readable"),
+        b"untouched sibling"
+    );
 }
 
 fn seed_workspace(workspace: &Path, outside_file: &Path) {
@@ -728,4 +761,26 @@ fn openbsd_external_child_probe() {
         };
     }
     assert!(parent_file_fd < 0, "external directory capability escaped through `..`");
+}
+
+#[test]
+#[allow(unsafe_code, reason = "the BSD worker test probes an exact external-file descriptor")]
+fn bsd_external_file_write_child_probe() {
+    if std::env::var_os("PICOGENT_BSD_SANDBOX_CHILD").as_deref() != Some(std::ffi::OsStr::new("1"))
+    {
+        return;
+    }
+
+    #[cfg(target_os = "freebsd")]
+    picogent::freebsd_worker::enter_worker_capability_mode().expect("enter Capsicum mode");
+    #[cfg(target_os = "openbsd")]
+    picogent::openbsd_worker::enter_worker_capability_mode().expect("enter OpenBSD mode");
+
+    let mut exact_file = unsafe {
+        // SAFETY: descriptor 5 is the launcher's read-write exact-file capability.
+        File::from_raw_fd(5)
+    };
+    exact_file.seek(SeekFrom::Start(0)).expect("seek within approved file");
+    exact_file.write_all(b"after! edit").expect("write through exact-file capability");
+    exact_file.flush().expect("flush exact-file write");
 }
