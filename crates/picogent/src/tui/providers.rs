@@ -347,6 +347,10 @@ impl ProviderDraft {
 }
 
 fn parse_headers(source: &str) -> Result<std::collections::BTreeMap<String, String>, String> {
+    const MAX_HEADER_TABLE_BYTES: usize = 64 * 1024;
+    if source.len() > MAX_HEADER_TABLE_BYTES {
+        return Err("headers TOML inline table exceeds the 64 KiB limit".to_string());
+    }
     let document = format!("headers = {source}");
     let document: toml::Value = toml::from_str(&document).map_err(|_| {
         "headers must be a TOML inline table of strings, for example { X-Team = \"alpha\" }"
@@ -493,5 +497,11 @@ mod tests {
 
         draft.headers = "{ X-Tenant = 7 }".into();
         assert!(draft.to_value().unwrap_err().contains("string value"));
+    }
+
+    #[test]
+    fn headers_inline_toml_is_bounded_before_parsing() {
+        let oversized = " ".repeat(64 * 1024 + 1);
+        assert!(parse_headers(&oversized).unwrap_err().contains("64 KiB limit"));
     }
 }
