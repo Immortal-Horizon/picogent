@@ -387,8 +387,8 @@ The global directory is `~/.config/picogent` on Unix and
 `.picogent/`, is searched before the project root.
 
 The file name is `picogent.toml`. The repository's
-[`picogent.toml`](./picogent.toml) shows the full shape; a smaller file is
-usually enough:
+[`picogent.toml`](./picogent.toml) contains its safe project defaults; a smaller
+file is usually enough:
 
 ```toml
 model = "anthropic/claude-sonnet-4-6"

@@ -1797,11 +1797,24 @@ mod tests {
     }
 
     #[test]
-    fn repository_configuration_is_valid_toml() {
-        let config = parse_toml_config(include_str!("../../../picogent.toml")).unwrap();
-        assert_eq!(config["$schema"].as_str(), Some("https://picogent.dev/schema/v2.3.0.json"));
-        assert_eq!(config["model"].as_str(), Some("anthropic/claude-sonnet-4-6"));
-        assert_eq!(config["agent"]["primary"]["tools"]["read"].as_bool(), Some(true));
+    fn repository_configuration_loads_through_the_strict_schema() {
+        let temporary = tempfile::tempdir().unwrap();
+        let identity = neurust::identity::Identity::under(
+            "picogent",
+            env!("CARGO_PKG_VERSION"),
+            temporary.path(),
+            temporary.path(),
+        );
+        let repository = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(Path::parent)
+            .expect("Picogent crate is inside the workspace");
+
+        let config = neurust::config::Config::load_with_global(&identity, repository)
+            .expect("repository config must follow the checked-in TOML schema");
+
+        assert_eq!(config.default_agent.as_deref(), Some("build"));
+        assert!(config.permissions.rules().is_empty());
     }
 
     #[test]

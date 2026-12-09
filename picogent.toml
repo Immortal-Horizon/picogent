@@ -1,7 +1,7 @@
 "$schema" = "https://picogent.dev/schema/v2.3.0.json"
 model = "anthropic/claude-sonnet-4-6"
 small_model = "openai/gpt-3.5-turbo"
-default_agent = "primary"
+default_agent = "build"
 username = "picogent-agent"
 instructions = [
   "You are a coding agent that writes code in the workspace.",
@@ -13,21 +13,14 @@ instructions = [
 disabled_providers = []
 formatter = true
 
-[shell]
-path = "/bin/bash"
-args = ["-e"]
-timeout_ms = 120000
-
 [websearch]
 provider = "searxng"
 consent = false
 
 [websearch.providers.searxng]
 url = "https://searxng.example.com"
-timeout_ms = 10000
 
 [sandbox]
-runtime = "docker"
 image = "alpine:3.20"
 language = "sh"
 timeout_ms = 60000
@@ -53,7 +46,7 @@ api_key = "${GEMINI_API_KEY}"
 timeout_ms = 60000
 disabled = false
 
-[agent.primary]
+[agent.build]
 model = "anthropic/claude-sonnet-4-6"
 description = "Primary coding agent for the picogent workspace."
 mode = "primary"
@@ -67,10 +60,7 @@ disabled = false
 system = "You are a coding assistant. Write clean, well-tested code."
 source = "/workspace"
 
-[agent.primary.permissions]
-rules = [{ action = "read", resource = "*", effect = "allow" }, { action = "write", resource = "*", effect = "allow" }]
-
-[agent.primary.tools]
+[agent.build.tools]
 read = true
 write = true
 edit = true
@@ -82,9 +72,6 @@ webfetch = true
 sandbox = true
 task = true
 question = true
-
-[permissions]
-rules = [{ action = "*", resource = "*", effect = "allow" }]
 
 [limits]
 max_steps = 100
@@ -99,21 +86,6 @@ cache_breakpoints = 4
 max_attempts = 3
 base_backoff_ms = 1000
 max_backoff_ms = 30000
-
-[mcp.searxng]
-server_url = "https://searxng.example.com"
-command = ["curl", "-s", "https://searxng.example.com/search"]
-cwd = "/workspace"
-enabled = true
-disabled = false
-timeout_ms = 5000
-type = "http"
-
-[mcp.searxng.environment]
-SEARCH_QUERY = "test"
-
-[mcp.searxng.headers]
-User-Agent = "picogent/1.0.0"
 
 [extensions.picogent.tui]
 theme = "dark"
