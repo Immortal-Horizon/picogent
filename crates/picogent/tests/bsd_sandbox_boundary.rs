@@ -259,6 +259,16 @@ fn openbsd_pledge_blocks_network_socket_creation() {
     run_openbsd_pledge_probe(&workspace, "openbsd_network_pledge_child_probe");
 }
 
+#[cfg(target_os = "openbsd")]
+#[test]
+fn openbsd_pledge_blocks_process_creation() {
+    let parent = tempfile::tempdir().expect("workspace parent");
+    let workspace = parent.path().join("workspace");
+    std::fs::create_dir(&workspace).expect("create workspace");
+
+    run_openbsd_pledge_probe(&workspace, "openbsd_process_pledge_child_probe");
+}
+
 #[cfg(target_os = "freebsd")]
 #[test]
 fn capsicum_external_roots_are_transferred_as_separate_capabilities() {
@@ -467,6 +477,31 @@ fn openbsd_network_pledge_child_probe() {
         }
         libc::_exit(72);
     }
+}
+
+#[cfg(target_os = "openbsd")]
+#[test]
+#[allow(
+    unsafe_code,
+    reason = "the OpenBSD pledge test attempts process creation excluded from worker promises"
+)]
+fn openbsd_process_pledge_child_probe() {
+    if std::env::var_os("PICOGENT_BSD_SANDBOX_CHILD").as_deref() != Some(std::ffi::OsStr::new("1"))
+    {
+        return;
+    }
+    picogent::openbsd_worker::enter_worker_capability_mode().expect("enter pledge/unveil mode");
+
+    // SAFETY: the worker's pledge promise set excludes `proc`; if this syscall
+    // unexpectedly succeeds, both branches exit immediately without Rust cleanup.
+    let child = unsafe { libc::fork() };
+    if child == 0 {
+        // SAFETY: `_exit` terminates the forked child without running inherited
+        // test-harness destructors or touching shared runtime state.
+        unsafe { libc::_exit(73) };
+    }
+    // SAFETY: `_exit` terminates the parent probe without running Rust cleanup.
+    unsafe { libc::_exit(74) };
 }
 
 #[cfg(target_os = "freebsd")]
