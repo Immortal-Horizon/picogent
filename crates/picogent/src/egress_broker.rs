@@ -30,7 +30,7 @@ pub struct AdmittedDestination {
 }
 
 /// Check the exact tool/host/port grant, resolve on the daemon, and reject
-/// hostname answers that target private, loopback, or link-local networks.
+/// hostname answers outside ordinary public unicast address space.
 ///
 /// A literal IP grant is explicit authorization for that IP, including a
 /// private address. The caller must connect only to one of the returned socket
@@ -166,7 +166,7 @@ fn validate_hostname_addresses(addresses: &[SocketAddr]) -> Result<(), String> {
         return Err("destination resolved to no addresses".to_owned());
     }
     if addresses.iter().any(|address| !is_allowed_hostname_address(address.ip())) {
-        return Err("hostname resolves to a private, loopback, or link-local address".to_owned());
+        return Err("hostname resolves to a non-public or special-purpose address".to_owned());
     }
     Ok(())
 }
@@ -182,7 +182,28 @@ fn is_allowed_hostname_address(ip: IpAddr) -> bool {
                     octets[12], octets[13], octets[14], octets[15],
                 ));
             }
-            !ip.is_loopback()
+            let well_known_nat64 = octets[..12] == [0x00, 0x64, 0xff, 0x9b, 0, 0, 0, 0, 0, 0, 0, 0];
+            if well_known_nat64 {
+                return is_allowed_hostname_ipv4(Ipv4Addr::new(
+                    octets[12], octets[13], octets[14], octets[15],
+                ));
+            }
+            // The global-unicast aggregate includes protocol-assignment,
+            // transition, documentation, and service-identifier ranges that
+            // should not turn a hostname grant into access to special routes.
+            let second_hextet = u16::from_be_bytes([octets[2], octets[3]]);
+            let global_unicast = octets[0] & 0xe0 == 0x20;
+            let ietf_protocol_assignment = octets[..2] == [0x20, 0x01] && second_hextet <= 0x01ff;
+            let six_to_four = octets[..2] == [0x20, 0x02];
+            let documentation = (octets[0] == 0x3f && octets[1] == 0xff && octets[2] & 0xf0 == 0)
+                || octets[..4] == [0x20, 0x01, 0x0d, 0xb8];
+            let segment_routing_sid = octets[..2] == [0x5f, 0x00];
+            global_unicast
+                && !ietf_protocol_assignment
+                && !six_to_four
+                && !documentation
+                && !segment_routing_sid
+                && !ip.is_loopback()
                 && !ip.is_unspecified()
                 && !ip.is_multicast()
                 && !ip.is_unique_local()
@@ -193,7 +214,8 @@ fn is_allowed_hostname_address(ip: IpAddr) -> bool {
 
 fn is_allowed_hostname_ipv4(ip: Ipv4Addr) -> bool {
     let [a, b, c, _] = ip.octets();
-    !ip.is_private()
+    a != 0
+        && !ip.is_private()
         && !ip.is_loopback()
         && !ip.is_link_local()
         && !ip.is_unspecified()
@@ -252,6 +274,7 @@ mod tests {
     #[test]
     fn hostname_resolution_rejects_non_public_ipv4_special_ranges() {
         for address in [
+            Ipv4Addr::new(0, 0, 0, 1),
             Ipv4Addr::new(100, 64, 0, 1),
             Ipv4Addr::new(192, 0, 2, 1),
             Ipv4Addr::new(198, 18, 0, 1),
@@ -260,6 +283,41 @@ mod tests {
             assert!(!is_allowed_hostname_address(IpAddr::V4(address)));
         }
         assert!(is_allowed_hostname_address(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))));
+    }
+
+    #[test]
+    fn hostname_resolution_rejects_ipv6_non_global_and_special_ranges() {
+        for address in [
+            "64:ff9b::c0a8:0101",   // IPv4 translation prefix carrying a private target.
+            "64:ff9b:1::c0a8:0101", // Local-use translation prefix.
+            "2001:db8::1",          // Documentation.
+            "2001:2::1",            // Benchmarking.
+            "2001::1",              // IETF protocol assignment / Teredo space.
+            "2002:c0a8:0101::1",    // 6to4 carrying a private IPv4 address.
+            "3fff::1",              // Documentation.
+            "5f00::1",              // Segment-routing SID space.
+            "fc00::1",              // Unique-local.
+            "fe80::1",              // Link-local.
+            "100::1",               // Discard-only.
+        ] {
+            let ip = address.parse().expect("valid IPv6 test address");
+            assert!(
+                !is_allowed_hostname_address(ip),
+                "special-purpose hostname answer {address} must be denied"
+            );
+        }
+
+        for address in [
+            "2001:4860:4860::8888",
+            "2606:4700:4700::1111",
+            "64:ff9b::101:101", // Well-known NAT64 address for public 1.1.1.1.
+        ] {
+            let ip = address.parse().expect("valid public IPv6 test address");
+            assert!(
+                is_allowed_hostname_address(ip),
+                "public IPv6 address {address} must be allowed"
+            );
+        }
     }
 
     #[tokio::test]
