@@ -42,6 +42,7 @@ mod openbsd_policy;
 #[doc(hidden)]
 pub mod openbsd_worker;
 pub mod paths;
+mod prompt_policy;
 pub mod runtime;
 #[cfg(any(target_os = "freebsd", target_os = "openbsd", test))]
 mod sandbox_fd_manifest;

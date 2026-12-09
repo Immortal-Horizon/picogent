@@ -616,7 +616,8 @@ impl Runtime {
             cwd.clone(),
             cwd.clone(),
             Arc::clone(&identity),
-        );
+        )
+        .with_host_prompt_instructions(crate::prompt_policy::PICOGENT_PROMPT_INSTRUCTIONS);
         #[cfg(any(unix, windows))]
         let manager = {
             let workspace_fs =
