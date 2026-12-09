@@ -42,6 +42,8 @@ mod openbsd_policy;
 pub mod openbsd_worker;
 pub mod paths;
 pub mod runtime;
+#[cfg(any(target_os = "freebsd", test))]
+mod sandbox_fd_manifest;
 pub mod scheduled_tasks;
 pub mod security_policy;
 pub mod settings;

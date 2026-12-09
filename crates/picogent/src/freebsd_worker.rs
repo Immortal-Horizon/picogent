@@ -6,6 +6,10 @@
 //! profile does not block worker-created sockets or enforce per-worker PID
 //! ceilings, so scheduled use is restricted to built-in filesystem tools.
 
+use crate::sandbox_fd_manifest::{
+    EXTERNAL_FD_KINDS_ENV, EXTERNAL_FD_START, EXTERNAL_FDS_ENV, ExternalDescriptorKind,
+    MAX_EXTERNAL_ROOTS, parse_external_descriptor_manifest,
+};
 use capsicum::CapRights;
 use futures_util::future::BoxFuture;
 use neurust::error::Error;
@@ -38,10 +42,7 @@ use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 const BACKEND_ID: &str = "freebsd.capsicum-only";
 const WORKSPACE_FD: RawFd = 3;
 const READY_FD: RawFd = 4;
-const EXTERNAL_FD_START: RawFd = 5;
-const MAX_EXTERNAL_ROOTS: usize = 32;
 const WORKSPACE_ACCESS_ENV: &str = "NEURUST_CAPSICUM_WORKSPACE_ACCESS";
-const EXTERNAL_FD_KINDS_ENV: &str = "NEURUST_EXTERNAL_WORKSPACE_FD_KINDS";
 const SUPPORTED_WORKERS: [&str; 6] = [
     neurust_tools::worker::READ,
     neurust_tools::worker::GLOB,
@@ -145,15 +146,9 @@ pub fn enter_worker_capability_mode() -> Result<(), String> {
     Ok(())
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ExternalDescriptorKind {
-    File,
-    Directory,
-}
-
 fn external_descriptor_manifest_from_environment()
 -> Result<Vec<(RawFd, ExternalDescriptorKind)>, String> {
-    let descriptors = match std::env::var("NEURUST_EXTERNAL_WORKSPACE_FDS") {
+    let descriptors = match std::env::var(EXTERNAL_FDS_ENV) {
         Ok(descriptors) => Some(descriptors),
         Err(std::env::VarError::NotPresent) => None,
         Err(std::env::VarError::NotUnicode(_)) => {
@@ -168,55 +163,6 @@ fn external_descriptor_manifest_from_environment()
         }
     };
     parse_external_descriptor_manifest(descriptors.as_deref(), kinds.as_deref())
-}
-
-fn parse_external_descriptor_manifest(
-    descriptors: Option<&str>,
-    kinds: Option<&str>,
-) -> Result<Vec<(RawFd, ExternalDescriptorKind)>, String> {
-    let (Some(descriptors), Some(kinds)) = (descriptors, kinds) else {
-        return if descriptors.is_none() && kinds.is_none() {
-            Ok(Vec::new())
-        } else {
-            Err("Capsicum external descriptors and kinds must be supplied together".into())
-        };
-    };
-    if descriptors.is_empty() || kinds.is_empty() {
-        return Err("Capsicum external descriptor manifest is empty".into());
-    }
-    let descriptors = descriptors
-        .split(',')
-        .map(|value| {
-            value
-                .parse::<RawFd>()
-                .map_err(|_| "Capsicum external descriptor number is invalid".to_owned())
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    let kinds = kinds
-        .split(',')
-        .map(|value| match value {
-            "file" => Ok(ExternalDescriptorKind::File),
-            "directory" => Ok(ExternalDescriptorKind::Directory),
-            _ => Err("Capsicum external descriptor kind is invalid".to_owned()),
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    if descriptors.len() > MAX_EXTERNAL_ROOTS || descriptors.len() != kinds.len() {
-        return Err("Capsicum external descriptor manifest has an invalid size".into());
-    }
-    descriptors
-        .into_iter()
-        .zip(kinds)
-        .enumerate()
-        .map(|(index, (fd, kind))| {
-            let expected = EXTERNAL_FD_START
-                .checked_add(index as RawFd)
-                .ok_or_else(|| "Capsicum external descriptor number overflowed".to_owned())?;
-            if fd != expected {
-                return Err("Capsicum external descriptors must use their assigned slots".into());
-            }
-            Ok((fd, kind))
-        })
-        .collect()
 }
 
 /// Verify that capability-mode path lookup cannot walk above a delegated root.
@@ -687,9 +633,7 @@ impl CapsicumBackend {
             .stderr(Stdio::null())
             .kill_on_drop(true);
         if !external_target_fds.is_empty() {
-            command
-                .env("NEURUST_EXTERNAL_WORKSPACE_FDS", external_fds)
-                .env(EXTERNAL_FD_KINDS_ENV, external_kinds);
+            command.env(EXTERNAL_FDS_ENV, external_fds).env(EXTERNAL_FD_KINDS_ENV, external_kinds);
         }
         let external_count = external_target_fds.len();
         let staged_fd_start = EXTERNAL_FD_START + external_count as RawFd;
@@ -1178,38 +1122,6 @@ mod tests {
 
         assert!(workspace_rights(WorkspaceAccess::None).is_err());
         assert!(workspace_rights(WorkspaceAccess::TargetWrite).is_err());
-    }
-
-    #[test]
-    fn external_descriptor_manifest_matches_the_assigned_fd_slots() {
-        assert!(parse_external_descriptor_manifest(None, None).unwrap().is_empty());
-        assert_eq!(
-            parse_external_descriptor_manifest(Some("5,6"), Some("directory,file"))
-                .expect("ordered descriptor manifest"),
-            vec![(5, ExternalDescriptorKind::Directory), (6, ExternalDescriptorKind::File)]
-        );
-        assert!(parse_external_descriptor_manifest(Some("6"), Some("file")).is_err());
-        assert!(parse_external_descriptor_manifest(Some("5,6"), Some("file")).is_err());
-        assert!(parse_external_descriptor_manifest(Some("5"), Some("socket")).is_err());
-        assert!(parse_external_descriptor_manifest(Some(""), Some("")).is_err());
-        assert!(parse_external_descriptor_manifest(Some("5"), None).is_err());
-
-        let descriptors = (0..MAX_EXTERNAL_ROOTS)
-            .map(|index| (EXTERNAL_FD_START + index as RawFd).to_string())
-            .collect::<Vec<_>>()
-            .join(",");
-        let kinds = vec!["directory"; MAX_EXTERNAL_ROOTS].join(",");
-        assert_eq!(
-            parse_external_descriptor_manifest(Some(&descriptors), Some(&kinds)).unwrap().len(),
-            MAX_EXTERNAL_ROOTS
-        );
-        let too_many_descriptors =
-            format!("{descriptors},{}", EXTERNAL_FD_START + MAX_EXTERNAL_ROOTS as RawFd);
-        let too_many_kinds = format!("{kinds},directory");
-        assert!(
-            parse_external_descriptor_manifest(Some(&too_many_descriptors), Some(&too_many_kinds))
-                .is_err()
-        );
     }
 
     #[test]
