@@ -86,7 +86,7 @@ pub async fn run(runtime: &Runtime, args: Cli) -> Result<(), String> {
 }
 
 fn agents(runtime: &Runtime, id: Option<String>, list: bool) -> Result<(), String> {
-    let agents = neurust::agent::load(&runtime.config, &runtime.identity);
+    let agents = neurust::agent::load(&runtime.config);
     let agents = agents
         .iter()
         .map(serde_json::to_value)

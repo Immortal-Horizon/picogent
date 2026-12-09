@@ -504,6 +504,7 @@ impl Runtime {
         credential_broker: Option<Arc<crate::credential_broker::BrokerClient>>,
         credential_broker_required: bool,
     ) -> Result<Self, String> {
+        crate::agent_profiles::install_defaults(&mut config, &identity);
         for server in config.mcp.values_mut() {
             if let Some(maximum) = config_walk.system_security_policy.max_memory_bytes {
                 let configured =
@@ -847,6 +848,7 @@ impl Runtime {
         config_walk: ConfigWalk,
     ) -> Result<ReloadReport, String> {
         let mut config = config.clone();
+        crate::agent_profiles::install_defaults(&mut config, &self.identity);
         for server in config.mcp.values_mut() {
             if let Some(maximum) = config_walk.system_security_policy.max_memory_bytes {
                 let configured =

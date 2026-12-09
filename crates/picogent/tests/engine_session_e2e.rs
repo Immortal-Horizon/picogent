@@ -1632,7 +1632,7 @@ async fn a_tool_disabled_for_the_agent_is_refused() {
     // The configuration under test, checked here rather than inside the mock
     // server: the server's handler runs in its own task, so a failed assertion
     // in there panics that task and the test still reports success.
-    let loaded = neurust::agent::load(&config, &neurust::identity::Identity::anonymous());
+    let loaded = neurust::agent::load(&config);
     let reader = neurust::agent::get(&loaded, "reader").expect("the configured agent is missing");
     assert_eq!(
         reader.tools.get("shell"),
@@ -1712,6 +1712,14 @@ async fn the_gate_is_per_agent_not_per_process() {
     config
         .agent
         .insert("reader".to_string(), neurust::config::AgentConfig { tools, ..Default::default() });
+    config.agent.insert(
+        "build".to_string(),
+        neurust::config::AgentConfig {
+            mode: Some(neurust::config::AgentMode::Primary),
+            ..Default::default()
+        },
+    );
+    config.default_agent = Some("build".to_string());
     let (manager, bus, _store) = manager(config, dir.path());
 
     // The restricted agent first, so its offer is recorded before anything else.

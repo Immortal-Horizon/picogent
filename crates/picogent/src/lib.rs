@@ -12,6 +12,7 @@
 //! - [`settings`] — interface preferences, resolved from the config file once.
 //! - [`theme`] — the product's theme, which the interface renders.
 
+mod agent_profiles;
 #[doc(hidden)]
 pub mod checkpoint_worker;
 pub mod checkpoints;

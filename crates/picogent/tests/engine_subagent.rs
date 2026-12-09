@@ -157,22 +157,34 @@ async fn read_request(socket: &mut tokio::net::TcpStream) -> Option<String> {
 }
 
 fn config_for(url: &str) -> Config {
-    let mut config = Config::default();
-    config.model = Some("mock/test-model".to_string());
-    config.permissions = neurust::config::PermissionSpec(vec![neurust::config::PermissionRule {
-        action: "*".to_string(),
-        resource: "*".to_string(),
-        effect: neurust::config::Effect::Allow,
-    }]);
-    config.provider.insert(
-        "mock".to_string(),
-        neurust::config::ProviderConfig {
-            api: Some("anthropic".to_string()),
-            base_url: Some(url.to_string()),
-            ..Default::default()
-        },
-    );
-    config
+    Config {
+        model: Some("mock/test-model".to_string()),
+        agent: [(
+            "general".to_string(),
+            neurust::config::AgentConfig {
+                mode: Some(neurust::config::AgentMode::Subagent),
+                ..Default::default()
+            },
+        )]
+        .into_iter()
+        .collect(),
+        permissions: neurust::config::PermissionSpec(vec![neurust::config::PermissionRule {
+            action: "*".to_string(),
+            resource: "*".to_string(),
+            effect: neurust::config::Effect::Allow,
+        }]),
+        provider: [(
+            "mock".to_string(),
+            neurust::config::ProviderConfig {
+                api: Some("anthropic".to_string()),
+                base_url: Some(url.to_string()),
+                ..Default::default()
+            },
+        )]
+        .into_iter()
+        .collect(),
+        ..Default::default()
+    }
 }
 
 fn manager(

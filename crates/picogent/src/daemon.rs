@@ -2920,7 +2920,7 @@ where
                     let result = state
                         .runtime(workspace, "terminal")
                         .await
-                        .map(|runtime| neurust::agent::load(&runtime.config, &runtime.identity));
+                        .map(|runtime| neurust::agent::load(&runtime.config));
                     match result {
                         Ok(agents) => match serde_json::to_value(agents) {
                             Ok(data) => ("ok", data),

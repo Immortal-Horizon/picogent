@@ -37,10 +37,7 @@ fn ctx(cwd: &Path) -> ToolContext {
         session_id: "ses_1".to_string(),
         message_id: "msg_1".to_string(),
         call_id: "call_1".to_string(),
-        agent: neurust::agent::builtins(&neurust::identity::Identity::anonymous())
-            .into_iter()
-            .next()
-            .unwrap(),
+        agent: neurust::agent::Agent::fallback(),
         cwd: cwd.to_path_buf(),
         workspace_root: cwd.to_path_buf(),
         bus: neurust::bus::Bus::new(8),
