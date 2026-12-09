@@ -321,6 +321,20 @@ impl ConfigWalk {
         identity: &neurust::Identity,
         cwd: &Path,
     ) -> Result<Self, String> {
+        Self::from_client_snapshot_with_system_dir(
+            snapshot,
+            identity,
+            cwd,
+            &crate::paths::system_config_dir(),
+        )
+    }
+
+    fn from_client_snapshot_with_system_dir(
+        snapshot: ConfigSnapshot,
+        identity: &neurust::Identity,
+        cwd: &Path,
+        system_dir: &Path,
+    ) -> Result<Self, String> {
         let snapshot = checked_config_snapshot(snapshot)?;
         if snapshot.layers.iter().any(|layer| layer.area == ConfigArea::System) {
             return Err("client config snapshot must not contain a system layer".into());
@@ -348,7 +362,7 @@ impl ConfigWalk {
             return Err("client config snapshot tree does not match its ordered layers".into());
         }
         let mut layers = Vec::new();
-        if let Some(system) = load_system_config_layer(identity)? {
+        if let Some(system) = load_system_config_layer(identity, system_dir)? {
             layers.push(ConfigSnapshotLayer {
                 area: ConfigArea::System,
                 path: system.path,
@@ -1334,8 +1348,10 @@ fn validate_system_config_source(path: &Path, system_dir: &Path) -> Result<(), S
     }
 }
 
-fn load_system_config_layer(identity: &neurust::Identity) -> Result<Option<ConfigLayer>, String> {
-    let directory = crate::paths::system_config_dir();
+fn load_system_config_layer(
+    identity: &neurust::Identity,
+    directory: &Path,
+) -> Result<Option<ConfigLayer>, String> {
     for name in identity.config_files() {
         let path = directory.join(name);
         let metadata = match fs::symlink_metadata(&path) {
@@ -1348,7 +1364,7 @@ fn load_system_config_layer(identity: &neurust::Identity) -> Result<Option<Confi
         if metadata.len() > MAX_CONFIG_SNAPSHOT_BYTES as u64 {
             return Err(format!("system config {} exceeds the size limit", path.display()));
         }
-        validate_system_config_source(&path, &directory)?;
+        validate_system_config_source(&path, directory)?;
         let contents = read_text_bounded(&path, MAX_CONFIG_SNAPSHOT_BYTES)
             .map_err(|error| format!("cannot read system config {}: {error}", path.display()))?;
         let values = parse_toml_config(&contents)
@@ -2042,7 +2058,7 @@ mod tests {
         std::fs::write(
             config_dir.join("picogent.toml"),
             format!(
-                "instructions = ['guidance/guide.md', {:?}]",
+                "instructions = ['guidance/guide.md', {:?}]\n\n[extensions.picogent.security]\nallowed_tools = ['read']",
                 absolute_instruction.to_string_lossy()
             ),
         )
@@ -2077,7 +2093,15 @@ mod tests {
             snapshot.assets.iter().any(|asset| asset.path == Path::new("guidance/absolute.md"))
         );
         assert!(!snapshot.assets.iter().any(|asset| asset.path == Path::new("unreferenced.md")));
-        let walk = ConfigWalk::from_client_snapshot(snapshot, &identity, &workspace).unwrap();
+        let walk = ConfigWalk::from_client_snapshot_with_system_dir(
+            snapshot,
+            &identity,
+            &workspace,
+            &root.path().join("system-config"),
+        )
+        .unwrap();
+        assert!(walk.effective_security_policy.allows_tool("read"));
+        assert!(!walk.effective_security_policy.allows_tool("shell"));
         let user_assets = walk.structured.dirs.get(1).unwrap();
         assert!(user_assets.join("agents/reviewer.md").is_file());
         assert_eq!(
