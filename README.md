@@ -34,6 +34,7 @@ agentic software today! See more at: neurust
 - [The two front ends](#the-two-front-ends)
 - [Command reference](#command-reference)
 - [Scheduled tasks](#scheduled-tasks)
+- [Unix service installation](#unix-service-installation)
 - [Configuration](#configuration)
 - [Providers and models](#providers-and-models)
 - [Permissions](#permissions)
@@ -288,6 +289,62 @@ status`. Schedules and runs remain owned by the daemon, so they continue when
 all attached terminals close. If provider credentials use the OS keyring, its
 per-user credential service must be available and the keyring unlocked;
 scheduled runs fail closed when credentials cannot be retrieved.
+
+## Unix service installation
+
+The normal per-user daemon starts on the first Picogent command and stays up
+until `picogent daemon-stop`. No service installation is needed for that mode.
+
+### Linux multi-user daemon
+
+The supplied system unit runs as the unprivileged `picogent` account. Create
+that account and its `picogent` group once, then install the administrator
+config and unit from the repository. On systems with the standard shadow
+utilities:
+
+```sh
+sudo groupadd --system picogent
+sudo useradd --system --gid picogent --home-dir /var/lib/picogent \
+  --shell /usr/sbin/nologin picogent
+sudo install -d -o root -g root -m 0755 /usr/local/etc/picogent
+sudo install -o root -g root -m 0644 packaging/linux/daemon.toml \
+  /usr/local/etc/picogent/daemon.toml
+sudo install -o root -g root -m 0644 packaging/linux/picogent.service \
+  /etc/systemd/system/picogent.service
+sudo systemctl daemon-reload
+sudo systemctl enable --now picogent.service
+```
+
+The sample `daemon.toml` allows the `picogent` group, which must match the
+unit's `Group=`. Add client accounts to that group and have them start a new
+login session so the supplementary group applies. Change both files together
+if you choose a different group. The unit creates `/run/picogent` and
+`/var/lib/picogent`; the daemon keeps each user's database and scheduled tasks
+in a separate UID directory.
+
+The system daemon is not root and has no automatic access to private workspaces.
+Grant its service account ACL access only to workspaces it must serve, including
+the required access to existing files and newly created files. Before removing
+that access, run `picogent workspace revoke` from an attached client; the daemon
+stops that workspace's workers and fences it until access is restored. The
+FreeBSD RC script and matching `daemon.toml` are under `packaging/freebsd/`.
+
+The Linux keyring broker is a separate systemd **user** service. Install the
+unit for each account that uses keyring credentials, then enable it from that
+account's logged-in systemd user session:
+
+```sh
+mkdir -p ~/.config/systemd/user
+install -m 0644 packaging/linux/picogent-credential-broker.service \
+  ~/.config/systemd/user/picogent-credential-broker.service
+systemctl --user daemon-reload
+systemctl --user enable --now picogent-credential-broker.service
+```
+
+The unit expects Picogent at `/usr/bin/picogent`; update `ExecStart` if it is
+installed elsewhere. The broker needs the user's keyring service and an
+unlocked keyring. Scheduled runs fail closed while the broker is unavailable
+or the keyring is locked.
 
 ## Configuration
 
