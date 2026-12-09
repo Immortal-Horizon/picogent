@@ -33,6 +33,7 @@ agentic software today! See more at: neurust
 - [Quick start](#quick-start)
 - [The two front ends](#the-two-front-ends)
 - [Command reference](#command-reference)
+- [Scheduled tasks](#scheduled-tasks)
 - [Configuration](#configuration)
 - [Providers and models](#providers-and-models)
 - [Permissions](#permissions)
@@ -211,6 +212,82 @@ session, and `undo` says exactly that when the window has closed.
 
 `tasks` exists because subagent sessions are hidden from `sessions`: a
 delegation you cannot inspect is a delegation you have to trust.
+
+## Scheduled tasks
+
+The daemon can run prompts on a cron schedule after the terminal closes. Each
+OS user has a separate `~/.config/picogent/tasks.toml` file (on Windows, under
+`%APPDATA%\picogent`). Editing the file does not change the active schedule;
+run `picogent schedule reload` to validate and activate a new generation.
+`enabled = true` approves the task and its current tool grants for that reload.
+Removing or disabling a task cancels its queued runs.
+
+Every unattended task uses an explicit deny-by-default policy. Each tool grant
+names resource patterns and must set memory and process ceilings. Network
+destinations belong to the individual tool grant, so allowing one tool to reach
+a host does not grant that host to another tool.
+
+```toml
+[[tasks]]
+id = "weekday-review"
+enabled = true
+workspace = "/home/alex/project"
+prompt = "Review the changes and summarize actionable findings."
+session = "new_per_run"
+overlap = "skip"
+timeout_seconds = 1800
+sandbox = "strong"
+
+[tasks.schedule]
+cron = "0 9 * * 1-5"
+timezone = "Europe/Berlin"
+
+[tasks.policy]
+default = "deny"
+network_default = "deny"
+
+[[tasks.policy.tools]]
+name = "read"
+resources = ["src/**"]
+memory_bytes = 16777216
+process_count = 1
+
+[[tasks.policy.tools]]
+name = "webfetch"
+resources = ["https://docs.example.com/**"]
+memory_bytes = 268435456
+process_count = 1
+
+[[tasks.policy.tools.egress]]
+host = "docs.example.com"
+ports = [443]
+
+[tasks.misfire]
+policy = "skip"
+grace_seconds = 3600
+overdue = "within_grace"
+```
+
+`resources` scopes each grant to tool resources such as workspace paths or
+URLs. `egress` is optional and scoped to that tool. Resource ceilings are
+required because scheduled runs have no UI to ask for permission. The system
+administrator's security policy can further restrict tools, destinations and
+resource maxima; unsupported or unverified sandbox controls make a run fail
+closed.
+
+`[tasks.misfire]` controls what happens when the daemon wakes after a scheduled
+time. With `policy = "skip"`, `overdue = "all"` discards every due occurrence
+after a delayed wake, while `overdue = "within_grace"` runs each occurrence
+still inside `grace_seconds` and skips older ones. The latter can create a
+burst after downtime. `policy = "run_once"` coalesces missed times into one
+run at the latest occurrence still inside the grace window. The grace limit is
+seven days.
+
+Check the active generation and any reload errors with `picogent schedule
+status`. Schedules and runs remain owned by the daemon, so they continue when
+all attached terminals close. If provider credentials use the OS keyring, its
+per-user credential service must be available and the keyring unlocked;
+scheduled runs fail closed when credentials cannot be retrieved.
 
 ## Configuration
 

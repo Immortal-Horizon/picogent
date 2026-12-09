@@ -733,6 +733,25 @@ overdue = "within_grace"
     }
 
     #[test]
+    fn readme_scheduled_task_example_matches_the_toml_parser() {
+        let section = include_str!("../../../README.md")
+            .split("## Scheduled tasks\n")
+            .nth(1)
+            .expect("README has a scheduled tasks section");
+        let example = section
+            .split("```toml\n")
+            .nth(1)
+            .and_then(|tail| tail.split("\n```").next())
+            .expect("README has a TOML scheduled task example");
+
+        let parsed = parse(example).expect("README task example parses");
+        assert_eq!(parsed.tasks.len(), 1);
+        assert_eq!(parsed.tasks[0].misfire.policy, MisfireMode::Skip);
+        assert_eq!(parsed.tasks[0].misfire.overdue, SkipOverduePolicy::WithinGrace);
+        assert_eq!(parsed.tasks[0].policy.tools[1].egress[0].host, "docs.example.com");
+    }
+
+    #[test]
     fn scheduled_mcp_grants_require_a_namespaced_server_and_tool() {
         assert!(has_verified_scheduled_backend("sandbox"));
         assert!(has_verified_scheduled_backend("websearch"));
