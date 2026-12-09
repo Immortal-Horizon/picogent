@@ -14,7 +14,7 @@ load_rc_config "$name"
 : ${picogent_user:="picogent"}
 : ${picogent_group:="picogent"}
 # Must match `allowed_group` in /usr/local/etc/picogent/daemon.toml.
-: ${picogent_clients_group:="picogent"}
+: ${picogent_clients_group:="picogent-clients"}
 
 pidfile="/var/run/picogent/picogent.pid"
 command="/usr/sbin/daemon"
