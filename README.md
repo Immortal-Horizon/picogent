@@ -329,6 +329,33 @@ that access, run `picogent workspace revoke` from an attached client; the daemon
 stops that workspace's workers and fences it until access is restored. The
 FreeBSD RC script and matching `daemon.toml` are under `packaging/freebsd/`.
 
+### FreeBSD multi-user daemon
+
+The RC service runs Picogent as the unprivileged `picogent` account. Create the
+service and client groups and account once, install the root-owned config and
+RC script, then enable the service:
+
+```sh
+sudo pw groupadd picogent
+sudo pw groupadd picogent-clients
+sudo pw useradd picogent -g picogent -d /var/db/picogent \
+  -s /usr/sbin/nologin -m
+sudo install -d -o root -g wheel -m 0755 /usr/local/etc/picogent
+sudo install -o root -g wheel -m 0644 packaging/freebsd/daemon.toml \
+  /usr/local/etc/picogent/daemon.toml
+sudo install -o root -g wheel -m 0555 packaging/freebsd/rc.d/picogent \
+  /usr/local/etc/rc.d/picogent
+sudo sysrc picogent_enable=YES picogent_clients_group=picogent-clients
+sudo service picogent start
+```
+
+Add each client with `pw groupmod picogent-clients -m <user>`. The configured
+`allowed_group` in `daemon.toml` must match `picogent_clients_group` in RC
+configuration. Grant the service account ACL access only to workspaces it must
+serve, and use `picogent workspace revoke` before removing that access. The
+daemon does not need jail-management privilege; its worker filesystem boundary
+uses Capsicum, with the platform limits described above.
+
 The Linux keyring broker is a separate systemd **user** service. Install the
 unit for each account that uses keyring credentials, then enable it from that
 account's logged-in systemd user session:
