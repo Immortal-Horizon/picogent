@@ -1599,10 +1599,10 @@ pub(crate) fn toml_json_value(value: &TomlValue) -> Value {
     serde_json::to_value(value).expect("TOML configuration values serialize as JSON")
 }
 
-/// Removes Picogent-only policy and presentation metadata before typed settings
-/// cross into Neurust. `ConfigWalk` retains the original document and extracts
-/// the administrator policy separately. The redacted UI document retains the
-/// provider marker for credential status.
+/// Removes Picogent-only administrator policy before typed settings cross into
+/// Neurust. Host presentation settings stay in Neurust's generic extension map.
+/// `ConfigWalk` retains the original document and extracts security policy
+/// separately; the redacted UI document retains the provider marker for status.
 fn neurust_config_projection(config: &TomlValue) -> TomlValue {
     let mut projected = config.clone();
     if let Some(table) = projected.as_table_mut() {
@@ -1773,7 +1773,7 @@ mod tests {
     #[test]
     fn repository_configuration_is_valid_toml() {
         let config = parse_toml_config(include_str!("../../../picogent.toml")).unwrap();
-        assert_eq!(config["$schema"].as_str(), Some("https://picogent.dev/schema/v2.1.0.json"));
+        assert_eq!(config["$schema"].as_str(), Some("https://picogent.dev/schema/v2.2.0.json"));
         assert_eq!(config["model"].as_str(), Some("anthropic/claude-sonnet-4-6"));
         assert_eq!(config["agent"]["primary"]["tools"]["read"].as_bool(), Some(true));
     }

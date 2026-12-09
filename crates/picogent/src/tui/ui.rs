@@ -2061,14 +2061,14 @@ fn draw_settings(
     let keys = [
         "model",
         "default_agent",
-        "tui.theme_mode",
-        "tui.mouse",
-        "tui.sidebar",
-        "tui.diff_view",
-        "tui.show_thinking",
-        "tui.thinking_expanded",
-        "tui.animations",
-        "tui.sessions",
+        "extensions.picogent.tui.theme_mode",
+        "extensions.picogent.tui.mouse",
+        "extensions.picogent.tui.sidebar",
+        "extensions.picogent.tui.diff_view",
+        "extensions.picogent.tui.show_thinking",
+        "extensions.picogent.tui.thinking_expanded",
+        "extensions.picogent.tui.animations",
+        "extensions.picogent.tui.sessions",
         "provider",
     ];
     let items: Vec<ListItem> = labels

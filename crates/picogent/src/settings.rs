@@ -1,25 +1,45 @@
 //! Resolved TUI settings, read once from config.
 //!
-//! `TuiConfig` was parsed, validated and serialised by the config layer and
-//! then dropped: `Runtime::with_store` loaded it, wired the store and the MCP
-//! servers from it, and let it go. Every one of its seven fields was dead, so a
-//! user who set `tui.show_thinking: false` got a config file that read back
-//! correctly and a UI that ignored it.
-//!
-//! This module is the other half of the fix. It resolves the strings to values
-//! **once**, at startup, and says what it did with anything it did not
-//! understand — because the failure mode of a settings file is a value that
-//! validates as a string and silently does nothing, which is exactly what
-//! happened here.
-//!
-//! Unknown values fall back to the default and are reported in
-//! `Settings::resolve`, so `/config` or a warning can name them. Silently
-//! substituting a default for `"sidebar": "narrow"` would leave the user
-//! hunting for a setting that appears to be set.
+//! This module owns Picogent's terminal preferences. They live in the generic
+//! config's `extensions.picogent.tui` namespace, so Neurust preserves the host
+//! config without learning about a particular frontend.
 
 use crate::theme::Theme;
-use neurust::config::{Config, TuiConfig};
+use neurust::config::Config;
+use serde::Deserialize;
 use std::fmt::Write;
+use toml::Value as TomlValue;
+
+/// Picogent's terminal-only preferences, decoded from its host extension.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct TuiConfig {
+    theme: Option<String>,
+    theme_mode: Option<String>,
+    mouse: bool,
+    sidebar: String,
+    diff_view: String,
+    show_thinking: bool,
+    thinking_expanded: bool,
+    animations: bool,
+    sessions: usize,
+}
+
+impl Default for TuiConfig {
+    fn default() -> Self {
+        TuiConfig {
+            theme: None,
+            theme_mode: None,
+            mouse: true,
+            sidebar: "auto".to_string(),
+            diff_view: "auto".to_string(),
+            show_thinking: true,
+            thinking_expanded: false,
+            animations: true,
+            sessions: 20,
+        }
+    }
+}
 
 /// Whether the session list can be opened at all.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -173,29 +193,44 @@ impl Default for Settings {
 impl Settings {
     /// Resolves the named TUI theme and preferences from config.
     ///
-    /// A non-`auto` `tui.theme_mode` wins, followed by `tui.theme`, then the
-    /// top-level `theme`. `theme_mode` also accepts named palette IDs for
-    /// compatibility with the existing settings editor.
+    /// A non-`auto` `theme_mode` wins, followed by `theme` in Picogent's
+    /// `extensions.picogent.tui` table.
     #[must_use]
     pub fn from_config(config: &Config) -> (Settings, Vec<String>) {
-        let (mut settings, problems) = Self::resolve(&config.tui, config.theme.as_deref());
-        settings.thinking_expanded = config.tui.thinking_expanded;
+        let parsed = config
+            .extension("picogent")
+            .and_then(|extension| extension.get("tui"))
+            .cloned()
+            .map(TomlValue::try_into)
+            .transpose();
+        let (tui, mut problems) = match parsed {
+            Ok(Some(tui)) => (tui, Vec::new()),
+            Ok(None) => (TuiConfig::default(), Vec::new()),
+            Err(error) => (
+                TuiConfig::default(),
+                vec![format!("extensions.picogent.tui: {error}; using defaults.")],
+            ),
+        };
+        let (mut settings, resolution_problems) = Self::resolve(&tui);
+        settings.thinking_expanded = tui.thinking_expanded;
+        problems.extend(resolution_problems);
         (settings, problems)
     }
 
-    fn resolve(tui: &TuiConfig, top_level_theme: Option<&str>) -> (Settings, Vec<String>) {
+    fn resolve(tui: &TuiConfig) -> (Settings, Vec<String>) {
         let mut problems = Vec::new();
         let mut settings = Settings::default();
 
         // `theme_mode` is the explicit override; "auto" means no preference.
         let mode = tui.theme_mode.as_deref().map(str::trim).filter(|m| !m.is_empty());
-        let named =
-            tui.theme.as_deref().or(top_level_theme).map(str::trim).filter(|t| !t.is_empty());
+        let named = tui.theme.as_deref().map(str::trim).filter(|t| !t.is_empty());
 
         // "auto" and absent both defer to the named theme.
         let chosen = match mode {
-            Some(value) if !value.eq_ignore_ascii_case("auto") => Some((value, "tui.theme_mode")),
-            _ => named.map(|value| (value, "tui.theme")),
+            Some(value) if !value.eq_ignore_ascii_case("auto") => {
+                Some((value, "extensions.picogent.tui.theme_mode"))
+            }
+            _ => named.map(|value| (value, "extensions.picogent.tui.theme")),
         };
 
         if let Some((value, field)) = chosen {
@@ -213,7 +248,7 @@ impl Settings {
             "hidden" | "off" | "none" => Sidebar::Hidden,
             other => {
                 problems.push(format!(
-                    "tui.sidebar: `{other}` is not a mode. Use \"auto\" or \"hidden\"; using auto."
+                    "extensions.picogent.tui.sidebar: `{other}` is not a mode. Use \"auto\" or \"hidden\"; using auto."
                 ));
                 Sidebar::Auto
             }
@@ -225,7 +260,7 @@ impl Settings {
             "split" => DiffView::Split,
             other => {
                 problems.push(format!(
-                    "tui.diff_view: `{other}` is not a mode. \
+                    "extensions.picogent.tui.diff_view: `{other}` is not a mode. \
                      Use \"auto\", \"unified\" or \"split\"; using auto."
                 ));
                 DiffView::Auto
@@ -251,16 +286,16 @@ mod tests {
 
     #[test]
     fn the_defaults_are_the_previous_behaviour() {
-        let (settings, problems) = Settings::resolve(&tui(), None);
+        let (settings, problems) = Settings::resolve(&tui());
         assert!(problems.is_empty(), "the default config must report nothing: {problems:?}");
         assert_eq!(settings, Settings::default());
     }
 
     #[test]
-    fn theme_mode_beats_theme_and_the_top_level() {
+    fn theme_mode_beats_the_named_theme() {
         let config =
             TuiConfig { theme_mode: Some("light".into()), theme: Some("dark".into()), ..tui() };
-        let (settings, _) = Settings::resolve(&config, Some("dark"));
+        let (settings, _) = Settings::resolve(&config);
         assert_eq!(settings.theme, Theme::Light);
     }
 
@@ -268,13 +303,14 @@ mod tests {
     fn auto_defers_to_the_named_theme() {
         let config =
             TuiConfig { theme_mode: Some("auto".into()), theme: Some("light".into()), ..tui() };
-        let (settings, _) = Settings::resolve(&config, None);
+        let (settings, _) = Settings::resolve(&config);
         assert_eq!(settings.theme, Theme::Light);
     }
 
     #[test]
-    fn the_top_level_theme_is_honoured_when_the_tui_has_none() {
-        let (settings, _) = Settings::resolve(&tui(), Some("light"));
+    fn a_named_theme_is_honoured() {
+        let config = TuiConfig { theme: Some("light".into()), ..tui() };
+        let (settings, _) = Settings::resolve(&config);
         assert_eq!(settings.theme, Theme::Light);
     }
 
@@ -285,7 +321,7 @@ mod tests {
     #[test]
     fn an_unknown_value_is_named_rather_than_silently_defaulted() {
         let config = TuiConfig { theme: Some("neon".into()), sidebar: "narrow".into(), ..tui() };
-        let (settings, problems) = Settings::resolve(&config, None);
+        let (settings, problems) = Settings::resolve(&config);
         assert_eq!(settings.theme, Theme::Dark);
         assert_eq!(settings.sidebar, Sidebar::Auto);
         assert_eq!(problems.len(), 2, "both bad values must be reported: {problems:?}");
@@ -296,7 +332,7 @@ mod tests {
     #[test]
     fn booleans_and_counts_pass_through() {
         let config = TuiConfig { mouse: false, show_thinking: false, sessions: 5, ..tui() };
-        let (settings, problems) = Settings::resolve(&config, None);
+        let (settings, problems) = Settings::resolve(&config);
         assert!(problems.is_empty());
         assert!(!settings.mouse);
         assert!(!settings.show_thinking);
@@ -305,8 +341,8 @@ mod tests {
 
     #[test]
     fn reasoning_expansion_comes_from_the_typed_config() {
-        let config =
-            Config { tui: TuiConfig { thinking_expanded: true, ..tui() }, ..Config::default() };
+        let config: Config = toml::from_str("[extensions.picogent.tui]\nthinking_expanded = true")
+            .expect("host extension table parses");
 
         let (settings, problems) = Settings::from_config(&config);
 
@@ -318,14 +354,14 @@ mod tests {
     /// goes nowhere, so it is floored rather than honoured.
     #[test]
     fn a_zero_session_count_is_floored() {
-        let (settings, _) = Settings::resolve(&TuiConfig { sessions: 0, ..tui() }, None);
+        let (settings, _) = Settings::resolve(&TuiConfig { sessions: 0, ..tui() });
         assert_eq!(settings.sessions, 1);
     }
 
     #[test]
     fn a_blank_value_is_not_an_unknown_one() {
         let config = TuiConfig { theme: Some("  ".into()), sidebar: "  ".into(), ..tui() };
-        let (settings, problems) = Settings::resolve(&config, None);
+        let (settings, problems) = Settings::resolve(&config);
         assert!(problems.is_empty(), "blank means unset, not wrong: {problems:?}");
         assert_eq!(settings.theme, Theme::Dark);
         assert_eq!(settings.sidebar, Sidebar::Auto);

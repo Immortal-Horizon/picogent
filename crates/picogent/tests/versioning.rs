@@ -333,12 +333,12 @@ fn the_schema_version_is_not_the_crate_version() {
 #[test]
 fn the_checked_in_config_schema_matches_the_frozen_key_manifest() {
     let root = workspace_root();
-    let schema_text = read(&root.join("schema/v2.1.0.json"));
+    let schema_text = read(&root.join("schema/v2.2.0.json"));
     let schema: serde_json::Value =
         serde_json::from_str(&schema_text).expect("the checked-in config schema is valid JSON");
 
     assert_eq!(schema["$schema"], "https://json-schema.org/draft/2020-12/schema");
-    assert_eq!(schema["$id"], "https://picogent.dev/schema/v2.1.0.json");
+    assert_eq!(schema["$id"], "https://picogent.dev/schema/v2.2.0.json");
     assert_eq!(schema["type"], "object");
     assert_eq!(schema["unevaluatedProperties"], false);
 
@@ -351,12 +351,47 @@ fn the_checked_in_config_schema_matches_the_frozen_key_manifest() {
     schema_keys.sort_unstable();
     stable_keys.sort_unstable();
     assert_eq!(schema_keys, stable_keys, "schema root keys differ from the frozen config keys");
+    assert_eq!(common_properties["extensions"]["type"], "object");
+    assert_eq!(common_properties["extensions"]["additionalProperties"]["type"], "object");
+    let picogent_reference = common_properties["extensions"]["properties"]["picogent"]["$ref"]
+        .as_str()
+        .expect("Picogent extension schema reference");
+    let picogent_schema = picogent_reference
+        .strip_prefix("#/$defs/")
+        .and_then(|name| schema["$defs"].get(name))
+        .expect("Picogent extension schema definition");
+    let tui_reference = picogent_schema["properties"]["tui"]["$ref"]
+        .as_str()
+        .expect("Picogent TUI schema reference");
+    let tui_schema = tui_reference
+        .strip_prefix("#/$defs/")
+        .and_then(|name| schema["$defs"].get(name))
+        .expect("Picogent TUI schema definition");
+    let mut tui_keys = tui_schema["properties"]
+        .as_object()
+        .expect("Picogent TUI properties")
+        .keys()
+        .map(String::as_str)
+        .collect::<Vec<_>>();
+    tui_keys.sort_unstable();
+    let expected_tui_keys = [
+        "animations",
+        "diff_view",
+        "mouse",
+        "sessions",
+        "show_thinking",
+        "sidebar",
+        "theme",
+        "theme_mode",
+        "thinking_expanded",
+    ];
+    assert_eq!(tui_keys, expected_tui_keys);
 
     let schema_marker =
         schema["allOf"][1]["properties"]["$schema"].as_object().expect("common schema marker");
     assert_eq!(
         schema_marker.get("const").and_then(|value| value.as_str()),
-        Some("https://picogent.dev/schema/v2.1.0.json")
+        Some("https://picogent.dev/schema/v2.2.0.json")
     );
 
     for (section, expected_keys) in STABLE_NESTED_KEYS {
@@ -387,13 +422,13 @@ fn the_checked_in_config_schema_matches_the_frozen_key_manifest() {
     assert_eq!(sample["$schema"].as_str(), schema["$id"].as_str());
 
     let system_schema: serde_json::Value =
-        serde_json::from_str(&read(&root.join("schema/v2.1.0-system.json")))
+        serde_json::from_str(&read(&root.join("schema/v2.2.0-system.json")))
             .expect("the system config schema is valid JSON");
-    assert_eq!(system_schema["$id"], "https://picogent.dev/schema/v2.1.0-system.json");
+    assert_eq!(system_schema["$id"], "https://picogent.dev/schema/v2.2.0-system.json");
     assert_eq!(system_schema["unevaluatedProperties"], false);
     assert_eq!(
         system_schema["allOf"][0]["$ref"],
-        "https://picogent.dev/schema/v2.1.0.json#/$defs/config_properties"
+        "https://picogent.dev/schema/v2.2.0.json#/$defs/config_properties"
     );
     assert_eq!(system_schema["allOf"][1]["properties"]["$schema"]["const"], system_schema["$id"]);
     let security_reference = system_schema["allOf"][1]["properties"]["security"]["$ref"]
@@ -460,7 +495,6 @@ fn the_checked_in_config_schema_matches_the_frozen_key_manifest() {
         ("retry", serde_json::to_value(neurust::config::RetryConfig::default()).unwrap()),
         ("tools", serde_json::to_value(neurust::config::ToolsConfig::default()).unwrap()),
         ("mcp_server", serde_json::to_value(neurust::config::McpServerConfig::default()).unwrap()),
-        ("tui", serde_json::to_value(neurust::config::TuiConfig::default()).unwrap()),
         ("permission_rule", serde_json::json!({"action":"read", "resource":"*", "effect":"allow"})),
         ("network_destination", serde_json::json!({"host":"example.test", "port":443})),
     ] {
@@ -501,7 +535,7 @@ fn the_checked_in_config_schema_matches_the_frozen_key_manifest() {
 
 // The configuration surface, frozen at 2.0.0
 
-/// Every key introduced in 2.0.0 is still a key.
+/// Every key introduced in 2.0.0 remains supported or explicitly retired.
 ///
 /// This is the promise, made checkable. A key that is removed from `STABLE_KEYS`
 /// and from this list in the same commit passes every other test in the project —
@@ -510,16 +544,19 @@ fn the_checked_in_config_schema_matches_the_frozen_key_manifest() {
 /// config file a user has written. The frozen list is the only place that
 /// remembers what was promised.
 #[test]
-fn every_configuration_key_from_2_0_0_is_still_read() {
+fn every_configuration_key_from_2_0_0_is_supported_or_retired() {
     for key in FROZEN_2_0_0 {
         assert!(
-            STABLE_KEYS.contains(key),
-            "`{key}` introduced in 2.0.0 and is no longer a setting anything reads. \
+            STABLE_KEYS.contains(key) || REMOVED_KEYS.contains(key),
+            "`{key}` introduced in 2.0.0 is neither supported nor marked removed. \
              Breaking this promise needs a CHANGELOG entry saying so; edit \
              FROZEN_2_0_0 here only once that entry exists."
         );
     }
     for (section, keys) in FROZEN_NESTED_2_0_0 {
+        if REMOVED_KEYS.contains(section) {
+            continue;
+        }
         let live = STABLE_NESTED_KEYS
             .iter()
             .find(|(name, _)| name == section)

@@ -1299,8 +1299,8 @@ impl App {
                     PartKind::Reasoning => {
                         let text = part.text.clone().unwrap_or_default();
                         // Dropped at ingest rather than at render, so the row
-                        // never exists to be drawn. `tui.show_thinking` was
-                        // parsed and ignored for the life of the field.
+                        // never exists to be drawn. The TUI visibility setting
+                        // used to be parsed and ignored for the life of the field.
                         if self.settings.show_thinking && !text.trim().is_empty() {
                             self.push_row(Row::Reasoning {
                                 id: entry.message.id.clone(),
@@ -1625,13 +1625,13 @@ impl App {
         self.keep_at_bottom();
     }
 
-    /// Opens the session panel, unless `tui.sidebar` removed it.
+    /// Opens the session panel, unless the TUI sidebar setting hides it.
     ///
     /// Refusing says why. A `Tab` that silently does nothing is indistinguishable
     /// from a broken key, and the reason is one config line away.
     pub fn show_sessions(&mut self) {
         if self.settings.sidebar == crate::settings::Sidebar::Hidden {
-            self.set_status("The session panel is hidden by `tui.sidebar`.".to_string());
+            self.set_status("The session panel is hidden by the sidebar setting.".to_string());
             return;
         }
         self.enter(Mode::Sessions);

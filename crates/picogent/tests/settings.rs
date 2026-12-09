@@ -44,7 +44,7 @@ fn a_configured_theme_reaches_the_app() {
     let harness = harness_with_config(
         r#"model = 'anthropic/claude-sonnet-4-6'
 
-[tui]
+[extensions.picogent.tui]
 theme = 'light'"#,
     );
     let app = harness.app();
@@ -57,7 +57,7 @@ fn theme_mode_overrides_theme() {
     let harness = harness_with_config(
         r#"model = 'anthropic/claude-sonnet-4-6'
 
-[tui]
+[extensions.picogent.tui]
 theme = 'dark'
 theme_mode = 'light'"#,
     );
@@ -65,12 +65,12 @@ theme_mode = 'light'"#,
 }
 
 #[test]
-fn the_top_level_theme_is_honoured() {
+fn the_theme_setting_is_host_scoped() {
     let harness = harness_with_config(
         r#"model = 'anthropic/claude-sonnet-4-6'
-theme = 'light'
 
-[tui]
+[extensions.picogent.tui]
+theme = 'light'
 sidebar = 'auto'"#,
     );
     assert_eq!(harness.app().theme, Theme::Light);
@@ -95,7 +95,7 @@ fn a_bad_value_is_reported_rather_than_swallowed() {
     let harness = harness_with_config(
         r#"model = 'anthropic/claude-sonnet-4-6'
 
-[tui]
+[extensions.picogent.tui]
 theme = 'neon'
 sidebar = 'narrow'"#,
     );
@@ -114,7 +114,7 @@ fn reasoning_is_omitted_when_thinking_is_off() {
     let harness = harness_with_config(
         r#"model = 'anthropic/claude-sonnet-4-6'
 
-[tui]
+[extensions.picogent.tui]
 show_thinking = false"#,
     );
     let mut app = harness.app();
@@ -138,7 +138,7 @@ fn reasoning_appears_when_thinking_is_on() {
     let harness = harness_with_config(
         r#"model = 'anthropic/claude-sonnet-4-6'
 
-[tui]
+[extensions.picogent.tui]
 show_thinking = true"#,
     );
     let mut app = harness.app();
@@ -160,7 +160,7 @@ fn a_hidden_sidebar_does_not_open() {
     let harness = harness_with_config(
         r#"model = 'anthropic/claude-sonnet-4-6'
 
-[tui]
+[extensions.picogent.tui]
 sidebar = 'hidden'"#,
     );
     let mut app = harness.app();
@@ -179,7 +179,7 @@ fn an_auto_sidebar_still_opens() {
     let harness = harness_with_config(
         r#"model = 'anthropic/claude-sonnet-4-6'
 
-[tui]
+[extensions.picogent.tui]
 sidebar = 'auto'"#,
     );
     let mut app = harness.app();
@@ -192,7 +192,7 @@ fn the_session_count_is_configurable() {
     let harness = harness_with_config(
         r#"model = 'anthropic/claude-sonnet-4-6'
 
-[tui]
+[extensions.picogent.tui]
 sessions = 3"#,
     );
     assert_eq!(harness.app().settings.sessions, 3);
@@ -204,14 +204,14 @@ fn mouse_capture_is_configurable() {
     let off = harness_with_config(
         r#"model = 'anthropic/claude-sonnet-4-6'
 
-[tui]
+[extensions.picogent.tui]
 mouse = false"#,
     );
     assert!(!off.app().settings.mouse);
     let on = harness_with_config(
         r#"model = 'anthropic/claude-sonnet-4-6'
 
-[tui]
+[extensions.picogent.tui]
 mouse = true"#,
     );
     assert!(on.app().settings.mouse);
@@ -283,7 +283,7 @@ fn the_configured_diff_view_is_honoured() {
         let harness = harness_with_config(&format!(
             r#"model = 'anthropic/claude-sonnet-4-6'
 
-[tui]
+[extensions.picogent.tui]
 diff_view = '{configured}'"#
         ));
         assert_eq!(
@@ -304,7 +304,7 @@ fn an_unknown_diff_view_is_reported() {
     let harness = harness_with_config(
         r#"model = 'anthropic/claude-sonnet-4-6'
 
-[tui]
+[extensions.picogent.tui]
 diff_view = 'sideways'"#,
     );
     assert!(

@@ -1,6 +1,6 @@
 //! Motion, and whether it is on.
 //!
-//! The claim under test is narrow and falsifiable: **with `tui.animations` off,
+//! The claim under test is narrow and falsifiable: **with TUI animations off,
 //! nothing on screen moves and nothing is marked.** That is the whole point of
 //! the setting existing, and it is exactly the kind of claim a unit test of
 //! `motion.rs` cannot make — every one of those functions takes `enabled` as an
@@ -29,7 +29,7 @@ fn still() -> support::Harness {
     harness_with_config(
         r#"model = 'anthropic/claude-sonnet-4-6'
 
-[tui]
+[extensions.picogent.tui]
 animations = false"#,
     )
 }
@@ -142,7 +142,7 @@ fn settled() {
 
 // The setting
 
-/// `tui.animations` reaches the app.
+/// The host-scoped animation setting reaches the app.
 ///
 /// It was parsed and never read, under a comment in `config.rs` saying exactly
 /// that. A test on `Settings::from_config` is the right level here because the
@@ -364,7 +364,7 @@ fn a_new_row_is_marked_and_a_settled_one_is_not() {
 
 /// With motion off, a new row is painted exactly like an old one.
 ///
-/// The setting's whole contract. If this fails, `tui.animations: false` does not
+/// The setting's whole contract. If this fails, `animations = false` does not
 /// do the one thing it exists for.
 #[test]
 fn with_motion_off_a_new_row_is_indistinguishable_from_an_old_one() {

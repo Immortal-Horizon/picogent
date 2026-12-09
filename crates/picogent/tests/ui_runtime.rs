@@ -102,12 +102,12 @@ command = ["picogent-command-that-must-not-start"]"#,
     let edit = picogent::daemon::workspace_config_set(
         &runtime.cwd,
         picogent::config_model::ConfigArea::Project,
-        "tui.theme_mode",
+        "extensions.picogent.tui.theme_mode",
         serde_json::json!("light"),
     )
     .await
     .expect("persist config through daemon");
-    assert_eq!(edit["snapshot"]["tree"]["tui"]["theme_mode"], "light");
+    assert_eq!(edit["snapshot"]["tree"]["extensions"]["picogent"]["tui"]["theme_mode"], "light");
     let source = std::fs::read_to_string(workspace.join("picogent.toml"))
         .expect("source config should remain available");
     assert!(

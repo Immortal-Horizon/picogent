@@ -1,0 +1,56 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://picogent.dev/schema/v2.2.0-system.json",
+  "title": "Picogent system configuration 2.2.0",
+  "description": "System-owned Picogent TOML configuration. It accepts the common settings and administrator-only security ceilings.",
+  "allOf": [
+    {
+      "$ref": "https://picogent.dev/schema/v2.2.0.json#/$defs/config_properties"
+    },
+    {
+      "type": "object",
+      "properties": {
+        "$schema": { "const": "https://picogent.dev/schema/v2.2.0-system.json" },
+        "security": { "$ref": "#/$defs/system_security_policy" }
+      }
+    }
+  ],
+  "unevaluatedProperties": false,
+  "$defs": {
+    "system_security_policy": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "allowed_tools": {
+          "type": "array",
+          "items": { "type": "string" },
+          "uniqueItems": true
+        },
+        "egress": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "array",
+            "items": { "$ref": "#/$defs/egress_ceiling" }
+          }
+        },
+        "max_memory_bytes": { "type": "integer", "minimum": 1 },
+        "max_process_count": { "type": "integer", "minimum": 1, "maximum": 4294967295 },
+        "minimum_sandbox": { "enum": ["none", "strong"] }
+      }
+    },
+    "egress_ceiling": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["host", "ports"],
+      "properties": {
+        "host": { "type": "string", "minLength": 1 },
+        "ports": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "type": "integer", "minimum": 1, "maximum": 65535 },
+          "uniqueItems": true
+        }
+      }
+    }
+  }
+}

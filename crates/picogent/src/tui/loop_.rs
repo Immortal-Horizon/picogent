@@ -31,8 +31,8 @@ pub fn run(runtime: &UiRuntime, tokio: &tokio::runtime::Handle) -> std::io::Resu
     })?;
     let mut stdout = std::io::stdout();
     execute!(stdout, EnterAlternateScreen)?;
-    // Capture is a terminal mode and the only moment `tui.mouse` can be
-    // honoured, so the resolved settings stay on the runtime rather than being
+    // Capture is a terminal mode and the only moment the TUI mouse preference
+    // can be honoured, so the resolved settings stay on the runtime rather than being
     // re-read mid-loop. Without capture the terminal swallows clicks for its
     // own selection; with it, the app owns what they mean.
     //
@@ -747,11 +747,11 @@ fn handle_settings_key(
                 2 => {
                     app.theme = app.theme.next();
                     app.settings.theme = app.theme;
-                    ("tui.theme_mode", json!(app.theme.name()))
+                    ("extensions.picogent.tui.theme_mode", json!(app.theme.name()))
                 }
                 3 => {
                     app.settings.mouse = !app.settings.mouse;
-                    ("tui.mouse", json!(app.settings.mouse))
+                    ("extensions.picogent.tui.mouse", json!(app.settings.mouse))
                 }
                 4 => {
                     app.settings.sidebar = if app.settings.sidebar == crate::settings::Sidebar::Auto
@@ -761,7 +761,7 @@ fn handle_settings_key(
                         crate::settings::Sidebar::Auto
                     };
                     (
-                        "tui.sidebar",
+                        "extensions.picogent.tui.sidebar",
                         json!(if app.settings.sidebar == crate::settings::Sidebar::Auto {
                             "auto"
                         } else {
@@ -776,7 +776,7 @@ fn handle_settings_key(
                         crate::settings::DiffView::Split => crate::settings::DiffView::Auto,
                     };
                     (
-                        "tui.diff_view",
+                        "extensions.picogent.tui.diff_view",
                         json!(match app.settings.diff_view {
                             crate::settings::DiffView::Auto => "auto",
                             crate::settings::DiffView::Unified => "unified",
@@ -786,26 +786,29 @@ fn handle_settings_key(
                 }
                 6 => {
                     app.settings.show_thinking = !app.settings.show_thinking;
-                    ("tui.show_thinking", json!(app.settings.show_thinking))
+                    ("extensions.picogent.tui.show_thinking", json!(app.settings.show_thinking))
                 }
                 7 => {
                     app.settings.thinking_expanded = !app.settings.thinking_expanded;
-                    ("tui.thinking_expanded", json!(app.settings.thinking_expanded))
+                    (
+                        "extensions.picogent.tui.thinking_expanded",
+                        json!(app.settings.thinking_expanded),
+                    )
                 }
                 8 => {
                     app.settings.animations = !app.settings.animations;
-                    ("tui.animations", json!(app.settings.animations))
+                    ("extensions.picogent.tui.animations", json!(app.settings.animations))
                 }
                 _ => {
                     app.settings.sessions =
                         if app.settings.sessions >= 100 { 1 } else { app.settings.sessions + 1 };
-                    ("tui.sessions", json!(app.settings.sessions))
+                    ("extensions.picogent.tui.sessions", json!(app.settings.sessions))
                 }
             };
             let result = persist_config_setting(app, runtime, tokio, key, value);
             match result {
                 Ok(()) => {
-                    if key == "tui.thinking_expanded" {
+                    if key == "extensions.picogent.tui.thinking_expanded" {
                         for row in &mut app.rows {
                             if let Row::Reasoning { expanded, .. } = row {
                                 *expanded = app.settings.thinking_expanded;

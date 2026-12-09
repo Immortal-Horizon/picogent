@@ -1,8 +1,7 @@
-"$schema" = "https://picogent.dev/schema/v2.1.0.json"
+"$schema" = "https://picogent.dev/schema/v2.2.0.json"
 model = "anthropic/claude-sonnet-4-6"
 small_model = "openai/gpt-3.5-turbo"
 default_agent = "primary"
-theme = "dark"
 username = "picogent-agent"
 instructions = [
   "You are a coding agent that writes code in the workspace.",
@@ -116,7 +115,7 @@ SEARCH_QUERY = "test"
 [mcp.searxng.headers]
 User-Agent = "picogent/1.0.0"
 
-[tui]
+[extensions.picogent.tui]
 theme = "dark"
 theme_mode = "auto"
 mouse = true
@@ -125,6 +124,7 @@ diff_view = "auto"
 show_thinking = true
 animations = true
 sessions = 20
+thinking_expanded = false
 
 [experimental]
 cache_control = "max-age=3600"

@@ -12,10 +12,11 @@ with one departure, stated below.
 
 ### Added
 
-**Versioned configuration schemas.** The checked-in v2.0.0 schema covers user
-and workspace config; a separate schema adds the system-only `security`
-ceilings without making that section valid in client config. These files are the
-source artifacts for the schema URLs in their `$id` fields.
+**Versioned configuration schemas.** The current v2.2.0 schema covers user and
+workspace config; a separate schema adds the system-only `security` ceilings
+without making that section valid in client config. Earlier schema versions
+remain checked in for compatibility. These files are the source artifacts for
+the schema URLs in their `$id` fields.
 
 ### Fixed
 
@@ -32,6 +33,12 @@ The entries below were written while the core still lived here, so they name
 crates and paths as they were then. The core's half of them moved with the code.
 
 ### Changed
+
+**Host settings now use a generic extension namespace.** Neurust no longer
+defines Picogent's terminal theme and layout preferences. Picogent stores them
+under `[extensions.picogent.tui]`; Neurust preserves namespaced host tables and
+validates only its own engine and tool settings. The former top-level `theme`
+and `[tui]` keys are rejected with a migration hint.
 
 **Configuration keys now follow TOML naming.** User, workspace, and
 administrator configuration use snake_case consistently across Picogent and
