@@ -10,6 +10,20 @@ with one departure, stated below.
 
 ## Unreleased
 
+### Added
+
+**Versioned configuration schemas.** The checked-in v2.0.0 schema covers user
+and workspace config; a separate schema adds the system-only `security`
+ceilings without making that section valid in client config. These files are the
+source artifacts for the schema URLs in their `$id` fields.
+
+### Fixed
+
+**System security policy survives config projection.** Picogent now retains the
+administrator's `[security]` section for policy enforcement while excluding it
+from Neurust's typed config. Client snapshots are rejected if they try to supply
+that administrator-only section.
+
 **Moved to Neurust as an external core.** The engine, the built-in toolbox and
 the SQLite store were re-architectured into an AI SDK, and now picogent itself
 uses that same infrastructure.

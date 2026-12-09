@@ -325,6 +325,9 @@ impl ConfigWalk {
         if snapshot.layers.iter().any(|layer| layer.area == ConfigArea::System) {
             return Err("client config snapshot must not contain a system layer".into());
         }
+        if snapshot.layers.iter().any(|layer| layer.values.get("security").is_some()) {
+            return Err("client config snapshot cannot set administrator security policy".into());
+        }
         validate_client_snapshot_paths(&snapshot.layers, identity, cwd)?;
         validate_client_snapshot_assets(
             &snapshot.assets,
@@ -1596,10 +1599,15 @@ pub(crate) fn toml_json_value(value: &TomlValue) -> Value {
     serde_json::to_value(value).expect("TOML configuration values serialize as JSON")
 }
 
-/// Removes Picogent-only presentation metadata before typed settings cross into
-/// Neurust. The redacted UI document retains the marker for credential status.
+/// Removes Picogent-only policy and presentation metadata before typed settings
+/// cross into Neurust. `ConfigWalk` retains the original document and extracts
+/// the administrator policy separately. The redacted UI document retains the
+/// provider marker for credential status.
 fn neurust_config_projection(config: &TomlValue) -> TomlValue {
     let mut projected = config.clone();
+    if let Some(table) = projected.as_table_mut() {
+        table.remove("security");
+    }
     if let Some(providers) = projected.get_mut("provider").and_then(TomlValue::as_table_mut) {
         for (_, provider) in providers.iter_mut() {
             if let Some(provider) = provider.as_table_mut() {
@@ -1911,6 +1919,43 @@ mod tests {
     }
 
     #[test]
+    fn client_snapshot_cannot_supply_administrator_security_policy() {
+        let root = tempfile::tempdir().unwrap();
+        let config_dir = root.path().join("config");
+        let workspace = root.path().join("workspace");
+        let config_path = config_dir.join("picogent.toml");
+        std::fs::create_dir_all(&config_dir).unwrap();
+        std::fs::create_dir_all(&workspace).unwrap();
+        let identity = neurust::identity::Identity::new(
+            "picogent",
+            env!("CARGO_PKG_VERSION"),
+            neurust::identity::Paths {
+                home: root.path().to_path_buf(),
+                config_dir,
+                data_dir: root.path().join("data"),
+                state_dir: root.path().join("state"),
+                cache_dir: root.path().join("cache"),
+                database: root.path().join("data/picogent.db"),
+            },
+        );
+        let snapshot = ConfigSnapshot {
+            tree: json!({"security":{"allowed_tools":["read"]}}),
+            layers: vec![ConfigSnapshotLayer {
+                area: ConfigArea::Global,
+                path: config_path,
+                values: json!({"security":{"allowed_tools":["read"]}}),
+            }],
+            assets: vec![],
+            credential_backend: crate::credential_store::Backend::Config,
+        };
+
+        let error = ConfigWalk::from_client_snapshot(snapshot, &identity, &workspace)
+            .expect_err("client data cannot provide administrator policy");
+
+        assert!(error.contains("cannot set administrator security policy"), "{error}");
+    }
+
+    #[test]
     fn ui_config_merges_daemon_system_values_without_losing_client_sources() {
         let root = tempfile::tempdir().unwrap();
         let config_dir = root.path().join("config");
@@ -1935,11 +1980,19 @@ mod tests {
         let mut walk = ConfigWalk::load_client(&identity, &workspace).unwrap();
         let system_path = crate::paths::system_config_dir().join(&identity.config_files()[0]);
         let system_snapshot = ConfigSnapshot {
-            tree: json!({"model":"provider/admin","small_model":"provider/fast"}),
+            tree: json!({
+                "model":"provider/admin",
+                "small_model":"provider/fast",
+                "security":{"allowed_tools":["read"]}
+            }),
             layers: vec![ConfigSnapshotLayer {
                 area: ConfigArea::System,
                 path: system_path.clone(),
-                values: json!({"model":"provider/admin","small_model":"provider/fast"}),
+                values: json!({
+                    "model":"provider/admin",
+                    "small_model":"provider/fast",
+                    "security":{"allowed_tools":["read"]}
+                }),
             }],
             assets: vec![],
             credential_backend: crate::credential_store::Backend::Config,
@@ -1953,6 +2006,8 @@ mod tests {
         assert_eq!(walk.layers[0].path, system_path);
         assert_eq!(walk.layers[1].path, global_config);
         assert_eq!(walk.layers[1].contents, text);
+        assert!(walk.system_security_policy.allows_tool("read"));
+        assert!(!walk.system_security_policy.allows_tool("shell"));
     }
 
     #[test]
