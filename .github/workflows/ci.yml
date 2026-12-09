@@ -50,6 +50,36 @@ jobs:
         # forty-three never ran. That is how a suite stops being evidence.
         run: cargo test --workspace --locked --no-fail-fast
 
+  linux_sandbox_runtime:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install the pinned toolchain
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install Bubblewrap
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bubblewrap
+
+      - name: Exercise Bubblewrap and delegated cgroup cleanup
+        run: |
+          sudo systemd-run --wait --pipe --collect \
+            --property=Type=exec \
+            --property=Delegate=yes \
+            --uid="$(id -u)" \
+            --working-directory="$GITHUB_WORKSPACE" \
+            --setenv=HOME="$HOME" \
+            --setenv=PATH="$PATH" \
+            "$(command -v cargo)" test -p picogent --lib \
+            worker_sandbox::tests::bubblewrap_worker_is_cgroup_limited_and_descendants_are_reaped \
+            -- --ignored --exact
+
   freebsd:
     runs-on: ubuntu-latest
     steps:
