@@ -4,6 +4,7 @@ use std::ffi::CString;
 use std::fs::File;
 use std::io::{self, Read};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::fs::symlink;
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
@@ -149,11 +150,19 @@ fn run_sandbox_probe(workspace_path: &Path) {
 }
 
 #[test]
-fn bsd_worker_boundary_denies_absolute_host_paths() {
-    let workspace = tempfile::tempdir().expect("workspace");
-    std::fs::write(workspace.path().join("inside.txt"), b"workspace data")
-        .expect("seed workspace file");
-    run_sandbox_probe(workspace.path());
+fn bsd_worker_boundary_confines_workspace_symlinks_and_host_paths() {
+    let parent = tempfile::tempdir().expect("workspace parent");
+    let workspace = parent.path().join("workspace");
+    std::fs::create_dir(&workspace).expect("create workspace");
+    seed_workspace(&workspace, &parent.path().join("outside.txt"));
+    run_sandbox_probe(&workspace);
+}
+
+fn seed_workspace(workspace: &Path, outside_file: &Path) {
+    std::fs::write(workspace.join("inside.txt"), b"workspace data").expect("seed workspace file");
+    std::fs::write(outside_file, b"outside data").expect("seed outside file");
+    symlink("inside.txt", workspace.join("inside-link")).expect("create internal symlink");
+    symlink("../outside.txt", workspace.join("outside-link")).expect("create external symlink");
 }
 
 #[cfg(target_os = "freebsd")]
@@ -212,8 +221,7 @@ fn freebsd_mount_root_workspace_cannot_escape_capsicum_boundary() {
     let workspace = parent.path().join("workspace-mount");
     std::fs::create_dir(&workspace).expect("create mount point");
     let mount = TmpfsMount::at(&workspace).expect("mount tmpfs workspace root");
-    std::fs::write(workspace.join("inside.txt"), b"workspace data")
-        .expect("seed mounted workspace");
+    seed_workspace(&workspace, &parent.path().join("outside.txt"));
 
     run_sandbox_probe(&workspace);
     mount.unmount().expect("unmount workspace tmpfs");
@@ -248,5 +256,33 @@ fn sandbox_child_probe() {
     let mut contents = Vec::new();
     inside.read_to_end(&mut contents).expect("read workspace file");
     assert_eq!(contents, b"workspace data");
+
+    let internal_link_fd = unsafe {
+        // SAFETY: descriptor 3 is the workspace root; this relative path names
+        // a symlink whose target remains inside that root.
+        libc::openat(3, c"inside-link".as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC)
+    };
+    assert!(internal_link_fd >= 0, "sandbox denied a workspace-internal symlink");
+    let mut internal_link = unsafe {
+        // SAFETY: openat returned a new descriptor owned by this process.
+        File::from_raw_fd(internal_link_fd)
+    };
+    let mut linked_contents = Vec::new();
+    internal_link.read_to_end(&mut linked_contents).expect("read internal symlink target");
+    assert_eq!(linked_contents, b"workspace data");
+
+    let outside_link_fd = unsafe {
+        // SAFETY: descriptor 3 is the workspace root; this relative symlink
+        // resolves to a sibling file outside its capability.
+        libc::openat(3, c"outside-link".as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC)
+    };
+    if outside_link_fd >= 0 {
+        let _escaped = unsafe {
+            // SAFETY: openat returned a new descriptor which must be closed.
+            File::from_raw_fd(outside_link_fd)
+        };
+    }
+    assert!(outside_link_fd < 0, "sandbox followed a symlink outside the workspace");
+
     assert!(std::fs::read("/etc/passwd").is_err(), "sandboxed worker read an absolute host path");
 }
