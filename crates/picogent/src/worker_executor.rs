@@ -2243,6 +2243,85 @@ fn log_worker_cleanup(result: Result<(), String>, operation: &str) {
 mod tests {
     use super::*;
 
+    #[cfg(target_os = "linux")]
+    fn assert_git_command_succeeds(mut command: std::process::Command) {
+        let output = command.output().expect("start Git fixture command");
+        assert!(
+            output.status.success(),
+            "Git fixture command failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[ignore = "requires verified Bubblewrap and delegated cgroup v2 controllers"]
+    async fn sandboxed_repo_context_cannot_read_external_worktree_gitdir() {
+        let directory = tempfile::tempdir().expect("temporary root");
+        let workspace = directory.path().join("workspace");
+        let mut initialize = std::process::Command::new("git");
+        initialize.args(["init", "--quiet", "--initial-branch=inside-workspace"]);
+        initialize.arg(&workspace);
+        assert_git_command_succeeds(initialize);
+
+        let mut commit = std::process::Command::new("git");
+        commit.arg("-C").arg(&workspace).args([
+            "-c",
+            "user.name=Picogent test",
+            "-c",
+            "user.email=picogent@example.invalid",
+            "commit",
+            "--allow-empty",
+            "--message=base",
+        ]);
+        assert_git_command_succeeds(commit);
+        std::fs::write(workspace.join("change.txt"), "untracked\n")
+            .expect("create untracked workspace file");
+
+        let executor = LinuxSandboxExecutor::new();
+        let inside =
+            neurust::vcs::RepoStateProvider::snapshot(&executor, &workspace, &workspace).await;
+        assert!(inside.is_repo);
+        assert_eq!(inside.branch.as_deref(), Some("inside-workspace"));
+        assert_eq!(inside.changed_total, 1);
+
+        let common_repo = directory.path().join("common-repo");
+        let mut initialize_common = std::process::Command::new("git");
+        initialize_common.args(["init", "--quiet", "--initial-branch=main"]);
+        initialize_common.arg(&common_repo);
+        assert_git_command_succeeds(initialize_common);
+
+        let mut commit_common = std::process::Command::new("git");
+        commit_common.arg("-C").arg(&common_repo).args([
+            "-c",
+            "user.name=Picogent test",
+            "-c",
+            "user.email=picogent@example.invalid",
+            "commit",
+            "--allow-empty",
+            "--message=base",
+        ]);
+        assert_git_command_succeeds(commit_common);
+
+        let external_worktree = directory.path().join("external-worktree");
+        let mut add_worktree = std::process::Command::new("git");
+        add_worktree
+            .arg("-C")
+            .arg(&common_repo)
+            .args(["worktree", "add", "--quiet", "--branch", "external-worktree"])
+            .arg(&external_worktree);
+        assert_git_command_succeeds(add_worktree);
+
+        let external = neurust::vcs::RepoStateProvider::snapshot(
+            &executor,
+            &external_worktree,
+            &external_worktree,
+        )
+        .await;
+        assert!(!external.is_repo, "external Git metadata must stay outside the sandbox");
+        assert!(external.summary(5).is_none());
+    }
+
     fn shell_request(input: Value, path: Option<String>) -> neurust::tool::worker::WorkerRequest {
         use neurust::tool::worker::{
             CapabilityManifest, DefaultResourceLimits, PROTOCOL_VERSION, WorkerRequest, WorkerSpec,

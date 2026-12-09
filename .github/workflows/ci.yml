@@ -80,6 +80,19 @@ jobs:
             worker_sandbox::tests::bubblewrap_worker_is_cgroup_limited_and_descendants_are_reaped \
             -- --ignored --exact
 
+      - name: Verify repository metadata stays inside Bubblewrap
+        run: |
+          sudo systemd-run --wait --pipe --collect \
+            --property=Type=exec \
+            --property=Delegate=yes \
+            --uid="$(id -u)" \
+            --working-directory="$GITHUB_WORKSPACE" \
+            --setenv=HOME="$HOME" \
+            --setenv=PATH="$PATH" \
+            "$(command -v cargo)" test -p picogent --lib \
+            worker_executor::tests::sandboxed_repo_context_cannot_read_external_worktree_gitdir \
+            -- --ignored --exact
+
   freebsd:
     runs-on: ubuntu-latest
     steps:
