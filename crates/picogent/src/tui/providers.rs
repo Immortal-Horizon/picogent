@@ -183,7 +183,7 @@ impl ProviderDraft {
             .and_then(|value| value.as_str().map(str::to_owned));
         let other_secret_headers_configured = headers.keys().any(|name| is_secret_header(name));
         headers.retain(|name, _| !is_secret_header(name));
-        let api_key = entry.and_then(|value| value.get("apiKey")).and_then(Value::as_str);
+        let api_key = entry.and_then(|value| value.get("api_key")).and_then(Value::as_str);
         let secret_presence = entry.and_then(|value| value.get("_picogentSecretPresence"));
         Self {
             id: id.into(),
@@ -197,7 +197,7 @@ impl ProviderDraft {
                 }
             },
             base_url: entry
-                .and_then(|value| value.get("baseUrl"))
+                .and_then(|value| value.get("base_url"))
                 .and_then(Value::as_str)
                 .or_else(|| template.map(|template| template.base_url))
                 .unwrap_or_default()
@@ -205,7 +205,7 @@ impl ProviderDraft {
             api_key: String::new(),
             authorization: String::new(),
             api_key_configured: secret_presence
-                .and_then(|presence| presence.get("apiKey"))
+                .and_then(|presence| presence.get("api_key"))
                 .and_then(Value::as_bool)
                 .unwrap_or_else(|| api_key.is_some_and(|value| !value.is_empty())),
             authorization_configured: secret_presence
@@ -213,11 +213,11 @@ impl ProviderDraft {
                 .and_then(Value::as_bool)
                 .unwrap_or_else(|| authorization.is_some_and(|value| !value.is_empty())),
             other_secret_headers_configured: secret_presence
-                .and_then(|presence| presence.get("otherHeaders"))
+                .and_then(|presence| presence.get("other_headers"))
                 .and_then(Value::as_bool)
                 .unwrap_or(other_secret_headers_configured),
             timeout_ms: entry
-                .and_then(|value| value.get("timeoutMs"))
+                .and_then(|value| value.get("timeout_ms"))
                 .and_then(Value::as_u64)
                 .map(|value| value.to_string())
                 .unwrap_or_default(),
@@ -291,7 +291,7 @@ impl ProviderDraft {
         }
         let mut provider = Map::new();
         provider.insert("api".into(), Value::String(api.into()));
-        provider.insert("baseUrl".into(), Value::String(self.base_url.trim().into()));
+        provider.insert("base_url".into(), Value::String(self.base_url.trim().into()));
         provider.insert(
             "name".into(),
             if self.name.trim().is_empty() {
@@ -310,7 +310,7 @@ impl ProviderDraft {
         } else {
             Value::Null
         };
-        provider.insert("timeoutMs".into(), timeout);
+        provider.insert("timeout_ms".into(), timeout);
         provider.insert("disabled".into(), Value::Bool(!self.enabled));
         let mut headers = Map::new();
         for (name, value) in parse_headers(&self.headers)? {
@@ -419,8 +419,8 @@ mod tests {
             "model": "example/model",
             "provider": { "example": {
                 "api": "openai-compatible",
-                "baseUrl": "https://example.invalid/v1",
-                "apiKey": "provider-secret",
+                "base_url": "https://example.invalid/v1",
+                "api_key": "provider-secret",
                 "headers": {
                     "Authorization": "Bearer header-secret",
                     "X-API-Key": "custom-secret",
@@ -439,7 +439,7 @@ mod tests {
         assert_eq!(parse_headers(&draft.headers).unwrap()["X-Tenant"], "tenant-a");
 
         let saved = draft.to_value().expect("provider draft should validate");
-        assert!(saved.get("apiKey").is_none());
+        assert!(saved.get("api_key").is_none());
         assert!(saved["headers"].get("Authorization").is_none());
         assert!(saved["headers"].get("X-API-Key").is_none());
     }
@@ -454,7 +454,7 @@ mod tests {
         draft.headers = r#"{ X-API-Key = "custom-secret", X-Tenant = "tenant-a" }"#.into();
 
         let profile = draft.to_value().unwrap();
-        assert!(profile.get("apiKey").is_none());
+        assert!(profile.get("api_key").is_none());
         assert_eq!(profile["headers"]["Authorization"], "");
         assert_eq!(profile["headers"]["X-API-Key"], "");
         assert_eq!(profile["headers"]["X-Tenant"], "tenant-a");
@@ -474,7 +474,7 @@ mod tests {
             let config = json!({
                 "provider": { "example": {
                     "api": "openai-compatible",
-                    "baseUrl": "https://example.invalid/v1",
+                    "base_url": "https://example.invalid/v1",
                     "headers": { name: "secret-value" }
                 }}
             });

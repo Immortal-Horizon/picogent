@@ -513,7 +513,7 @@ impl ConfigWalk {
         let mut provider = self.target_provider(area, provider_id);
         match field {
             "api_key" => {
-                provider.insert("apiKey".into(), Value::String(value.into()));
+                provider.insert("api_key".into(), Value::String(value.into()));
             }
             header if header.strip_prefix("header:").is_some() => {
                 let name = &header[7..];
@@ -543,7 +543,7 @@ impl ConfigWalk {
         let mut provider = self.target_provider(area, provider_id);
         match field {
             "api_key" => {
-                provider.remove("apiKey");
+                provider.remove("api_key");
             }
             header if header.strip_prefix("header:").is_some() => {
                 let name = &header[7..];
@@ -578,7 +578,7 @@ impl ConfigWalk {
             for (provider_id, provider) in providers {
                 let Some(provider) = provider.as_table() else { continue };
                 let api_key = provider
-                    .get("apiKey")
+                    .get("api_key")
                     .and_then(TomlValue::as_str)
                     .filter(|value| !value.is_empty());
                 if let Some(value) = api_key {
@@ -613,11 +613,11 @@ impl ConfigWalk {
             let provider = layer.values.get("provider")?.get(provider_id)?.as_table()?;
             let present = match field {
                 "api_key" => {
-                    provider.contains_key("apiKey")
+                    provider.contains_key("api_key")
                         || provider
                             .get("_picogentSecretPresence")
                             .and_then(TomlValue::as_table)
-                            .and_then(|presence| presence.get("apiKey"))
+                            .and_then(|presence| presence.get("api_key"))
                             .and_then(TomlValue::as_bool)
                             == Some(true)
                 }
@@ -667,7 +667,7 @@ impl ConfigWalk {
             })?;
         match field {
             "api_key" => {
-                provider.insert("apiKey".into(), Value::String(String::new()));
+                provider.insert("api_key".into(), Value::String(String::new()));
             }
             header if header.starts_with("header:") => {
                 let name = &header[7..];
@@ -1398,7 +1398,7 @@ fn merge_provider_update(
             if name == "headers" || name == "_picogentSecretPresence" {
                 continue;
             }
-            let preserve_secret = name == "apiKey"
+            let preserve_secret = name == "api_key"
                 && value.as_str() == Some("")
                 && provider
                     .get(name)
@@ -1466,7 +1466,7 @@ fn contains_provider_secret(config: &TomlValue) -> bool {
     config.get("provider").and_then(TomlValue::as_table).is_some_and(|providers| {
         providers.values().any(|provider| {
             provider_secret_presence(provider).as_table().is_some_and(|presence| {
-                ["apiKey", "authorization", "otherHeaders"]
+                ["api_key", "authorization", "other_headers"]
                     .iter()
                     .any(|name| presence.get(*name).and_then(TomlValue::as_bool) == Some(true))
             })
@@ -1486,8 +1486,10 @@ fn system_security_policy(
 }
 
 fn provider_secret_presence(provider: &TomlValue) -> TomlValue {
-    let key_configured =
-        provider.get("apiKey").and_then(TomlValue::as_str).is_some_and(|secret| !secret.is_empty());
+    let key_configured = provider
+        .get("api_key")
+        .and_then(TomlValue::as_str)
+        .is_some_and(|secret| !secret.is_empty());
     let headers = provider
         .get("headers")
         .and_then(TomlValue::as_table)
@@ -1508,9 +1510,9 @@ fn provider_secret_presence(provider: &TomlValue) -> TomlValue {
         }
     }
     let mut presence = TomlMap::new();
-    presence.insert("apiKey".into(), TomlValue::Boolean(key_configured));
+    presence.insert("api_key".into(), TomlValue::Boolean(key_configured));
     presence.insert("authorization".into(), TomlValue::Boolean(authorization));
-    presence.insert("otherHeaders".into(), TomlValue::Boolean(other_headers));
+    presence.insert("other_headers".into(), TomlValue::Boolean(other_headers));
     presence.insert(
         "headers".into(),
         TomlValue::Array(secret_headers.into_iter().map(TomlValue::String).collect()),
@@ -1772,7 +1774,7 @@ mod tests {
         let config = json!({
             "provider": {
                 "example": {
-                    "apiKey": "top-key",
+                    "api_key": "top-key",
                     "access_token": "access-token",
                     "clientSecret": "client-secret",
                     "password": "password",
@@ -1817,7 +1819,7 @@ mod tests {
             assert!(!encoded.contains(secret), "snapshot leaked {secret}");
         }
         assert!(
-            snapshot.tree["provider"]["example"]["_picogentSecretPresence"]["apiKey"]
+            snapshot.tree["provider"]["example"]["_picogentSecretPresence"]["api_key"]
                 .as_bool()
                 .unwrap()
         );
@@ -1859,7 +1861,7 @@ mod tests {
         std::fs::create_dir_all(&project_config).unwrap();
         std::fs::write(
             config_dir.join("picogent.toml"),
-            "model = 'provider/global'\n\n[provider.sample]\napiKey = 'user-secret'",
+            "model = 'provider/global'\n\n[provider.sample]\napi_key = 'user-secret'",
         )
         .unwrap();
         std::fs::write(config_dir.join("picogent.json"), r#"{"model":"provider/legacy-user"}"#)
@@ -1869,11 +1871,11 @@ mod tests {
             crate::credential_store::Backend::Keyring,
         )
         .unwrap();
-        std::fs::write(project_config.join("picogent.toml"), "smallModel = 'provider/project'")
+        std::fs::write(project_config.join("picogent.toml"), "small_model = 'provider/project'")
             .unwrap();
         std::fs::write(
             project_config.join("picogent.json"),
-            r#"{"smallModel":"provider/legacy-project"}"#,
+            r#"{"small_model":"provider/legacy-project"}"#,
         )
         .unwrap();
         let identity = neurust::identity::Identity::new(
@@ -1893,7 +1895,7 @@ mod tests {
 
         assert_eq!(snapshot.credential_backend, crate::credential_store::Backend::Keyring);
         assert_eq!(snapshot.tree["model"], "provider/global");
-        assert_eq!(snapshot.tree["smallModel"], "provider/project");
+        assert_eq!(snapshot.tree["small_model"], "provider/project");
         assert_eq!(snapshot.layers.len(), 2);
         assert!(snapshot.layers.iter().all(|layer| {
             layer.path.file_name().and_then(|name| name.to_str()) == Some("picogent.toml")
@@ -1901,7 +1903,7 @@ mod tests {
         assert!(snapshot.layers.iter().all(|layer| layer.area != ConfigArea::System));
         assert!(!encoded.contains("user-secret"));
         assert!(
-            snapshot.tree["provider"]["sample"]["_picogentSecretPresence"]["apiKey"]
+            snapshot.tree["provider"]["sample"]["_picogentSecretPresence"]["api_key"]
                 .as_bool()
                 .unwrap()
         );
@@ -1932,11 +1934,11 @@ mod tests {
         let mut walk = ConfigWalk::load_client(&identity, &workspace).unwrap();
         let system_path = crate::paths::system_config_dir().join(&identity.config_files()[0]);
         let system_snapshot = ConfigSnapshot {
-            tree: json!({"model":"provider/admin","smallModel":"provider/fast"}),
+            tree: json!({"model":"provider/admin","small_model":"provider/fast"}),
             layers: vec![ConfigSnapshotLayer {
                 area: ConfigArea::System,
                 path: system_path.clone(),
-                values: json!({"model":"provider/admin","smallModel":"provider/fast"}),
+                values: json!({"model":"provider/admin","small_model":"provider/fast"}),
             }],
             assets: vec![],
             credential_backend: crate::credential_store::Backend::Config,
@@ -2096,7 +2098,7 @@ mod tests {
     #[test]
     fn provider_update_preserves_existing_secrets_and_unrelated_fields() {
         let existing = json!({
-            "apiKey": "existing-key",
+            "api_key": "existing-key",
             "headers": {
                 "Authorization": "Bearer existing-token",
                 "X-API-Key": "custom-existing-key"
@@ -2109,7 +2111,7 @@ mod tests {
 
         let merged = merge_provider_update(existing, updated.as_object());
 
-        assert_eq!(merged.get("apiKey").and_then(Value::as_str), Some("existing-key"));
+        assert_eq!(merged.get("api_key").and_then(Value::as_str), Some("existing-key"));
         assert_eq!(merged["headers"]["Authorization"].as_str(), Some("Bearer existing-token"));
         assert_eq!(merged["headers"]["X-API-Key"].as_str(), Some("custom-existing-key"));
         assert_eq!(merged["headers"]["X-Tenant"].as_str(), Some("tenant-a"));
@@ -2120,7 +2122,7 @@ mod tests {
     fn migration_keeps_secret_source_markers_after_verified_removal() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("picogent.toml");
-        let contents = "[provider.example]\napiKey = 'old-key'\n\n[provider.example.headers]\n'X-API-Key' = 'old-header'";
+        let contents = "[provider.example]\napi_key = 'old-key'\n\n[provider.example.headers]\n'X-API-Key' = 'old-header'";
         std::fs::write(&path, contents).unwrap();
         let values = parse_toml_config(contents).unwrap();
         let walk_config = values.clone();
@@ -2227,7 +2229,7 @@ mod tests {
     #[test]
     fn system_config_rejects_provider_secrets() {
         let config: TomlValue = toml::from_str(
-            "[provider.example]\napiKey = 'per-user-secret'\n[provider.example.headers]\nAuthorization = 'Bearer token'",
+            "[provider.example]\napi_key = 'per-user-secret'\n[provider.example.headers]\nAuthorization = 'Bearer token'",
         )
         .unwrap();
         let shared: TomlValue = toml::from_str("[provider.example]\nname = 'Shared'").unwrap();
@@ -2242,13 +2244,13 @@ mod tests {
             ConfigLayer {
                 area: ConfigArea::System,
                 path: PathBuf::from("/etc/picogent/picogent.toml"),
-                values: toml_config_value(&json!({"security":{"allowedTools":["read"]}})).unwrap(),
+                values: toml_config_value(&json!({"security":{"allowed_tools":["read"]}})).unwrap(),
                 contents: String::new(),
             },
             ConfigLayer {
                 area: ConfigArea::Global,
                 path: PathBuf::from("/home/user/.config/picogent/picogent.toml"),
-                values: toml_config_value(&json!({"security":{"allowedTools":["read", "shell"]}}))
+                values: toml_config_value(&json!({"security":{"allowed_tools":["read", "shell"]}}))
                     .unwrap(),
                 contents: String::new(),
             },

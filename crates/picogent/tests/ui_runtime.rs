@@ -37,8 +37,8 @@ async fn ui_runtime_uses_only_the_redacted_daemon_config_snapshot() {
 
 [provider.original]
 api = "openai-compatible"
-baseUrl = "https://example.invalid/v1"
-apiKey = "never-send-this-secret"
+base_url = "https://example.invalid/v1"
+api_key = "never-send-this-secret"
 
 [mcp.must-stay-in-daemon]
 command = ["picogent-command-that-must-not-start"]"#,
@@ -73,7 +73,7 @@ command = ["picogent-command-that-must-not-start"]"#,
     // durable database and runtime state.
     std::fs::write(
         workspace.join("picogent.toml"),
-        "model = 'client-read/model'\n\n[provider.new]\napiKey = 'client-secret'",
+        "model = 'client-read/model'\n\n[provider.new]\napi_key = 'client-secret'",
     )
     .expect("replace source config");
     let database_before_ui = std::fs::read(&database).expect("daemon database should exist");
@@ -89,7 +89,7 @@ command = ["picogent-command-that-must-not-start"]"#,
     assert!(!ui_config.document.to_string().contains("client-secret"));
     assert!(ui_config.provider["new"].api_key.is_none());
     assert!(
-        ui_config.document["provider"]["new"]["_picogentSecretPresence"]["apiKey"]
+        ui_config.document["provider"]["new"]["_picogentSecretPresence"]["api_key"]
             .as_bool()
             .unwrap()
     );
@@ -102,12 +102,12 @@ command = ["picogent-command-that-must-not-start"]"#,
     let edit = picogent::daemon::workspace_config_set(
         &runtime.cwd,
         picogent::config_model::ConfigArea::Project,
-        "tui.themeMode",
+        "tui.theme_mode",
         serde_json::json!("light"),
     )
     .await
     .expect("persist config through daemon");
-    assert_eq!(edit["snapshot"]["tree"]["tui"]["themeMode"], "light");
+    assert_eq!(edit["snapshot"]["tree"]["tui"]["theme_mode"], "light");
     let source = std::fs::read_to_string(workspace.join("picogent.toml"))
         .expect("source config should remain available");
     assert!(

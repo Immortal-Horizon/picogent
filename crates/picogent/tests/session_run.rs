@@ -126,7 +126,7 @@ impl Fixture {
         // The tool runs against the process working directory.
         std::fs::write(root.join("notes.txt"), "hello").expect("fixture file");
         let config = format!(
-            "model = 'mock/test-model'\npermissions = [{{ action = '*', resource = '*', effect = 'allow' }}]\n\n[provider.mock]\napi = 'anthropic'\nbaseUrl = 'http://127.0.0.1:{port}/v1'"
+            "model = 'mock/test-model'\npermissions = [{{ action = '*', resource = '*', effect = 'allow' }}]\n\n[provider.mock]\napi = 'anthropic'\nbase_url = 'http://127.0.0.1:{port}/v1'"
         );
         std::fs::write(root.join("picogent.toml"), config).unwrap();
         let environment = test_daemon::environment([

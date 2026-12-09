@@ -1,7 +1,7 @@
 "$schema" = "https://picogent.dev/schema/v1.0.0.json"
 model = "anthropic/claude-sonnet-4-6"
-smallModel = "openai/gpt-3.5-turbo"
-defaultAgent = "primary"
+small_model = "openai/gpt-3.5-turbo"
+default_agent = "primary"
 theme = "dark"
 username = "picogent-agent"
 instructions = [
@@ -11,13 +11,13 @@ instructions = [
   "Respect disabled providers and sandbox limits.",
   "Keep tool calls within the configured budgets."
 ]
-disabledProviders = []
+disabled_providers = []
 formatter = true
 
 [shell]
 path = "/bin/bash"
 args = ["-e"]
-timeoutMs = 120000
+timeout_ms = 120000
 
 [websearch]
 provider = "searxng"
@@ -25,33 +25,33 @@ consent = false
 
 [websearch.providers.searxng]
 url = "https://searxng.example.com"
-timeoutMs = 10000
+timeout_ms = 10000
 
 [sandbox]
 runtime = "docker"
 image = "alpine:3.20"
 language = "sh"
-timeoutMs = 60000
-memoryMb = 512
+timeout_ms = 60000
+memory_mb = 512
 cpus = 1.0
 pids = 128
 
 [provider.anthropic]
 name = "anthropic"
-apiKey = "${ANTHROPIC_API_KEY}"
-timeoutMs = 60000
+api_key = "${ANTHROPIC_API_KEY}"
+timeout_ms = 60000
 disabled = false
 
 [provider.openai]
 name = "openai"
-apiKey = "${OPENAI_API_KEY}"
-timeoutMs = 60000
+api_key = "${OPENAI_API_KEY}"
+timeout_ms = 60000
 disabled = false
 
 [provider.gemini]
 name = "gemini"
-apiKey = "${GEMINI_API_KEY}"
-timeoutMs = 60000
+api_key = "${GEMINI_API_KEY}"
+timeout_ms = 60000
 disabled = false
 
 [agent.primary]
@@ -62,8 +62,8 @@ hidden = false
 color = "#1a73e8"
 steps = 100
 temperature = 0.7
-topP = 0.9
-reasoningEffort = "medium"
+top_p = 0.9
+reasoning_effort = "medium"
 disabled = false
 system = "You are a coding assistant. Write clean, well-tested code."
 source = "/workspace"
@@ -88,26 +88,26 @@ question = true
 rules = [{ action = "*", resource = "*", effect = "allow" }]
 
 [limits]
-maxSteps = 100
-compactionThreshold = 0.8
-compactionOutputAllowance = 4096
-defaultMaxOutputTokens = 16384
-maxOutputTokens = 32768
-historyPageSize = 400
-cacheBreakpoints = 4
+max_steps = 100
+compaction_threshold = 0.8
+compaction_output_allowance = 4096
+default_max_output_tokens = 16384
+max_output_tokens = 32768
+history_page_size = 400
+cache_breakpoints = 4
 
 [retry]
-maxAttempts = 3
-baseBackoffMs = 1000
-maxBackoffMs = 30000
+max_attempts = 3
+base_backoff_ms = 1000
+max_backoff_ms = 30000
 
 [mcp.searxng]
-serverUrl = "https://searxng.example.com"
+server_url = "https://searxng.example.com"
 command = ["curl", "-s", "https://searxng.example.com/search"]
 cwd = "/workspace"
 enabled = true
 disabled = false
-timeoutMs = 5000
+timeout_ms = 5000
 type = "http"
 
 [mcp.searxng.environment]
@@ -118,11 +118,11 @@ User-Agent = "picogent/1.0.0"
 
 [tui]
 theme = "dark"
-themeMode = "auto"
+theme_mode = "auto"
 mouse = true
 sidebar = "auto"
-diffView = "auto"
-showThinking = true
+diff_view = "auto"
+show_thinking = true
 animations = true
 sessions = 20
 

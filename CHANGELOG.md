@@ -19,6 +19,11 @@ crates and paths as they were then. The core's half of them moved with the code.
 
 ### Changed
 
+**Configuration keys now follow TOML naming.** User, workspace, and
+administrator configuration use snake_case consistently across Picogent and
+Neurust. The previous camelCase spellings and legacy provider aliases are
+rejected; IPC and persisted event payloads remain JSON.
+
 **The core is documented with examples that run.** Twenty-nine examples across
 the core's crates, every one of them a doctest, so `cargo test` checks them. An
 example that is not run is a comment that is not checked; writing the

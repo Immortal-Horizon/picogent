@@ -223,7 +223,7 @@ pub fn dispatch(args: Cli) -> Result<(), String> {
     if let Some(cli::Commands::Config { agent, model, show }) = &args.command {
         let mut updates = Vec::new();
         if let Some(agent) = agent {
-            updates.push(("defaultAgent".to_string(), serde_json::json!(agent)));
+            updates.push(("default_agent".to_string(), serde_json::json!(agent)));
         }
         if let Some(model) = model {
             updates.push(("model".to_string(), serde_json::json!(model)));

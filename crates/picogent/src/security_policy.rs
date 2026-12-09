@@ -21,7 +21,7 @@ pub enum MinimumSandbox {
 /// Optional system-wide limits. Missing fields add no ceiling; empty allowlists
 /// are explicit and deny all matching capability.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(deny_unknown_fields)]
 pub struct SystemSecurityPolicy {
     pub allowed_tools: Option<Vec<String>>,
     pub egress: Option<HashMap<String, Vec<EgressCeiling>>>,
@@ -49,10 +49,10 @@ impl SystemSecurityPolicy {
             let mut names = std::collections::HashSet::new();
             for name in tools {
                 if name.trim().is_empty() || name.chars().any(char::is_control) {
-                    return Err("security.allowedTools contains an invalid tool name".into());
+                    return Err("security.allowed_tools contains an invalid tool name".into());
                 }
                 if !names.insert(name) {
-                    return Err(format!("security.allowedTools repeats tool `{name}`"));
+                    return Err(format!("security.allowed_tools repeats tool `{name}`"));
                 }
             }
         }
@@ -86,10 +86,10 @@ impl SystemSecurityPolicy {
             }
         }
         if self.max_memory_bytes.is_some_and(|value| value == 0) {
-            return Err("security.maxMemoryBytes must be greater than zero".into());
+            return Err("security.max_memory_bytes must be greater than zero".into());
         }
         if self.max_process_count.is_some_and(|value| value == 0) {
-            return Err("security.maxProcessCount must be greater than zero".into());
+            return Err("security.max_process_count must be greater than zero".into());
         }
         Ok(())
     }
@@ -183,14 +183,14 @@ mod tests {
         assert!(open.allows_tool("shell"));
         assert!(!open.neurust_ceiling().require_strong_sandbox);
         let deny =
-            SystemSecurityPolicy::from_config(&config("[security]\nallowedTools = []\n")).unwrap();
+            SystemSecurityPolicy::from_config(&config("[security]\nallowed_tools = []\n")).unwrap();
         assert!(!deny.allows_tool("shell"));
     }
 
     #[test]
     fn resource_and_egress_limits_intersect_with_requested_capabilities() {
         let policy = SystemSecurityPolicy::from_config(&config(
-            "[security]\nmaxMemoryBytes = 268435456\nmaxProcessCount = 4\nminimumSandbox = 'strong'\n\n[[security.egress.webfetch]]\nhost = 'Docs.Example.com'\nports = [443]\n",
+            "[security]\nmax_memory_bytes = 268435456\nmax_process_count = 4\nminimum_sandbox = 'strong'\n\n[[security.egress.webfetch]]\nhost = 'Docs.Example.com'\nports = [443]\n",
         ))
         .unwrap();
         assert_eq!(policy.minimum_sandbox, MinimumSandbox::Strong);
@@ -219,12 +219,12 @@ mod tests {
     #[test]
     fn malformed_or_duplicate_ceiling_entries_fail_closed() {
         assert!(
-            SystemSecurityPolicy::from_config(&config("[security]\nmaxProcessCount = 0\n",))
+            SystemSecurityPolicy::from_config(&config("[security]\nmax_process_count = 0\n",))
                 .is_err()
         );
         assert!(
             SystemSecurityPolicy::from_config(&config(
-                "[security]\nallowedTools = ['read', 'read']\n",
+                "[security]\nallowed_tools = ['read', 'read']\n",
             ))
             .is_err()
         );

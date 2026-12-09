@@ -1299,7 +1299,7 @@ impl App {
                     PartKind::Reasoning => {
                         let text = part.text.clone().unwrap_or_default();
                         // Dropped at ingest rather than at render, so the row
-                        // never exists to be drawn. `tui.showThinking` was
+                        // never exists to be drawn. `tui.show_thinking` was
                         // parsed and ignored for the life of the field.
                         if self.settings.show_thinking && !text.trim().is_empty() {
                             self.push_row(Row::Reasoning {

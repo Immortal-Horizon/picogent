@@ -3,7 +3,7 @@
 //! `TuiConfig` was parsed, validated and serialised by the config layer and
 //! then dropped: `Runtime::with_store` loaded it, wired the store and the MCP
 //! servers from it, and let it go. Every one of its seven fields was dead, so a
-//! user who set `tui.showThinking: false` got a config file that read back
+//! user who set `tui.show_thinking: false` got a config file that read back
 //! correctly and a UI that ignored it.
 //!
 //! This module is the other half of the fix. It resolves the strings to values
@@ -173,8 +173,8 @@ impl Default for Settings {
 impl Settings {
     /// Resolves the named TUI theme and preferences from config.
     ///
-    /// A non-`auto` `tui.themeMode` wins, followed by `tui.theme`, then the
-    /// top-level `theme`. `themeMode` also accepts named palette IDs for
+    /// A non-`auto` `tui.theme_mode` wins, followed by `tui.theme`, then the
+    /// top-level `theme`. `theme_mode` also accepts named palette IDs for
     /// compatibility with the existing settings editor.
     #[must_use]
     pub fn from_config(config: &Config) -> (Settings, Vec<String>) {
@@ -199,7 +199,7 @@ impl Settings {
 
         // "auto" and absent both defer to the named theme.
         let chosen = match mode {
-            Some(value) if !value.eq_ignore_ascii_case("auto") => Some((value, "tui.themeMode")),
+            Some(value) if !value.eq_ignore_ascii_case("auto") => Some((value, "tui.theme_mode")),
             _ => named.map(|value| (value, "tui.theme")),
         };
 
@@ -230,7 +230,7 @@ impl Settings {
             "split" => DiffView::Split,
             other => {
                 problems.push(format!(
-                    "tui.diffView: `{other}` is not a mode. \
+                    "tui.diff_view: `{other}` is not a mode. \
                      Use \"auto\", \"unified\" or \"split\"; using auto."
                 ));
                 DiffView::Auto

@@ -399,10 +399,10 @@ mod tests {
         let layer = serde_json::json!({
             "provider": {
                 "sample": {
-                    "apiKey": "",
+                    "api_key": "",
                     "headers": {},
                     "_picogentSecretPresence": {
-                        "apiKey": true,
+                        "api_key": true,
                         "headers": ["X-API-Key"]
                     }
                 }
@@ -424,7 +424,7 @@ mod tests {
         )
         .unwrap();
         let mut config: neurust::config::Config =
-            toml::from_str("[provider.sample]\napiKey = ''\n[provider.sample.headers]").unwrap();
+            toml::from_str("[provider.sample]\napi_key = ''\n[provider.sample.headers]").unwrap();
 
         let (broker, commands, stopped) = crate::credential_broker::BrokerClient::channel();
         let (daemon_stream, mut helper_stream) = tokio::io::duplex(32 * 1024);

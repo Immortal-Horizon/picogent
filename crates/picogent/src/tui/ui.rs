@@ -2007,7 +2007,7 @@ fn draw_settings(
                         .unwrap_or("(unset)")
                         .to_owned(),
                     walk.tree
-                        .get("defaultAgent")
+                        .get("default_agent")
                         .and_then(toml::Value::as_str)
                         .unwrap_or("(unset)")
                         .to_owned(),
@@ -2060,12 +2060,12 @@ fn draw_settings(
     ];
     let keys = [
         "model",
-        "defaultAgent",
-        "tui.themeMode",
+        "default_agent",
+        "tui.theme_mode",
         "tui.mouse",
         "tui.sidebar",
-        "tui.diffView",
-        "tui.showThinking",
+        "tui.diff_view",
+        "tui.show_thinking",
         "tui.thinkingExpanded",
         "tui.animations",
         "tui.sessions",

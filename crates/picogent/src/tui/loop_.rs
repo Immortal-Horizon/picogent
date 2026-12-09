@@ -263,7 +263,7 @@ pub fn should_draw(app: &App, dirty: bool, since_last_redraw: Duration) -> bool 
 /// the dispatch that the bug was in. This function is the dispatch, so a test
 /// that drives it also covers the arm that calls it.
 ///
-/// What depends on the width: `diffView: auto` picks split or unified at 100
+/// What depends on the width: `diff_view: auto` picks split or unified at 100
 /// columns, so an open diff rendered for the old terminal keeps a layout fitted
 /// to it. Everything else is re-laid-out by the renderer each frame and needs
 /// nothing here.
@@ -672,7 +672,7 @@ fn handle_settings_key(
             KeyCode::Char(c) if !ctrl(key) => input.push(c),
             KeyCode::Enter => {
                 let value = input.clone();
-                let key = if app.settings_index == 0 { "model" } else { "defaultAgent" };
+                let key = if app.settings_index == 0 { "model" } else { "default_agent" };
                 match persist_config_setting(
                     app,
                     runtime,
@@ -722,7 +722,7 @@ fn handle_settings_key(
             use crate::config_model::ConfigArea;
             use serde_json::json;
             if app.settings_index < 2 {
-                let name = if app.settings_index == 0 { "model" } else { "defaultAgent" };
+                let name = if app.settings_index == 0 { "model" } else { "default_agent" };
                 app.settings_input = Some(
                     runtime
                         .config_walk
@@ -747,7 +747,7 @@ fn handle_settings_key(
                 2 => {
                     app.theme = app.theme.next();
                     app.settings.theme = app.theme;
-                    ("tui.themeMode", json!(app.theme.name()))
+                    ("tui.theme_mode", json!(app.theme.name()))
                 }
                 3 => {
                     app.settings.mouse = !app.settings.mouse;
@@ -776,7 +776,7 @@ fn handle_settings_key(
                         crate::settings::DiffView::Split => crate::settings::DiffView::Auto,
                     };
                     (
-                        "tui.diffView",
+                        "tui.diff_view",
                         json!(match app.settings.diff_view {
                             crate::settings::DiffView::Auto => "auto",
                             crate::settings::DiffView::Unified => "unified",
@@ -786,7 +786,7 @@ fn handle_settings_key(
                 }
                 6 => {
                     app.settings.show_thinking = !app.settings.show_thinking;
-                    ("tui.showThinking", json!(app.settings.show_thinking))
+                    ("tui.show_thinking", json!(app.settings.show_thinking))
                 }
                 7 => {
                     app.settings.thinking_expanded = !app.settings.thinking_expanded;

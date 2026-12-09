@@ -30,21 +30,21 @@ use neurust::config::{Config, REMOVED_KEYS, STABLE_KEYS, STABLE_NESTED_KEYS};
 use neurust_store::VERSION as DATA_VERSION;
 use std::path::{Path, PathBuf};
 
-/// The configuration keys frozen at 1.0.0.
+/// The configuration keys introduced in 2.0.0.
 ///
 /// Never edit this. If a key genuinely has to go, add it to `REMOVED_KEYS` and
 /// say so in the CHANGELOG — a key that disappears from both lists breaks the
 /// stability promise silently, and this list is the only thing standing between a
 /// refactor that renames a field and every config file a user has written.
-const FROZEN_1_0_0: &[&str] = &[
+const FROZEN_2_0_0: &[&str] = &[
     "$schema",
     "model",
-    "smallModel",
-    "defaultAgent",
+    "small_model",
+    "default_agent",
     "theme",
     "username",
     "instructions",
-    "disabledProviders",
+    "disabled_providers",
     "shell",
     "formatter",
     "websearch",
@@ -54,39 +54,45 @@ const FROZEN_1_0_0: &[&str] = &[
     "permissions",
     "limits",
     "retry",
+    "tools",
     "mcp",
     "tui",
     "experimental",
 ];
 
-const FROZEN_NESTED_1_0_0: &[(&str, &[&str])] = &[
+const FROZEN_NESTED_2_0_0: &[(&str, &[&str])] = &[
     (
         "tui",
         &[
             "theme",
-            "themeMode",
+            "theme_mode",
             "mouse",
             "sidebar",
-            "diffView",
-            "showThinking",
+            "diff_view",
+            "show_thinking",
             "animations",
             "sessions",
         ],
     ),
-    ("shell", &["path", "args"]),
-    ("sandbox", &["runtime", "image", "language", "timeoutMs", "memoryMb", "cpus", "pids"]),
+    ("shell", &["path", "args", "timeout_ms"]),
+    ("websearch", &["provider", "providers", "consent"]),
+    (
+        "sandbox",
+        &["network", "read_write", "image", "language", "timeout_ms", "memory_mb", "cpus", "pids"],
+    ),
+    ("tools", &["webfetch_timeout_ms"]),
     (
         "limits",
         &[
-            "maxSteps",
-            "compactionThreshold",
-            "compactionOutputAllowance",
-            "defaultMaxOutputTokens",
-            "maxOutputTokens",
-            "historyPageSize",
+            "max_steps",
+            "compaction_threshold",
+            "compaction_output_allowance",
+            "default_max_output_tokens",
+            "max_output_tokens",
+            "history_page_size",
         ],
     ),
-    ("retry", &["maxAttempts", "baseBackoffMs", "maxBackoffMs"]),
+    ("retry", &["max_attempts", "base_backoff_ms", "max_backoff_ms"]),
 ];
 
 /// The workspace root, found by walking up for the `Cargo.toml` that declares
@@ -336,9 +342,9 @@ fn the_schema_version_is_not_the_crate_version() {
 // A third copy of that check here would have been the decorative kind: passing,
 // saying nothing, and claiming in its doc comment to be about migrations.
 
-// The configuration surface, frozen at 1.0.0
+// The configuration surface, frozen at 2.0.0
 
-/// Every key 1.0.0 shipped is still a key.
+/// Every key introduced in 2.0.0 is still a key.
 ///
 /// This is the promise, made checkable. A key that is removed from `STABLE_KEYS`
 /// and from this list in the same commit passes every other test in the project —
@@ -347,25 +353,27 @@ fn the_schema_version_is_not_the_crate_version() {
 /// config file a user has written. The frozen list is the only place that
 /// remembers what was promised.
 #[test]
-fn every_configuration_key_from_1_0_0_is_still_read() {
-    for key in FROZEN_1_0_0 {
+fn every_configuration_key_from_2_0_0_is_still_read() {
+    for key in FROZEN_2_0_0 {
         assert!(
             STABLE_KEYS.contains(key),
-            "`{key}` shipped in 1.0.0 and is no longer a setting anything reads. \
+            "`{key}` introduced in 2.0.0 and is no longer a setting anything reads. \
              Breaking this promise needs a CHANGELOG entry saying so; edit \
-             FROZEN_1_0_0 here only once that entry exists."
+             FROZEN_2_0_0 here only once that entry exists."
         );
     }
-    for (section, keys) in FROZEN_NESTED_1_0_0 {
+    for (section, keys) in FROZEN_NESTED_2_0_0 {
         let live = STABLE_NESTED_KEYS
             .iter()
             .find(|(name, _)| name == section)
             .map(|(_, keys)| *keys)
-            .unwrap_or_else(|| panic!("`{section}` shipped in 1.0.0 and is no longer a section"));
+            .unwrap_or_else(|| {
+                panic!("`{section}` introduced in 2.0.0 and is no longer a section")
+            });
         for key in *keys {
             assert!(
                 live.contains(key),
-                "`{section}.{key}` shipped in 1.0.0 and is no longer a setting"
+                "`{section}.{key}` introduced in 2.0.0 and is no longer a setting"
             );
         }
     }
@@ -379,7 +387,9 @@ fn every_configuration_key_from_1_0_0_is_still_read() {
 /// behind it, which is the shape of the next one.
 #[test]
 fn every_listed_configuration_key_is_a_real_field() {
-    let serialised = serde_json::to_value(Config::default()).expect("Config serialises");
+    let mut config = Config::default();
+    config.websearch.provider = Some(neurust::config::WebSearchSelection::Off);
+    let serialised = serde_json::to_value(config).expect("Config serialises");
     let object = serialised.as_object().expect("Config is an object");
 
     for key in STABLE_KEYS {

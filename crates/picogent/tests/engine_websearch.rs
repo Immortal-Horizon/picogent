@@ -103,7 +103,7 @@ fn a_config_block_parses_into_the_settings_it_names() {
                 "categories": "general,science",
                 "language": "en",
                 "safesearch": 2,
-                "maxResults": 12
+                "max_results": 12
             }
         }
     }))

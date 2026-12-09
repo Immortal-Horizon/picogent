@@ -144,7 +144,7 @@ fn config(
     let mut walk =
         runtime.config_walk.lock().map_err(|_| "config lock is unavailable".to_string())?;
     if let Some(agent) = agent {
-        walk.set(crate::config_model::ConfigArea::Global, "defaultAgent", json!(agent))
+        walk.set(crate::config_model::ConfigArea::Global, "default_agent", json!(agent))
             .map_err(|error| error.to_string())?;
     }
     if let Some(model) = model {

@@ -64,7 +64,7 @@ path = "bash"
 args = ["-c"]
 
 [tools]
-webfetchTimeoutMs = 5000"#;
+webfetch_timeout_ms = 5000"#;
 
     let terminal = runtime_for(FrontEnd::Terminal, config).await;
     let headless =
@@ -125,7 +125,7 @@ async fn the_shell_tool_is_built_from_the_configuration() {
 /// The `tools` section reaches the tools it names.
 #[tokio::test]
 async fn the_tools_section_reaches_the_tools_it_names() {
-    let runtime = runtime_for(FrontEnd::Terminal, "[tools]\nwebfetchTimeoutMs = 5000").await;
+    let runtime = runtime_for(FrontEnd::Terminal, "[tools]\nwebfetch_timeout_ms = 5000").await;
 
     let webfetch =
         with_tool::<neurust_tools::tool::webfetch::WebFetchTool, _>(&runtime, "webfetch", |tool| {

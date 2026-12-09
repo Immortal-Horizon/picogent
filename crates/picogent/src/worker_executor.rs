@@ -1104,7 +1104,7 @@ async fn start_mcp_transport(
     if let Some(path) = crate::worker_sandbox::first_workspace_hardlink(&workspace_root)? {
         if !allow_hardlink_writes {
             return Err(format!(
-                "MCP server write access is blocked because `{}` has multiple hard links; set allowHardlinkWrites = true in this server's MCP config to accept the risk",
+                "MCP server write access is blocked because `{}` has multiple hard links; set allow_hardlink_writes = true in this server's MCP config to accept the risk",
                 path.display()
             ));
         }
@@ -1255,7 +1255,7 @@ impl SandboxedMcpTransport {
                     || self.spec.process_count > grant.process_count
                 {
                     return Err(format!(
-                        "scheduled MCP grant for `{}` is below its persistent server ceiling; lower that server's memoryBytes/processCount or raise the task grant",
+                        "scheduled MCP grant for `{}` is below its persistent server ceiling; lower that server's memory_bytes/process_count or raise the task grant",
                         context.tool
                     ));
                 }

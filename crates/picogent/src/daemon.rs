@@ -3510,7 +3510,7 @@ async fn store_migration_secret(
             || "credential migration provider is not in the client config snapshot".to_string(),
         )?;
     let broker_field = match field {
-        "api_key" if marker.get("apiKey").and_then(serde_json::Value::as_bool) == Some(true) => {
+        "api_key" if marker.get("api_key").and_then(serde_json::Value::as_bool) == Some(true) => {
             crate::credential_broker::BrokerField::ApiKey
         }
         header if header.starts_with("header:") => {
@@ -3701,9 +3701,9 @@ fn runtime_config_snapshot(
                 entry.insert(
                         "_picogentSecretPresence".into(),
                         serde_json::json!({
-                            "apiKey": api_key || previous["apiKey"].as_bool().unwrap_or(false),
+                            "api_key": api_key || previous["api_key"].as_bool().unwrap_or(false),
                             "authorization": authorization || previous["authorization"].as_bool().unwrap_or(false),
-                            "otherHeaders": other_headers || previous["otherHeaders"].as_bool().unwrap_or(false),
+                            "other_headers": other_headers || previous["other_headers"].as_bool().unwrap_or(false),
                         }),
                     );
             }

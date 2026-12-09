@@ -59,7 +59,7 @@ fn theme_mode_overrides_theme() {
 
 [tui]
 theme = 'dark'
-themeMode = 'light'"#,
+theme_mode = 'light'"#,
     );
     assert_eq!(harness.app().theme, Theme::Light);
 }
@@ -105,7 +105,7 @@ sidebar = 'narrow'"#,
     assert!(problems[1].contains("narrow"), "{problems:?}");
 }
 
-/// `showThinking: false` must remove the rows, not merely hide them.
+/// `show_thinking: false` must remove the rows, not merely hide them.
 ///
 /// Asserted on `rows` rather than on the rendered frame, so the check is about
 /// the setting being honoured rather than about how a row is drawn.
@@ -115,7 +115,7 @@ fn reasoning_is_omitted_when_thinking_is_off() {
         r#"model = 'anthropic/claude-sonnet-4-6'
 
 [tui]
-showThinking = false"#,
+show_thinking = false"#,
     );
     let mut app = harness.app();
     app.session_id = Some("ses_test".into());
@@ -126,7 +126,7 @@ showThinking = false"#,
     );
     assert!(
         !app.rows.iter().any(|row| matches!(row, Row::Reasoning { .. })),
-        "a reasoning row exists with showThinking off: {:?}",
+        "a reasoning row exists with show_thinking off: {:?}",
         app.rows
     );
 }
@@ -139,7 +139,7 @@ fn reasoning_appears_when_thinking_is_on() {
         r#"model = 'anthropic/claude-sonnet-4-6'
 
 [tui]
-showThinking = true"#,
+show_thinking = true"#,
     );
     let mut app = harness.app();
     app.session_id = Some("ses_test".into());
@@ -150,7 +150,7 @@ showThinking = true"#,
     );
     assert!(
         app.rows.iter().any(|row| matches!(row, Row::Reasoning { .. })),
-        "no reasoning row with showThinking on: {:?}",
+        "no reasoning row with show_thinking on: {:?}",
         app.rows
     );
 }
@@ -274,7 +274,7 @@ fn a_tool_without_a_recorded_change_gets_no_diff() {
     assert!(app.status.contains("no file changes"), "the user must be told why: {:?}", app.status);
 }
 
-/// `diffView` chooses the layout, and an unknown value is reported.
+/// `diff_view` chooses the layout, and an unknown value is reported.
 #[test]
 fn the_configured_diff_view_is_honoured() {
     // `auto` is a decision about the terminal, so it is asserted separately below
@@ -284,12 +284,12 @@ fn the_configured_diff_view_is_honoured() {
             r#"model = 'anthropic/claude-sonnet-4-6'
 
 [tui]
-diffView = '{configured}'"#
+diff_view = '{configured}'"#
         ));
         assert_eq!(
             harness.app().settings.diff_view.resolve(120).is_split(),
             expect_split,
-            "diffView {configured} at 120 columns"
+            "diff_view {configured} at 120 columns"
         );
     }
     // Auto follows the terminal: a split view needs room for two columns.
@@ -305,7 +305,7 @@ fn an_unknown_diff_view_is_reported() {
         r#"model = 'anthropic/claude-sonnet-4-6'
 
 [tui]
-diffView = 'sideways'"#,
+diff_view = 'sideways'"#,
     );
     assert!(
         harness.runtime.settings_problems.iter().any(|p| p.contains("sideways")),
@@ -317,7 +317,7 @@ diffView = 'sideways'"#,
 /// DEFECT (fixed) — resizing re-renders the open diff at the real width.
 ///
 /// `App::rerender_diff` existed, was correct, and was never called: `Event::Resize`
-/// only set `dirty = true`. So with `diffView: auto` the layout was resolved
+/// only set `dirty = true`. So with `diff_view: auto` the layout was resolved
 /// against the width the diff happened to open at and then kept it, through every
 /// later resize. A diff fitted to the wrong width is a diff the reader cannot
 /// trust — it either wastes half the screen or clips.

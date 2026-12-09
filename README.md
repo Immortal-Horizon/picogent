@@ -231,8 +231,8 @@ usually enough:
 
 ```toml
 model = "anthropic/claude-sonnet-4-6"
-smallModel = "openai/gpt-3.5-turbo"
-defaultAgent = "build"
+small_model = "openai/gpt-3.5-turbo"
+default_agent = "build"
 formatter = true
 
 [[permissions.rules]]
@@ -246,8 +246,8 @@ resource = "cargo *"
 effect = "allow"
 
 [limits]
-maxSteps = 100
-compactionThreshold = 0.8
+max_steps = 100
+compaction_threshold = 0.8
 ```
 
 `picogent config` prints the global configuration file and can update it:
@@ -283,8 +283,8 @@ what makes `--format json` safe to pipe.
 
 The top-level keys are:
 
-`$schema`, `model`, `smallModel`, `defaultAgent`, `theme`, `username`,
-`instructions`, `disabledProviders`, `shell`, `formatter`, `websearch`,
+`$schema`, `model`, `small_model`, `default_agent`, `theme`, `username`,
+`instructions`, `disabled_providers`, `shell`, `formatter`, `websearch`,
 `sandbox`, `provider`, `agent`, `permissions`, `limits`, `retry`, `mcp`,
 `tui`, `experimental`.
 
@@ -296,12 +296,12 @@ Choose a TUI palette with `tui.theme` (or the top-level `theme` key):
 `dark`, `light`, `ayu-dark`, `ayu-mirage`, `ayu-light`, `gruvbox-dark`,
 `gruvbox-light`, `nord`, `solarized-dark`, or `solarized-light`. Short family
 names such as `ayu` and `gruvbox` select their dark variants. A non-`auto`
-`tui.themeMode` takes precedence for compatibility; the interactive settings
+`tui.theme_mode` takes precedence for compatibility; the interactive settings
 editor writes the selected palette there. For example:
 
 ```toml
 [tui]
-themeMode = "gruvbox-dark"
+theme_mode = "gruvbox-dark"
 ```
 
 ## Providers and models
@@ -320,11 +320,11 @@ model produced each message.
 Provider entries can be configured explicitly:
 
 ```toml
-disabledProviders = []
+disabled_providers = []
 
 [provider.anthropic]
-apiKey = "${ANTHROPIC_API_KEY}"
-timeoutMs = 60000
+api_key = "${ANTHROPIC_API_KEY}"
+timeout_ms = 60000
 ```
 
 The model catalog is an embedded snapshot of models.dev, so model resolution,
@@ -524,14 +524,14 @@ under `mcp`:
 [mcp.example]
 type = "stdio"
 command = ["example-mcp-server"]
-timeoutMs = 5000
+timeout_ms = 5000
 
 [mcp.example.environment]
 TOKEN = "${EXAMPLE_TOKEN}"
 
 [mcp.remote]
 type = "http"
-serverUrl = "https://example.com/mcp"
+server_url = "https://example.com/mcp"
 
 [mcp.remote.headers]
 Authorization = "Bearer ${TOKEN}"
