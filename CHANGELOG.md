@@ -12,7 +12,7 @@ with one departure, stated below.
 
 ### Added
 
-**Versioned configuration schemas.** The current v2.2.0 schema covers user and
+**Versioned configuration schemas.** The current v2.3.0 schema covers user and
 workspace config; a separate schema adds the system-only `security` ceilings
 without making that section valid in client config. Earlier schema versions
 remain checked in for compatibility. These files are the source artifacts for

@@ -1,4 +1,4 @@
-"$schema" = "https://picogent.dev/schema/v2.2.0.json"
+"$schema" = "https://picogent.dev/schema/v2.3.0.json"
 model = "anthropic/claude-sonnet-4-6"
 small_model = "openai/gpt-3.5-turbo"
 default_agent = "primary"

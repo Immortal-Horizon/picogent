@@ -283,7 +283,7 @@ what makes `--format json` safe to pipe.
 
 The top-level keys are:
 
-`$schema`, `model`, `small_model`, `default_agent`, `username`,
+`$schema`, `model`, `small_model`, `default_agent`, `default_subagent`, `username`,
 `instructions`, `disabled_providers`, `shell`, `formatter`, `websearch`,
 `sandbox`, `provider`, `agent`, `permissions`, `limits`, `retry`, `mcp`,
 `extensions`, `experimental`.
@@ -292,6 +292,8 @@ The nested sections with stable keys are `shell`, `sandbox`, `limits` and
 `retry`. Host-specific settings live under `[extensions.<host>]`; Picogent's
 terminal preferences use `[extensions.picogent.tui]`. Neurust preserves host
 tables without assigning product-specific meaning to their contents.
+`default_subagent` selects the configured subagent used when a task call omits
+`subagent_type`; Picogent defaults it to `general`.
 
 Move any former top-level `theme` and `[tui]` values into
 `[extensions.picogent.tui]` when updating an existing configuration.
@@ -762,7 +764,7 @@ the model is told the path, so the part that matters survives.
 ## What this release guarantees
 
 Configuration schemas are versioned separately from the crate release. The
-current v2.2.0 user/workspace schema and its system-policy companion define the
+current v2.3.0 user/workspace schema and its system-policy companion define the
 strict TOML surface; breaking key changes and migrations are recorded in
 [`CHANGELOG.md`](./CHANGELOG.md). SQLite schema changes use append-only
 migrations.

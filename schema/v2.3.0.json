@@ -1,0 +1,591 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://picogent.dev/schema/v2.3.0.json",
+  "title": "Picogent configuration 2.3.0",
+  "description": "Schema for Picogent user and workspace TOML configuration after TOML values are represented as JSON data. All fields are optional and use runtime defaults when omitted. Administrator-owned security policy uses the separate system schema.",
+  "type": "object",
+  "$defs": {
+    "string_array": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "string_map": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "string"
+      }
+    },
+    "boolean_map": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "boolean"
+      }
+    },
+    "shell": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "path": {
+          "type": "string"
+        },
+        "args": {
+          "$ref": "#/$defs/string_array"
+        },
+        "timeout_ms": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "formatter_entry": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "disabled": {
+          "type": "boolean"
+        },
+        "command": {
+          "$ref": "#/$defs/string_array"
+        },
+        "environment": {
+          "$ref": "#/$defs/string_map"
+        },
+        "extensions": {
+          "$ref": "#/$defs/string_array"
+        }
+      }
+    },
+    "websearch": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "provider": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "const": false
+            }
+          ]
+        },
+        "providers": {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/search_provider"
+          }
+        },
+        "consent": {
+          "type": "boolean"
+        }
+      }
+    },
+    "search_provider": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "url": {
+          "type": "string"
+        },
+        "categories": {
+          "type": "string"
+        },
+        "language": {
+          "type": "string"
+        },
+        "safesearch": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 255
+        },
+        "max_results": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "sandbox": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "network": {
+          "type": "boolean"
+        },
+        "read_write": {
+          "type": "boolean"
+        },
+        "image": {
+          "type": "string"
+        },
+        "language": {
+          "type": "string"
+        },
+        "timeout_ms": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "memory_mb": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "cpus": {
+          "type": "number"
+        },
+        "pids": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "provider": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "api": {
+          "type": "string"
+        },
+        "api_key": {
+          "type": "string"
+        },
+        "base_url": {
+          "type": "string"
+        },
+        "headers": {
+          "$ref": "#/$defs/string_map"
+        },
+        "models": {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/model_override"
+          }
+        },
+        "disabled": {
+          "type": "boolean"
+        },
+        "timeout_ms": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "model_override": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "model_id": {
+          "type": "string"
+        },
+        "family": {
+          "type": "string"
+        },
+        "limit": {
+          "$ref": "#/$defs/limit_override"
+        },
+        "cost": {},
+        "disabled": {
+          "type": "boolean"
+        }
+      }
+    },
+    "limit_override": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "context": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "input": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "output": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "agent": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "model": {
+          "type": "string"
+        },
+        "description": {
+          "type": "string"
+        },
+        "mode": {
+          "enum": [
+            "primary",
+            "subagent",
+            "all"
+          ]
+        },
+        "hidden": {
+          "type": "boolean"
+        },
+        "color": {
+          "type": "string"
+        },
+        "steps": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4294967295
+        },
+        "temperature": {
+          "type": "number"
+        },
+        "top_p": {
+          "type": "number"
+        },
+        "reasoning_effort": {
+          "type": "string"
+        },
+        "disabled": {
+          "type": "boolean"
+        },
+        "permissions": {
+          "$ref": "#/$defs/permissions"
+        },
+        "system": {
+          "type": "string"
+        },
+        "tools": {
+          "$ref": "#/$defs/boolean_map"
+        },
+        "source": {
+          "type": "string"
+        }
+      }
+    },
+    "permissions": {
+      "anyOf": [
+        {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/permission_rule"
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/effect"
+              },
+              {
+                "type": "object",
+                "additionalProperties": {
+                  "$ref": "#/$defs/effect"
+                }
+              }
+            ]
+          }
+        }
+      ]
+    },
+    "permission_rule": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "effect"
+      ],
+      "properties": {
+        "action": {
+          "type": "string"
+        },
+        "resource": {
+          "type": "string"
+        },
+        "effect": {
+          "$ref": "#/$defs/effect"
+        }
+      }
+    },
+    "effect": {
+      "enum": [
+        "allow",
+        "deny",
+        "ask"
+      ]
+    },
+    "limits": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "max_steps": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4294967295
+        },
+        "compaction_threshold": {
+          "type": "number"
+        },
+        "compaction_output_allowance": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "default_max_output_tokens": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4294967295
+        },
+        "max_output_tokens": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4294967295
+        },
+        "history_page_size": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "cache_breakpoints": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4294967295
+        }
+      }
+    },
+    "retry": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "max_attempts": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4294967295
+        },
+        "base_backoff_ms": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "max_backoff_ms": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "tools": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "webfetch_timeout_ms": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "mcp_server": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "server_url": {
+          "type": "string"
+        },
+        "command": {
+          "$ref": "#/$defs/string_array"
+        },
+        "cwd": {
+          "type": "string"
+        },
+        "environment": {
+          "$ref": "#/$defs/string_map"
+        },
+        "headers": {
+          "$ref": "#/$defs/string_map"
+        },
+        "memory_bytes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "process_count": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4294967295
+        },
+        "allow_hardlink_writes": {
+          "type": "boolean"
+        },
+        "tool_egress": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "array",
+            "items": {
+              "$ref": "#/$defs/network_destination"
+            }
+          }
+        },
+        "disabled": {
+          "type": "boolean"
+        },
+        "enabled": {
+          "type": "boolean"
+        },
+        "timeout_ms": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "type": {
+          "type": "string"
+        }
+      }
+    },
+    "network_destination": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "host",
+        "port"
+      ],
+      "properties": {
+        "host": {
+          "type": "string"
+        },
+        "port": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 65535
+        }
+      }
+    },
+    "picogent_tui": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "theme": { "type": "string" },
+        "theme_mode": { "type": "string" },
+        "mouse": { "type": "boolean" },
+        "sidebar": { "type": "string" },
+        "diff_view": { "type": "string" },
+        "show_thinking": { "type": "boolean" },
+        "thinking_expanded": { "type": "boolean" },
+        "animations": { "type": "boolean" },
+        "sessions": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "picogent_extension": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "tui": { "$ref": "#/$defs/picogent_tui" }
+      }
+    },
+    "config_properties": {
+      "type": "object",
+      "properties": {
+        "model": {
+          "type": "string"
+        },
+        "small_model": {
+          "type": "string"
+        },
+        "default_agent": {
+          "type": "string"
+        },
+        "default_subagent": {
+          "type": "string",
+          "description": "Configured subagent selected by task calls that omit subagent_type."
+        },
+        "username": {
+          "type": "string"
+        },
+        "instructions": {
+          "$ref": "#/$defs/string_array"
+        },
+        "disabled_providers": {
+          "$ref": "#/$defs/string_array"
+        },
+        "shell": {
+          "$ref": "#/$defs/shell"
+        },
+        "formatter": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "object",
+              "additionalProperties": {
+                "$ref": "#/$defs/formatter_entry"
+              }
+            }
+          ]
+        },
+        "websearch": {
+          "$ref": "#/$defs/websearch"
+        },
+        "sandbox": {
+          "$ref": "#/$defs/sandbox"
+        },
+        "provider": {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/provider"
+          }
+        },
+        "agent": {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/agent"
+          }
+        },
+        "permissions": {
+          "$ref": "#/$defs/permissions"
+        },
+        "limits": {
+          "$ref": "#/$defs/limits"
+        },
+        "retry": {
+          "$ref": "#/$defs/retry"
+        },
+        "tools": {
+          "$ref": "#/$defs/tools"
+        },
+        "mcp": {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/mcp_server"
+          }
+        },
+        "extensions": {
+          "type": "object",
+          "description": "Host-owned TOML settings keyed by host ID.",
+          "properties": {
+            "picogent": { "$ref": "#/$defs/picogent_extension" }
+          },
+          "additionalProperties": {
+            "type": "object"
+          }
+        },
+        "experimental": {
+          "type": "object",
+          "description": "Experimental TOML values are preserved for forward-compatible experiments.",
+          "additionalProperties": {}
+        }
+      }
+    }
+  },
+  "allOf": [
+    {
+      "$ref": "#/$defs/config_properties"
+    },
+    {
+      "type": "object",
+      "properties": {
+        "$schema": {
+          "const": "https://picogent.dev/schema/v2.3.0.json"
+        }
+      }
+    }
+  ],
+  "unevaluatedProperties": false
+}

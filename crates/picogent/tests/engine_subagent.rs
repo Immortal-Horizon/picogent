@@ -159,6 +159,7 @@ async fn read_request(socket: &mut tokio::net::TcpStream) -> Option<String> {
 fn config_for(url: &str) -> Config {
     Config {
         model: Some("mock/test-model".to_string()),
+        default_subagent: Some("general".to_string()),
         agent: [(
             "general".to_string(),
             neurust::config::AgentConfig {

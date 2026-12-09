@@ -78,6 +78,9 @@ pub(crate) fn install_defaults(config: &mut Config, identity: &neurust::Identity
     if config.default_agent.is_none() {
         config.default_agent = Some(BUILD.to_owned());
     }
+    if config.default_subagent.is_none() {
+        config.default_subagent = Some(GENERAL.to_owned());
+    }
 }
 
 #[cfg(test)]
@@ -97,6 +100,7 @@ mod tests {
         install_defaults(&mut config, &identity);
 
         assert_eq!(config.default_agent.as_deref(), Some(BUILD));
+        assert_eq!(config.default_subagent.as_deref(), Some(GENERAL));
         let agents = neurust::agent::load(&config);
         assert_eq!(agents.len(), 2);
         assert_eq!(
@@ -123,5 +127,16 @@ mod tests {
                 .iter()
                 .any(|rule| rule.action == "edit" && rule.effect == Effect::Deny)
         }));
+    }
+
+    #[test]
+    fn picogent_profile_keeps_a_configured_default_subagent() {
+        let identity = neurust::Identity::anonymous();
+        let mut config =
+            Config { default_subagent: Some("researcher".into()), ..Default::default() };
+
+        install_defaults(&mut config, &identity);
+
+        assert_eq!(config.default_subagent.as_deref(), Some("researcher"));
     }
 }
