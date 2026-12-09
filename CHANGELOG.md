@@ -50,6 +50,10 @@ installations upgrading from `/etc/picogent` must move `daemon.toml` and system
 `picogent.toml` before starting the daemon so administrator policy remains
 active.
 
+**Platform sandbox limits are documented.** The README now describes Linux's
+Bubblewrap and cgroup requirements, the BSD filesystem-only profiles, and the
+degraded Windows shell trust boundary.
+
 **The core is documented with examples that run.** Twenty-nine examples across
 the core's crates, every one of them a doctest, so `cargo test` checks them. An
 example that is not run is a comment that is not checked; writing the

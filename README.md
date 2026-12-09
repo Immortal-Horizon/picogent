@@ -387,6 +387,29 @@ Such a line is downgraded to `ask` unless a rule names the whole line exactly.
 A rule that says `git *` is a rule about `git`, not about everything a shell
 can do after it.
 
+### Process isolation and platform limits
+
+Out-of-process tools require a verified operating-system sandbox. Picogent
+does not fall back to an unsandboxed worker when the selected backend is
+unavailable.
+
+| Platform | Available profile |
+|---|---|
+| Linux | Bubblewrap workers use delegated cgroup v2 memory and process limits. Network access goes through the daemon broker. Calls fail closed if required controls are unavailable. |
+| FreeBSD | Capsicum confines built-in filesystem workers to workspace descriptors. It cannot block worker-created network sockets or enforce per-worker process-count limits. Scheduled tasks have no egress. |
+| OpenBSD | `pledge()` and `unveil()` confine built-in filesystem workers and deny network and process creation. Memory limits apply per process. Scheduled tasks require `process_count = 1`. |
+| Windows | Built-in file tools use brokered `WorkspaceFs`; `webfetch` and `websearch` use brokered egress. Interactive shell uses a degraded AppContainer profile. |
+
+The Windows shell profile requires registering Picogent's AppContainer identity
+and granting its SID access only to the intended workspace. The shell uses
+direct workspace ACL access, so it can read or change workspace secrets and
+does not enforce workspace path limits through `WorkspaceFs`. It may also
+access other resources whose ACL grants `ALL APPLICATION PACKAGES`. Shell
+networking and background jobs are disabled. PowerShell may not use the
+workspace as its relative working directory; use absolute paths. The browser
+tool is an unavailable stub. On platforms without a verified backend, tools
+that require OS sandboxing fail closed.
+
 ## Tools
 
 The built-in toolbox is a separate crate, `neurust-tools`, so a host that does
@@ -669,11 +692,11 @@ The engine knows the tool protocol and nothing about which tools exist. A host
 that wants an agent talking to its own service takes `neurust` alone and gets
 no `rusqlite` in its dependency tree and no tool that can touch the disk.
 
-### No unsafe
+### Audited operating-system boundary
 
-There is no `unsafe` anywhere in either repository. CI enforces that, along
-with `clippy -D warnings`, `rustfmt`, and a declared minimum supported Rust
-version that is actually tested rather than merely declared.
+Neurust forbids unsafe code. Picogent's platform launchers use small unsafe
+blocks for operating-system APIs; workspace lints deny unsafe code elsewhere,
+and CI checks that these blocks stay inside the audited platform modules.
 
 ## Building from source
 
@@ -696,14 +719,12 @@ beside it.
 
 ## Testing and CI
 
-CI runs on Linux, macOS and Windows. Windows is not incidental: a CRLF file
-losing its line endings on every edit is the kind of bug that only a Windows
-run finds, and this project frequently ran into such issues during development.
-
-The `check` job runs formatting, clippy, build, every test binary and the
-crate docs on each platform. Separate jobs check that tracked Rust files use
-LF, that no `unsafe` keyword appears in the source, and that the declared
-minimum Rust version builds and tests.
+CI runs formatting, Clippy, builds and tests on Linux, macOS and Windows.
+Native FreeBSD and OpenBSD jobs check their platform code; Linux runs
+Bubblewrap acceptance tests with delegated cgroups, and Windows exercises
+AppContainer workers. Separate jobs check tracked Rust line endings, keep
+unsafe code inside the audited OS boundary, and verify the declared minimum
+Rust version.
 
 The test job also runs `docs_index`, which checks that every root document is
 linked from this README and every link resolves, and `versioning`, which checks
@@ -740,10 +761,11 @@ the model is told the path, so the part that matters survives.
 
 ## What this release guarantees
 
-From 1.0.0 the SQLite schema and the configuration keys are stable: existing
-keys keep working and keep their names, and migrations are only ever appended.
-New keys and new migrations may be added. [`CHANGELOG.md`](./CHANGELOG.md) says
-exactly what is and is not covered, including the parts no test can enforce.
+Configuration schemas are versioned separately from the crate release. The
+current v2.2.0 user/workspace schema and its system-policy companion define the
+strict TOML surface; breaking key changes and migrations are recorded in
+[`CHANGELOG.md`](./CHANGELOG.md). SQLite schema changes use append-only
+migrations.
 
 The version has one home: `[workspace.package]` in the root `Cargo.toml`.
 `--version`, the outbound `User-Agent` and the published crate metadata all
@@ -755,9 +777,10 @@ that will be decided and announced strictly as needed.
 
 ## What this release is not
 
-Our 1.0 release is lacking a few major features you might expect:
+Picogent lacks a few features some users may expect:
 
-- **No plugin system.** Currently in design phase, does not exist in 1.0.
+- **No general plugin system.** Hosts can provide Neurust tool and sandbox
+  implementations, but Picogent does not load third-party plugins.
 - **No LSP.** Diagnostics would be the single largest quality win available
   and they are not here.
 - **No remote API or cross-device service.** The optional system daemon uses
