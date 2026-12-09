@@ -498,7 +498,7 @@ fn task_occurrence_id(task_id: &str, generation: u64, occurrence_utc: i64) -> St
 
 const TASK_RUN_LEASE_SECONDS: i64 = 30;
 const TASK_RUN_HEARTBEAT_SECONDS: u64 = 10;
-const MAX_CONCURRENT_TASK_RUNS: usize = 2;
+const MAX_CONCURRENT_TASK_RUNS_PER_USER_DAEMON: usize = 2;
 
 async fn verified_worker_backend_status() -> Result<(), String> {
     #[cfg(target_os = "linux")]
@@ -654,9 +654,7 @@ fn launch_claimable_task_runs(
     shutdown: &tokio::sync::watch::Receiver<bool>,
     global_slots: &Arc<tokio::sync::Semaphore>,
 ) {
-    let available = MAX_CONCURRENT_TASK_RUNS
-        .saturating_sub(workers.len())
-        .min(global_slots.available_permits());
+    let available = global_slots.available_permits();
     if available == 0 {
         return;
     }
@@ -1692,7 +1690,8 @@ pub(crate) async fn serve_owned(exit_on_stdin_close: bool) -> Result<(), String>
     tracing::info!(socket = %path.display(), "daemon listening");
 
     let (shutdown, mut stopped) = tokio::sync::watch::channel(false);
-    let global_slots = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_TASK_RUNS));
+    let global_slots =
+        Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_TASK_RUNS_PER_USER_DAEMON));
     let scheduler =
         tokio::spawn(scheduler_loop(Arc::clone(&state), shutdown.subscribe(), global_slots));
     if exit_on_stdin_close {
@@ -5013,35 +5012,88 @@ mod tests {
     }
 
     fn scheduler_store(workspace: &std::path::Path) -> neurust_store::Store {
-        let task = serde_json::json!({
-            "id": "nightly",
-            "enabled": true,
-            "workspace": workspace,
-            "prompt": "Review the project.",
-            "agent": null,
-            "model": null,
-            "session": "new_per_run",
-            "overlap": "skip",
-            "timeout_seconds": 60,
-            "sandbox": "strong",
-            "schedule": {"cron": "* * * * *", "timezone": "UTC"},
-            "policy": {"default": "deny", "network_default": "deny", "tools": []},
-            "misfire": {"policy": "run_once", "grace_seconds": 3600}
-        });
-        let store = neurust_store::Store::memory().expect("in-memory scheduler store");
-        store
-            .activate_task_generation(
-                1,
-                vec![neurust_store::scheduled_tasks::Definition {
-                    id: "nightly".into(),
+        scheduler_store_with_ids(workspace, &["nightly"])
+    }
+
+    fn scheduler_store_with_ids(
+        workspace: &std::path::Path,
+        task_ids: &[&str],
+    ) -> neurust_store::Store {
+        let definitions = task_ids
+            .iter()
+            .map(|id| {
+                let task = serde_json::json!({
+                    "id": id,
+                    "enabled": true,
+                    "workspace": workspace,
+                    "prompt": "Review the project.",
+                    "agent": null,
+                    "model": null,
+                    "session": "new_per_run",
+                    "overlap": "skip",
+                    "timeout_seconds": 60,
+                    "sandbox": "strong",
+                    "schedule": {"cron": "* * * * *", "timezone": "UTC"},
+                    "policy": {"default": "deny", "network_default": "deny", "tools": []},
+                    "misfire": {"policy": "run_once", "grace_seconds": 3600}
+                });
+                neurust_store::scheduled_tasks::Definition {
+                    id: (*id).to_owned(),
                     enabled: true,
                     config_json: task.to_string(),
                     next_fire_utc: Some(0),
-                }],
-                0,
-            )
-            .expect("activate test task");
+                }
+            })
+            .collect();
+        let store = neurust_store::Store::memory().expect("in-memory scheduler store");
+        store.activate_task_generation(1, definitions, 0).expect("activate test task");
         store
+    }
+
+    #[tokio::test]
+    async fn system_scheduler_honors_global_cap_above_per_user_default() {
+        use neurust_store::scheduled_tasks::RunState;
+
+        let workspace = tempfile::tempdir().expect("temporary workspace");
+        let store = Arc::new(scheduler_store_with_ids(
+            workspace.path(),
+            &["review-one", "review-two", "review-three"],
+        ));
+        assert_eq!(record_due_task_occurrences(&store, 60_000).expect("queue runs"), 3);
+        let state = Arc::new(DaemonState {
+            identity: Arc::new(crate::identity::identity()),
+            owner_uid: None,
+            store: Arc::clone(&store),
+            buses: tokio::sync::Mutex::default(),
+            runtimes: tokio::sync::Mutex::default(),
+            runtime_gate: tokio::sync::RwLock::default(),
+            revoked_workspaces: tokio::sync::Mutex::default(),
+            workspace_configs: tokio::sync::Mutex::default(),
+            credential_broker: tokio::sync::Mutex::default(),
+            tasks: tokio::sync::RwLock::new(TaskSnapshot {
+                generation: 1,
+                config: crate::scheduled_tasks::TaskFile::default(),
+                last_error: None,
+            }),
+        });
+        let global_slots = Arc::new(tokio::sync::Semaphore::new(3));
+        let (_shutdown_tx, shutdown) = tokio::sync::watch::channel(false);
+        let mut workers = tokio::task::JoinSet::new();
+
+        launch_claimable_task_runs(&state, &mut workers, &shutdown, &global_slots);
+
+        assert_eq!(workers.len(), 3, "one user's runs may fill the global cap");
+        for id in ["review-one", "review-two", "review-three"] {
+            assert_eq!(
+                store
+                    .task_run(&task_occurrence_id(id, 1, 60_000))
+                    .expect("read run")
+                    .expect("claimed run")
+                    .state,
+                RunState::Running
+            );
+        }
+        workers.abort_all();
     }
 
     #[tokio::test]
@@ -6179,7 +6231,8 @@ pub(crate) async fn serve_owned(exit_on_stdin_close: bool) -> Result<(), String>
     let mut server = create_user_pipe(&name, true)?;
     tracing::info!(pipe = %name, "daemon listening");
     let (shutdown, mut stopped) = tokio::sync::watch::channel(false);
-    let global_slots = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_TASK_RUNS));
+    let global_slots =
+        Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_TASK_RUNS_PER_USER_DAEMON));
     let scheduler =
         tokio::spawn(scheduler_loop(Arc::clone(&state), shutdown.subscribe(), global_slots));
     if exit_on_stdin_close {
