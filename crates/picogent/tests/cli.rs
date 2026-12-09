@@ -155,14 +155,22 @@ fn first_client_call_starts_a_daemon_that_stays_until_stopped() {
     let dir = tempfile::tempdir().expect("tempdir");
     let mut daemon = AutoStartedDaemon::new(&dir);
 
-    let sessions =
-        daemon.command(&["sessions", "--format", "json"]).output().expect("first client call");
-    assert!(sessions.status.success(), "{}", stderr(&sessions));
-    assert!(
-        serde_json::from_slice::<serde_json::Value>(&sessions.stdout)
-            .expect("JSON session list")
-            .is_array()
-    );
+    let clients = (0..4)
+        .map(|_| {
+            let mut command = daemon.command(&["sessions", "--format", "json"]);
+            command.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+            command.spawn().expect("spawn concurrent first client")
+        })
+        .collect::<Vec<_>>();
+    for client in clients {
+        let sessions = client.wait_with_output().expect("wait for first client");
+        assert!(sessions.status.success(), "{}", stderr(&sessions));
+        assert!(
+            serde_json::from_slice::<serde_json::Value>(&sessions.stdout)
+                .expect("JSON session list")
+                .is_array()
+        );
+    }
 
     let status = daemon.command(&["daemon-status"]).output().expect("daemon status");
     assert!(status.status.success(), "{}", stderr(&status));
