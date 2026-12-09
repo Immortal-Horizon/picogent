@@ -6,7 +6,7 @@ use std::io::{self, Read};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::symlink;
 use std::os::unix::net::UnixStream;
-use std::os::unix::process::CommandExt;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
@@ -81,6 +81,21 @@ fn run_sandbox_probe_with_roots(
     external_roots: &[(&Path, bool)],
     child_test: &str,
 ) {
+    run_sandbox_probe_with_roots_expectation(workspace_path, external_roots, child_test, None);
+}
+
+#[cfg(target_os = "openbsd")]
+fn run_openbsd_pledge_probe(workspace_path: &Path, child_test: &str) {
+    run_sandbox_probe_with_roots_expectation(workspace_path, &[], child_test, Some(libc::SIGABRT));
+}
+
+#[allow(unsafe_code, reason = "the BSD worker test must install fixed descriptors before exec")]
+fn run_sandbox_probe_with_roots_expectation(
+    workspace_path: &Path,
+    external_roots: &[(&Path, bool)],
+    child_test: &str,
+    expected_signal: Option<i32>,
+) {
     let workspace_dir = File::open(workspace_path).expect("open workspace directory");
     let workspace_fd =
         inheritable_source(workspace_dir.as_raw_fd()).expect("duplicate workspace fd");
@@ -153,6 +168,13 @@ fn run_sandbox_probe_with_roots(
             if libc::dup2(workspace_source, 3) < 0 || libc::dup2(readiness_source, 4) < 0 {
                 return Err(io::Error::last_os_error());
             }
+            #[cfg(target_os = "openbsd")]
+            {
+                let core_limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+                if libc::setrlimit(libc::RLIMIT_CORE, &core_limit) < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+            }
             for (index, source) in external_sources.iter().copied().enumerate() {
                 if libc::dup2(source, 5 + index as RawFd) < 0 {
                     return Err(io::Error::last_os_error());
@@ -200,12 +222,22 @@ fn run_sandbox_probe_with_roots(
     let status = child.wait(Duration::from_secs(10)).expect("wait for sandbox probe");
     let stdout = stdout_task.join().expect("join stdout reader");
     let stderr = stderr_task.join().expect("join stderr reader");
-    assert!(
-        status.success(),
-        "sandbox probe failed ({status}); stdout: {}; stderr: {}",
-        String::from_utf8_lossy(&stdout),
-        String::from_utf8_lossy(&stderr)
-    );
+    if let Some(signal) = expected_signal {
+        assert_eq!(
+            status.signal(),
+            Some(signal),
+            "sandbox probe did not fail with signal {signal} ({status}); stdout: {}; stderr: {}",
+            String::from_utf8_lossy(&stdout),
+            String::from_utf8_lossy(&stderr)
+        );
+    } else {
+        assert!(
+            status.success(),
+            "sandbox probe failed ({status}); stdout: {}; stderr: {}",
+            String::from_utf8_lossy(&stdout),
+            String::from_utf8_lossy(&stderr)
+        );
+    }
 }
 
 #[test]
@@ -215,6 +247,16 @@ fn bsd_worker_boundary_confines_workspace_symlinks_and_host_paths() {
     std::fs::create_dir(&workspace).expect("create workspace");
     seed_workspace(&workspace, &parent.path().join("outside.txt"));
     run_sandbox_probe(&workspace);
+}
+
+#[cfg(target_os = "openbsd")]
+#[test]
+fn openbsd_pledge_blocks_network_socket_creation() {
+    let parent = tempfile::tempdir().expect("workspace parent");
+    let workspace = parent.path().join("workspace");
+    std::fs::create_dir(&workspace).expect("create workspace");
+
+    run_openbsd_pledge_probe(&workspace, "openbsd_network_pledge_child_probe");
 }
 
 #[cfg(target_os = "freebsd")]
@@ -402,6 +444,29 @@ fn sandbox_child_probe() {
     assert!(outside_link_fd < 0, "sandbox followed a symlink outside the workspace");
 
     assert!(std::fs::read("/etc/passwd").is_err(), "sandboxed worker read an absolute host path");
+}
+
+#[cfg(target_os = "openbsd")]
+#[test]
+#[allow(
+    unsafe_code,
+    reason = "the OpenBSD pledge test attempts a syscall excluded from the worker promises"
+)]
+fn openbsd_network_pledge_child_probe() {
+    if std::env::var_os("PICOGENT_BSD_SANDBOX_CHILD").as_deref() != Some(std::ffi::OsStr::new("1"))
+    {
+        return;
+    }
+    picogent::openbsd_worker::enter_worker_capability_mode().expect("enter pledge/unveil mode");
+
+    let socket = unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0) };
+    unsafe {
+        if socket >= 0 {
+            libc::close(socket);
+            libc::_exit(71);
+        }
+        libc::_exit(72);
+    }
 }
 
 #[cfg(target_os = "freebsd")]
