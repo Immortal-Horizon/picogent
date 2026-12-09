@@ -4726,6 +4726,21 @@ mod tests {
         assert_eq!(state.store.active_task_generation().expect("active generation").0, 1);
     }
 
+    #[test]
+    fn task_ipc_preflight_rejects_snapshots_over_the_config_limit() {
+        let source = " ".repeat(1024 * 1024 + 1);
+        let data = serde_json::json!({"source": source});
+
+        let error = match client_workspace_configs("schedule.reload", &data) {
+            Ok(_) => {
+                panic!("oversized task config must be rejected before workspace snapshot reads")
+            }
+            Err(error) => error,
+        };
+
+        assert!(error.contains("1 MiB limit"), "unexpected error: {error}");
+    }
+
     #[tokio::test]
     async fn workspace_revoke_stops_runtime_and_requires_explicit_restore() {
         let home = tempfile::tempdir().expect("user home");
@@ -6131,8 +6146,7 @@ fn client_workspace_configs(
         .get("source")
         .and_then(serde_json::Value::as_str)
         .ok_or_else(|| "schedule reload requires a client tasks.toml snapshot".to_owned())?;
-    let tasks = crate::scheduled_tasks::parse(source).map_err(|error| error.to_string())?;
-    crate::scheduled_tasks::validate(&tasks)?;
+    let tasks = crate::scheduled_tasks::from_source("tasks.toml".into(), source)?.config;
     let mut workspaces = std::collections::BTreeSet::new();
     for task in tasks.tasks.iter().filter(|task| task.enabled) {
         workspaces.insert(task.workspace.clone());

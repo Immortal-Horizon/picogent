@@ -291,7 +291,7 @@ const MAX_RUN_ONCE_WINDOW_OCCURRENCES: usize = 10_081;
 /// Parse an entire TOML candidate. Struct-level unknown-key rejection prevents
 /// misspelled policy fields from silently taking effect with weaker defaults.
 /// Semantic validation (cron, timezone, paths, grants) follows separately.
-pub fn parse(source: &str) -> Result<TaskFile, toml::de::Error> {
+fn parse(source: &str) -> Result<TaskFile, toml::de::Error> {
     toml::from_str(source)
 }
 
