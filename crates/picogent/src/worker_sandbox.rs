@@ -3121,6 +3121,13 @@ mod tests {
         let ssh = directory.path().join(".ssh");
         std::fs::create_dir(&ssh).expect("private key directory");
         std::fs::write(ssh.join("id_ed25519"), "private key").expect("private key");
+        let gpg = directory.path().join(".gnupg/private-keys-v1.d");
+        std::fs::create_dir_all(&gpg).expect("GnuPG private key directory");
+        std::fs::write(gpg.join("key"), "private key").expect("GnuPG private key");
+        let azure = directory.path().join(".azure");
+        std::fs::create_dir(&azure).expect("Azure credential directory");
+        std::fs::write(azure.join("accessTokens.json"), "access token")
+            .expect("Azure access token cache");
         std::fs::write(directory.path().join("notes.txt"), "ordinary file").expect("ordinary file");
 
         let grant = WorkspaceGrant::from_admitted_path(
@@ -3136,12 +3143,24 @@ mod tests {
             .map(|mount| mount.path.as_path())
             .collect::<std::collections::HashSet<_>>();
         assert!(masked.contains(Path::new("/workspace/.ssh/id_ed25519")));
+        assert!(masked.contains(Path::new("/workspace/.gnupg/private-keys-v1.d/key")));
+        assert!(masked.contains(Path::new("/workspace/.azure/accessTokens.json")));
         assert!(masked.contains(Path::new("/workspace/.env")));
         assert_eq!(grant.approved_sensitive_paths, [PathBuf::from(".env")]);
         let container_plan = grant.container_plan().expect("container workspace plan");
         assert!(!container_plan.writable);
         assert!(container_plan.secret_masks.contains(&PathBuf::from("/workspace/.ssh/id_ed25519")));
         assert!(!container_plan.secret_masks.contains(&PathBuf::from("/workspace/.env")));
+        assert!(
+            container_plan
+                .secret_masks
+                .contains(&PathBuf::from("/workspace/.gnupg/private-keys-v1.d/key"))
+        );
+        assert!(
+            container_plan
+                .secret_masks
+                .contains(&PathBuf::from("/workspace/.azure/accessTokens.json"))
+        );
 
         let writable_plan = WorkspaceGrant::from_admitted_path(
             directory.path(),
