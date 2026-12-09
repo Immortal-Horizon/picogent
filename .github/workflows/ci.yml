@@ -72,7 +72,7 @@ jobs:
       - name: Install Bubblewrap
         run: |
           sudo apt-get update
-          sudo apt-get install -y bubblewrap
+          sudo apt-get install -y bubblewrap busybox-static podman uidmap
 
       - name: Verify Bubblewrap workspace and cgroup resource boundaries
         run: |
@@ -99,6 +99,33 @@ jobs:
             "$(command -v cargo)" test -p picogent --lib \
             worker_sandbox::tests::orphaned_worker_cgroup_is_killed_after_owner_death \
             -- --ignored --exact
+
+      - name: Verify rootless Podman workspace and egress boundaries
+        run: |
+          runner_user="$(id -un)"
+          runner_uid="$(id -u)"
+          if ! awk -F: -v user="$runner_user" -v uid="$runner_uid" '$1 == user || $1 == uid { found = 1 } END { exit !found }' /etc/subuid; then
+            sudo usermod --add-subuids 100000-165535 "$runner_user"
+          fi
+          if ! awk -F: -v user="$runner_user" -v uid="$runner_uid" '$1 == user || $1 == uid { found = 1 } END { exit !found }' /etc/subgid; then
+            sudo usermod --add-subgids 100000-165535 "$runner_user"
+          fi
+          sudo loginctl enable-linger "$runner_user"
+          sudo systemctl start "user@${runner_uid}.service"
+          export XDG_RUNTIME_DIR="/run/user/${runner_uid}"
+          export DBUS_SESSION_BUS_ADDRESS="unix:path=${XDG_RUNTIME_DIR}/bus"
+          systemd-run --user --wait --pipe --collect \
+            --property=Type=exec \
+            --property=Delegate=yes \
+            --working-directory="$GITHUB_WORKSPACE" \
+            --setenv=HOME="$HOME" \
+            --setenv=PATH="$PATH" \
+            --setenv=CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" \
+            --setenv=RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}" \
+            --setenv=RUNNER_TEMP="$RUNNER_TEMP" \
+            --setenv=XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" \
+            --setenv=DBUS_SESSION_BUS_ADDRESS="$DBUS_SESSION_BUS_ADDRESS" \
+            bash .github/scripts/podman-sandbox-integration.sh
 
       - name: Verify repository metadata stays inside Bubblewrap
         run: |
