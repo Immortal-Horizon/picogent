@@ -4163,6 +4163,7 @@ async fn prompt_session_in_daemon(
 ) -> Result<serde_json::Value, String> {
     let request: SessionPromptRequest = serde_json::from_value(data)
         .map_err(|err| format!("invalid session.prompt data: {err}"))?;
+    let selected_mode = permission_mode(mode)?;
     let runtime = state.runtime(workspace, mode).await?;
     let session = session_in_workspace(&runtime, session_id)?;
     let shell_egress =
@@ -4172,15 +4173,10 @@ async fn prompt_session_in_daemon(
         .set_session_egress_allowlist(session_id, shell_egress)
         .await
         .map_err(|error| error.to_string())?;
-    runtime
-        .manager
-        .set_mode(&session.id, permission_mode(mode)?)
-        .await
-        .map_err(|err| err.to_string())?;
     if request.queue {
-        runtime.manager.queue(&session.id, request.input).await
+        runtime.manager.queue_with_mode(&session.id, request.input, selected_mode).await
     } else {
-        runtime.manager.prompt(&session.id, request.input).await
+        runtime.manager.prompt_with_mode(&session.id, request.input, selected_mode).await
     }
     .map_err(|err| err.to_string())?;
     Ok(serde_json::json!({"accepted": true}))
@@ -4763,6 +4759,104 @@ mod tests {
         assert!(!Arc::ptr_eq(&original, &restored));
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_prompt_rpc_keeps_each_requests_selected_mode() {
+        use neurust::permission::Mode;
+        use tokio::task::JoinSet;
+
+        let home = tempfile::tempdir().expect("user home");
+        let data = tempfile::tempdir().expect("daemon state");
+        let workspace = tempfile::tempdir().expect("workspace");
+        let identity = Arc::new(crate::identity::system_user_identity_at(
+            home.path().to_path_buf(),
+            data.path().to_path_buf(),
+        ));
+        let state = Arc::new(DaemonState::new_with_identity(identity).expect("daemon state"));
+        let workspace_path = workspace.path().to_string_lossy().into_owned();
+
+        let created = daemon_rpc(
+            Arc::clone(&state),
+            Request {
+                protocol: PROTOCOL_VERSION,
+                operation: "session.create".into(),
+                workspace: Some(workspace_path.clone()),
+                mode: Some("terminal".into()),
+                limit: None,
+                session: None,
+                after: None,
+                data: serde_json::to_value(CreateSessionRequest::default()).unwrap(),
+                client_config: None,
+                client_configs: Vec::new(),
+            },
+        )
+        .await;
+        assert_eq!(created.status, "ok");
+        let session_id = created.data["id"].as_str().expect("created session id").to_owned();
+
+        let mut calls = JoinSet::new();
+        for (mode, prefix) in [("terminal", "terminal"), ("auto", "auto"), ("deny", "deny")] {
+            for sequence in 0..8 {
+                let state = Arc::clone(&state);
+                let workspace = workspace_path.clone();
+                let session_id = session_id.clone();
+                let input = neurust::session::PromptInput {
+                    id: Some(format!("rpc_{prefix}_{sequence}")),
+                    text: format!("prompt {sequence}"),
+                    ..Default::default()
+                };
+                let data = serde_json::to_value(SessionPromptRequest { input, queue: true })
+                    .expect("prompt request data");
+                let request = Request {
+                    protocol: PROTOCOL_VERSION,
+                    operation: "session.prompt".into(),
+                    workspace: Some(workspace),
+                    mode: Some(mode.into()),
+                    limit: None,
+                    session: Some(session_id),
+                    after: None,
+                    data,
+                    client_config: None,
+                    client_configs: Vec::new(),
+                };
+                calls.spawn(async move { daemon_rpc(state, request).await });
+            }
+        }
+        while let Some(result) = calls.join_next().await {
+            let response = result.expect("prompt RPC task");
+            assert_eq!(response.status, "ok", "{}", response.data);
+        }
+
+        let items = state.store.inbox_items(&session_id).expect("persisted prompt inbox");
+        assert_eq!(items.len(), 24);
+        let mut newest_snapshot = None;
+        for item in items {
+            let prompt: neurust::session::PromptInput =
+                serde_json::from_str(&item.payload).expect("persisted prompt");
+            let id = prompt.id.as_deref().expect("prompt id");
+            let expected_mode = if id.starts_with("rpc_terminal_") {
+                Mode::Prompt
+            } else if id.starts_with("rpc_auto_") {
+                Mode::AutoAccept
+            } else if id.starts_with("rpc_deny_") {
+                Mode::DenyAll
+            } else {
+                panic!("unexpected prompt id {id}");
+            };
+            let mode = prompt.permission_mode.expect("admitted permission mode");
+            let generation = prompt.policy_generation.expect("admitted policy generation");
+            assert_eq!(mode, expected_mode, "concurrent RPCs crossed permission modes");
+            if newest_snapshot.is_none_or(|(newest, _)| generation > newest) {
+                newest_snapshot = Some((generation, mode));
+            }
+        }
+        let final_session = state.store.session(&session_id).unwrap().unwrap();
+        assert_eq!(
+            newest_snapshot,
+            Some((final_session.policy_generation, final_session.permission_mode))
+        );
+        state.shutdown_workspaces().await;
+    }
+
     #[tokio::test]
     async fn client_config_snapshot_survives_daemon_state_reconstruction() {
         let home = tempfile::tempdir().expect("user home");
@@ -4892,6 +4986,20 @@ mod tests {
         let mut bytes = vec![0; length];
         reader.read_exact(&mut bytes).await.expect("response body");
         serde_json::from_slice(&bytes).expect("valid daemon response")
+    }
+
+    async fn daemon_rpc(state: Arc<DaemonState>, request: Request) -> Response {
+        use tokio::io::AsyncWriteExt;
+
+        let (mut client, server) = tokio::io::duplex(64 * 1024);
+        let (shutdown, _) = tokio::sync::watch::channel(false);
+        let server_task = tokio::spawn(handle_connection(server, shutdown, state, false, None));
+        let bytes = encode_request(request).expect("encode request");
+        client.write_all(&(bytes.len() as u32).to_be_bytes()).await.expect("write request length");
+        client.write_all(&bytes).await.expect("write request body");
+        let response = read_response(&mut client).await;
+        server_task.await.expect("daemon RPC task").expect("daemon RPC handling");
+        response
     }
 
     #[test]
