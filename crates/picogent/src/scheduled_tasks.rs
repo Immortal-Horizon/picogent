@@ -902,6 +902,23 @@ overdue = "within_grace"
     }
 
     #[test]
+    fn rejects_camel_case_task_config_keys() {
+        for (source, old_key) in [
+            (VALID.replace("timeout_seconds", "timeoutSeconds"), "timeoutSeconds"),
+            (VALID.replace("memory_bytes", "memoryBytes"), "memoryBytes"),
+            (
+                VALID.replace(
+                    "network_default = \"deny\"",
+                    "network_default = \"deny\"\nallowHardlinkWrites = true",
+                ),
+                "allowHardlinkWrites",
+            ),
+        ] {
+            assert!(parse(&source).is_err(), "tasks.toml must reject camelCase key {old_key}");
+        }
+    }
+
+    #[test]
     fn rejects_missing_or_out_of_range_worker_limits() {
         let missing = VALID.replace("memory_bytes = 268435456\n", "");
         assert!(parse(&missing).is_err(), "worker limits must be explicit");

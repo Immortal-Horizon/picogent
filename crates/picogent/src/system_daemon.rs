@@ -167,6 +167,11 @@ mod tests {
         assert!(SystemDaemonConfig::parse("allowed_group = \" \"").is_err());
         assert!(SystemDaemonConfig::parse("allowed_group = \"picogent\"\nother = true").is_err());
         assert!(
+            SystemDaemonConfig::parse("allowed_group = \"picogent\"\nmaxScheduledRuns = 8")
+                .is_err(),
+            "daemon.toml uses snake_case keys"
+        );
+        assert!(
             SystemDaemonConfig::parse("allowed_group = \"picogent\"\nmax_scheduled_runs = 0")
                 .is_err()
         );

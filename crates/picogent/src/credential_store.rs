@@ -324,6 +324,16 @@ mod tests {
     }
 
     #[test]
+    fn credential_settings_reject_camel_case_keys_and_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(SETTINGS_FILE);
+        for input in ["version = 1\nkeyStore = 'keyring'", "version = 1\nbackend = 'keyRing'"] {
+            fs::write(&path, input).unwrap();
+            assert!(backend(dir.path()).is_err(), "accepted non-snake-case setting: {input}");
+        }
+    }
+
+    #[test]
     fn missing_settings_keep_config_file_storage() {
         let dir = tempfile::tempdir().unwrap();
         assert_eq!(backend(dir.path()).unwrap(), Backend::Config);

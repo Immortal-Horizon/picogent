@@ -127,4 +127,4 @@ animations = true
 sessions = 20
 
 [experimental]
-cacheControl = "max-age=3600"
+cache_control = "max-age=3600"
