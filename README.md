@@ -390,6 +390,32 @@ theme_mode = "gruvbox-dark"
 thinking_expanded = true
 ```
 
+### Security ceilings
+
+On Unix, an administrator can set global ceilings in
+`/usr/local/etc/picogent/picogent.toml` under `[security]`. The per-user global
+config can only make those ceilings tighter, using
+`[extensions.picogent.security]`:
+
+```toml
+[extensions.picogent.security]
+allowed_tools = ["read", "glob", "grep"]
+max_memory_bytes = 536870912
+max_process_count = 4
+minimum_sandbox = "strong"
+
+[[extensions.picogent.security.egress.webfetch]]
+host = "docs.example.com"
+ports = [443]
+```
+
+Tool and egress lists intersect with the administrator's lists. Resource
+values use the lower ceiling, and `minimum_sandbox = "strong"` requires the
+verified strong profile. An empty allowlist denies that capability. These
+user restrictions belong in the global user config; project config cannot
+change them. The administrator-only top-level `[security]` table is rejected
+from client-supplied config.
+
 ## Providers and models
 
 Picogent speaks several provider dialects:

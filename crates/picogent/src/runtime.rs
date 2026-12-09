@@ -485,12 +485,12 @@ impl Runtime {
     ) -> Result<Self, String> {
         crate::agent_profiles::install_defaults(&mut config, &identity);
         for server in config.mcp.values_mut() {
-            if let Some(maximum) = config_walk.system_security_policy.max_memory_bytes {
+            if let Some(maximum) = config_walk.effective_security_policy.max_memory_bytes {
                 let configured =
                     server.memory_bytes.unwrap_or(neurust::config::DEFAULT_MCP_MEMORY_BYTES);
                 server.memory_bytes = Some(configured.min(maximum));
             }
-            if let Some(maximum) = config_walk.system_security_policy.max_process_count {
+            if let Some(maximum) = config_walk.effective_security_policy.max_process_count {
                 let configured =
                     server.process_count.unwrap_or(neurust::config::DEFAULT_MCP_PROCESS_COUNT);
                 server.process_count = Some(configured.min(maximum));
@@ -518,7 +518,7 @@ impl Runtime {
         let tools =
             Arc::new(neurust_tools::from_config_with_consent(&config, Some(consent), &identity));
         let system_allowed_tools = Arc::new(std::sync::RwLock::new(
-            config_walk.system_security_policy.allowed_tools.clone(),
+            config_walk.effective_security_policy.allowed_tools.clone(),
         ));
         // The Linux executor owns the verified container route. Other hosts
         // keep the configuration parsed but must not advertise it.
@@ -544,7 +544,7 @@ impl Runtime {
             {
                 let executor = Arc::clone(&sandbox_executor);
                 let workspace = cwd.clone();
-                let system_ceiling = config_walk.system_security_policy.clone();
+                let system_ceiling = config_walk.effective_security_policy.clone();
                 McpRegistry::connect_all_with_transport_factory(
                     &config.mcp,
                     &identity,
@@ -589,7 +589,8 @@ impl Runtime {
             storage.state().clone(),
             tool_access,
         ));
-        permissions.set_system_tool_ceiling(config_walk.system_security_policy.neurust_ceiling());
+        permissions
+            .set_system_tool_ceiling(config_walk.effective_security_policy.neurust_ceiling());
         let filter_state = Arc::clone(&system_allowed_tools);
         tools.register(ToolEdit::Apply(Arc::new(move |set| {
             let allowed =
@@ -830,12 +831,12 @@ impl Runtime {
         let mut config = config.clone();
         crate::agent_profiles::install_defaults(&mut config, &self.identity);
         for server in config.mcp.values_mut() {
-            if let Some(maximum) = config_walk.system_security_policy.max_memory_bytes {
+            if let Some(maximum) = config_walk.effective_security_policy.max_memory_bytes {
                 let configured =
                     server.memory_bytes.unwrap_or(neurust::config::DEFAULT_MCP_MEMORY_BYTES);
                 server.memory_bytes = Some(configured.min(maximum));
             }
-            if let Some(maximum) = config_walk.system_security_policy.max_process_count {
+            if let Some(maximum) = config_walk.effective_security_policy.max_process_count {
                 let configured =
                     server.process_count.unwrap_or(neurust::config::DEFAULT_MCP_PROCESS_COUNT);
                 server.process_count = Some(configured.min(maximum));
@@ -861,7 +862,7 @@ impl Runtime {
         let reconnected = {
             let executor = Arc::clone(&self.mcp_executor);
             let workspace = self.cwd.clone();
-            let system_ceiling = config_walk.system_security_policy.clone();
+            let system_ceiling = config_walk.effective_security_policy.clone();
             McpRegistry::connect_all_with_transport_factory(
                 &config.mcp,
                 &self.identity,
@@ -905,7 +906,7 @@ impl Runtime {
         register_skill_tool(&self.tools, &skills);
 
         *self.system_allowed_tools.write().unwrap_or_else(std::sync::PoisonError::into_inner) =
-            config_walk.system_security_policy.allowed_tools.clone();
+            config_walk.effective_security_policy.allowed_tools.clone();
 
         // The previous connections are replaced, not kept: their tools have been
         // removed from the registry and would otherwise be unreachable ghosts
@@ -920,7 +921,7 @@ impl Runtime {
         report.removed = before.iter().filter(|name| !after.contains(name)).cloned().collect();
         report.tools = after;
         self.permissions
-            .set_system_tool_ceiling(config_walk.system_security_policy.neurust_ceiling());
+            .set_system_tool_ceiling(config_walk.effective_security_policy.neurust_ceiling());
         *self.config_walk.lock().map_err(|_| "workspace config is unavailable".to_string())? =
             config_walk;
         self.manager.reload_configuration(Arc::new(config), providers);

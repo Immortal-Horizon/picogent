@@ -122,8 +122,8 @@ pub struct ConfigWalk {
     pub values: BTreeMap<String, TomlValue>,
     /// Typed projection of `tree` for code that consumes structured settings.
     pub structured: neurust::config::Config,
-    /// Administrator policy parsed only from system-owned config layers.
-    pub system_security_policy: crate::security_policy::SystemSecurityPolicy,
+    /// Effective administrator and user security ceilings.
+    pub effective_security_policy: crate::security_policy::SystemSecurityPolicy,
     /// Credential storage selected by the client for this workspace snapshot.
     pub credential_backend: crate::credential_store::Backend,
     global_dir: PathBuf,
@@ -204,13 +204,13 @@ impl ConfigWalk {
                 .map_err(|error: toml::de::Error| error.to_string())?;
         structured.document = tree.clone();
         structured.sources = layers.iter().map(|layer| layer.path.clone()).collect();
-        let system_security_policy = system_security_policy(&layers)?;
+        let effective_security_policy = effective_security_policy(&layers)?;
         Ok(Self {
             layers,
             tree,
             values,
             structured,
-            system_security_policy,
+            effective_security_policy,
             credential_backend: snapshot.credential_backend,
             global_dir,
             project_dir,
@@ -268,7 +268,7 @@ impl ConfigWalk {
         structured.document = tree.clone();
         structured.sources = layers.iter().map(|layer| layer.path.clone()).collect();
         structured.dirs = dirs;
-        self.system_security_policy = system_security_policy(&layers)?;
+        self.effective_security_policy = effective_security_policy(&layers)?;
         self.values.clear();
         flatten("", &tree, &mut self.values);
         self.tree = tree;
@@ -436,7 +436,7 @@ impl ConfigWalk {
         if tree != config.document {
             return Err("config walk does not match the runtime's merged config document".into());
         }
-        let system_security_policy = system_security_policy(&layers)?;
+        let effective_security_policy = effective_security_policy(&layers)?;
         let mut values = BTreeMap::new();
         flatten("", &tree, &mut values);
         let mut structured = config.clone();
@@ -450,7 +450,7 @@ impl ConfigWalk {
             tree,
             values,
             structured,
-            system_security_policy,
+            effective_security_policy,
             credential_backend: crate::credential_store::backend(&global_dir)?,
             global_dir,
             project_dir,
@@ -1477,15 +1477,23 @@ fn contains_provider_secret(config: &TomlValue) -> bool {
     })
 }
 
-fn system_security_policy(
+fn effective_security_policy(
     layers: &[ConfigLayer],
 ) -> Result<crate::security_policy::SystemSecurityPolicy, String> {
-    let mut system = TomlMap::new();
-    for layer in layers.iter().filter(|layer| layer.area == ConfigArea::System) {
-        neurust::config::merge_into(&mut system, layer.values.clone());
+    let mut effective = crate::security_policy::SystemSecurityPolicy::default();
+    for layer in layers {
+        let scoped = match layer.area {
+            ConfigArea::System => {
+                crate::security_policy::SystemSecurityPolicy::from_config(&layer.values)?
+            }
+            ConfigArea::Global => {
+                crate::security_policy::SystemSecurityPolicy::from_user_config(&layer.values)?
+            }
+            ConfigArea::Project => crate::security_policy::SystemSecurityPolicy::default(),
+        };
+        effective = effective.intersect(&scoped);
     }
-    let document = TomlValue::Table(system);
-    crate::security_policy::SystemSecurityPolicy::from_config(&document)
+    Ok(effective)
 }
 
 fn provider_secret_presence(provider: &TomlValue) -> TomlValue {
@@ -1806,7 +1814,7 @@ mod tests {
             tree: toml_config_value(&config).unwrap(),
             values: BTreeMap::new(),
             structured: neurust::config::Config::default(),
-            system_security_policy: crate::security_policy::SystemSecurityPolicy::default(),
+            effective_security_policy: crate::security_policy::SystemSecurityPolicy::default(),
             credential_backend: crate::credential_store::Backend::Config,
             global_dir: PathBuf::new(),
             project_dir: PathBuf::new(),
@@ -1870,7 +1878,7 @@ mod tests {
         std::fs::create_dir_all(&project_config).unwrap();
         std::fs::write(
             config_dir.join("picogent.toml"),
-            "model = 'provider/global'\n\n[provider.sample]\napi_key = 'user-secret'",
+            "model = 'provider/global'\n\n[provider.sample]\napi_key = 'user-secret'\n\n[extensions.picogent.security]\nallowed_tools = ['read']\nmax_memory_bytes = 536870912",
         )
         .unwrap();
         std::fs::write(config_dir.join("picogent.json"), r#"{"model":"provider/legacy-user"}"#)
@@ -1901,6 +1909,15 @@ mod tests {
         );
         let snapshot = ConfigWalk::client_snapshot(&identity, &workspace).unwrap();
         let encoded = serde_json::to_string(&snapshot).unwrap();
+        let loaded_config =
+            neurust::config::Config::load_with_global(&identity, &workspace).unwrap();
+        let loaded_walk = ConfigWalk::from_config_with_system_dir(
+            &loaded_config,
+            &identity,
+            &workspace,
+            &root.path().join("system-config"),
+        )
+        .unwrap();
 
         assert_eq!(snapshot.credential_backend, crate::credential_store::Backend::Keyring);
         assert_eq!(snapshot.tree["model"], "provider/global");
@@ -1910,6 +1927,9 @@ mod tests {
             layer.path.file_name().and_then(|name| name.to_str()) == Some("picogent.toml")
         }));
         assert!(snapshot.layers.iter().all(|layer| layer.area != ConfigArea::System));
+        assert!(loaded_walk.effective_security_policy.allows_tool("read"));
+        assert!(!loaded_walk.effective_security_policy.allows_tool("shell"));
+        assert_eq!(loaded_walk.effective_security_policy.max_memory_bytes, Some(536_870_912));
         assert!(!encoded.contains("user-secret"));
         assert!(
             snapshot.tree["provider"]["sample"]["_picogentSecretPresence"]["api_key"]
@@ -2006,8 +2026,8 @@ mod tests {
         assert_eq!(walk.layers[0].path, system_path);
         assert_eq!(walk.layers[1].path, global_config);
         assert_eq!(walk.layers[1].contents, text);
-        assert!(walk.system_security_policy.allows_tool("read"));
-        assert!(!walk.system_security_policy.allows_tool("shell"));
+        assert!(walk.effective_security_policy.allows_tool("read"));
+        assert!(!walk.effective_security_policy.allows_tool("shell"));
     }
 
     #[test]
@@ -2192,7 +2212,7 @@ mod tests {
             tree: walk_config,
             values: BTreeMap::new(),
             structured: neurust::config::Config::default(),
-            system_security_policy: crate::security_policy::SystemSecurityPolicy::default(),
+            effective_security_policy: crate::security_policy::SystemSecurityPolicy::default(),
             credential_backend: crate::credential_store::Backend::Config,
             global_dir: root.path().to_path_buf(),
             project_dir: root.path().to_path_buf(),
@@ -2270,7 +2290,7 @@ mod tests {
             tree: values,
             values: BTreeMap::new(),
             structured: neurust::config::Config::default(),
-            system_security_policy: crate::security_policy::SystemSecurityPolicy::default(),
+            effective_security_policy: crate::security_policy::SystemSecurityPolicy::default(),
             credential_backend: crate::credential_store::Backend::Config,
             global_dir: root.path().join("user"),
             project_dir: root.path().join("project"),
@@ -2295,26 +2315,46 @@ mod tests {
     }
 
     #[test]
-    fn security_policy_is_read_from_system_layer_only() {
+    fn user_security_policy_can_narrow_but_not_widen_system_policy() {
         let layers = vec![
             ConfigLayer {
                 area: ConfigArea::System,
                 path: crate::paths::system_config_dir().join("picogent.toml"),
-                values: toml_config_value(&json!({"security":{"allowed_tools":["read"]}})).unwrap(),
+                values: toml_config_value(&json!({
+                    "security": {
+                        "allowed_tools": ["read", "shell"],
+                        "max_memory_bytes": 1073741824,
+                        "max_process_count": 8
+                    }
+                }))
+                .unwrap(),
                 contents: String::new(),
             },
             ConfigLayer {
                 area: ConfigArea::Global,
                 path: PathBuf::from("/home/user/.config/picogent/picogent.toml"),
-                values: toml_config_value(&json!({"security":{"allowed_tools":["read", "shell"]}}))
-                    .unwrap(),
+                values: toml_config_value(&json!({
+                    "extensions": {
+                        "picogent": {
+                            "security": {
+                                "allowed_tools": ["read"],
+                                "max_memory_bytes": 536870912,
+                                "max_process_count": 4,
+                                "minimum_sandbox": "strong"
+                            }
+                        }
+                    }
+                }))
+                .unwrap(),
                 contents: String::new(),
             },
         ];
 
-        let policy = system_security_policy(&layers).unwrap();
+        let policy = effective_security_policy(&layers).unwrap();
 
         assert!(policy.allows_tool("read"));
         assert!(!policy.allows_tool("shell"));
+        assert_eq!(policy.resource_limits(2_147_483_648, 16), (536_870_912, 4));
+        assert_eq!(policy.minimum_sandbox, crate::security_policy::MinimumSandbox::Strong);
     }
 }

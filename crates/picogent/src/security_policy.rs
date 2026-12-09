@@ -18,7 +18,7 @@ pub enum MinimumSandbox {
     Strong,
 }
 
-/// Optional system-wide limits. Missing fields add no ceiling; empty allowlists
+/// Optional security ceilings. Missing fields add no ceiling; empty allowlists
 /// are explicit and deny all matching capability.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -36,12 +36,88 @@ impl SystemSecurityPolicy {
         let Some(value) = config.get("security") else {
             return Ok(Self::default());
         };
+        Self::from_value(value, "system")
+    }
+
+    /// Parses Picogent-owned user restrictions from the host extension table.
+    /// User configuration uses this namespace so Neurust remains host-neutral.
+    pub fn from_user_config(config: &toml::Value) -> Result<Self, String> {
+        let Some(value) = config
+            .get("extensions")
+            .and_then(toml::Value::as_table)
+            .and_then(|extensions| extensions.get("picogent"))
+            .and_then(toml::Value::as_table)
+            .and_then(|picogent| picogent.get("security"))
+        else {
+            return Ok(Self::default());
+        };
+        Self::from_value(value, "user")
+    }
+
+    fn from_value(value: &toml::Value, scope: &str) -> Result<Self, String> {
         let policy: Self = value
             .clone()
             .try_into()
-            .map_err(|error| format!("invalid system security policy: {error}"))?;
+            .map_err(|error| format!("invalid {scope} security policy: {error}"))?;
         policy.validate()?;
         Ok(policy)
+    }
+
+    /// Intersects two independently scoped ceilings. `None` means a scope did
+    /// not add a restriction; `Some([])` remains an explicit deny-all rule.
+    #[must_use]
+    pub fn intersect(&self, other: &Self) -> Self {
+        let allowed_tools = match (&self.allowed_tools, &other.allowed_tools) {
+            (Some(left), Some(right)) => {
+                Some(left.iter().filter(|name| right.contains(name)).cloned().collect())
+            }
+            (Some(tools), None) | (None, Some(tools)) => Some(tools.clone()),
+            (None, None) => None,
+        };
+        let egress = match (&self.egress, &other.egress) {
+            (Some(left), Some(right)) => {
+                let mut intersection = HashMap::new();
+                for (tool, left_grants) in left {
+                    let Some(right_grants) = right.get(tool) else { continue };
+                    let mut grants = Vec::new();
+                    for left_grant in left_grants {
+                        for right_grant in right_grants {
+                            if !left_grant.host.eq_ignore_ascii_case(&right_grant.host) {
+                                continue;
+                            }
+                            let ports = left_grant
+                                .ports
+                                .iter()
+                                .copied()
+                                .filter(|port| right_grant.ports.contains(port))
+                                .collect::<Vec<_>>();
+                            if !ports.is_empty() {
+                                grants.push(EgressCeiling { host: left_grant.host.clone(), ports });
+                            }
+                        }
+                    }
+                    if !grants.is_empty() {
+                        intersection.insert(tool.clone(), grants);
+                    }
+                }
+                Some(intersection)
+            }
+            (Some(egress), None) | (None, Some(egress)) => Some(egress.clone()),
+            (None, None) => None,
+        };
+        Self {
+            allowed_tools,
+            egress,
+            max_memory_bytes: min_option(self.max_memory_bytes, other.max_memory_bytes),
+            max_process_count: min_option(self.max_process_count, other.max_process_count),
+            minimum_sandbox: if self.minimum_sandbox == MinimumSandbox::Strong
+                || other.minimum_sandbox == MinimumSandbox::Strong
+            {
+                MinimumSandbox::Strong
+            } else {
+                MinimumSandbox::None
+            },
+        }
     }
 
     pub fn validate(&self) -> Result<(), String> {
@@ -154,6 +230,14 @@ impl SystemSecurityPolicy {
     }
 }
 
+fn min_option<T: Ord + Copy>(left: Option<T>, right: Option<T>) -> Option<T> {
+    match (left, right) {
+        (Some(left), Some(right)) => Some(left.min(right)),
+        (Some(value), None) | (None, Some(value)) => Some(value),
+        (None, None) => None,
+    }
+}
+
 fn valid_host(host: &str) -> bool {
     if host.parse::<std::net::IpAddr>().is_ok() {
         return true;
@@ -233,6 +317,35 @@ mod tests {
                 "[[security.egress.webfetch]]\nhost = 'https://example.com'\nports = [443]\n",
             ))
             .is_err()
+        );
+    }
+
+    #[test]
+    fn user_extension_policy_intersects_instead_of_replacing_system_ceilings() {
+        let system = SystemSecurityPolicy::from_config(&config(
+            "[security]\nallowed_tools = ['read', 'shell']\nmax_memory_bytes = 1073741824\nmax_process_count = 8\n\n[[security.egress.webfetch]]\nhost = 'docs.example.com'\nports = [80, 443]\n",
+        ))
+        .unwrap();
+        let user = SystemSecurityPolicy::from_user_config(&config(
+            "[extensions.picogent.security]\nallowed_tools = ['read']\nmax_memory_bytes = 536870912\nminimum_sandbox = 'strong'\n\n[[extensions.picogent.security.egress.webfetch]]\nhost = 'DOCS.example.com'\nports = [443]\n",
+        ))
+        .unwrap();
+
+        let effective = system.intersect(&user);
+
+        assert!(effective.allows_tool("read"));
+        assert!(!effective.allows_tool("shell"));
+        assert_eq!(effective.resource_limits(2_147_483_648, 16), (536_870_912, 8));
+        assert_eq!(effective.minimum_sandbox, MinimumSandbox::Strong);
+        assert_eq!(
+            effective.intersect_egress(
+                "webfetch",
+                &[
+                    NetworkDestination { host: "docs.example.com".into(), port: 443 },
+                    NetworkDestination { host: "docs.example.com".into(), port: 80 },
+                ]
+            ),
+            [NetworkDestination { host: "docs.example.com".into(), port: 443 }]
         );
     }
 }
