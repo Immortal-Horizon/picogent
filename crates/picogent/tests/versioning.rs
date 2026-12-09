@@ -340,17 +340,27 @@ fn the_checked_in_config_schema_matches_the_frozen_key_manifest() {
     assert_eq!(schema["$schema"], "https://json-schema.org/draft/2020-12/schema");
     assert_eq!(schema["$id"], "https://picogent.dev/schema/v2.0.0.json");
     assert_eq!(schema["type"], "object");
-    assert_eq!(schema["additionalProperties"], false);
+    assert_eq!(schema["unevaluatedProperties"], false);
 
-    let properties = schema["properties"].as_object().expect("root properties");
-    let mut schema_keys = properties.keys().map(String::as_str).collect::<Vec<_>>();
+    let common_properties = schema["$defs"]["config_properties"]["properties"]
+        .as_object()
+        .expect("common config properties");
+    let mut schema_keys = common_properties.keys().map(String::as_str).collect::<Vec<_>>();
+    schema_keys.push("$schema");
     let mut stable_keys = STABLE_KEYS.to_vec();
     schema_keys.sort_unstable();
     stable_keys.sort_unstable();
     assert_eq!(schema_keys, stable_keys, "schema root keys differ from the frozen config keys");
 
+    let schema_marker =
+        schema["allOf"][1]["properties"]["$schema"].as_object().expect("common schema marker");
+    assert_eq!(
+        schema_marker.get("const").and_then(|value| value.as_str()),
+        Some("https://picogent.dev/schema/v2.0.0.json")
+    );
+
     for (section, expected_keys) in STABLE_NESTED_KEYS {
-        let reference = properties[*section]["$ref"]
+        let reference = common_properties[*section]["$ref"]
             .as_str()
             .unwrap_or_else(|| panic!("schema section `{section}` must reference its definition"));
         let definition = reference
@@ -375,6 +385,105 @@ fn the_checked_in_config_schema_matches_the_frozen_key_manifest() {
     let sample: toml::Value =
         toml::from_str(&read(&root.join("picogent.toml"))).expect("sample config is valid TOML");
     assert_eq!(sample["$schema"].as_str(), schema["$id"].as_str());
+
+    let system_schema: serde_json::Value =
+        serde_json::from_str(&read(&root.join("schema/v2.0.0-system.json")))
+            .expect("the system config schema is valid JSON");
+    assert_eq!(system_schema["$id"], "https://picogent.dev/schema/v2.0.0-system.json");
+    assert_eq!(system_schema["unevaluatedProperties"], false);
+    assert_eq!(
+        system_schema["allOf"][0]["$ref"],
+        "https://picogent.dev/schema/v2.0.0.json#/$defs/config_properties"
+    );
+    assert_eq!(system_schema["allOf"][1]["properties"]["$schema"]["const"], system_schema["$id"]);
+    let security_reference = system_schema["allOf"][1]["properties"]["security"]["$ref"]
+        .as_str()
+        .expect("system schema security definition");
+    assert!(
+        security_reference
+            .strip_prefix("#/$defs/")
+            .is_some_and(|name| { system_schema["$defs"].get(name).is_some() }),
+        "system security policy reference must resolve locally"
+    );
+
+    fn assert_definition_matches(schema: &serde_json::Value, name: &str, value: serde_json::Value) {
+        let mut schema_keys = schema["$defs"][name]["properties"]
+            .as_object()
+            .unwrap_or_else(|| panic!("schema definition `{name}` has no properties"))
+            .keys()
+            .map(String::as_str)
+            .collect::<Vec<_>>();
+        let mut typed_keys = value
+            .as_object()
+            .unwrap_or_else(|| panic!("typed definition `{name}` is not an object"))
+            .keys()
+            .map(String::as_str)
+            .collect::<Vec<_>>();
+        schema_keys.sort_unstable();
+        typed_keys.sort_unstable();
+        assert_eq!(
+            schema_keys, typed_keys,
+            "schema definition `{name}` differs from its Rust type"
+        );
+    }
+
+    for (name, value) in [
+        ("shell", serde_json::to_value(neurust::config::ShellConfig::default()).unwrap()),
+        (
+            "formatter_entry",
+            serde_json::to_value(neurust::config::FormatterEntry::default()).unwrap(),
+        ),
+        (
+            "search_provider",
+            serde_json::to_value(neurust::config::SearchProviderConfig::default()).unwrap(),
+        ),
+        (
+            "websearch",
+            serde_json::to_value(neurust::config::WebSearchConfig {
+                provider: Some(neurust::config::WebSearchSelection::Provider("search".to_owned())),
+                ..Default::default()
+            })
+            .unwrap(),
+        ),
+        ("sandbox", serde_json::to_value(neurust::config::SandboxConfig::default()).unwrap()),
+        ("provider", serde_json::to_value(neurust::config::ProviderConfig::default()).unwrap()),
+        (
+            "model_override",
+            serde_json::to_value(neurust::config::ModelOverride::default()).unwrap(),
+        ),
+        (
+            "limit_override",
+            serde_json::to_value(neurust::config::LimitOverride::default()).unwrap(),
+        ),
+        ("agent", serde_json::to_value(neurust::config::AgentConfig::default()).unwrap()),
+        ("limits", serde_json::to_value(neurust::config::LimitsConfig::default()).unwrap()),
+        ("retry", serde_json::to_value(neurust::config::RetryConfig::default()).unwrap()),
+        ("tools", serde_json::to_value(neurust::config::ToolsConfig::default()).unwrap()),
+        ("mcp_server", serde_json::to_value(neurust::config::McpServerConfig::default()).unwrap()),
+        ("tui", serde_json::to_value(neurust::config::TuiConfig::default()).unwrap()),
+        ("permission_rule", serde_json::json!({"action":"read", "resource":"*", "effect":"allow"})),
+        ("network_destination", serde_json::json!({"host":"example.test", "port":443})),
+    ] {
+        assert_definition_matches(&schema, name, value);
+    }
+
+    for (name, value) in [
+        (
+            "system_security_policy",
+            serde_json::to_value(picogent::security_policy::SystemSecurityPolicy::default())
+                .unwrap(),
+        ),
+        (
+            "egress_ceiling",
+            serde_json::to_value(picogent::security_policy::EgressCeiling {
+                host: "example.test".to_owned(),
+                ports: vec![443],
+            })
+            .unwrap(),
+        ),
+    ] {
+        assert_definition_matches(&system_schema, name, value);
+    }
 }
 
 // There is deliberately no test here for "the schema version matches the number
