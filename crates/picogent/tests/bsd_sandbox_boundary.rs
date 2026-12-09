@@ -177,10 +177,18 @@ impl TmpfsMount {
     fn at(path: &Path) -> io::Result<Self> {
         let path = CString::new(path.as_os_str().as_encoded_bytes())
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "mount path contains NUL"))?;
-        // SAFETY: both strings are NUL-terminated and remain valid for the
-        // duration of the mount call; tmpfs accepts a null filesystem payload.
+        let mut options = [
+            mount_option(c"fstype", c"tmpfs"),
+            mount_option(c"fspath", &path),
+            mount_option(c"from", c"tmpfs"),
+        ]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>();
+        // SAFETY: the option vector contains paired NUL-terminated keys and
+        // values whose backing C strings remain alive for the synchronous call.
         let result =
-            unsafe { libc::mount(c"tmpfs".as_ptr(), path.as_ptr(), 0, std::ptr::null_mut()) };
+            unsafe { libc::nmount(options.as_mut_ptr(), options.len() as libc::c_uint, 0) };
         if result < 0 {
             return Err(io::Error::last_os_error());
         }
@@ -201,6 +209,20 @@ impl TmpfsMount {
         }
         Ok(())
     }
+}
+
+#[cfg(target_os = "freebsd")]
+fn mount_option(key: &std::ffi::CStr, value: &std::ffi::CStr) -> [libc::iovec; 2] {
+    [
+        libc::iovec {
+            iov_base: key.as_ptr().cast_mut().cast(),
+            iov_len: key.to_bytes_with_nul().len(),
+        },
+        libc::iovec {
+            iov_base: value.as_ptr().cast_mut().cast(),
+            iov_len: value.to_bytes_with_nul().len(),
+        },
+    ]
 }
 
 #[cfg(target_os = "freebsd")]
