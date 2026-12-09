@@ -45,6 +45,11 @@ administrator configuration use snake_case consistently across Picogent and
 Neurust. The previous camelCase spellings and legacy provider aliases are
 rejected; IPC and persisted event payloads remain JSON.
 
+**The Unix administrator config root is `/usr/local/etc/picogent`.** Linux
+installations upgrading from `/etc/picogent` must move `daemon.toml` and system
+`picogent.toml` before starting the daemon so administrator policy remains
+active.
+
 **The core is documented with examples that run.** Twenty-nine examples across
 the core's crates, every one of them a doctest, so `cargo test` checks them. An
 example that is not run is a comment that is not checked; writing the

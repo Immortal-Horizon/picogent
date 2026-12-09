@@ -9,9 +9,16 @@ enabling either unit.
 
 Create the dedicated `picogent` service account and the `picogent` client
 group. Add only approved users to the client group. Install
-`packaging/linux/daemon.toml` as `/usr/local/etc/picogent/daemon.toml`, owned by root and
-not writable by group or other. The configured `allowed_group` must exist; the
-sample uses `picogent`, which must match `Group=` in `picogent.service`.
+`packaging/linux/daemon.toml` as `/usr/local/etc/picogent/daemon.toml`, owned
+by root and not writable by group or other. The configured `allowed_group`
+must exist; the sample uses `picogent`, which must match `Group=` in
+`picogent.service`.
+
+When upgrading from a build that used `/etc/picogent`, move the existing
+`daemon.toml` and any system `picogent.toml` into `/usr/local/etc/picogent`
+before starting the new daemon. Picogent reads the shared Unix config root
+only, so administrator security ceilings must be present there to remain
+active.
 
 Install and start the unit:
 
