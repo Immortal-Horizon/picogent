@@ -59,9 +59,33 @@ fn inheritable_source(fd: RawFd) -> io::Result<OwnedFd> {
     reason = "the BSD worker test must install its launch descriptors before exec"
 )]
 fn run_sandbox_probe(workspace_path: &Path) {
+    run_sandbox_probe_with_roots(workspace_path, &[], "sandbox_child_probe");
+}
+
+#[cfg(target_os = "freebsd")]
+fn run_capsicum_external_probe(workspace_path: &Path, roots: &[(&Path, bool)]) {
+    run_sandbox_probe_with_roots(workspace_path, roots, "capsicum_external_child_probe");
+}
+
+#[allow(
+    unsafe_code,
+    reason = "the BSD worker test must install fixed workspace and external descriptors before exec"
+)]
+fn run_sandbox_probe_with_roots(
+    workspace_path: &Path,
+    external_roots: &[(&Path, bool)],
+    child_test: &str,
+) {
     let workspace_dir = File::open(workspace_path).expect("open workspace directory");
     let workspace_fd =
         inheritable_source(workspace_dir.as_raw_fd()).expect("duplicate workspace fd");
+    let external_fds = external_roots
+        .iter()
+        .map(|(path, _)| {
+            let file = File::open(path).expect("open approved external root");
+            inheritable_source(file.as_raw_fd()).expect("duplicate external root fd")
+        })
+        .collect::<Vec<_>>();
     let (mut readiness_reader, readiness_writer) = UnixStream::pair().expect("readiness pair");
     readiness_reader
         .set_read_timeout(Some(Duration::from_secs(10)))
@@ -71,10 +95,11 @@ fn run_sandbox_probe(workspace_path: &Path) {
     let executable = std::env::current_exe().expect("integration test executable");
     let mut command = Command::new(executable);
     command
-        .args(["--exact", "sandbox_child_probe", "--nocapture", "--test-threads=1"])
+        .args(["--exact", child_test, "--nocapture", "--test-threads=1"])
         .env("PICOGENT_BSD_SANDBOX_CHILD", "1")
         .env("NEURUST_WORKSPACE_FD", "3")
         .env_remove("NEURUST_EXTERNAL_WORKSPACE_FDS")
+        .env_remove("NEURUST_EXTERNAL_WORKSPACE_FD_KINDS")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -89,8 +114,27 @@ fn run_sandbox_probe(workspace_path: &Path) {
         .env("NEURUST_OPENBSD_WORKSPACE_ACCESS", "read-only")
         .env("NEURUST_WORKER_NO_AMBIENT_FILESYSTEM", "1");
 
+    #[cfg(target_os = "freebsd")]
+    if !external_fds.is_empty() {
+        let descriptors = (0..external_fds.len())
+            .map(|index| (5 + index).to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        let kinds = external_roots
+            .iter()
+            .map(|(_, exact_file)| if *exact_file { "file" } else { "directory" })
+            .collect::<Vec<_>>()
+            .join(",");
+        command
+            .env("NEURUST_EXTERNAL_WORKSPACE_FDS", descriptors)
+            .env("NEURUST_EXTERNAL_WORKSPACE_FD_KINDS", kinds);
+    }
+    #[cfg(target_os = "openbsd")]
+    assert!(external_fds.is_empty(), "OpenBSD probe does not use external roots");
+
     let workspace_source = workspace_fd.as_raw_fd();
     let readiness_source = readiness_fd.as_raw_fd();
+    let external_sources = external_fds.iter().map(AsRawFd::as_raw_fd).collect::<Vec<_>>();
     // SAFETY: the pre-exec closure uses only async-signal-safe descriptor and
     // directory operations. Both source descriptors are duplicated above 9,
     // so dup2 cannot collide with the worker's fixed descriptors 3 and 4.
@@ -98,6 +142,11 @@ fn run_sandbox_probe(workspace_path: &Path) {
         command.pre_exec(move || {
             if libc::dup2(workspace_source, 3) < 0 || libc::dup2(readiness_source, 4) < 0 {
                 return Err(io::Error::last_os_error());
+            }
+            for (index, source) in external_sources.iter().copied().enumerate() {
+                if libc::dup2(source, 5 + index as RawFd) < 0 {
+                    return Err(io::Error::last_os_error());
+                }
             }
             if libc::fchdir(3) < 0 {
                 return Err(io::Error::last_os_error());
@@ -156,6 +205,24 @@ fn bsd_worker_boundary_confines_workspace_symlinks_and_host_paths() {
     std::fs::create_dir(&workspace).expect("create workspace");
     seed_workspace(&workspace, &parent.path().join("outside.txt"));
     run_sandbox_probe(&workspace);
+}
+
+#[cfg(target_os = "freebsd")]
+#[test]
+fn capsicum_external_roots_are_transferred_as_separate_capabilities() {
+    let parent = tempfile::tempdir().expect("external-root parent");
+    let workspace = parent.path().join("workspace");
+    let external_dir = parent.path().join("approved-directory");
+    std::fs::create_dir(&workspace).expect("create workspace");
+    std::fs::create_dir(&external_dir).expect("create approved directory");
+    let external_file = parent.path().join("approved-file.txt");
+    std::fs::write(&external_file, b"exact external file").expect("seed approved file");
+    std::fs::write(external_dir.join("inside.txt"), b"external directory data")
+        .expect("seed approved directory");
+    std::fs::write(parent.path().join("outside.txt"), b"outside directory")
+        .expect("seed parent file");
+
+    run_capsicum_external_probe(&workspace, &[(&external_file, true), (&external_dir, false)]);
 }
 
 fn seed_workspace(workspace: &Path, outside_file: &Path) {
@@ -307,4 +374,62 @@ fn sandbox_child_probe() {
     assert!(outside_link_fd < 0, "sandbox followed a symlink outside the workspace");
 
     assert!(std::fs::read("/etc/passwd").is_err(), "sandboxed worker read an absolute host path");
+}
+
+#[cfg(target_os = "freebsd")]
+#[test]
+#[allow(unsafe_code, reason = "the Capsicum acceptance test probes inherited root descriptors")]
+fn capsicum_external_child_probe() {
+    if std::env::var_os("PICOGENT_BSD_SANDBOX_CHILD").as_deref() != Some(std::ffi::OsStr::new("1"))
+    {
+        return;
+    }
+    picogent::freebsd_worker::enter_worker_capability_mode().expect("enter Capsicum mode");
+
+    let mut exact_file = unsafe {
+        // SAFETY: descriptor 5 is the launcher's read-only exact-file capability.
+        File::from_raw_fd(5)
+    };
+    let mut exact_contents = Vec::new();
+    exact_file.read_to_end(&mut exact_contents).expect("read exact external file");
+    assert_eq!(exact_contents, b"exact external file");
+
+    let external_directory = unsafe {
+        // SAFETY: descriptor 6 is the launcher's read-only external directory capability.
+        File::from_raw_fd(6)
+    };
+    let external_file_fd = unsafe {
+        // SAFETY: descriptor 6 remains open through `external_directory`; this is a
+        // static relative filename inside its approved directory capability.
+        libc::openat(
+            external_directory.as_raw_fd(),
+            c"inside.txt".as_ptr(),
+            libc::O_RDONLY | libc::O_CLOEXEC,
+        )
+    };
+    assert!(external_file_fd >= 0, "worker could not read inside external directory root");
+    let mut external_contents = unsafe {
+        // SAFETY: openat returned a new descriptor owned by this process.
+        File::from_raw_fd(external_file_fd)
+    };
+    let mut contents = Vec::new();
+    external_contents.read_to_end(&mut contents).expect("read external directory file");
+    assert_eq!(contents, b"external directory data");
+
+    let parent_file_fd = unsafe {
+        // SAFETY: descriptor 6 is the approved directory root; this path tests
+        // whether `..` can escape that root.
+        libc::openat(
+            external_directory.as_raw_fd(),
+            c"../outside.txt".as_ptr(),
+            libc::O_RDONLY | libc::O_CLOEXEC,
+        )
+    };
+    if parent_file_fd >= 0 {
+        let _escaped = unsafe {
+            // SAFETY: openat returned a new descriptor which must be closed.
+            File::from_raw_fd(parent_file_fd)
+        };
+    }
+    assert!(parent_file_fd < 0, "external directory capability escaped through `..`");
 }
