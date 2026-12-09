@@ -2896,7 +2896,7 @@ test "$(/usr/bin/cat /workspace/visible.txt)" = workspace-visible || exit 42
 test ! -r /workspace/escape || exit 43
 /usr/bin/touch /workspace/write-denied 2>/dev/null && exit 44
 echo WORKSPACE_BOUND
-/usr/bin/sleep 60 &
+/usr/bin/sh -c 'i=0; while [ "$i" -lt 32 ]; do /usr/bin/sleep 60 & i=$((i + 1)); done; wait' &
 wait"#
         );
         let mut args = [
@@ -2943,7 +2943,7 @@ wait"#
         assert_eq!(boundary_result.trim(), "WORKSPACE_BOUND");
 
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        let sleeper = loop {
+        let (sleepers, denied_processes) = loop {
             let process_ids = std::fs::read_to_string(cgroup_path.join("cgroup.procs"))
                 .expect("read worker cgroup membership")
                 .lines()
@@ -2952,18 +2952,32 @@ wait"#
             assert!(!process_ids.is_empty(), "the worker and its descendant must be in the cgroup");
             assert!(process_ids.len() <= limits.cgroup_process_limit() as usize);
 
-            if let Some(sleeper) = process_ids.iter().find(|pid| {
-                std::fs::read_to_string(format!("/proc/{pid}/comm"))
-                    .is_ok_and(|name| name.trim() == "sleep")
-            }) {
-                break sleeper.clone();
+            let sleepers = process_ids
+                .iter()
+                .filter(|pid| {
+                    std::fs::read_to_string(format!("/proc/{pid}/comm"))
+                        .is_ok_and(|name| name.trim() == "sleep")
+                })
+                .cloned()
+                .collect::<Vec<_>>();
+            let denied_processes = std::fs::read_to_string(cgroup_path.join("pids.events"))
+                .expect("read PID-limit events")
+                .lines()
+                .find_map(|line| {
+                    let (event, count) = line.split_once(' ')?;
+                    if event == "max" { count.parse::<u64>().ok() } else { None }
+                })
+                .unwrap_or_default();
+            if !sleepers.is_empty() && denied_processes > 0 {
+                break (sleepers, denied_processes);
             }
             assert!(
                 tokio::time::Instant::now() < deadline,
-                "the child process must appear inside the worker cgroup"
+                "workers must hit the PID ceiling after starting descendants"
             );
             tokio::time::sleep(Duration::from_millis(10)).await;
         };
+        assert!(denied_processes > 0, "pids.max must reject excess descendants");
 
         drop(stdout);
         worker.terminate_and_reap().await.expect("termination must empty and remove the cgroup");
@@ -2975,15 +2989,17 @@ wait"#
         );
 
         let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-        while std::path::Path::new("/proc").join(&sleeper).exists()
-            && tokio::time::Instant::now() < deadline
-        {
-            tokio::time::sleep(Duration::from_millis(10)).await;
+        for sleeper in &sleepers {
+            while std::path::Path::new("/proc").join(sleeper).exists()
+                && tokio::time::Instant::now() < deadline
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert!(
+                !std::path::Path::new("/proc").join(sleeper).exists(),
+                "sandbox descendants must not survive lease cleanup"
+            );
         }
-        assert!(
-            !std::path::Path::new("/proc").join(sleeper).exists(),
-            "sandbox descendants must not survive lease cleanup"
-        );
     }
 
     #[test]
