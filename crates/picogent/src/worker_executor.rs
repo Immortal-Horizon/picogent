@@ -2308,7 +2308,7 @@ mod tests {
         add_worktree
             .arg("-C")
             .arg(&common_repo)
-            .args(["worktree", "add", "--quiet", "--branch", "external-worktree"])
+            .args(["worktree", "add", "--quiet", "-b", "external-worktree"])
             .arg(&external_worktree);
         assert_git_command_succeeds(add_worktree);
 
