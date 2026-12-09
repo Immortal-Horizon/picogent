@@ -9,6 +9,48 @@ index d13945e..f2b3658 100644
 -/// the other half: a line that chains is never auto-allowed regardless.
 +/// command from the ruleset. Keeping the whole line lets the host's permission
 +/// policy inspect the invocation that will run.
+diff --git a/crates/neurust/src/config.rs b/crates/neurust/src/config.rs
+index 1d9d3d5..d3981fe 100644
+--- a/crates/neurust/src/config.rs
++++ b/crates/neurust/src/config.rs
+@@ -1263,2 +1262,0 @@ fn read_document(path: &Path) -> Result<Option<TomlValue>, String> {
+-    reject_legacy_provider_fields(&value)
+-        .map_err(|error| format!("{}: {error}", path.display()))?;
+@@ -1319,26 +1316,0 @@ pub fn parse_document(text: &str) -> Result<TomlValue, String> {
+-fn reject_legacy_provider_fields(document: &TomlValue) -> Result<(), String> {
+-    let Some(providers) = document.get("provider").and_then(TomlValue::as_table) else {
+-        return Ok(());
+-    };
+-    for (provider, value) in providers {
+-        let Some(fields) = value.as_table() else { continue };
+-        for field in ["options", "npm"] {
+-            if fields.contains_key(field) {
+-                return Err(format!(
+-                    "provider.{provider}.{field} is an unsupported legacy provider field"
+-                ));
+-            }
+-        }
+-        if let Some(models) = fields.get("models").and_then(TomlValue::as_table) {
+-            for (model, value) in models {
+-                if value.as_table().is_some_and(|fields| fields.contains_key("options")) {
+-                    return Err(format!(
+-                        "provider.{provider}.models.{model}.options is an unsupported legacy provider field"
+-                    ));
+-                }
+-            }
+-        }
+-    }
+-    Ok(())
+-}
+-
+@@ -1962 +1934 @@ base_url = "https://x/v1"
+-    fn rejects_removed_opencode_provider_fields() {
++    fn unknown_provider_fields_use_safe_schema_diagnostics() {
+@@ -1973,2 +1945,2 @@ base_url = "https://x/v1"
+-        assert!(err.contains("provider.example.options"), "{err}");
+-        assert!(err.contains("legacy provider field"), "{err}");
++        assert!(err.contains("unknown field `options`"), "{err}");
++        assert!(!err.contains("legacy-secret"), "secret values stay out of diagnostics: {err}");
 diff --git a/crates/neurust/src/permission.rs b/crates/neurust/src/permission.rs
 index 68c94a5..385ea1d 100644
 --- a/crates/neurust/src/permission.rs

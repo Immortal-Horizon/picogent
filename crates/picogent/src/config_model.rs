@@ -1899,8 +1899,6 @@ mod tests {
             "model = 'provider/global'\n\n[provider.sample]\napi_key = 'user-secret'\n\n[extensions.picogent.security]\nallowed_tools = ['read']\nmax_memory_bytes = 536870912",
         )
         .unwrap();
-        std::fs::write(config_dir.join("picogent.json"), r#"{"model":"provider/legacy-user"}"#)
-            .unwrap();
         crate::credential_store::set_backend(
             &config_dir,
             crate::credential_store::Backend::Keyring,
@@ -1908,11 +1906,6 @@ mod tests {
         .unwrap();
         std::fs::write(project_config.join("picogent.toml"), "small_model = 'provider/project'")
             .unwrap();
-        std::fs::write(
-            project_config.join("picogent.json"),
-            r#"{"small_model":"provider/legacy-project"}"#,
-        )
-        .unwrap();
         let identity = neurust::identity::Identity::new(
             "picogent",
             env!("CARGO_PKG_VERSION"),
