@@ -73,7 +73,11 @@ pub(crate) fn install_defaults(config: &mut Config, identity: &neurust::Identity
     ];
 
     for (id, default) in defaults {
-        config.agent.entry(id.to_owned()).or_insert(default);
+        let default = match config.agent.remove(id) {
+            Some(overrides) => default.with_overrides(overrides),
+            None => default,
+        };
+        config.agent.insert(id.to_owned(), default);
     }
     if config.default_agent.is_none() {
         config.default_agent = Some(BUILD.to_owned());
@@ -121,6 +125,34 @@ mod tests {
         install_defaults(&mut config, &identity);
         let agents = neurust::agent::load(&config);
         let plan = neurust::agent::get(&agents, PLAN).expect("Picogent plan profile");
+        assert!(plan.permissions.as_ref().is_some_and(|permissions| {
+            permissions
+                .rules()
+                .iter()
+                .any(|rule| rule.action == "edit" && rule.effect == Effect::Deny)
+        }));
+    }
+
+    #[test]
+    fn partial_plan_override_keeps_prompt_and_permission_defaults() {
+        let identity = neurust::Identity::anonymous();
+        let mut config = Config::default();
+        config.agent.insert(
+            PLAN.into(),
+            AgentConfig {
+                description: Some("host planning description".into()),
+                ..Default::default()
+            },
+        );
+
+        install_defaults(&mut config, &identity);
+
+        let plan = neurust::agent::load(&config)
+            .into_iter()
+            .find(|agent| agent.id == PLAN)
+            .expect("plan profile remains available");
+        assert_eq!(plan.description.as_deref(), Some("host planning description"));
+        assert_eq!(plan.system.as_deref(), Some(PLAN_PROMPT));
         assert!(plan.permissions.as_ref().is_some_and(|permissions| {
             permissions
                 .rules()
