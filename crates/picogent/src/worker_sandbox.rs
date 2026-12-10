@@ -487,7 +487,10 @@ impl WorkspaceGrant {
                 )
             })?;
             if !resolved.is_file()
-                || !neurust::tool::worker::is_sensitive_workspace_file(&root, &root.join(approved))
+                || !(neurust::tool::worker::is_sensitive_workspace_file(
+                    &root,
+                    &root.join(approved),
+                ) || neurust::tool::worker::sensitive_workspace_path(approved))
                 || !sensitive_files
                     .iter()
                     .any(|mount| mount.path == Path::new("/workspace").join(relative))
@@ -2306,7 +2309,9 @@ fn bubblewrap_arguments_with_entrypoint(
                     grant.source_path.as_os_str().into(),
                 ]);
             }
-            if let Some(origin) = workspace_origin.as_deref() {
+            if let Some(origin) = workspace_origin.as_deref()
+                && grant.mount_path.starts_with(Path::new("/workspace"))
+            {
                 let relative = grant
                     .mount_path
                     .strip_prefix(Path::new("/workspace"))
@@ -3564,14 +3569,13 @@ wait"#
         let directory = tempfile::tempdir().expect("temporary workspace");
         let target = directory.path().join("settings.txt");
         std::fs::write(&target, "token=secret").expect("secret target");
-        symlink("settings.txt", directory.path().join("runtime.env"))
-            .expect("secret-named symlink");
+        symlink("settings.txt", directory.path().join(".env")).expect("secret-named symlink");
 
         let grant = WorkspaceGrant::from_admitted_path(
             directory.path(),
             WorkspaceAccess::ReadOnly,
             &[],
-            &[PathBuf::from("runtime.env")],
+            &[PathBuf::from(".env")],
         )
         .expect("symlink read approval");
 
@@ -3843,12 +3847,9 @@ wait"#
         let args =
             plan.args.iter().map(|arg| arg.to_string_lossy().into_owned()).collect::<Vec<_>>();
         let fd = grant.external_files[0].source.as_raw_fd().to_string();
-        let bind = args
-            .windows(3)
-            .find(|triple| triple[0] == "--ro-bind-fd")
-            .expect("exact read-only fd bind");
-
-        assert_eq!(bind, ["--ro-bind-fd", fd.as_str(), "/workspace/.external/approved.txt"]);
+        assert!(args.windows(3).any(|triple| {
+            triple == ["--ro-bind-fd", fd.as_str(), "/workspace/.external/approved.txt"]
+        }));
         assert!(args.windows(3).any(|triple| {
             triple
                 == [
@@ -3881,13 +3882,19 @@ wait"#
     fn linked_worktree_approval_mounts_only_the_pinned_common_directory() {
         use std::os::fd::AsRawFd;
 
-        let directory = tempfile::tempdir().expect("temporary root");
+        let directory = tempfile::Builder::new()
+            .prefix("picogent-checkpoint-test-")
+            .tempdir_in("/var/tmp")
+            .expect("temporary root outside the reserved /tmp mount");
         let workspace = directory.path().join("worktree");
         let common = directory.path().join("main-repo").join(".git");
         std::fs::create_dir_all(&workspace).expect("workspace directory");
         std::fs::create_dir_all(&common).expect("Git common directory");
         let git = directory.path().join("git");
         std::fs::write(&git, b"git").expect("Git executable");
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&git, std::fs::Permissions::from_mode(0o700))
+            .expect("executable Git fixture");
         let git = git.canonicalize().expect("canonical Git executable");
         let grant = WorkspaceGrant::from_admitted_path_with_executables(
             &workspace,

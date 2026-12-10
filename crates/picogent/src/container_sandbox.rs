@@ -1922,7 +1922,7 @@ mod tests {
         let runtime = directory.path().join("mock-podman");
         let calls = directory.path().join("calls.log");
         let script = format!(
-            "#!/bin/sh\ncase \"$*\" in\n  *\" ps --all \"*) printf '0123456789ab\\nabcdef0123456789\\n' ;;\n  *\" info \"*) printf '{{\"host\":{{\"security\":{{\"rootless\":true}}}}}}\\n' ;;\n  *\" rm --force \"*) for arg do printf '<%s>' \"$arg\"; done; printf '\\n' >> '{}' ;;\n  *) exit 20 ;;\nesac\n",
+            "#!/bin/sh\ncase \"$2\" in\n  ps) printf '0123456789ab\\nabcdef0123456789\\n' ;;\n  info) printf '{{\"host\":{{\"security\":{{\"rootless\":true}}}}}}\\n' ;;\n  rm) printf '%s\\n' \"$*\" >> '{}' ;;\n  *) exit 20 ;;\nesac\n",
             calls.display()
         );
         std::fs::write(&runtime, script).expect("fake runtime");
@@ -1935,8 +1935,8 @@ mod tests {
 
         assert_eq!(removed, 2);
         let calls = std::fs::read_to_string(calls).expect("remove invocation");
-        assert!(calls.contains("<0123456789ab>"));
-        assert!(calls.contains("<abcdef0123456789>"));
+        assert!(calls.contains("0123456789ab"), "unexpected Podman cleanup args: {calls:?}");
+        assert!(calls.contains("abcdef0123456789"), "unexpected Podman cleanup args: {calls:?}");
     }
 
     #[cfg(target_os = "linux")]

@@ -2391,10 +2391,10 @@ mod tests {
         assert!(pin_shell_executables(&mut relative).unwrap_err().contains("absolute path"));
 
         let executable = std::env::current_exe().expect("test executable");
-        let noncanonical = executable
-            .parent()
-            .expect("test executable directory")
-            .join(".")
+        let parent = executable.parent().expect("test executable directory");
+        let noncanonical = parent
+            .join("..")
+            .join(parent.file_name().expect("executable directory name"))
             .join(executable.file_name().expect("test executable name"));
         let mut request = shell_request(
             serde_json::json!({"executable": noncanonical.to_string_lossy(), "args": []}),
