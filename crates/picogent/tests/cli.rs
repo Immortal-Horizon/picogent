@@ -53,6 +53,42 @@ fn stderr(output: &Output) -> String {
     String::from_utf8_lossy(&output.stderr).to_string()
 }
 
+struct ClientProcess(Option<std::process::Child>);
+
+impl ClientProcess {
+    fn wait_with_output(mut self) -> Output {
+        self.0
+            .take()
+            .expect("client process remains owned until it is waited")
+            .wait_with_output()
+            .expect("wait for first client")
+    }
+}
+
+impl Drop for ClientProcess {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            match child.try_wait() {
+                Ok(Some(_)) => {}
+                Ok(None) => {
+                    if let Err(error) = child.kill() {
+                        eprintln!("could not stop unfinished CLI test client: {error}");
+                    }
+                }
+                Err(error) => {
+                    eprintln!("could not inspect unfinished CLI test client: {error}");
+                    if let Err(error) = child.kill() {
+                        eprintln!("could not stop unfinished CLI test client: {error}");
+                    }
+                }
+            }
+            if let Err(error) = child.wait() {
+                eprintln!("could not reap unfinished CLI test client: {error}");
+            }
+        }
+    }
+}
+
 #[test]
 fn version_succeeds() {
     let output = run(&["version"]);
@@ -159,11 +195,11 @@ fn first_client_call_starts_a_daemon_that_stays_until_stopped() {
         .map(|_| {
             let mut command = daemon.command(&["sessions", "--format", "json"]);
             command.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
-            command.spawn().expect("spawn concurrent first client")
+            ClientProcess(Some(command.spawn().expect("spawn concurrent first client")))
         })
         .collect::<Vec<_>>();
     for client in clients {
-        let sessions = client.wait_with_output().expect("wait for first client");
+        let sessions = client.wait_with_output();
         assert!(sessions.status.success(), "{}", stderr(&sessions));
         assert!(
             serde_json::from_slice::<serde_json::Value>(&sessions.stdout)
