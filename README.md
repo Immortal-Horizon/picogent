@@ -737,10 +737,12 @@ active policy. Their contents are part of the system prompt.
 ## MCP servers
 
 Model Context Protocol servers can contribute tools. A server is configured
-under `mcp`:
+under `mcp`. Servers are disabled unless `enabled = true` is set explicitly;
+reload starts only entries with that setting:
 
 ```toml
 [mcp.example]
+enabled = true
 type = "stdio"
 command = ["example-mcp-server"]
 timeout_ms = 5000
@@ -749,6 +751,7 @@ timeout_ms = 5000
 TOKEN = "${EXAMPLE_TOKEN}"
 
 [mcp.remote]
+enabled = true
 type = "http"
 server_url = "https://example.com/mcp"
 
