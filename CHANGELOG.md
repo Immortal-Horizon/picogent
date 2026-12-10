@@ -12,22 +12,24 @@ with one departure, stated below.
 
 Nothing yet.
 
-## 1.2.0 — 2026-12-01
+## 1.0.1 — 2026-12-11
 
-Current version is `1.2.0`.
-
-### Fixed
-
-The live transcript now preserves complete streamed assistant and reasoning
-text when throttled updates contain cumulative snapshots, so words are no longer
-lost between published events.
-
-## 1.1.0 — 2026-11-30
+Current version is `1.0.1`.
 
 ### Fixed
 
 Backspace now responds to repeated key events, so holding the key continues to
 clear characters from the prompt.
+
+The live transcript now preserves complete streamed assistant and reasoning
+text when throttled updates contain cumulative snapshots, so words are no longer
+lost between published events.
+
+Reasoning text now appears in the transcript even when the engine does not
+provide a step identifier.
+
+Transcript scrolling now measures the rendered viewport before processing the
+first key, so Down and PageDown work immediately after startup.
 
 **Moved to Neurust as an external core.** The engine, the built-in toolbox and
 the SQLite store were re-architectured into an AI SDK, and now picogent itself
@@ -335,7 +337,6 @@ that promise for three surfaces, and backs two of them with tests:
 
 ---
 
-[Unreleased]: https://github.com/SurenaSKQ/picogent/compare/v1.2.0...HEAD
-[1.2.0]: https://github.com/SurenaSKQ/picogent/releases/tag/v1.2.0
-[1.1.0]: https://github.com/SurenaSKQ/picogent/releases/tag/v1.1.0
+[Unreleased]: https://github.com/SurenaSKQ/picogent/compare/v1.0.1...HEAD
+[1.0.1]: https://github.com/SurenaSKQ/picogent/releases/tag/v1.0.1
 [1.0.0]: https://github.com/SurenaSKQ/picogent/releases/tag/v1.0.0
