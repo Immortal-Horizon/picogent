@@ -30,13 +30,13 @@ impl ToolExecutor for ReadResultTestExecutor {
         tool: Arc<dyn Tool>,
         context: &'a ToolContext,
         input: Value,
-        capabilities: ToolExecutionCapabilities,
+        _capabilities: ToolExecutionCapabilities,
     ) -> BoxFuture<'a, Result<ToolOutput>> {
         Box::pin(async move {
             if tool.name() != "read" {
                 return Err(Error::tool(tool.name(), "test executor only permits read"));
             }
-            tool.execute_with_capabilities(context, input, capabilities).await
+            tool.execute(context, input).await
         })
     }
 }
@@ -742,6 +742,7 @@ async fn the_transcript_rebuilds_from_the_log_alone() {
 
     let db = dir.path().join("picogent.db");
     let (manager, bus, store) = durable_manager(config_for(&server.url), &db, dir.path());
+    let manager = manager.with_tool_executor(Arc::new(ReadResultTestExecutor));
 
     let session = manager.create(CreateOptions::default()).await.unwrap();
     manager.prompt(&session.id, PromptInput::new("read it")).await.unwrap();
@@ -749,7 +750,18 @@ async fn the_transcript_rebuilds_from_the_log_alone() {
 
     let before = store.messages_with_parts(&session.id, 100).unwrap();
     assert!(before.len() >= 3, "expected a transcript, got {} messages", before.len());
-    assert!(before.iter().flat_map(|e| &e.parts).any(|p| p.tool_name.as_deref() == Some("read")));
+    let tool_before = before
+        .iter()
+        .flat_map(|entry| entry.parts.iter())
+        .find(|part| part.tool_name.as_deref() == Some("read"))
+        .expect("read tool part before rebuild");
+    assert!(
+        tool_before
+            .tool_output
+            .as_deref()
+            .is_some_and(|output| output.contains("contents of the file")),
+        "read result was not projected before rebuild: {tool_before:?}"
+    );
 
     // Wipe the projection. The log is untouched.
     store.clear_projection(&session.id).unwrap();
@@ -794,7 +806,13 @@ async fn the_transcript_rebuilds_from_the_log_alone() {
         .find(|part| part.tool_name.as_deref() == Some("read"))
         .expect("tool part after rebuild");
     assert!(tool_after.tool_input.as_deref().unwrap().contains("target.txt"));
-    assert!(tool_after.tool_output.as_deref().unwrap().contains("contents of the file"));
+    assert!(
+        tool_after
+            .tool_output
+            .as_deref()
+            .is_some_and(|output| output.contains("contents of the file")),
+        "read result was not reconstructed from the log: {tool_after:?}"
+    );
 }
 
 /// Rebuilding twice must be idempotent, or replay would duplicate history.
