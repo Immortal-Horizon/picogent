@@ -5114,6 +5114,7 @@ mod tests {
         let state_root = tempfile::tempdir().expect("system state root");
         let first_home = tempfile::tempdir().expect("first user home");
         let second_home = tempfile::tempdir().expect("second user home");
+        let workspace = tempfile::tempdir().expect("first user's workspace");
         // SAFETY: geteuid takes no pointers and returns the current test user's UID.
         let first_uid = unsafe { libc::geteuid() };
         let second_uid = first_uid.wrapping_add(1);
@@ -5126,7 +5127,7 @@ mod tests {
             .state_for(PrincipalId(second_uid), second_home.path().to_path_buf())
             .await
             .expect("second user's state");
-        let health = || Request {
+        let health = |client_configs| Request {
             protocol: PROTOCOL_VERSION,
             operation: "health".to_owned(),
             workspace: None,
@@ -5136,23 +5137,57 @@ mod tests {
             after: None,
             data: serde_json::Value::Null,
             client_config: None,
-            client_configs: Vec::new(),
+            client_configs,
         };
 
-        for (state, uid) in [(first.clone(), first_uid), (second, second_uid)] {
-            let response = daemon_rpc_authenticated(state, health(), Some(uid))
+        for (state, uid) in [(first.clone(), first_uid), (second.clone(), second_uid)] {
+            let response = daemon_rpc_authenticated(state, health(Vec::new()), Some(uid))
                 .await
                 .expect("authenticated user RPC");
             assert_eq!(response.status, "ok");
             assert_eq!(response.data["system_service"], true);
         }
 
-        let (_client, server) = tokio::io::duplex(64 * 1024);
+        let workspace_path = workspace.path().to_string_lossy().into_owned();
+        let snapshot =
+            crate::config_model::ConfigWalk::client_snapshot(&first.identity, workspace.path())
+                .expect("first user's client config snapshot");
+        let request = health(vec![ClientWorkspaceConfig {
+            workspace: workspace_path.clone(),
+            snapshot: snapshot.clone(),
+        }]);
+        let response = daemon_rpc_authenticated(first.clone(), request, Some(first_uid))
+            .await
+            .expect("first user's config snapshot RPC");
+        assert_eq!(response.status, "ok");
+        assert_eq!(
+            serde_json::to_value(first.client_config_snapshot(workspace.path()).await.unwrap())
+                .unwrap(),
+            serde_json::to_value(Some(snapshot.clone())).unwrap()
+        );
+        assert!(
+            second.client_config_snapshot(workspace.path()).await.unwrap().is_none(),
+            "a user's config snapshot must not appear in another user's state"
+        );
+
+        let request = health(vec![ClientWorkspaceConfig { workspace: workspace_path, snapshot }]);
+        let (mut client, server) = tokio::io::duplex(64 * 1024);
+        let bytes = encode_request(request).expect("encode cross-user config request");
+        use tokio::io::AsyncWriteExt;
+        client
+            .write_all(&(bytes.len() as u32).to_be_bytes())
+            .await
+            .expect("write cross-user request length");
+        client.write_all(&bytes).await.expect("write cross-user request");
         let (shutdown, _) = tokio::sync::watch::channel(false);
-        let mismatch = handle_connection(server, shutdown, first, false, Some(second_uid))
+        let mismatch = handle_connection(server, shutdown, second.clone(), false, Some(first_uid))
             .await
             .expect_err("a peer must not use another user's state");
         assert!(mismatch.contains("peer does not match per-user state"));
+        assert!(
+            second.client_config_snapshot(workspace.path()).await.unwrap().is_none(),
+            "rejected cross-user config must not be cached"
+        );
     }
 
     #[test]
