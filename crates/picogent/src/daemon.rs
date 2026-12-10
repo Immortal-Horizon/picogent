@@ -2114,6 +2114,12 @@ where
 {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+    if let Some(owner_uid) = state.owner_uid
+        && peer_uid != Some(owner_uid)
+    {
+        return Err("daemon connection peer does not match per-user state".to_owned());
+    }
+
     let mut length = [0_u8; 4];
     stream.read_exact(&mut length).await.map_err(|err| err.to_string())?;
     let length = u32::from_be_bytes(length) as usize;
@@ -5081,17 +5087,72 @@ mod tests {
     }
 
     async fn daemon_rpc(state: Arc<DaemonState>, request: Request) -> Response {
+        daemon_rpc_authenticated(state, request, None).await.expect("daemon RPC")
+    }
+
+    async fn daemon_rpc_authenticated(
+        state: Arc<DaemonState>,
+        request: Request,
+        peer_uid: Option<u32>,
+    ) -> Result<Response, String> {
         use tokio::io::AsyncWriteExt;
 
         let (mut client, server) = tokio::io::duplex(64 * 1024);
         let (shutdown, _) = tokio::sync::watch::channel(false);
-        let server_task = tokio::spawn(handle_connection(server, shutdown, state, false, None));
+        let server_task = tokio::spawn(handle_connection(server, shutdown, state, false, peer_uid));
         let bytes = encode_request(request).expect("encode request");
         client.write_all(&(bytes.len() as u32).to_be_bytes()).await.expect("write request length");
         client.write_all(&bytes).await.expect("write request body");
         let response = read_response(&mut client).await;
-        server_task.await.expect("daemon RPC task").expect("daemon RPC handling");
-        response
+        server_task.await.expect("daemon RPC task")?;
+        Ok(response)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn system_user_rpc_requires_peer_to_match_selected_user_state() {
+        let state_root = tempfile::tempdir().expect("system state root");
+        let first_home = tempfile::tempdir().expect("first user home");
+        let second_home = tempfile::tempdir().expect("second user home");
+        // SAFETY: geteuid takes no pointers and returns the current test user's UID.
+        let first_uid = unsafe { libc::geteuid() };
+        let second_uid = first_uid.wrapping_add(1);
+        let registry = UserStateRegistry::new(state_root.path().to_path_buf());
+        let (first, _) = registry
+            .state_for(PrincipalId(first_uid), first_home.path().to_path_buf())
+            .await
+            .expect("first user's state");
+        let (second, _) = registry
+            .state_for(PrincipalId(second_uid), second_home.path().to_path_buf())
+            .await
+            .expect("second user's state");
+        let health = || Request {
+            protocol: PROTOCOL_VERSION,
+            operation: "health".to_owned(),
+            workspace: None,
+            mode: None,
+            limit: None,
+            session: None,
+            after: None,
+            data: serde_json::Value::Null,
+            client_config: None,
+            client_configs: Vec::new(),
+        };
+
+        for (state, uid) in [(first.clone(), first_uid), (second, second_uid)] {
+            let response = daemon_rpc_authenticated(state, health(), Some(uid))
+                .await
+                .expect("authenticated user RPC");
+            assert_eq!(response.status, "ok");
+            assert_eq!(response.data["system_service"], true);
+        }
+
+        let (_client, server) = tokio::io::duplex(64 * 1024);
+        let (shutdown, _) = tokio::sync::watch::channel(false);
+        let mismatch = handle_connection(server, shutdown, first, false, Some(second_uid))
+            .await
+            .expect_err("a peer must not use another user's state");
+        assert!(mismatch.contains("peer does not match per-user state"));
     }
 
     #[test]
