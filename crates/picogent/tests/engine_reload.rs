@@ -22,7 +22,12 @@ fn fixture_command() -> Vec<String> {
 }
 
 fn config(command: Vec<String>) -> McpServerConfig {
-    McpServerConfig { command: Some(command), timeout_ms: Some(10_000), ..Default::default() }
+    McpServerConfig {
+        enabled: Some(true),
+        command: Some(command),
+        timeout_ms: Some(10_000),
+        ..Default::default()
+    }
 }
 
 /// The server itself. Ignored by default; the other tests re-exec the binary
@@ -97,6 +102,7 @@ async fn a_reload_connects_a_server_that_failed_the_first_time() {
     second.insert(
         "fixture".to_string(),
         McpServerConfig {
+            enabled: Some(true),
             command: Some(fixture_command()),
             timeout_ms: Some(10_000),
             environment,

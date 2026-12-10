@@ -32,6 +32,7 @@ fn fixture_command() -> Vec<String> {
 
 fn config() -> McpServerConfig {
     McpServerConfig {
+        enabled: Some(true),
         command: Some(fixture_command()),
         timeout_ms: Some(10_000),
         ..Default::default()

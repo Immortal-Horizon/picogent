@@ -41,6 +41,7 @@ base_url = "https://example.invalid/v1"
 api_key = "never-send-this-secret"
 
 [mcp.must-stay-in-daemon]
+enabled = true
 command = ["picogent-command-that-must-not-start"]"#,
     )
     .expect("workspace config");

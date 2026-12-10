@@ -1356,6 +1356,7 @@ mod unavailable_mcp_transport_tests {
         let config = HashMap::from([(
             "fixture".to_owned(),
             McpServerConfig {
+                enabled: Some(true),
                 command: Some(vec!["must-not-run".to_owned()]),
                 ..Default::default()
             },
