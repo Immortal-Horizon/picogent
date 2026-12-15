@@ -18,6 +18,7 @@ neurust-core.workspace = true
 neurust-providers.workspace = true
 neurust-store.workspace = true
 neurust-tools.workspace = true
+picogent-sandbox.workspace = true
 base64.workspace = true
 clap.workspace = true
 chrono.workspace = true

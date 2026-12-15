@@ -65,11 +65,9 @@ pub use picogent_sandbox_windows::windows_worker;
 pub use windows_executor::WindowsSandboxExecutor;
 #[cfg(target_os = "linux")]
 mod worker_executor;
+pub use picogent_sandbox::worker_sandbox;
 #[cfg(windows)]
 pub use picogent_sandbox_windows::WindowsWorkerRuntimeHost;
-// Linux namespace setup uses `pre_exec`; keep that FFI inside this boundary.
-#[allow(unsafe_code)]
-mod worker_sandbox;
 #[cfg(any(target_os = "freebsd", target_os = "openbsd"))]
 pub use worker_sandbox::BsdWorkerRuntimeHost;
 #[cfg(target_os = "linux")]

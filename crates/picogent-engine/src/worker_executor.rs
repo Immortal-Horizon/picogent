@@ -193,7 +193,7 @@ impl LinuxSandboxExecutor {
             .map_err(|_| "checkpoint timed out during sandbox verification".to_owned())??;
         let worker = VerifiedWorker::current_executable()?;
         let plan = bubblewrap_checkpoint_arguments(bwrap, &worker, &workspace)?;
-        let cgroup = CgroupLease::create(limits)?;
+        let cgroup = CgroupLease::create(limits, &crate::paths::state_dir())?;
         let current_git_dir = require_checkpoint_git_dir_approval(
             &workspace_root,
             approvals.external_git_dir.as_deref(),
@@ -284,12 +284,15 @@ impl LinuxSandboxExecutor {
 
     pub(crate) async fn verify_backend(&self) -> Result<(), String> {
         self.bubblewrap().await?;
-        CgroupLease::create(WorkerLimits {
-            memory_bytes: 256 * 1024 * 1024,
-            process_count: 1,
-            timeout: Duration::from_secs(5),
-            output_bytes: 1,
-        })?
+        CgroupLease::create(
+            WorkerLimits {
+                memory_bytes: 256 * 1024 * 1024,
+                process_count: 1,
+                timeout: Duration::from_secs(5),
+                output_bytes: 1,
+            },
+            &crate::paths::state_dir(),
+        )?
         .kill_and_remove()
         .await
     }
@@ -323,7 +326,7 @@ impl LinuxSandboxExecutor {
         .ok()?;
         let bwrap = self.bubblewrap().await.ok()?;
         let plan = bubblewrap_git_status_arguments(bwrap, &workspace, &worker_cwd).ok()?;
-        let cgroup = CgroupLease::create(limits).ok()?;
+        let cgroup = CgroupLease::create(limits, &crate::paths::state_dir()).ok()?;
         let mut process = spawn_gated(plan, cgroup).await.ok()?;
         let stdin = process.take_stdin()?;
         drop(stdin);
@@ -779,7 +782,7 @@ impl LinuxSandboxExecutor {
             .await
             .map_err(|_| "formatter sandbox verification timed out".to_owned())??;
         let plan = bubblewrap_arguments(bwrap, &worker, workspace, &broker)?;
-        let cgroup = CgroupLease::create(limits)?;
+        let cgroup = CgroupLease::create(limits, &crate::paths::state_dir())?;
         let mut process = tokio::time::timeout_at(deadline, spawn_gated(plan, cgroup))
             .await
             .map_err(|_| "formatter worker startup timed out".to_owned())??;
@@ -901,7 +904,7 @@ impl LinuxSandboxExecutor {
         let worker = VerifiedWorker::current_executable()?;
         let bwrap = self.bubblewrap().await?;
         let plan = bubblewrap_shell_job_arguments(bwrap, &worker, &workspace, &broker)?;
-        let cgroup = CgroupLease::create(limits)?;
+        let cgroup = CgroupLease::create(limits, &crate::paths::state_dir())?;
         crate::worker_sandbox::verify_hardlink_write_snapshot(
             tool.as_ref(),
             context,
@@ -1550,7 +1553,7 @@ impl SandboxBackend for LinuxSandboxBackend<'_> {
                 output_bytes: requirements.output_bytes as usize,
             }
             .validate()?;
-            CgroupLease::create(limits)?.kill_and_remove().await?;
+            CgroupLease::create(limits, &crate::paths::state_dir())?.kill_and_remove().await?;
             Ok(())
         })
     }
@@ -1650,7 +1653,7 @@ impl LinuxSandboxBackend<'_> {
                 bubblewrap_mcp_arguments(bwrap, &worker, &workspace, &broker)?
             }
         };
-        let cgroup = CgroupLease::create(limits)?;
+        let cgroup = CgroupLease::create(limits, &crate::paths::state_dir())?;
         let process = spawn_gated(plan, cgroup).await?;
         let (broker_control, broker_task) =
             start_dynamic_broker(endpoint.listener.take().expect("broker listener is present"));

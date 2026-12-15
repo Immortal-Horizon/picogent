@@ -1,8 +1,9 @@
-//! Verified Linux worker sandbox primitives.
+//! Verified worker sandbox primitives shared by Picogent's platform backends.
 //!
-//! The executor may use this module only after Bubblewrap and cgroup v2
-//! controls have been verified. A Bubblewrap command plan on its own is not a
-//! sandbox; the cgroup lease must contain the gated launcher before it runs.
+//! Linux execution is fail-closed unless Bubblewrap and cgroup v2 controls are
+//! verified. A Bubblewrap command plan on its own is not a sandbox; the cgroup
+//! lease must contain the gated launcher before it runs. Workspace grants and
+//! policy helpers are also consumed by the BSD and Windows backends.
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
 use neurust::tool::worker::{McpServerSpec, WorkspaceAccess};
@@ -116,7 +117,7 @@ static NEXT_CGROUP: AtomicU64 = AtomicU64::new(1);
 /// Host-installed limits for one call, already selected from the session or
 /// scheduled-task policy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct WorkerLimits {
+pub struct WorkerLimits {
     pub memory_bytes: u64,
     pub process_count: u32,
     pub timeout: Duration,
@@ -126,11 +127,11 @@ pub(crate) struct WorkerLimits {
 impl WorkerLimits {
     /// The cgroup limit includes Bubblewrap's monitor and PID-namespace init.
     /// `process_count` remains the budget for the worker process tree itself.
-    pub(crate) fn cgroup_process_limit(self) -> u32 {
+    pub fn cgroup_process_limit(self) -> u32 {
         self.process_count.saturating_add(BUBBLEWRAP_PROCESS_OVERHEAD)
     }
 
-    pub(crate) fn validate(self) -> Result<Self, String> {
+    pub fn validate(self) -> Result<Self, String> {
         if !(MIN_MEMORY_BYTES..=MAX_MEMORY_BYTES).contains(&self.memory_bytes) {
             return Err("worker memory limit is outside 16 MiB to 16 GiB".to_owned());
         }
@@ -151,7 +152,7 @@ impl WorkerLimits {
 
 /// A daemon-verified workspace grant. Fields remain private so callers cannot
 /// substitute an arbitrary mount root after permission admission.
-pub(crate) struct WorkspaceGrant {
+pub struct WorkspaceGrant {
     root: Option<PathBuf>,
     access: WorkspaceAccess,
     external_files: Vec<ExternalPathGrant>,
@@ -163,7 +164,7 @@ pub(crate) struct WorkspaceGrant {
 
 /// Validated paths for the container executor's direct workspace bind.
 #[derive(Clone)]
-pub(crate) struct ContainerWorkspacePlan {
+pub struct ContainerWorkspacePlan {
     pub root: PathBuf,
     pub writable: bool,
     pub external_mounts: Vec<(PathBuf, PathBuf)>,
@@ -172,7 +173,7 @@ pub(crate) struct ContainerWorkspacePlan {
 
 /// Rescan every admitted write root before a worker starts and require the
 /// exact file identities captured during permission admission.
-pub(crate) fn verify_hardlink_write_snapshot(
+pub fn verify_hardlink_write_snapshot(
     tool: &dyn Tool,
     context: &ToolContext,
     input: &serde_json::Value,
@@ -217,7 +218,7 @@ fn validate_hardlink_write_snapshot(
 /// mount preserves the inode, so an MCP server could otherwise modify data
 /// reachable outside this workspace.
 #[cfg(target_os = "linux")]
-pub(crate) fn first_workspace_hardlink(root: &Path) -> Result<Option<PathBuf>, String> {
+pub fn first_workspace_hardlink(root: &Path) -> Result<Option<PathBuf>, String> {
     use std::os::unix::fs::MetadataExt;
 
     let root = root
@@ -250,7 +251,7 @@ pub(crate) fn first_workspace_hardlink(root: &Path) -> Result<Option<PathBuf>, S
 /// Find every workspace file whose inode has another hard link. A finite cap
 /// keeps warning requests bounded; exceeding it fails closed for writes.
 #[cfg(target_os = "linux")]
-pub(crate) fn workspace_hardlinks(root: &Path) -> Result<Vec<PathBuf>, String> {
+pub fn workspace_hardlinks(root: &Path) -> Result<Vec<PathBuf>, String> {
     use std::os::unix::fs::MetadataExt;
 
     const MAX_WARNINGS: usize = 64;
@@ -385,7 +386,7 @@ fn copy_formatter_workspace(source_root: &Path, scratch_root: &Path) -> Result<(
 
 impl WorkspaceGrant {
     #[cfg(target_os = "linux")]
-    pub(crate) fn external_workspace_roots(
+    pub fn external_workspace_roots(
         &self,
     ) -> Result<Vec<neurust::tool::worker::ExternalWorkspaceRoot>, String> {
         let mut roots = Vec::with_capacity(self.external_files.len());
@@ -407,7 +408,7 @@ impl WorkspaceGrant {
     }
 
     #[cfg(not(target_os = "linux"))]
-    pub(crate) fn external_workspace_roots(
+    pub fn external_workspace_roots(
         &self,
     ) -> Result<Vec<neurust::tool::worker::ExternalWorkspaceRoot>, String> {
         if self.external_files.is_empty() {
@@ -417,7 +418,7 @@ impl WorkspaceGrant {
         }
     }
 
-    pub(crate) fn from_admitted_path(
+    pub fn from_admitted_path(
         path: &Path,
         access: WorkspaceAccess,
         approved_external_paths: &[ApprovedExternalPath],
@@ -432,7 +433,7 @@ impl WorkspaceGrant {
         )
     }
 
-    pub(crate) fn from_admitted_path_with_executables(
+    pub fn from_admitted_path_with_executables(
         path: &Path,
         access: WorkspaceAccess,
         approved_external_paths: &[ApprovedExternalPath],
@@ -518,7 +519,7 @@ impl WorkspaceGrant {
     /// Build a private read-only snapshot of workspace inputs for the formatter.
     /// All writes stay in this temporary tree; the daemon applies only the
     /// formatter result for the admitted target.
-    pub(crate) fn formatter_scratch(
+    pub fn formatter_scratch(
         workspace_path: &Path,
         target: &Path,
         executables: &[PathBuf],
@@ -557,7 +558,7 @@ impl WorkspaceGrant {
         Ok((grant, target, bom, target_bytes))
     }
 
-    pub(crate) fn container_plan(&self) -> Result<ContainerWorkspacePlan, String> {
+    pub fn container_plan(&self) -> Result<ContainerWorkspacePlan, String> {
         let root = self
             .root
             .clone()
@@ -596,10 +597,7 @@ impl WorkspaceGrant {
     }
 
     #[cfg(target_os = "linux")]
-    pub(crate) fn with_checkpoint_git_dir(
-        mut self,
-        git_dir: Option<&Path>,
-    ) -> Result<Self, String> {
+    pub fn with_checkpoint_git_dir(mut self, git_dir: Option<&Path>) -> Result<Self, String> {
         let Some(git_dir) = git_dir else { return Ok(self) };
         let root = self
             .root
@@ -636,7 +634,7 @@ impl WorkspaceGrant {
     }
 
     #[cfg(not(target_os = "linux"))]
-    pub(crate) fn with_checkpoint_git_dir(self, git_dir: Option<&Path>) -> Result<Self, String> {
+    pub fn with_checkpoint_git_dir(self, git_dir: Option<&Path>) -> Result<Self, String> {
         if git_dir.is_some() {
             Err("external Git metadata mounts require the verified Linux sandbox".to_owned())
         } else {
@@ -650,7 +648,7 @@ impl WorkspaceGrant {
 /// Outside directories are usable only when the session admitted that exact
 /// directory (or one of its parents) and assigned it a mount path below
 /// `/workspace`. The worker receives only the mapped path.
-pub(crate) fn admitted_worker_cwd(
+pub fn admitted_worker_cwd(
     workspace_root: &Path,
     workdir: &Path,
     approved_external_paths: &[ApprovedExternalPath],
@@ -1007,14 +1005,14 @@ fn fixed_runtime_directory(path: &Path) -> bool {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ToolExecutionRoute {
+pub enum ToolExecutionRoute {
     Worker,
     DaemonService,
     ContainerService,
     Reject,
 }
 
-pub(crate) fn execution_route(tool: &dyn Tool, input: &serde_json::Value) -> ToolExecutionRoute {
+pub fn execution_route(tool: &dyn Tool, input: &serde_json::Value) -> ToolExecutionRoute {
     if tool.container_run_request(input).is_some() {
         ToolExecutionRoute::ContainerService
     } else if tool.runs_in_daemon_for_input(input) {
@@ -1029,11 +1027,11 @@ pub(crate) fn execution_route(tool: &dyn Tool, input: &serde_json::Value) -> Too
 }
 
 /// A verified daemon-created private Unix socket path for one execution.
-pub(crate) struct BrokerSocket(PathBuf);
+pub struct BrokerSocket(PathBuf);
 
 impl BrokerSocket {
     #[cfg(unix)]
-    pub(crate) fn verify(path: &Path) -> Result<Self, String> {
+    pub fn verify(path: &Path) -> Result<Self, String> {
         use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 
         let metadata = std::fs::symlink_metadata(path)
@@ -1056,17 +1054,17 @@ impl BrokerSocket {
     }
 
     #[cfg(not(unix))]
-    pub(crate) fn verify(_path: &Path) -> Result<Self, String> {
+    pub fn verify(_path: &Path) -> Result<Self, String> {
         Err("this worker broker transport is not available on this platform".to_owned())
     }
 }
 
 /// The running Picogent binary, canonicalized and checked before it is made
 /// executable inside a worker namespace.
-pub(crate) struct VerifiedWorker(PathBuf);
+pub struct VerifiedWorker(PathBuf);
 
 impl VerifiedWorker {
-    pub(crate) fn current_executable() -> Result<Self, String> {
+    pub fn current_executable() -> Result<Self, String> {
         let executable = std::env::current_exe()
             .map_err(|error| format!("cannot resolve Picogent executable: {error}"))?
             .canonicalize()
@@ -1102,11 +1100,11 @@ impl VerifiedWorker {
 
 /// The executable passed verification and can establish the required
 /// namespaces and mount controls on this host.
-pub(crate) struct VerifiedBubblewrap(PathBuf);
+pub struct VerifiedBubblewrap(PathBuf);
 
 /// Fixed, already validated command plan. Its fields cannot be populated by
 /// the daemon request path or any code outside this module.
-pub(crate) struct SandboxCommand {
+pub struct SandboxCommand {
     program: PathBuf,
     args: Vec<std::ffi::OsString>,
     #[cfg(target_os = "linux")]
@@ -1115,7 +1113,7 @@ pub(crate) struct SandboxCommand {
 
 #[cfg(target_os = "linux")]
 impl VerifiedBubblewrap {
-    pub(crate) async fn discover_and_verify() -> Result<Self, String> {
+    pub async fn discover_and_verify() -> Result<Self, String> {
         use std::os::unix::fs::PermissionsExt;
         use tokio::process::Command;
 
@@ -1195,7 +1193,7 @@ impl VerifiedBubblewrap {
 /// before releasing its start gate. That ordering prevents any worker code
 /// from running outside the configured memory and process ceilings.
 #[cfg(target_os = "linux")]
-pub(crate) struct CgroupLease {
+pub struct CgroupLease {
     root: PathBuf,
     path: PathBuf,
     recovery_record: PathBuf,
@@ -1205,7 +1203,7 @@ pub(crate) struct CgroupLease {
 /// attach it to its cgroup. Dropping the handle kills the process and its
 /// descendants; normal completion must call [`Self::wait_and_reap`].
 #[cfg(target_os = "linux")]
-pub(crate) struct GatedWorker {
+pub struct GatedWorker {
     child: tokio::process::Child,
     cgroup: Option<CgroupLease>,
 }
@@ -1221,7 +1219,7 @@ fn wait_cleanup_error(wait_error: &std::io::Error, cleanup: Result<(), String>) 
 }
 
 #[cfg(any(target_os = "linux", test))]
-pub(crate) fn append_cleanup_failure(
+pub fn append_cleanup_failure(
     primary: String,
     cleanup: Result<(), String>,
     operation: &str,
@@ -1234,7 +1232,7 @@ pub(crate) fn append_cleanup_failure(
 
 #[cfg(target_os = "linux")]
 impl GatedWorker {
-    pub(crate) fn abort(mut self) -> Result<(), String> {
+    pub fn abort(mut self) -> Result<(), String> {
         let mut errors = Vec::new();
         if let Some(cgroup) = self.cgroup.as_ref()
             && let Err(error) = write_cgroup_value(&cgroup.root.join("cgroup.kill"), "1")
@@ -1249,19 +1247,19 @@ impl GatedWorker {
         if errors.is_empty() { Ok(()) } else { Err(errors.join("; ")) }
     }
 
-    pub(crate) fn take_stdin(&mut self) -> Option<tokio::process::ChildStdin> {
+    pub fn take_stdin(&mut self) -> Option<tokio::process::ChildStdin> {
         self.child.stdin.take()
     }
 
-    pub(crate) fn take_stdout(&mut self) -> Option<tokio::process::ChildStdout> {
+    pub fn take_stdout(&mut self) -> Option<tokio::process::ChildStdout> {
         self.child.stdout.take()
     }
 
-    pub(crate) fn take_stderr(&mut self) -> Option<tokio::process::ChildStderr> {
+    pub fn take_stderr(&mut self) -> Option<tokio::process::ChildStderr> {
         self.child.stderr.take()
     }
 
-    pub(crate) async fn wait_and_reap(
+    pub async fn wait_and_reap(
         mut self,
         timeout: Duration,
     ) -> Result<std::process::ExitStatus, String> {
@@ -1291,7 +1289,7 @@ impl GatedWorker {
         Ok(status)
     }
 
-    pub(crate) async fn terminate_and_reap(mut self) -> Result<(), String> {
+    pub async fn terminate_and_reap(mut self) -> Result<(), String> {
         let _ = self.child.start_kill();
         let _ = self.child.wait().await;
         if let Some(cgroup) = self.cgroup.take() {
@@ -1300,7 +1298,7 @@ impl GatedWorker {
         Ok(())
     }
 
-    pub(crate) async fn wait_to_completion(mut self) -> Result<std::process::ExitStatus, String> {
+    pub async fn wait_to_completion(mut self) -> Result<std::process::ExitStatus, String> {
         let status = match self.child.wait().await {
             Ok(status) => status,
             Err(error) => {
@@ -1342,7 +1340,7 @@ impl Drop for GatedWorker {
 /// Start the already-verified Bubblewrap command behind a private gate, attach
 /// its blocked PID to the prepared resource cgroup, and only then release it.
 #[cfg(target_os = "linux")]
-pub(crate) async fn spawn_gated(
+pub async fn spawn_gated(
     command_plan: SandboxCommand,
     cgroup: CgroupLease,
 ) -> Result<GatedWorker, String> {
@@ -1437,9 +1435,9 @@ async fn cleanup_failed_spawn(
 
 #[cfg(target_os = "linux")]
 impl CgroupLease {
-    pub(crate) fn create(limits: WorkerLimits) -> Result<Self, String> {
+    pub fn create(limits: WorkerLimits, state_dir: &Path) -> Result<Self, String> {
         let limits = limits.validate()?;
-        let (root, recovery_record) = create_registered_delegated_run_root()?;
+        let (root, recovery_record) = create_registered_delegated_run_root(state_dir)?;
 
         let path = root.join("worker");
         if let Err(error) = std::fs::create_dir(&path) {
@@ -1468,7 +1466,7 @@ impl CgroupLease {
     }
 
     /// Move a launcher that is blocked on its start gate into this cgroup.
-    pub(crate) fn attach_gated_pid(&self, pid: u32) -> Result<(), String> {
+    pub fn attach_gated_pid(&self, pid: u32) -> Result<(), String> {
         if pid == 0 {
             return Err("worker launcher PID must be nonzero".to_owned());
         }
@@ -1478,7 +1476,7 @@ impl CgroupLease {
     /// Kill every descendant and remove the cgroup after the kernel reports it
     /// empty. A caller must treat timeout as a failed cleanup and keep the
     /// execution fenced.
-    pub(crate) async fn kill_and_remove(self) -> Result<(), String> {
+    pub async fn kill_and_remove(self) -> Result<(), String> {
         write_cgroup_value(&self.root.join("cgroup.kill"), "1")?;
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         loop {
@@ -1553,9 +1551,9 @@ fn delegated_cgroup_candidates() -> Result<Vec<PathBuf>, String> {
 }
 
 #[cfg(target_os = "linux")]
-fn create_registered_delegated_run_root() -> Result<(PathBuf, PathBuf), String> {
-    let marker_dir = worker_cgroup_record_dir()?;
-    let scope = worker_cgroup_scope();
+fn create_registered_delegated_run_root(state_dir: &Path) -> Result<(PathBuf, PathBuf), String> {
+    let marker_dir = worker_cgroup_record_dir_for_state_dir(state_dir)?;
+    let scope = worker_cgroup_scope_for_state_dir(state_dir);
     let mut failures = Vec::new();
     for parent in delegated_cgroup_candidates()? {
         let suffix = NEXT_CGROUP.fetch_add(1, Ordering::Relaxed);
@@ -1604,12 +1602,7 @@ fn create_registered_delegated_run_root() -> Result<(PathBuf, PathBuf), String> 
 /// Kill workers left by a previous daemon process before accepting clients.
 /// The private recovery records bind cleanup to this Picogent state directory.
 #[cfg(target_os = "linux")]
-pub(crate) async fn recover_orphaned_worker_cgroups() -> Result<usize, String> {
-    recover_orphaned_worker_cgroups_for_state_dir(&crate::paths::state_dir()).await
-}
-
-#[cfg(target_os = "linux")]
-async fn recover_orphaned_worker_cgroups_for_state_dir(state_dir: &Path) -> Result<usize, String> {
+pub async fn recover_orphaned_worker_cgroups(state_dir: &Path) -> Result<usize, String> {
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 
     let marker_dir = worker_cgroup_record_dir_for_state_dir(state_dir)?;
@@ -1767,11 +1760,6 @@ fn validate_recorded_cgroup_root(
 }
 
 #[cfg(target_os = "linux")]
-fn worker_cgroup_scope() -> String {
-    worker_cgroup_scope_for_state_dir(&crate::paths::state_dir())
-}
-
-#[cfg(target_os = "linux")]
 fn worker_cgroup_scope_for_state_dir(state_dir: &Path) -> String {
     use std::os::unix::ffi::OsStrExt;
 
@@ -1781,11 +1769,6 @@ fn worker_cgroup_scope_for_state_dir(state_dir: &Path) -> String {
         let _ = write!(scope, "{byte:02x}");
         scope
     })
-}
-
-#[cfg(target_os = "linux")]
-fn worker_cgroup_record_dir() -> Result<PathBuf, String> {
-    worker_cgroup_record_dir_for_state_dir(&crate::paths::state_dir())
 }
 
 #[cfg(target_os = "linux")]
@@ -1990,14 +1973,14 @@ fn write_cgroup_value(path: &Path, value: &str) -> Result<(), String> {
 
 #[cfg(not(target_os = "linux"))]
 impl VerifiedBubblewrap {
-    pub(crate) async fn discover_and_verify() -> Result<Self, String> {
+    pub async fn discover_and_verify() -> Result<Self, String> {
         Err("Bubblewrap worker sandbox is available only on Linux".to_owned())
     }
 }
 
 /// Build only the fixed Picogent worker command. Runtime mounts are owned by
 /// this module; tool input travels over stdin and never becomes an argument.
-pub(crate) fn bubblewrap_arguments(
+pub fn bubblewrap_arguments(
     bwrap: &VerifiedBubblewrap,
     worker: &VerifiedWorker,
     workspace: &WorkspaceGrant,
@@ -2007,7 +1990,7 @@ pub(crate) fn bubblewrap_arguments(
 }
 
 /// Build the same fixed sandbox for a long-lived shell-job runner.
-pub(crate) fn bubblewrap_shell_job_arguments(
+pub fn bubblewrap_shell_job_arguments(
     bwrap: &VerifiedBubblewrap,
     worker: &VerifiedWorker,
     workspace: &WorkspaceGrant,
@@ -2019,7 +2002,7 @@ pub(crate) fn bubblewrap_shell_job_arguments(
 /// Build the fixed launcher for one persistent MCP server. The configured
 /// executable is pinned as the only executable grant and appears at the
 /// protocol's numeric host-owned mount path.
-pub(crate) fn bubblewrap_mcp_arguments(
+pub fn bubblewrap_mcp_arguments(
     bwrap: &VerifiedBubblewrap,
     worker: &VerifiedWorker,
     workspace: &WorkspaceGrant,
@@ -2036,7 +2019,7 @@ pub(crate) fn bubblewrap_mcp_arguments(
 
 /// Validate the Linux mount paths Picogent assigns to a persistent MCP server.
 /// Neurust treats these paths as backend-owned namespace values.
-pub(crate) fn validate_mcp_namespace_paths(server: &McpServerSpec) -> Result<(), String> {
+pub fn validate_mcp_namespace_paths(server: &McpServerSpec) -> Result<(), String> {
     if server.command.first().map(String::as_str) != Some("/run/agent/executables/0") {
         return Err("Picogent MCP executable is not at its pinned runtime mount".to_owned());
     }
@@ -2062,7 +2045,7 @@ pub(crate) fn validate_mcp_namespace_paths(server: &McpServerSpec) -> Result<(),
 /// operation. Checkpoint workers receive the minimum workspace access needed
 /// by their closed operation and never receive an egress broker.
 #[cfg(target_os = "linux")]
-pub(crate) fn bubblewrap_checkpoint_arguments(
+pub fn bubblewrap_checkpoint_arguments(
     bwrap: &VerifiedBubblewrap,
     worker: &VerifiedWorker,
     workspace: &WorkspaceGrant,
@@ -2080,7 +2063,7 @@ pub(crate) fn bubblewrap_checkpoint_arguments(
 /// to an agent turn. Git and its repository config run inside the same network-
 /// isolated workspace view and cgroup controls as other workers.
 #[cfg(target_os = "linux")]
-pub(crate) fn bubblewrap_git_status_arguments(
+pub fn bubblewrap_git_status_arguments(
     bwrap: &VerifiedBubblewrap,
     workspace: &WorkspaceGrant,
     working_directory: &Path,
@@ -2359,7 +2342,7 @@ fn bubblewrap_arguments_with_entrypoint(
         args.extend([
             "--bind".into(),
             broker.0.as_os_str().into(),
-            crate::worker_broker::WORKER_BROKER_SOCKET.into(),
+            crate::WORKER_BROKER_SOCKET.into(),
         ]);
     }
     args.extend([
@@ -2396,7 +2379,7 @@ fn bubblewrap_arguments_with_entrypoint(
     })
 }
 
-pub(crate) fn validate_workspace_origin_mount(origin: &Path) -> Result<(), String> {
+pub fn validate_workspace_origin_mount(origin: &Path) -> Result<(), String> {
     if !origin.is_absolute()
         || origin.components().any(|component| {
             !matches!(component, std::path::Component::RootDir | std::path::Component::Normal(_))
@@ -2459,7 +2442,7 @@ fn append_runtime_mounts(args: &mut Vec<std::ffi::OsString>) {
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) fn find_executable(name: &str) -> Result<PathBuf, String> {
+pub fn find_executable(name: &str) -> Result<PathBuf, String> {
     let path = std::env::var_os("PATH").ok_or_else(|| "PATH is not set".to_owned())?;
     std::env::split_paths(&path)
         .map(|dir| dir.join(name))
@@ -2901,7 +2884,9 @@ mod tests {
         }
         .validate()
         .expect("integration limits are valid");
-        let cgroup = CgroupLease::create(limits).expect("delegated memory and pids cgroup");
+        let state_dir = tempfile::tempdir().expect("isolated cgroup state directory");
+        let cgroup = CgroupLease::create(limits, state_dir.path())
+            .expect("delegated memory and pids cgroup");
         let cgroup_path = cgroup.path.clone();
 
         let host_temp =
@@ -3059,7 +3044,9 @@ wait"#
         }
         .validate()
         .expect("integration limits are valid");
-        let cgroup = CgroupLease::create(limits).expect("delegated memory and pids cgroup");
+        let state_dir = tempfile::tempdir().expect("isolated cgroup state directory");
+        let cgroup = CgroupLease::create(limits, state_dir.path())
+            .expect("delegated memory and pids cgroup");
         let cgroup_path = cgroup.path.clone();
         let mut args = [
             "--die-with-parent",
@@ -3206,7 +3193,7 @@ wait"#
             Ok(ready) => ready,
             Err(error) => {
                 child.kill_and_wait();
-                let recovery = recover_orphaned_worker_cgroups_for_state_dir(state_dir.path())
+                let recovery = recover_orphaned_worker_cgroups(state_dir.path())
                     .await
                     .map_err(|cleanup| format!("; recovery failed: {cleanup}"));
                 panic!("{error}{}", recovery.err().unwrap_or_default());
@@ -3248,7 +3235,7 @@ wait"#
             "abrupt owner death must leave its durable cgroup recovery record"
         );
 
-        let recovered = recover_orphaned_worker_cgroups_for_state_dir(state_dir.path())
+        let recovered = recover_orphaned_worker_cgroups(state_dir.path())
             .await
             .expect("daemon startup recovers the orphaned worker");
         cgroup_guard.armed = false;
@@ -3302,9 +3289,12 @@ wait"#
         }
         .validate()
         .expect("child limits are valid");
-        let cgroup = CgroupLease::create(limits).expect("create orphan recovery cgroup");
+        let state_dir = std::env::var_os("PICOGENT_STATE")
+            .map(PathBuf::from)
+            .expect("parent provides isolated Picogent state directory");
+        let cgroup =
+            CgroupLease::create(limits, &state_dir).expect("create orphan recovery cgroup");
         let root = cgroup.root.clone();
-        let state_dir = crate::paths::state_dir();
         let worker = std::process::Command::new("/usr/bin/sleep")
             .arg("600")
             .stdin(std::process::Stdio::null())
@@ -3629,7 +3619,7 @@ wait"#
             Path::new("workspace/file.txt"),
             Path::new("/workspace/../../etc/passwd"),
             Path::new("/tmp/worker-file"),
-            Path::new(crate::worker_broker::WORKER_BROKER_SOCKET),
+            Path::new(crate::WORKER_BROKER_SOCKET),
         ] {
             assert!(
                 validated_external_mount_path(invalid).is_err(),
@@ -3782,11 +3772,7 @@ wait"#
             assert!(checkpoint_args.windows(3).any(|triple| {
                 triple == ["--bind", workspace.to_str().unwrap(), workspace.to_str().unwrap()]
             }));
-            assert!(
-                !checkpoint_args
-                    .iter()
-                    .any(|arg| { arg == crate::worker_broker::WORKER_BROKER_SOCKET })
-            );
+            assert!(!checkpoint_args.iter().any(|arg| { arg == crate::WORKER_BROKER_SOCKET }));
             assert!(checkpoint_args.ends_with(&[
                 linux_runtime::WORKER_EXECUTABLE.to_owned(),
                 "__checkpoint_worker".to_owned(),

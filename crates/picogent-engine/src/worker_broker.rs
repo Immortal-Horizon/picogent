@@ -4,7 +4,7 @@ use futures_util::future::BoxFuture;
 use neurust_tools::worker_runtime::{BoxedWorkerBrokerIo, WorkerBrokerConnector};
 
 /// Socket path mounted into Picogent's Linux worker network namespace.
-pub(crate) const WORKER_BROKER_SOCKET: &str = "/run/agent/broker.sock";
+pub(crate) const WORKER_BROKER_SOCKET: &str = picogent_sandbox::WORKER_BROKER_SOCKET;
 
 /// Opens the private IPC channel Picogent provisions for a worker.
 pub struct PicogentWorkerBrokerConnector;

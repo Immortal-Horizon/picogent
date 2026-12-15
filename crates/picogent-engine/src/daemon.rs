@@ -1625,7 +1625,9 @@ pub async fn serve_owned(exit_on_stdin_close: bool) -> Result<(), String> {
     let _daemon_lock = acquire_daemon_lock(parent)?;
     #[cfg(target_os = "linux")]
     {
-        let recovered = crate::worker_sandbox::recover_orphaned_worker_cgroups().await?;
+        let recovered =
+            crate::worker_sandbox::recover_orphaned_worker_cgroups(&crate::paths::state_dir())
+                .await?;
         if recovered > 0 {
             tracing::warn!(
                 target: "picogent::sandbox",
@@ -1820,7 +1822,9 @@ pub async fn serve_system() -> Result<(), String> {
     let registry = Arc::new(UserStateRegistry::new(state_root));
     #[cfg(target_os = "linux")]
     {
-        let recovered = crate::worker_sandbox::recover_orphaned_worker_cgroups().await?;
+        let recovered =
+            crate::worker_sandbox::recover_orphaned_worker_cgroups(&crate::paths::state_dir())
+                .await?;
         if recovered > 0 {
             tracing::warn!(target: "picogent::sandbox", count = recovered, "stopped worker cgroups left by a previous daemon run");
         }
