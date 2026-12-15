@@ -44,6 +44,15 @@ pub enum SandboxMode {
 
 impl SandboxMode {
     #[must_use]
+    pub const fn as_key(self) -> &'static str {
+        match self {
+            Self::Secure => "secure",
+            Self::Minimal => "minimal",
+            Self::Off => "off",
+        }
+    }
+
+    #[must_use]
     pub const fn to_neurust(self) -> neurust::permission::SandboxMode {
         match self {
             Self::Secure => neurust::permission::SandboxMode::Secure,

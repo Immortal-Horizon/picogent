@@ -2697,6 +2697,48 @@ where
                     Err(error) => ("error", serde_json::json!({"error": error})),
                 }
             }
+            "session.sandbox_modes.get" => {
+                let result = match (
+                    request.workspace.as_deref(),
+                    request.mode.as_deref(),
+                    request.session.as_deref(),
+                ) {
+                    (Some(workspace), Some(mode), Some(session_id)) => {
+                        session_sandbox_modes_in_daemon(&state, workspace, mode, session_id, None)
+                            .await
+                    }
+                    _ => Err("session.sandbox_modes.get requires workspace, mode, and session"
+                        .to_string()),
+                };
+                match result {
+                    Ok(data) => ("ok", data),
+                    Err(error) => ("error", serde_json::json!({"error": error})),
+                }
+            }
+            "session.sandbox_modes.set" => {
+                let result = match (
+                    request.workspace.as_deref(),
+                    request.mode.as_deref(),
+                    request.session.as_deref(),
+                ) {
+                    (Some(workspace), Some(mode), Some(session_id)) => {
+                        session_sandbox_modes_in_daemon(
+                            &state,
+                            workspace,
+                            mode,
+                            session_id,
+                            Some(request.data),
+                        )
+                        .await
+                    }
+                    _ => Err("session.sandbox_modes.set requires workspace, mode, and session"
+                        .to_string()),
+                };
+                match result {
+                    Ok(data) => ("ok", data),
+                    Err(error) => ("error", serde_json::json!({"error": error})),
+                }
+            }
             "checkpoint.list" | "checkpoint.create" | "checkpoint.apply" => {
                 let operation = match request.operation.as_str() {
                     "checkpoint.list" => parse_checkpoint_approvals(&request.data)
@@ -3927,6 +3969,90 @@ async fn session_shell_egress_in_daemon(
         .await
         .map_err(|error| error.to_string())?;
     serde_json::to_value(destinations).map_err(|error| error.to_string())
+}
+
+async fn session_sandbox_modes_in_daemon(
+    state: &DaemonState,
+    workspace: &str,
+    mode: &str,
+    session_id: &str,
+    update: Option<serde_json::Value>,
+) -> Result<serde_json::Value, String> {
+    let runtime = state.runtime(workspace, mode).await?;
+    session_in_workspace(&runtime, session_id)?;
+    if let Some(data) = update {
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Update {
+            modes: std::collections::BTreeMap<
+                crate::security_policy::SandboxCapability,
+                crate::security_policy::SandboxSelection,
+            >,
+        }
+        let Update { modes } = serde_json::from_value(data)
+            .map_err(|error| format!("invalid session sandbox modes: {error}"))?;
+        let policy = runtime
+            .config_walk
+            .lock()
+            .map_err(|_| "workspace security policy is unavailable".to_string())?
+            .effective_security_policy
+            .clone();
+        for (capability, selection) in &modes {
+            policy
+                .validate_sandbox_selection(*capability, *selection)
+                .map_err(|error| error.to_string())?;
+        }
+        let modes: std::collections::BTreeMap<_, _> = modes
+            .into_iter()
+            .map(|(capability, selection)| {
+                (
+                    capability.as_key().to_owned(),
+                    neurust::permission::SandboxSelection {
+                        mode: selection.mode.to_neurust(),
+                        acknowledged: selection.acknowledged,
+                    },
+                )
+            })
+            .collect();
+        runtime
+            .store
+            .set_session_sandbox_modes(session_id, modes.clone())
+            .map_err(|error| error.to_string())?;
+        runtime
+            .manager
+            .set_session_sandbox_modes(session_id, modes)
+            .await
+            .map_err(|error| error.to_string())?;
+    }
+    let stored =
+        runtime.store.session_sandbox_modes(session_id).map_err(|error| error.to_string())?;
+    let modes: std::collections::BTreeMap<_, _> = stored
+        .into_iter()
+        .map(|(key, selection)| {
+            let capability = serde_json::from_value::<crate::security_policy::SandboxCapability>(
+                serde_json::Value::String(key.clone()),
+            )
+            .map_err(|_| format!("stored unknown sandbox capability `{key}`"))?;
+            Ok((
+                capability,
+                crate::security_policy::SandboxSelection {
+                    mode: match selection.mode {
+                        neurust::permission::SandboxMode::Secure => {
+                            crate::security_policy::SandboxMode::Secure
+                        }
+                        neurust::permission::SandboxMode::Minimal => {
+                            crate::security_policy::SandboxMode::Minimal
+                        }
+                        neurust::permission::SandboxMode::Off => {
+                            crate::security_policy::SandboxMode::Off
+                        }
+                    },
+                    acknowledged: selection.acknowledged,
+                },
+            ))
+        })
+        .collect::<Result<_, String>>()?;
+    serde_json::to_value(modes).map_err(|error| error.to_string())
 }
 
 async fn session_transcript_in_daemon(
@@ -5712,6 +5838,91 @@ mod tests {
             .await
             .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn session_sandbox_modes_are_durable_acknowledged_and_ceiling_checked() {
+        let workspace = tempfile::tempdir().expect("temporary workspace");
+        let state = Arc::new(DaemonState {
+            identity: Arc::new(crate::identity::identity()),
+            owner_uid: None,
+            store: Arc::new(neurust_store::Store::memory().expect("shared store")),
+            buses: tokio::sync::Mutex::default(),
+            runtimes: tokio::sync::Mutex::default(),
+            runtime_gate: tokio::sync::RwLock::default(),
+            revoked_workspaces: tokio::sync::Mutex::default(),
+            workspace_configs: tokio::sync::Mutex::default(),
+            credential_broker: tokio::sync::Mutex::default(),
+            tasks: tokio::sync::RwLock::new(TaskSnapshot {
+                generation: 0,
+                config: crate::scheduled_tasks::TaskFile::default(),
+                last_error: None,
+            }),
+        });
+        let workspace = workspace.path().to_string_lossy().into_owned();
+        let runtime = state.runtime(&workspace, "terminal").await.expect("workspace runtime");
+        let session = runtime
+            .manager
+            .create(neurust::session::CreateOptions::default())
+            .await
+            .expect("session");
+        let modes = serde_json::json!({
+            "modes": {
+                "shell": {"mode": "minimal", "acknowledged": true}
+            }
+        });
+
+        let stored = session_sandbox_modes_in_daemon(
+            &state,
+            &workspace,
+            "terminal",
+            &session.id,
+            Some(modes),
+        )
+        .await
+        .expect("acknowledged session mode is accepted");
+        assert_eq!(stored["shell"]["mode"], "minimal");
+        assert_eq!(stored["shell"]["acknowledged"], true);
+        assert_eq!(runtime.store.session(&session.id).unwrap().unwrap().policy_generation, 1);
+
+        let error = session_sandbox_modes_in_daemon(
+            &state,
+            &workspace,
+            "terminal",
+            &session.id,
+            Some(serde_json::json!({
+                "modes": {
+                    "shell": {"mode": "off", "acknowledged": false}
+                }
+            })),
+        )
+        .await
+        .expect_err("unacknowledged weaker mode must be rejected");
+        assert!(error.contains("acknowledgement"));
+        assert_eq!(
+            runtime.store.session_sandbox_modes(&session.id).unwrap()["shell"].mode,
+            neurust::permission::SandboxMode::Minimal
+        );
+
+        runtime.config_walk.lock().unwrap().effective_security_policy.sandbox_mode_max =
+            Some(std::collections::BTreeMap::from([(
+                crate::security_policy::SandboxCapability::Shell,
+                crate::security_policy::SandboxMode::Secure,
+            )]));
+        let error = session_sandbox_modes_in_daemon(
+            &state,
+            &workspace,
+            "terminal",
+            &session.id,
+            Some(serde_json::json!({
+                "modes": {
+                    "shell": {"mode": "minimal", "acknowledged": true}
+                }
+            })),
+        )
+        .await
+        .expect_err("administrator secure ceiling must reject a weaker choice");
+        assert!(error.contains("policy does not allow"), "unexpected ceiling error: {error}");
     }
 
     #[tokio::test]
@@ -7977,6 +8188,55 @@ pub async fn set_session_shell_egress(
     )
     .await?;
     successful_data(response, "session.shell_egress.set").map(|_| ())
+}
+
+/// Read the durable per-capability sandbox selections for one session.
+pub async fn session_sandbox_modes(
+    workspace: &std::path::Path,
+    mode: &str,
+    session_id: &str,
+) -> Result<
+    std::collections::BTreeMap<
+        crate::security_policy::SandboxCapability,
+        crate::security_policy::SandboxSelection,
+    >,
+    String,
+> {
+    let response = request(
+        "session.sandbox_modes.get",
+        Some(&workspace.to_string_lossy()),
+        Some(mode),
+        None,
+        Some(session_id),
+        None,
+        serde_json::Value::Null,
+    )
+    .await?;
+    serde_json::from_value(successful_data(response, "session.sandbox_modes.get")?)
+        .map_err(|error| format!("invalid session sandbox modes response: {error}"))
+}
+
+/// Replace a session's durable per-capability sandbox selections.
+pub async fn set_session_sandbox_modes(
+    workspace: &std::path::Path,
+    mode: &str,
+    session_id: &str,
+    modes: std::collections::BTreeMap<
+        crate::security_policy::SandboxCapability,
+        crate::security_policy::SandboxSelection,
+    >,
+) -> Result<(), String> {
+    let response = request(
+        "session.sandbox_modes.set",
+        Some(&workspace.to_string_lossy()),
+        Some(mode),
+        None,
+        Some(session_id),
+        None,
+        serde_json::json!({"modes": modes}),
+    )
+    .await?;
+    successful_data(response, "session.sandbox_modes.set").map(|_| ())
 }
 
 /// List workspace checkpoints through the daemon's isolated Git worker.

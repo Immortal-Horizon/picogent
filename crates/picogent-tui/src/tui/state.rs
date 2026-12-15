@@ -2360,6 +2360,91 @@ impl App {
                     }
                 }
             }
+            "/sandbox-mode" => {
+                let Some(session_id) = self.session_id.clone() else {
+                    self.push_row(Row::Notice { text: "open a session first".into() });
+                    return;
+                };
+                if argument.is_empty() {
+                    match tokio.block_on(crate::daemon::session_sandbox_modes(
+                        &runtime.cwd,
+                        "terminal",
+                        &session_id,
+                    )) {
+                        Ok(modes) => {
+                            let capabilities = [
+                                crate::security_policy::SandboxCapability::WorkspaceFs,
+                                crate::security_policy::SandboxCapability::Shell,
+                                crate::security_policy::SandboxCapability::Mcp,
+                                crate::security_policy::SandboxCapability::Browser,
+                                crate::security_policy::SandboxCapability::Webfetch,
+                                crate::security_policy::SandboxCapability::Websearch,
+                                crate::security_policy::SandboxCapability::Container,
+                            ];
+                            let rendered = capabilities
+                                .into_iter()
+                                .map(|capability| {
+                                    let selected = modes.get(&capability);
+                                    let mode = selected
+                                        .map(|selection| selection.mode)
+                                        .unwrap_or_default();
+                                    let ack = if selected.is_some_and(|item| item.acknowledged) {
+                                        " (acknowledged)"
+                                    } else {
+                                        ""
+                                    };
+                                    format!("{}={}{}", capability.as_key(), mode.as_key(), ack)
+                                })
+                                .collect::<Vec<_>>()
+                                .join(", ");
+                            self.push_row(Row::Notice {
+                                text: format!(
+                                    "session sandbox modes: {rendered}. Set with /sandbox-mode <capability> <secure|minimal|off> [acknowledge]. Weaker choices are checked against administrator policy and the backend may still refuse unsupported controls."
+                                ),
+                            });
+                        }
+                        Err(error) => self.push_row(Row::Notice { text: error }),
+                    }
+                } else {
+                    match parse_sandbox_mode_selection(argument) {
+                        Ok((capability, selection)) => {
+                            let current = tokio.block_on(crate::daemon::session_sandbox_modes(
+                                &runtime.cwd,
+                                "terminal",
+                                &session_id,
+                            ));
+                            match current {
+                                Ok(mut modes) => {
+                                    modes.insert(capability, selection);
+                                    match tokio.block_on(crate::daemon::set_session_sandbox_modes(
+                                        &runtime.cwd,
+                                        "terminal",
+                                        &session_id,
+                                        modes,
+                                    )) {
+                                        Ok(()) => self.push_row(Row::Notice {
+                                            text: format!(
+                                                "saved {} sandbox mode for {}{}. {}",
+                                                selection.mode.as_key(),
+                                                capability.as_key(),
+                                                if selection.acknowledged {
+                                                    " with explicit acknowledgement"
+                                                } else {
+                                                    ""
+                                                },
+                                                sandbox_mode_notice(capability, selection.mode),
+                                            ),
+                                        }),
+                                        Err(error) => self.push_row(Row::Notice { text: error }),
+                                    }
+                                }
+                                Err(error) => self.push_row(Row::Notice { text: error }),
+                            }
+                        }
+                        Err(error) => self.push_row(Row::Notice { text: error }),
+                    }
+                }
+            }
             "/settings" => {
                 self.settings_index = 0;
                 self.settings_notice.clear();
@@ -4227,6 +4312,80 @@ impl App {
     }
 }
 
+fn parse_sandbox_mode_selection(
+    value: &str,
+) -> Result<
+    (crate::security_policy::SandboxCapability, crate::security_policy::SandboxSelection),
+    String,
+> {
+    let fields = value.split_whitespace().collect::<Vec<_>>();
+    if !(2..=3).contains(&fields.len()) {
+        return Err(
+            "usage: /sandbox-mode <workspace_fs|shell|mcp|browser|webfetch|websearch|container> <secure|minimal|off> [acknowledge]".into(),
+        );
+    }
+    let capability = match fields[0] {
+        "workspace_fs" => crate::security_policy::SandboxCapability::WorkspaceFs,
+        "shell" => crate::security_policy::SandboxCapability::Shell,
+        "mcp" => crate::security_policy::SandboxCapability::Mcp,
+        "browser" => crate::security_policy::SandboxCapability::Browser,
+        "webfetch" => crate::security_policy::SandboxCapability::Webfetch,
+        "websearch" => crate::security_policy::SandboxCapability::Websearch,
+        "container" => crate::security_policy::SandboxCapability::Container,
+        _ => return Err(format!("unknown sandbox capability {:?}", fields[0])),
+    };
+    let mode = match fields[1] {
+        "secure" => crate::security_policy::SandboxMode::Secure,
+        "minimal" => crate::security_policy::SandboxMode::Minimal,
+        "off" => crate::security_policy::SandboxMode::Off,
+        _ => return Err("sandbox mode must be secure, minimal, or off".into()),
+    };
+    let acknowledged = fields.get(2).copied() == Some("acknowledge");
+    if fields.len() == 3 && !acknowledged {
+        return Err("the third argument must be the word `acknowledge`".into());
+    }
+    if mode != crate::security_policy::SandboxMode::Secure && !acknowledged {
+        return Err(format!(
+            "{} mode requires explicit acknowledgement. {} Append `acknowledge` to opt in.",
+            mode.as_key(),
+            sandbox_mode_notice(capability, mode),
+        ));
+    }
+    if mode == crate::security_policy::SandboxMode::Secure && acknowledged {
+        return Err("secure mode does not take an acknowledgement argument".into());
+    }
+    Ok((capability, crate::security_policy::SandboxSelection { mode, acknowledged }))
+}
+
+fn sandbox_mode_notice(
+    capability: crate::security_policy::SandboxCapability,
+    mode: crate::security_policy::SandboxMode,
+) -> String {
+    use crate::security_policy::{SandboxCapability as Capability, SandboxMode};
+
+    match mode {
+        SandboxMode::Secure => format!(
+            "Secure mode requires the complete verified profile for {}; the backend may refuse it when unavailable.",
+            capability.as_key()
+        ),
+        SandboxMode::Off => format!(
+            "Off mode disables OS sandbox controls for {}. Only remaining daemon-side limits apply, and this backend may not implement an unsandboxed route.",
+            capability.as_key()
+        ),
+        SandboxMode::Minimal if cfg!(target_os = "freebsd") => format!(
+            "FreeBSD Capsicum does not block worker-created network sockets or enforce descendant process counts for {}.",
+            capability.as_key()
+        ),
+        SandboxMode::Minimal if cfg!(windows) && capability == Capability::Shell => {
+            "Windows direct-workspace shell workers cannot mask common secret files from the worker.".into()
+        }
+        SandboxMode::Minimal => format!(
+            "Minimal mode permits only backend-reviewed missing controls for {}; unsupported profiles still fail closed.",
+            capability.as_key()
+        ),
+    }
+}
+
 fn parse_shell_egress(value: &str) -> Result<Vec<neurust::tool::NetworkDestination>, String> {
     if value.trim().eq_ignore_ascii_case("clear") {
         return Ok(Vec::new());
@@ -4294,6 +4453,32 @@ mod shell_egress_tests {
         assert!(parse_shell_egress("example.test").is_err());
         assert!(parse_shell_egress("example.test:0").is_err());
         assert!(parse_shell_egress("clear").unwrap().is_empty());
+    }
+}
+
+#[cfg(test)]
+mod sandbox_mode_command_tests {
+    use super::parse_sandbox_mode_selection;
+    use crate::security_policy::{SandboxCapability, SandboxMode};
+
+    #[test]
+    fn weaker_session_modes_need_the_explicit_acknowledgement_word() {
+        assert!(parse_sandbox_mode_selection("shell minimal").is_err());
+        assert!(parse_sandbox_mode_selection("shell off yes").is_err());
+        let (capability, selection) =
+            parse_sandbox_mode_selection("shell minimal acknowledge").unwrap();
+        assert_eq!(capability, SandboxCapability::Shell);
+        assert_eq!(selection.mode, SandboxMode::Minimal);
+        assert!(selection.acknowledged);
+    }
+
+    #[test]
+    fn secure_mode_is_the_default_and_does_not_accept_weak_mode_ack_syntax() {
+        let (capability, selection) = parse_sandbox_mode_selection("workspace_fs secure").unwrap();
+        assert_eq!(capability, SandboxCapability::WorkspaceFs);
+        assert_eq!(selection.mode, SandboxMode::Secure);
+        assert!(!selection.acknowledged);
+        assert!(parse_sandbox_mode_selection("shell secure acknowledge").is_err());
     }
 }
 
