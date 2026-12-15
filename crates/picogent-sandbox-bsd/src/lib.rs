@@ -5,6 +5,19 @@
 
 #![cfg(any(target_os = "freebsd", target_os = "openbsd"))]
 
+/// Runtime host for Picogent's offline FreeBSD Capsicum and OpenBSD workers.
+pub struct BsdWorkerRuntimeHost;
+
+impl neurust_tools::worker_runtime::WorkerRuntimeHost for BsdWorkerRuntimeHost {
+    fn prepare_broker_network(&self) -> Result<(), String> {
+        Err("Picogent's BSD worker profiles do not provide brokered egress".into())
+    }
+
+    fn worker_workspace_root(&self) -> Option<std::path::PathBuf> {
+        Some(std::path::PathBuf::from("/workspace"))
+    }
+}
+
 #[cfg(target_os = "freebsd")]
 #[allow(unsafe_code)]
 pub mod freebsd_worker;

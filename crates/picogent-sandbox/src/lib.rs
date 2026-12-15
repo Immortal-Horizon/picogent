@@ -1,7 +1,9 @@
-//! Picogent's verified sandbox primitives shared by its platform backends.
+//! Portable Picogent sandbox service contracts and shared workspace policy.
 //!
-//! Daemon policy and user/session state stay in `picogent-engine`; this crate
-//! receives the state paths it needs and owns the platform launch mechanisms.
+//! Platform launchers live in `picogent-sandbox-linux`,
+//! `picogent-sandbox-bsd`, and `picogent-sandbox-windows`. Daemon policy and
+//! user/session state stay in `picogent-engine`; platform adapters receive the
+//! state paths and admitted grants needed for each worker.
 
 // Worker launch code contains the audited OS calls used by the sandbox backends.
 #[doc(hidden)]

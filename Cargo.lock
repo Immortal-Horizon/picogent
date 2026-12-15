@@ -2123,6 +2123,7 @@ dependencies = [
  "neurust-tools",
  "picogent-sandbox",
  "picogent-sandbox-bsd",
+ "picogent-sandbox-linux",
  "picogent-sandbox-windows",
  "serde",
  "serde_json",
@@ -2165,6 +2166,14 @@ dependencies = [
  "tempfile",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "picogent-sandbox-linux"
+version = "2.0.0"
+dependencies = [
+ "libc",
+ "neurust-tools",
 ]
 
 [[package]]

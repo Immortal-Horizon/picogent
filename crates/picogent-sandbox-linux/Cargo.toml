@@ -1,0 +1,17 @@
+[package]
+name = "picogent-sandbox-linux"
+description = "Linux runtime support for the Picogent sandbox service"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+neurust-tools.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+
+[lints]
+workspace = true

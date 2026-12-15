@@ -59,13 +59,12 @@ pub use windows_executor::WindowsSandboxExecutor;
 #[cfg(target_os = "linux")]
 mod worker_executor;
 pub use picogent_sandbox::worker_sandbox;
+#[cfg(any(target_os = "freebsd", target_os = "openbsd"))]
+pub use picogent_sandbox_bsd::BsdWorkerRuntimeHost;
+#[cfg(target_os = "linux")]
+pub use picogent_sandbox_linux::LinuxWorkerRuntimeHost;
 #[cfg(windows)]
 pub use picogent_sandbox_windows::WindowsWorkerRuntimeHost;
-#[cfg(any(target_os = "freebsd", target_os = "openbsd"))]
-pub use worker_sandbox::BsdWorkerRuntimeHost;
-#[cfg(target_os = "linux")]
-pub use worker_sandbox::LinuxWorkerRuntimeHost;
-
 /// Entry point used only by the daemon-owned container proxy mount.
 #[cfg(target_os = "linux")]
 pub async fn run_container_proxy_stdio() -> Result<i32, String> {

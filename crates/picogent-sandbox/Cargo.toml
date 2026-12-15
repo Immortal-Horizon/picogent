@@ -9,7 +9,6 @@ repository.workspace = true
 
 [dependencies]
 neurust.workspace = true
-neurust-tools.workspace = true
 serde_json.workspace = true
 tempfile = "3"
 tokio.workspace = true
@@ -21,6 +20,7 @@ sha2.workspace = true
 
 [dev-dependencies]
 futures-util.workspace = true
+neurust-tools.workspace = true
 
 [lints]
 workspace = true
