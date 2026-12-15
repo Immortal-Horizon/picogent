@@ -27,6 +27,18 @@ pub enum SandboxMode {
     Off,
 }
 
+/// A session or task's durable mode choice for one capability.
+///
+/// Weaker modes require an explicit acknowledgement at the host boundary;
+/// this value alone does not grant unavailable controls to a sandbox backend.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SandboxSelection {
+    pub mode: SandboxMode,
+    #[serde(default)]
+    pub acknowledged: bool,
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct EgressCeiling {
@@ -231,6 +243,28 @@ impl SystemSecurityPolicy {
             .is_none_or(|maximum| requested <= *maximum)
     }
 
+    /// Validate a session or task mode choice against its acknowledgement and
+    /// the effective system and user ceilings.
+    pub fn validate_sandbox_selection(
+        &self,
+        capability: SandboxCapability,
+        selection: SandboxSelection,
+    ) -> Result<(), String> {
+        if selection.mode != SandboxMode::Secure && !selection.acknowledged {
+            return Err(format!(
+                "selecting the {:?} sandbox mode for {:?} requires explicit acknowledgement",
+                selection.mode, capability
+            ));
+        }
+        if !self.allows_sandbox_mode(capability, selection.mode) {
+            return Err(format!(
+                "system or user policy does not allow the {:?} sandbox mode for {:?}",
+                selection.mode, capability
+            ));
+        }
+        Ok(())
+    }
+
     #[must_use]
     pub fn allows_tool(&self, name: &str) -> bool {
         self.allowed_tools.as_ref().is_none_or(|tools| tools.iter().any(|allowed| allowed == name))
@@ -337,7 +371,9 @@ fn valid_host(host: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{MinimumSandbox, SandboxCapability, SandboxMode, SystemSecurityPolicy};
+    use super::{
+        MinimumSandbox, SandboxCapability, SandboxMode, SandboxSelection, SystemSecurityPolicy,
+    };
     use neurust::tool::NetworkDestination;
 
     fn config(source: &str) -> toml::Value {
@@ -471,6 +507,47 @@ mod tests {
             assert!(!policy.allows_sandbox_mode(capability, SandboxMode::Minimal));
             assert!(!policy.allows_sandbox_mode(capability, SandboxMode::Off));
         }
+    }
+
+    #[test]
+    fn weaker_selection_requires_acknowledgement_and_respects_capability_ceiling() {
+        let policy = SystemSecurityPolicy::from_config(&config(
+            "[security.sandbox_mode_max]\nshell = 'minimal'\nbrowser = 'secure'\n",
+        ))
+        .unwrap();
+
+        assert!(
+            policy
+                .validate_sandbox_selection(
+                    SandboxCapability::Shell,
+                    SandboxSelection { mode: SandboxMode::Minimal, acknowledged: false },
+                )
+                .is_err()
+        );
+        assert!(
+            policy
+                .validate_sandbox_selection(
+                    SandboxCapability::Shell,
+                    SandboxSelection { mode: SandboxMode::Minimal, acknowledged: true },
+                )
+                .is_ok()
+        );
+        assert!(
+            policy
+                .validate_sandbox_selection(
+                    SandboxCapability::Browser,
+                    SandboxSelection { mode: SandboxMode::Minimal, acknowledged: true },
+                )
+                .is_err()
+        );
+        assert!(
+            policy
+                .validate_sandbox_selection(
+                    SandboxCapability::Browser,
+                    SandboxSelection { mode: SandboxMode::Secure, acknowledged: false },
+                )
+                .is_ok()
+        );
     }
 
     #[test]
