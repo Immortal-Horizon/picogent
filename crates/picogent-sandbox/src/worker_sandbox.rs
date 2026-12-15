@@ -85,8 +85,7 @@ impl ExecutableGrant {
     }
 }
 
-/// A workspace path that must be hidden inside a worker view.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Report that hard-link scanning is unavailable on non-Unix platforms.
 #[cfg(not(unix))]
 pub fn first_workspace_hardlink(_root: &Path) -> Result<Option<PathBuf>, String> {
     Err("workspace hard-link scanning is unavailable on this platform".to_owned())
