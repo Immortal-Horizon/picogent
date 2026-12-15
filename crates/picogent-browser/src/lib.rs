@@ -250,6 +250,19 @@ mod tests {
     }
 
     #[test]
+    fn public_request_accepts_only_get_and_head() {
+        for method in ["GET", "HEAD"] {
+            let input = format!(r#"{{"url":"https://example.org/","method":"{method}"}}"#);
+            assert!(serde_json::from_str::<BrowserRequest>(&input).is_ok());
+        }
+
+        for method in ["POST", "PUT", "PATCH", "DELETE", "get"] {
+            let input = format!(r#"{{"url":"https://example.org/","method":"{method}"}}"#);
+            assert!(serde_json::from_str::<BrowserRequest>(&input).is_err(), "{method}");
+        }
+    }
+
+    #[test]
     fn broker_response_and_snapshot_are_bounded() {
         let head = ResourceResponse { status: 200, headers: Vec::new(), body: Vec::new() };
         assert!(head.validate("HEAD").is_ok());
