@@ -1,6 +1,10 @@
 //! User-facing Picogent facade and command dispatcher.
 
 pub use picogent_engine::*;
+pub mod runtime {
+    pub use picogent_client::runtime::UiRuntime;
+    pub use picogent_engine::runtime::*;
+}
 pub use picogent_tui::tui;
 
 use picogent_engine::cli::Cli;

@@ -25,6 +25,7 @@ clap.workspace = true
 neurust.workspace = true
 neurust-tools.workspace = true
 picogent-engine.workspace = true
+picogent-client.workspace = true
 picogent-tui.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

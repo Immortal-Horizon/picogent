@@ -8,6 +8,7 @@ repository.workspace = true
 description = "Client-side workspace state and daemon IPC API for Picogent frontends"
 
 [dependencies]
+neurust.workspace = true
 picogent-engine.workspace = true
 
 [lints]

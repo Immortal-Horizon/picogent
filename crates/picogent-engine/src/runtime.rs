@@ -2,9 +2,8 @@
 //!
 //! [`Runtime`] is the agent runtime created and held by the daemon for each
 //! workspace. It owns the store handle, event bus, tool registry, sessions,
-//! permissions, and discovered agent assets. UI processes use [`UiRuntime`],
-//! which contains presentation state and communicates with the daemon through
-//! IPC; it does not construct an agent runtime or open the session database.
+//! permissions, and discovered agent assets. Frontend workspace state lives in
+//! `picogent-client` and communicates with the daemon through IPC.
 
 use crate::config_model::ConfigWalk;
 use crate::settings::Settings;
@@ -191,100 +190,6 @@ pub struct Runtime {
     /// became `"auto"` would leave the user hunting for a setting that reads as
     /// set and does nothing.
     pub settings_problems: Vec<String>,
-}
-
-/// Configuration and workspace metadata used by the terminal client.
-///
-/// This deliberately has no session manager, store, permission service, tool
-/// registry, provider registry, or MCP connection. Those belong to the daemon;
-/// the UI talks to it through [`crate::daemon`] RPCs.
-pub struct UiRuntime {
-    pub cwd: PathBuf,
-    pub identity: Arc<neurust::Identity>,
-    pub config_walk: std::sync::Mutex<ConfigWalk>,
-    settings: std::sync::RwLock<Settings>,
-    pub settings_problems: Vec<String>,
-    skills: std::sync::RwLock<Vec<Skill>>,
-    commands: std::sync::RwLock<Vec<Command>>,
-}
-
-impl UiRuntime {
-    /// Builds a UI-only workspace view from the daemon's redacted config.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the daemon cannot provide configuration or local
-    /// workspace metadata cannot be read.
-    pub async fn new(cwd: PathBuf) -> Result<Self, String> {
-        let identity = Arc::new(crate::identity::identity());
-        let snapshot = crate::daemon::workspace_config_snapshot(&cwd).await?;
-        let mut config_walk = ConfigWalk::load_client(&identity, &cwd)?;
-        config_walk.merge_daemon_system_layer(&snapshot, &identity)?;
-        config_walk.redact_for_presentation()?;
-        let config = config_walk.structured.clone();
-        let (settings, settings_problems) = Settings::from_config(&config);
-        let skills = discover_skills(&cwd, &cwd, &identity);
-        let commands = discover_commands(&cwd, &cwd, &identity);
-        Ok(Self {
-            cwd,
-            identity,
-            config_walk: std::sync::Mutex::new(config_walk),
-            settings: std::sync::RwLock::new(settings),
-            settings_problems,
-            skills: std::sync::RwLock::new(skills),
-            commands: std::sync::RwLock::new(commands),
-        })
-    }
-
-    #[must_use]
-    pub fn skills(&self) -> Vec<Skill> {
-        self.skills.read().unwrap_or_else(|error| error.into_inner()).clone()
-    }
-
-    #[must_use]
-    pub fn commands(&self) -> Vec<Command> {
-        self.commands.read().unwrap_or_else(|error| error.into_inner()).clone()
-    }
-
-    #[must_use]
-    pub fn settings(&self) -> Settings {
-        self.settings.read().unwrap_or_else(|error| error.into_inner()).clone()
-    }
-
-    /// Returns the latest configuration snapshot received from the daemon.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the UI config snapshot lock is unavailable.
-    pub fn config(&self) -> Result<Config, String> {
-        self.config_walk
-            .lock()
-            .map(|walk| walk.structured.clone())
-            .map_err(|_| "workspace config is unavailable".to_string())
-    }
-
-    /// Refreshes the client view after the daemon reloads workspace state.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the daemon snapshot or local metadata cannot be read.
-    pub async fn refresh(&self) -> Result<Settings, String> {
-        let snapshot = crate::daemon::workspace_config_snapshot(&self.cwd).await?;
-        let mut walk = ConfigWalk::load_client(&self.identity, &self.cwd)?;
-        walk.merge_daemon_system_layer(&snapshot, &self.identity)?;
-        walk.redact_for_presentation()?;
-        let config = walk.structured.clone();
-        let settings = Settings::from_config(&config).0;
-        let skills = discover_skills(&self.cwd, &self.cwd, &self.identity);
-        let commands = discover_commands(&self.cwd, &self.cwd, &self.identity);
-        *self.config_walk.lock().map_err(|_| "workspace config is unavailable".to_string())? = walk;
-        *self.skills.write().map_err(|_| "workspace skills are unavailable".to_string())? = skills;
-        *self.commands.write().map_err(|_| "workspace commands are unavailable".to_string())? =
-            commands;
-        *self.settings.write().map_err(|_| "UI settings are unavailable".to_string())? =
-            settings.clone();
-        Ok(settings)
-    }
 }
 
 impl Runtime {

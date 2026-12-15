@@ -15,11 +15,13 @@ pub mod daemon {
         session_cursor, session_inbox, session_revert_state, session_shell_egress,
         session_shell_jobs, session_shell_kill, session_shell_output, session_transcript, sessions,
         set_session_shell_egress, usage_report, workspace_agents, workspace_config_remove,
-        workspace_config_restore, workspace_config_set, workspace_mcp_status, workspace_reload,
+        workspace_config_restore, workspace_config_set, workspace_config_snapshot,
+        workspace_mcp_status, workspace_reload,
     };
 }
 
 /// Frontend-only workspace state. It does not open the daemon's session store.
 pub mod runtime {
-    pub use picogent_engine::runtime::UiRuntime;
+    mod ui;
+    pub use ui::UiRuntime;
 }
