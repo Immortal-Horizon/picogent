@@ -9,15 +9,18 @@ repository.workspace = true
 
 [features]
 default = []
-servo-engine = ["dep:dpi", "dep:http", "dep:servo"]
+servo-engine = ["dep:dpi", "dep:http", "dep:serde_json", "dep:servo"]
 
 [dependencies]
 serde.workspace = true
-serde_json.workspace = true
+serde_json = { workspace = true, optional = true }
 url.workspace = true
 http = { version = "1", optional = true }
 dpi = { version = "0.1", optional = true }
 servo = { version = "=0.9.0", default-features = false, features = ["bundled", "js_jit", "harfrust"], optional = true }
+
+[dev-dependencies]
+serde_json.workspace = true
 
 [lints]
 workspace = true
