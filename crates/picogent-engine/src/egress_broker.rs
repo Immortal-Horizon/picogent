@@ -248,6 +248,7 @@ mod tests {
                 host: host.to_owned(),
                 ports: vec![443],
             }],
+            sandbox_modes: Default::default(),
             allow_hardlink_writes: false,
         }
     }
@@ -363,6 +364,7 @@ mod tests {
                 host: Ipv4Addr::LOCALHOST.to_string(),
                 ports: vec![destination_port],
             }],
+            sandbox_modes: Default::default(),
             allow_hardlink_writes: false,
         };
         let execution_id = "exec_test".to_owned();

@@ -399,6 +399,9 @@ impl LinuxSandboxExecutor {
                 call_id: context.call_id.clone(),
             },
         )?;
+        if request.capabilities.sandbox_mode == neurust::permission::SandboxMode::Off {
+            return Err("Linux has no verified unsandboxed worker route".into());
+        }
         if request.capabilities.workspace != WorkspaceAccess::None {
             request.capabilities.workspace_origin = Some(
                 context
@@ -605,6 +608,7 @@ impl LinuxSandboxExecutor {
                 policy_generation: request.policy_generation,
                 capabilities: CapabilityManifest {
                     workspace: WorkspaceAccess::TargetWrite,
+                    sandbox_mode: request.capabilities.sandbox_mode,
                     workspace_origin: Some(workspace_root.clone()),
                     external_workspace_roots: Vec::new(),
                     sensitive_read_paths: Vec::new(),
@@ -866,6 +870,9 @@ impl LinuxSandboxExecutor {
                 call_id: context.call_id.clone(),
             },
         )?;
+        if request.capabilities.sandbox_mode == neurust::permission::SandboxMode::Off {
+            return Err("Linux has no verified unsandboxed background shell route".into());
+        }
         let workspace_root = context
             .workspace_root
             .canonicalize()
@@ -1157,6 +1164,7 @@ async fn start_mcp_transport(
     };
     let capabilities = CapabilityManifest {
         workspace: WorkspaceAccess::ReadWrite,
+        sandbox_mode: neurust::permission::SandboxMode::Secure,
         workspace_origin: Some(workspace_root.clone()),
         external_workspace_roots: Vec::new(),
         sensitive_read_paths: Vec::new(),
@@ -2365,6 +2373,7 @@ mod tests {
             policy_generation: 1,
             capabilities: CapabilityManifest {
                 workspace: WorkspaceAccess::ReadWrite,
+                sandbox_mode: neurust::permission::SandboxMode::Secure,
                 workspace_origin: None,
                 external_workspace_roots: Vec::new(),
                 sensitive_read_paths: Vec::new(),
@@ -2481,6 +2490,7 @@ mod tests {
             policy_generation: 1,
             capabilities: CapabilityManifest {
                 workspace: WorkspaceAccess::TargetWrite,
+                sandbox_mode: neurust::permission::SandboxMode::Secure,
                 workspace_origin: Some(workspace.path().to_path_buf()),
                 external_workspace_roots: Vec::new(),
                 sensitive_read_paths: Vec::new(),

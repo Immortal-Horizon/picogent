@@ -219,6 +219,9 @@ impl OpenBsdExecutor {
                 call_id: context.call_id.clone(),
             },
         )?;
+        if request.capabilities.sandbox_mode == neurust::permission::SandboxMode::Off {
+            return Err("OpenBSD has no verified unsandboxed worker route".into());
+        }
         let workspace_origin = context
             .workspace_root
             .canonicalize()

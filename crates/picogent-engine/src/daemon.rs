@@ -393,6 +393,9 @@ fn task_status_rows(
                 "timezone": task.schedule.timezone,
                 "next_fire_utc_ms": definition.next_fire_utc,
                 "allow_hardlink_writes": task.policy.allow_hardlink_writes,
+                "sandbox_modes": task.policy.sandbox_modes.iter()
+                    .map(|(capability, selection)| (capability.as_key(), selection))
+                    .collect::<std::collections::BTreeMap<_, _>>(),
                 "sensitive_read_tools": task.policy.tools.iter()
                     .filter(|grant| grant.allow_sensitive_reads)
                     .map(|grant| grant.name.clone())
@@ -1186,6 +1189,7 @@ impl DaemonState {
                 return Err(error);
             }
         };
+        self.validate_task_sandbox_modes(&candidate.config).await?;
         let (active_generation, _) =
             self.store.active_task_generation().map_err(|err| err.to_string())?;
         let generation = active_generation
@@ -1208,6 +1212,44 @@ impl DaemonState {
         active.config = candidate.config;
         active.last_error = None;
         Ok((generation, enabled, hardlink_override_tasks))
+    }
+
+    async fn validate_task_sandbox_modes(
+        &self,
+        candidate: &crate::scheduled_tasks::TaskFile,
+    ) -> Result<(), String> {
+        for task in candidate.tasks.iter().filter(|task| task.enabled) {
+            if task
+                .policy
+                .sandbox_modes
+                .values()
+                .all(|selection| selection.mode == crate::security_policy::SandboxMode::Secure)
+            {
+                continue;
+            }
+            let workspace = canonical_workspace_path(&task.workspace)?;
+            let snapshot = self
+                .client_config_snapshot(&workspace)
+                .await?
+                .ok_or_else(|| {
+                    format!(
+                        "task {:?} selects a weaker sandbox mode but has no validated workspace config snapshot; open the workspace and reload tasks",
+                        task.id
+                    )
+                })?;
+            let config = crate::config_model::ConfigWalk::from_client_snapshot(
+                snapshot,
+                &self.identity,
+                &workspace,
+            )?;
+            for (capability, selection) in &task.policy.sandbox_modes {
+                config
+                    .effective_security_policy
+                    .validate_sandbox_selection(*capability, *selection)
+                    .map_err(|error| format!("task {:?}: {error}", task.id))?;
+            }
+        }
+        Ok(())
     }
 
     async fn task_status(&self, source: &str) -> serde_json::Value {
@@ -1238,14 +1280,17 @@ impl DaemonState {
             self.identity.paths().config_dir.join("tasks.toml"),
             source,
         ) {
-            Ok(candidate) => {
-                match task_definitions(&candidate.config, neurust_store::store::now_ms()) {
-                    Ok(candidate_definitions) => {
-                        (!same_task_configuration(&definitions, &candidate_definitions), None)
+            Ok(candidate) => match self.validate_task_sandbox_modes(&candidate.config).await {
+                Err(error) => (true, Some(error)),
+                Ok(()) => {
+                    match task_definitions(&candidate.config, neurust_store::store::now_ms()) {
+                        Ok(candidate_definitions) => {
+                            (!same_task_configuration(&definitions, &candidate_definitions), None)
+                        }
+                        Err(error) => (true, Some(error)),
                     }
-                    Err(error) => (true, Some(error)),
                 }
-            }
+            },
             Err(error) => (true, Some(error)),
         };
         let (tasks, stored_error) = match task_status_rows(&definitions) {
@@ -5906,6 +5951,7 @@ mod tests {
                 network_default: crate::scheduled_tasks::DefaultPolicy::Deny,
                 allow_hardlink_writes: false,
                 instruction_files: vec![path_text.clone()],
+                sandbox_modes: Default::default(),
                 tools: Vec::new(),
             },
             misfire: crate::scheduled_tasks::MisfirePolicy {
@@ -5953,6 +5999,7 @@ mod tests {
                 network_default: crate::scheduled_tasks::DefaultPolicy::Deny,
                 allow_hardlink_writes: false,
                 instruction_files: vec![canonical.to_string_lossy().replace('\\', "/")],
+                sandbox_modes: Default::default(),
                 tools: Vec::new(),
             },
             misfire: crate::scheduled_tasks::MisfirePolicy {

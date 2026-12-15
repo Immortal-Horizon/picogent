@@ -156,6 +156,20 @@ impl ToolExecutor for WindowsSandboxExecutor {
                     },
                 )
                 .map_err(|error| Error::tool(tool.name(), error))?;
+            if request.capabilities.sandbox_mode == neurust::permission::SandboxMode::Off {
+                return Err(Error::tool(
+                    tool.name(),
+                    "the Windows worker backend has no verified unsandboxed worker route",
+                ));
+            }
+            if direct_workspace
+                && request.capabilities.sandbox_mode == neurust::permission::SandboxMode::Secure
+            {
+                return Err(Error::tool(
+                    tool.name(),
+                    "secure Windows shell execution cannot mask common secret files; select minimal mode and acknowledge the leak",
+                ));
+            }
             validate_egress_runtime(&request.tool.id, &request.capabilities.egress)
                 .map_err(|error| Error::tool(tool.name(), error))?;
             if direct_workspace && !request.capabilities.external_workspace_roots.is_empty() {
@@ -195,7 +209,10 @@ impl ToolExecutor for WindowsSandboxExecutor {
                 environment: Vec::new(),
                 executable_paths: Vec::new(),
                 working_directory: None,
-                allowed_unavailable_controls: if direct_workspace {
+                allowed_unavailable_controls: if direct_workspace
+                    && request.capabilities.sandbox_mode
+                        == neurust::permission::SandboxMode::Minimal
+                {
                     [SandboxControl::SecretMasking].into_iter().collect()
                 } else {
                     Default::default()
@@ -299,7 +316,9 @@ impl WindowsSandboxBackend {
             || !spec.executable_paths.is_empty()
             || spec.working_directory.is_some()
             || spec.allowed_unavailable_controls
-                != if direct_workspace {
+                != if direct_workspace
+                    && spec.capabilities.sandbox_mode == neurust::permission::SandboxMode::Minimal
+                {
                     [SandboxControl::SecretMasking].into_iter().collect()
                 } else {
                     Default::default()
@@ -815,6 +834,7 @@ mod tests {
         let root = PathBuf::from(r"C:\work");
         let capabilities = neurust::tool::worker::CapabilityManifest {
             workspace: WorkspaceAccess::ReadWrite,
+            sandbox_mode: neurust::permission::SandboxMode::Secure,
             workspace_origin: Some(root.clone()),
             external_workspace_roots: Vec::new(),
             sensitive_read_paths: Vec::new(),
@@ -850,6 +870,7 @@ mod tests {
     fn degraded_windows_attestation_discloses_missing_secret_masking() {
         let capabilities = neurust::tool::worker::CapabilityManifest {
             workspace: WorkspaceAccess::ReadWrite,
+            sandbox_mode: neurust::permission::SandboxMode::Secure,
             workspace_origin: Some(PathBuf::from(r"C:\work")),
             external_workspace_roots: Vec::new(),
             sensitive_read_paths: Vec::new(),

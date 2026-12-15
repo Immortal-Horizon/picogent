@@ -16,6 +16,21 @@ pub enum SandboxCapability {
     Container,
 }
 
+impl SandboxCapability {
+    #[must_use]
+    pub const fn as_key(self) -> &'static str {
+        match self {
+            Self::WorkspaceFs => "workspace_fs",
+            Self::Shell => "shell",
+            Self::Mcp => "mcp",
+            Self::Browser => "browser",
+            Self::Webfetch => "webfetch",
+            Self::Websearch => "websearch",
+            Self::Container => "container",
+        }
+    }
+}
+
 /// Relative strength of the isolation requested for one capability.
 /// Declaration order is used only to intersect administrator ceilings.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
@@ -25,6 +40,17 @@ pub enum SandboxMode {
     Secure,
     Minimal,
     Off,
+}
+
+impl SandboxMode {
+    #[must_use]
+    pub const fn to_neurust(self) -> neurust::permission::SandboxMode {
+        match self {
+            Self::Secure => neurust::permission::SandboxMode::Secure,
+            Self::Minimal => neurust::permission::SandboxMode::Minimal,
+            Self::Off => neurust::permission::SandboxMode::Off,
+        }
+    }
 }
 
 /// A session or task's durable mode choice for one capability.
@@ -321,6 +347,12 @@ impl SystemSecurityPolicy {
             max_memory_bytes: self.max_memory_bytes,
             max_process_count: self.max_process_count,
             require_strong_sandbox: self.minimum_sandbox == MinimumSandbox::Strong,
+            sandbox_mode_max: self.sandbox_mode_max.as_ref().map(|ceilings| {
+                ceilings
+                    .iter()
+                    .map(|(capability, mode)| (capability.as_key().to_owned(), mode.to_neurust()))
+                    .collect()
+            }),
         }
     }
 }

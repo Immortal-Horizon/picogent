@@ -332,6 +332,17 @@ impl CapsicumExecutor {
                 call_id: context.call_id.clone(),
             },
         )?;
+        match request.capabilities.sandbox_mode {
+            neurust::permission::SandboxMode::Minimal => {}
+            neurust::permission::SandboxMode::Secure => {
+                return Err(
+                    "FreeBSD Capsicum cannot provide the secure profile because worker-created network sockets and descendant process counts are not controlled; select minimal mode and acknowledge these leaks".into(),
+                );
+            }
+            neurust::permission::SandboxMode::Off => {
+                return Err("FreeBSD has no verified unsandboxed worker route".into());
+            }
+        }
         let workspace_origin = context
             .workspace_root
             .canonicalize()

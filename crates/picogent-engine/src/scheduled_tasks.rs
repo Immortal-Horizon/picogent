@@ -1,7 +1,7 @@
 //! Strict parsing for the per-user scheduled task configuration.
 
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
@@ -169,6 +169,13 @@ pub struct TaskPolicy {
     /// this task. The daemon account must have OS-level read access.
     #[serde(default)]
     pub instruction_files: Vec<String>,
+    /// Per-capability isolation selections. Weaker modes require explicit
+    /// acknowledgement and are checked against administrator ceilings on reload.
+    #[serde(default)]
+    pub sandbox_modes: BTreeMap<
+        crate::security_policy::SandboxCapability,
+        crate::security_policy::SandboxSelection,
+    >,
     #[serde(default)]
     pub tools: Vec<ToolGrant>,
 }
@@ -323,6 +330,16 @@ pub fn validate(file: &TaskFile) -> Result<(), String> {
             return Err(format!("duplicate task id {:?}", task.id));
         }
         validate_instruction_file_grants(task)?;
+        for (capability, selection) in &task.policy.sandbox_modes {
+            if selection.mode != crate::security_policy::SandboxMode::Secure
+                && !selection.acknowledged
+            {
+                return Err(format!(
+                    "task {:?} selects {:?} sandbox mode for {:?} without explicit acknowledgement",
+                    task.id, selection.mode, capability
+                ));
+            }
+        }
         if task.prompt.trim().is_empty() {
             return Err(format!("task {:?} has an empty prompt", task.id));
         }
@@ -568,6 +585,20 @@ pub fn tool_access_policy(task: &TaskDefinition) -> neurust::permission::ToolAcc
                     host: egress.host.clone(),
                     ports: egress.ports.clone(),
                 })
+            })
+            .collect(),
+        sandbox_modes: task
+            .policy
+            .sandbox_modes
+            .iter()
+            .map(|(capability, selection)| {
+                (
+                    capability.as_key().to_owned(),
+                    neurust::permission::SandboxSelection {
+                        mode: selection.mode.to_neurust(),
+                        acknowledged: selection.acknowledged,
+                    },
+                )
             })
             .collect(),
         allow_hardlink_writes: task.policy.allow_hardlink_writes,
@@ -830,6 +861,34 @@ overdue = "within_grace"
         assert_eq!(policy.egress[0].tool, "webfetch");
         assert_eq!(policy.egress[0].host, "docs.example.com");
         assert_eq!(policy.egress[0].ports, [443]);
+    }
+
+    #[test]
+    fn task_sandbox_mode_is_acknowledged_and_converted_for_the_worker_policy() {
+        let mut task = parse(VALID).expect("task parses").tasks.remove(0);
+        task.policy.sandbox_modes.insert(
+            crate::security_policy::SandboxCapability::Webfetch,
+            crate::security_policy::SandboxSelection {
+                mode: crate::security_policy::SandboxMode::Minimal,
+                acknowledged: true,
+            },
+        );
+        let policy = tool_access_policy(&task);
+        let selected = policy.sandbox_modes.get("webfetch").expect("webfetch mode propagated");
+        assert_eq!(selected.mode, neurust::permission::SandboxMode::Minimal);
+        assert!(selected.acknowledged);
+    }
+
+    #[test]
+    fn task_reload_rejects_unacknowledged_weaker_sandbox_mode() {
+        let directory = tempfile::tempdir().expect("temporary workspace");
+        let source = valid_in_workspace(directory.path()).replace(
+            "network_default = \"deny\"",
+            "network_default = \"deny\"\n\n[tasks.policy.sandbox_modes.shell]\nmode = \"minimal\"\nacknowledged = false",
+        );
+        let error = from_source("tasks.toml".into(), &source)
+            .expect_err("unacknowledged weaker mode is rejected");
+        assert!(error.contains("without explicit acknowledgement"));
     }
 
     #[test]
