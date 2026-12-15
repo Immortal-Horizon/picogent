@@ -1,0 +1,32 @@
+[package]
+name = "picogent-tui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Picogent terminal user interface"
+
+[dependencies]
+arboard.workspace = true
+base64.workspace = true
+crossterm = "0.27"
+ignore.workspace = true
+neurust.workspace = true
+neurust-store.workspace = true
+picogent-engine.workspace = true
+png.workspace = true
+ratatui = { version = "0.26", features = ["all-widgets"] }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+toml.workspace = true
+unicode-width = "0.2"
+unicode-segmentation = "1"
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints]
+workspace = true

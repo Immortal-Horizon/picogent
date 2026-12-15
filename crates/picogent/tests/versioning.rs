@@ -246,21 +246,18 @@ fn the_user_agent_carries_the_declared_version() {
 /// done again, so the guard names them rather than trusting the tree to stay
 /// put.
 #[test]
-fn the_core_is_not_built_here() {
+fn the_engine_and_tui_are_workspace_members() {
     let root = workspace_root();
     let manifest = read(&root.join("Cargo.toml"));
-    for gone in ["picogent-engine", "picogent-tools", "picogent-store"] {
+    for package in ["picogent-engine", "picogent-tui"] {
         assert!(
-            !manifest.contains(gone),
-            "the workspace manifest names {gone}, which lives in the core's repository now"
+            manifest.contains("members = [\"crates/*\"]"),
+            "the workspace must include crate packages under crates/"
         );
-    }
-    for member in declared_members(&root) {
+        let package_manifest = read(&root.join("crates").join(package).join("Cargo.toml"));
         assert!(
-            !member.contains("picogent-engine")
-                && !member.contains("picogent-tools")
-                && !member.contains("picogent-store"),
-            "the workspace still builds {member}"
+            package_manifest.contains(&format!("name = \"{package}\"")),
+            "workspace package {package} is missing or misnamed"
         );
     }
 }

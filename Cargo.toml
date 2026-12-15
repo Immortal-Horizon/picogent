@@ -19,6 +19,8 @@ description = "Picogent: a tiny, fast, agentic coding harness"
 neurust = "1.0.0"
 neurust-store = "1.0.0"
 neurust-tools = "1.0.0"
+picogent-engine = { path = "crates/picogent-engine", version = "2.0.0" }
+picogent-tui = { path = "crates/picogent-tui", version = "2.0.0" }
 
 fs2 = "0.4"
 clap = { version = "4", features = ["derive", "wrap_help"] }

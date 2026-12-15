@@ -1612,7 +1612,8 @@ fn toml_config_value(value: &Value) -> Result<TomlValue, String> {
     Ok(document)
 }
 
-pub(crate) fn toml_json_value(value: &TomlValue) -> Value {
+/// Converts a TOML value into the JSON representation used by config RPCs.
+pub fn toml_json_value(value: &TomlValue) -> Value {
     serde_json::to_value(value).expect("TOML configuration values serialize as JSON")
 }
 

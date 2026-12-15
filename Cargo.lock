@@ -2050,11 +2050,40 @@ version = "2.0.0"
 dependencies = [
  "arboard",
  "base64 0.22.1",
- "capsicum",
  "chrono",
  "chrono-tz",
  "clap",
  "crossterm",
+ "futures-util",
+ "ignore",
+ "libc",
+ "neurust",
+ "neurust-store",
+ "neurust-tools",
+ "picogent-engine",
+ "picogent-tui",
+ "png 0.17.16",
+ "ratatui",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "tokio",
+ "toml",
+ "tracing-subscriber",
+ "unicode-segmentation",
+ "unicode-width 0.2.3",
+]
+
+[[package]]
+name = "picogent-engine"
+version = "2.0.0"
+dependencies = [
+ "base64 0.22.1",
+ "capsicum",
+ "chrono",
+ "chrono-tz",
+ "clap",
  "fs2",
  "futures-util",
  "ignore",
@@ -2063,8 +2092,6 @@ dependencies = [
  "neurust",
  "neurust-store",
  "neurust-tools",
- "png 0.17.16",
- "ratatui",
  "rustix",
  "serde",
  "serde_json",
@@ -2074,10 +2101,30 @@ dependencies = [
  "toml",
  "tpt-cron-parse",
  "tracing",
- "tracing-subscriber",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "picogent-tui"
+version = "2.0.0"
+dependencies = [
+ "arboard",
+ "base64 0.22.1",
+ "crossterm",
+ "ignore",
+ "neurust",
+ "neurust-store",
+ "picogent-engine",
+ "png 0.17.16",
+ "ratatui",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "tokio",
+ "toml",
  "unicode-segmentation",
  "unicode-width 0.2.3",
- "windows-sys 0.61.2",
 ]
 
 [[package]]

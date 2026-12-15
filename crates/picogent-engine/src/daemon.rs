@@ -1602,7 +1602,8 @@ fn watch_owner_pipe(shutdown: tokio::sync::watch::Sender<bool>) -> Result<(), St
 }
 
 #[cfg(unix)]
-pub(crate) async fn serve_owned(exit_on_stdin_close: bool) -> Result<(), String> {
+/// Runs a daemon child that exits when its owning launcher disconnects.
+pub async fn serve_owned(exit_on_stdin_close: bool) -> Result<(), String> {
     use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
     use tokio::net::UnixListener;
 

@@ -86,7 +86,7 @@ fn every_handled_command_is_reachable_from_the_palette() {
         picogent::tui::ui::palette_entries().into_iter().map(|(name, _)| name).collect();
     // Read from the source rather than duplicated here, so adding a command
     // without listing it is what this test is about.
-    let source = include_str!("../src/tui/state.rs");
+    let source = include_str!("../../picogent-tui/src/tui/state.rs");
     for line in source.lines() {
         let line = line.trim();
         let Some(rest) = line.strip_prefix('"').and_then(|rest| rest.split_once('"')) else {

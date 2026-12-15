@@ -451,7 +451,7 @@ fn an_index_past_the_end_has_no_age() {
 /// checked against the function it appears in rather than merely counted.
 #[test]
 fn no_code_reaches_past_push_row_or_set_status() {
-    let source = include_str!("../src/tui/state.rs");
+    let source = include_str!("../../picogent-tui/src/tui/state.rs");
 
     for (needle, allowed) in [
         (".rows.push(", "push_row"),
