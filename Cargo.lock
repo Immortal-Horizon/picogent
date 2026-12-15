@@ -1777,7 +1777,7 @@ dependencies = [
 name = "neurust-store"
 version = "1.0.0"
 dependencies = [
- "neurust",
+ "neurust-core",
  "rand 0.9.5",
  "rusqlite",
  "serde",
@@ -1798,7 +1798,7 @@ dependencies = [
  "hyper-util",
  "ignore",
  "libc",
- "neurust",
+ "neurust-core",
  "regex",
  "reqwest",
  "rustix",
@@ -2118,9 +2118,11 @@ dependencies = [
  "keyring",
  "libc",
  "neurust",
+ "neurust-core",
  "neurust-providers",
  "neurust-store",
  "neurust-tools",
+ "picogent-sandbox-windows",
  "rustix",
  "serde",
  "serde_json",
@@ -2129,6 +2131,21 @@ dependencies = [
  "tokio",
  "toml",
  "tpt-cron-parse",
+ "tracing",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "picogent-sandbox-windows"
+version = "2.0.0"
+dependencies = [
+ "neurust",
+ "neurust-tools",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "tokio",
  "tracing",
  "windows-sys 0.61.2",
 ]

@@ -52,7 +52,7 @@ fn profile_name(workspace: &std::path::Path) -> io::Result<Vec<u16>> {
     Ok(format!("picogent.v1.{}", &digest[..40]).encode_utf16().chain(Some(0)).collect())
 }
 
-pub(crate) fn workspace_sid(workspace: &std::path::Path) -> io::Result<String> {
+pub fn workspace_sid(workspace: &std::path::Path) -> io::Result<String> {
     use windows_sys::Win32::Foundation::LocalFree;
     use windows_sys::Win32::Security::{
         Authorization::ConvertSidToStringSidW, FreeSid,
@@ -86,7 +86,7 @@ pub(crate) fn workspace_sid(workspace: &std::path::Path) -> io::Result<String> {
     value.map_err(io::Error::other)
 }
 
-pub(crate) fn register_profile(workspace: &std::path::Path) -> io::Result<String> {
+pub fn register_profile(workspace: &std::path::Path) -> io::Result<String> {
     use windows_sys::Win32::Security::{FreeSid, Isolation::CreateAppContainerProfile};
     let name = profile_name(workspace)?;
     let mut profile_sid = ptr::null_mut();
@@ -115,7 +115,7 @@ pub(crate) fn register_profile(workspace: &std::path::Path) -> io::Result<String
     workspace_sid(workspace)
 }
 
-pub(crate) fn create_worker_job(memory_bytes: u64, process_count: u32) -> io::Result<OwnedHandle> {
+pub fn create_worker_job(memory_bytes: u64, process_count: u32) -> io::Result<OwnedHandle> {
     let memory = usize::try_from(memory_bytes)
         .map_err(|_| io::Error::other("worker memory limit exceeds addressable memory"))?;
     if memory == 0 || process_count == 0 {
@@ -178,7 +178,7 @@ pub(crate) fn create_worker_job(memory_bytes: u64, process_count: u32) -> io::Re
     Ok(job)
 }
 
-pub(crate) fn verify_launch(sid: &str, workspace: &std::path::Path) -> io::Result<()> {
+pub fn verify_launch(sid: &str, workspace: &std::path::Path) -> io::Result<()> {
     use std::io::Read;
     use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
     use windows_sys::Win32::System::Threading::WaitForSingleObject;
@@ -231,10 +231,10 @@ pub(crate) fn verify_launch(sid: &str, workspace: &std::path::Path) -> io::Resul
     Ok(())
 }
 
-pub(crate) struct WindowsWorkerProcess {
+pub struct WindowsWorkerProcess {
     pub(crate) process: OwnedHandle,
     pub(crate) job: OwnedHandle,
-    pub(crate) stdin: Option<OwnedHandle>,
+    pub stdin: Option<OwnedHandle>,
     pub(crate) stdout: OwnedHandle,
     pub(crate) stderr: OwnedHandle,
     workspace_broker: Option<(OwnedHandle, OwnedHandle)>,
@@ -242,25 +242,25 @@ pub(crate) struct WindowsWorkerProcess {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum WorkspaceIsolation {
+pub enum WorkspaceIsolation {
     Brokered,
     DirectAcl,
 }
 
-pub(crate) struct WindowsWorkerLaunch {
-    pub(crate) image: std::path::PathBuf,
-    pub(crate) sid: String,
-    pub(crate) workspace: std::path::PathBuf,
-    pub(crate) access: neurust::tool::worker::WorkspaceAccess,
-    pub(crate) scratch: std::path::PathBuf,
-    pub(crate) egress_broker: bool,
-    pub(crate) memory_bytes: u64,
-    pub(crate) process_count: u32,
-    pub(crate) workspace_isolation: WorkspaceIsolation,
+pub struct WindowsWorkerLaunch {
+    pub image: std::path::PathBuf,
+    pub sid: String,
+    pub workspace: std::path::PathBuf,
+    pub access: neurust::tool::worker::WorkspaceAccess,
+    pub scratch: std::path::PathBuf,
+    pub egress_broker: bool,
+    pub memory_bytes: u64,
+    pub process_count: u32,
+    pub workspace_isolation: WorkspaceIsolation,
 }
 
 impl WindowsWorkerProcess {
-    pub(crate) fn abort(&self) -> io::Result<()> {
+    pub fn abort(&self) -> io::Result<()> {
         use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
 
         // SAFETY: `self.job` is a live owned job handle for this worker tree.
@@ -281,7 +281,7 @@ impl WindowsWorkerProcess {
         Ok(())
     }
 
-    pub(crate) fn duplicate_output_handles(&self) -> io::Result<(OwnedHandle, OwnedHandle)> {
+    pub fn duplicate_output_handles(&self) -> io::Result<(OwnedHandle, OwnedHandle)> {
         fn duplicate(handle: &OwnedHandle) -> io::Result<OwnedHandle> {
             use windows_sys::Win32::Foundation::{DUPLICATE_SAME_ACCESS, DuplicateHandle};
             use windows_sys::Win32::System::Threading::GetCurrentProcess;
@@ -311,7 +311,7 @@ impl WindowsWorkerProcess {
         Ok((duplicate(&self.stdout)?, duplicate(&self.stderr)?))
     }
 
-    pub(crate) fn start_workspace_broker(
+    pub fn start_workspace_broker(
         &mut self,
         filesystem: std::sync::Arc<dyn neurust::tool::WorkspaceFs>,
     ) -> io::Result<Option<std::thread::JoinHandle<io::Result<()>>>> {
@@ -329,7 +329,7 @@ impl WindowsWorkerProcess {
         })))
     }
 
-    pub(crate) fn take_egress_broker(&mut self) -> Option<(tokio::fs::File, tokio::fs::File)> {
+    pub fn take_egress_broker(&mut self) -> Option<(tokio::fs::File, tokio::fs::File)> {
         self.egress_broker.take().map(|(reader, writer)| {
             (
                 tokio::fs::File::from_std(std::fs::File::from(reader)),
@@ -338,7 +338,7 @@ impl WindowsWorkerProcess {
         })
     }
 
-    pub(crate) fn terminate_and_reap(self) -> io::Result<()> {
+    pub fn terminate_and_reap(self) -> io::Result<()> {
         use windows_sys::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
         use windows_sys::Win32::System::Threading::WaitForSingleObject;
 
@@ -389,9 +389,7 @@ pub(crate) fn spawn_worker(
     })
 }
 
-pub(crate) fn spawn_worker_for_image(
-    mut launch: WindowsWorkerLaunch,
-) -> io::Result<WindowsWorkerProcess> {
+pub fn spawn_worker_for_image(mut launch: WindowsWorkerLaunch) -> io::Result<WindowsWorkerProcess> {
     launch.workspace = launch.workspace.canonicalize()?;
     launch.scratch = launch.scratch.canonicalize()?;
     launch.image = launch.image.canonicalize()?;

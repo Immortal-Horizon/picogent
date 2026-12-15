@@ -60,19 +60,13 @@ pub use worker_broker::PicogentWorkerBrokerConnector;
 #[cfg(windows)]
 mod windows_executor;
 #[cfg(windows)]
-mod worker_pipe_mux;
+pub use picogent_sandbox_windows::windows_worker;
 #[cfg(windows)]
 pub use windows_executor::WindowsSandboxExecutor;
-#[cfg(windows)]
-#[allow(unsafe_code)]
-#[doc(hidden)]
-pub mod windows_worker;
 #[cfg(target_os = "linux")]
 mod worker_executor;
 #[cfg(windows)]
-mod workspace_broker;
-#[cfg(windows)]
-pub use workspace_broker::WindowsWorkerRuntimeHost;
+pub use picogent_sandbox_windows::WindowsWorkerRuntimeHost;
 // Linux namespace setup uses `pre_exec`; keep that FFI inside this boundary.
 #[allow(unsafe_code)]
 mod worker_sandbox;

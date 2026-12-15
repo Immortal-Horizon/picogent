@@ -33,7 +33,7 @@ struct StreamState {
 
 /// One side of the inherited-pipe transport. A client opens logical TCP byte
 /// streams; a server accepts them and lets the daemon broker each destination.
-pub(crate) struct WorkerPipeMux {
+pub struct WorkerPipeMux {
     role: Role,
     outgoing: mpsc::Sender<Frame>,
     streams: Arc<Mutex<HashMap<u64, StreamState>>>,
@@ -44,7 +44,7 @@ pub(crate) struct WorkerPipeMux {
 }
 
 impl WorkerPipeMux {
-    pub(crate) fn client<R, W>(reader: R, writer: W) -> Self
+    pub fn client<R, W>(reader: R, writer: W) -> Self
     where
         R: AsyncRead + Unpin + Send + 'static,
         W: AsyncWrite + Unpin + Send + 'static,
@@ -52,7 +52,7 @@ impl WorkerPipeMux {
         Self::new(reader, writer, Role::Client)
     }
 
-    pub(crate) fn server<R, W>(reader: R, writer: W) -> Self
+    pub fn server<R, W>(reader: R, writer: W) -> Self
     where
         R: AsyncRead + Unpin + Send + 'static,
         W: AsyncWrite + Unpin + Send + 'static,
@@ -98,7 +98,7 @@ impl WorkerPipeMux {
         }
     }
 
-    pub(crate) async fn open(&mut self) -> Result<DuplexStream, String> {
+    pub async fn open(&mut self) -> Result<DuplexStream, String> {
         if !matches!(self.role, Role::Client) {
             return Err("only the egress-pipe client can open streams".into());
         }
@@ -112,7 +112,7 @@ impl WorkerPipeMux {
         Ok(stream)
     }
 
-    pub(crate) async fn accept(&mut self) -> Result<Option<DuplexStream>, String> {
+    pub async fn accept(&mut self) -> Result<Option<DuplexStream>, String> {
         if !matches!(self.role, Role::Server) {
             return Err("only the egress-pipe server can accept streams".into());
         }

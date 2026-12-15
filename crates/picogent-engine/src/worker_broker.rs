@@ -38,14 +38,19 @@ impl WorkerBrokerConnector for PicogentWorkerBrokerConnector {
                 use std::sync::OnceLock;
                 use tokio::sync::Mutex;
 
-                static MUX: OnceLock<Result<Mutex<crate::worker_pipe_mux::WorkerPipeMux>, String>> =
-                    OnceLock::new();
+                static MUX: OnceLock<
+                    Result<Mutex<picogent_sandbox_windows::worker_pipe_mux::WorkerPipeMux>, String>,
+                > = OnceLock::new();
                 let mux = MUX.get_or_init(|| {
                     let read = inherited_pipe_handle("PICOGENT_EGRESS_READ_HANDLE")?;
                     let write = inherited_pipe_handle("PICOGENT_EGRESS_WRITE_HANDLE")?;
                     let read = tokio::fs::File::from_std(std::fs::File::from(read));
                     let write = tokio::fs::File::from_std(std::fs::File::from(write));
-                    Ok(Mutex::new(crate::worker_pipe_mux::WorkerPipeMux::client(read, write)))
+                    Ok(Mutex::new(
+                        picogent_sandbox_windows::worker_pipe_mux::WorkerPipeMux::client(
+                            read, write,
+                        ),
+                    ))
                 });
                 let mux = mux.as_ref().map_err(|error| error.clone())?;
                 let stream = mux.lock().await.open().await?;

@@ -45,7 +45,7 @@ struct WindowsSandboxBackend {
 
 struct WindowsSandboxedWorker {
     attestation: SandboxAttestation,
-    process: Option<crate::windows_worker::WindowsWorkerProcess>,
+    process: Option<picogent_sandbox_windows::windows_worker::WindowsWorkerProcess>,
     scratch: Option<tempfile::TempDir>,
     broker: Option<std::thread::JoinHandle<io::Result<()>>>,
     egress_broker: Option<tokio::task::JoinHandle<Result<(), String>>>,
@@ -70,12 +70,14 @@ impl WindowsSandboxExecutor {
 
     pub(crate) async fn verify_backend(&self) -> Result<(), String> {
         let limits = limits(256 * 1024 * 1024, 1, 30_000, 64 * 1024)?;
-        let job =
-            crate::windows_worker::create_worker_job(limits.memory_bytes, limits.process_count)
-                .map_err(|error| format!("Windows job limits are unavailable: {error}"))?;
+        let job = picogent_sandbox_windows::windows_worker::create_worker_job(
+            limits.memory_bytes,
+            limits.process_count,
+        )
+        .map_err(|error| format!("Windows job limits are unavailable: {error}"))?;
         drop(job);
         let workspace = tempfile::tempdir().map_err(|error| error.to_string())?;
-        crate::windows_worker::workspace_sid(workspace.path())
+        picogent_sandbox_windows::windows_worker::workspace_sid(workspace.path())
             .map_err(|error| format!("AppContainer identity support is unavailable: {error}"))?;
         tracing::debug!(
             target: "picogent::sandbox",
@@ -341,16 +343,16 @@ impl WindowsSandboxBackend {
             spec.capabilities.timeout_ms,
             spec.capabilities.output_bytes,
         )?;
-        let sid = crate::windows_worker::workspace_sid(&canonical_root)
+        let sid = picogent_sandbox_windows::windows_worker::workspace_sid(&canonical_root)
             .map_err(|error| format!("cannot derive the AppContainer identity: {error}"))?;
         let scratch = worker_scratch(&sid)?;
         let workspace_isolation = if direct_workspace {
-            crate::windows_worker::WorkspaceIsolation::DirectAcl
+            picogent_sandbox_windows::windows_worker::WorkspaceIsolation::DirectAcl
         } else {
-            crate::windows_worker::WorkspaceIsolation::Brokered
+            picogent_sandbox_windows::windows_worker::WorkspaceIsolation::Brokered
         };
-        let process = crate::windows_worker::spawn_worker_for_image(
-            crate::windows_worker::WindowsWorkerLaunch {
+        let process = picogent_sandbox_windows::windows_worker::spawn_worker_for_image(
+            picogent_sandbox_windows::windows_worker::WindowsWorkerLaunch {
                 image: approved_image,
                 sid,
                 workspace: canonical_root,
@@ -395,7 +397,7 @@ impl SandboxedWorker for WindowsSandboxedWorker {
         let process = self
             .process
             .as_ref()
-            .map(crate::windows_worker::WindowsWorkerProcess::abort)
+            .map(picogent_sandbox_windows::windows_worker::WindowsWorkerProcess::abort)
             .transpose()
             .map(|_| ())
             .map_err(|error| format!("cannot abort Windows worker tree: {error}"));
@@ -448,7 +450,9 @@ impl SandboxedWorker for WindowsSandboxedWorker {
                 let (reader, writer) = process
                     .take_egress_broker()
                     .ok_or("Windows worker egress pipes are unavailable")?;
-                let mux = crate::worker_pipe_mux::WorkerPipeMux::server(reader, writer);
+                let mux = picogent_sandbox_windows::worker_pipe_mux::WorkerPipeMux::server(
+                    reader, writer,
+                );
                 let policy = neurust::permission::ToolAccessPolicy {
                     egress: destinations
                         .iter()
@@ -702,7 +706,7 @@ fn validate_egress_runtime(
 }
 
 async fn serve_windows_egress(
-    mut mux: crate::worker_pipe_mux::WorkerPipeMux,
+    mut mux: picogent_sandbox_windows::worker_pipe_mux::WorkerPipeMux,
     policy: neurust::permission::ToolAccessPolicy,
     tool: String,
     execution_id: String,
@@ -928,7 +932,10 @@ mod tests {
         let (daemon_to_worker, worker_from_daemon) = tokio::io::duplex(4096);
         let (worker_to_daemon, daemon_from_worker) = tokio::io::duplex(4096);
         let broker = tokio::spawn(serve_windows_egress(
-            crate::worker_pipe_mux::WorkerPipeMux::server(worker_to_daemon, daemon_to_worker),
+            picogent_sandbox_windows::worker_pipe_mux::WorkerPipeMux::server(
+                worker_to_daemon,
+                daemon_to_worker,
+            ),
             neurust::permission::ToolAccessPolicy {
                 egress: vec![neurust::permission::EgressGrant {
                     tool: "shell".into(),
@@ -941,8 +948,10 @@ mod tests {
             "exec_pipe_test".into(),
             7,
         ));
-        let mut worker_mux =
-            crate::worker_pipe_mux::WorkerPipeMux::client(worker_from_daemon, daemon_from_worker);
+        let mut worker_mux = picogent_sandbox_windows::worker_pipe_mux::WorkerPipeMux::client(
+            worker_from_daemon,
+            daemon_from_worker,
+        );
         let mut stream = worker_mux.open().await.unwrap();
         let open = neurust::tool::worker::EgressOpenRequest {
             protocol: neurust::tool::worker::PROTOCOL_VERSION,

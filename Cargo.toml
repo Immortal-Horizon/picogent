@@ -17,12 +17,14 @@ description = "Picogent: a tiny, fast, agentic coding harness"
 [workspace.dependencies]
 # The core crates are published together at the same version.
 neurust = "1.0.0"
+neurust-core = "1.0.0"
 neurust-providers = "1.0.0"
 neurust-store = "1.0.0"
 neurust-tools = "1.0.0"
 picogent-engine = { path = "crates/picogent-engine", version = "2.0.0" }
 picogent-client = { path = "crates/picogent-client", version = "2.0.0" }
 picogent-tui = { path = "crates/picogent-tui", version = "2.0.0" }
+picogent-sandbox-windows = { path = "crates/picogent-sandbox-windows", version = "2.0.0" }
 
 fs2 = "0.4"
 clap = { version = "4", features = ["derive", "wrap_help"] }
