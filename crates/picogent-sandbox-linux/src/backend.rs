@@ -1,8 +1,72 @@
 //! Linux Bubblewrap and cgroup v2 sandbox primitives.
 
-use super::*;
-use neurust::tool::worker::McpServerSpec;
+use neurust::tool::worker::{McpServerSpec, WorkspaceAccess};
+use picogent_sandbox::worker_sandbox::*;
+use sha2::{Digest, Sha256};
+use std::fs::File;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+#[cfg(test)]
+const MAX_PROCESS_COUNT: u32 = 256;
+#[cfg(test)]
+const MAX_CGROUP_PROCESS_COUNT: u32 = MAX_PROCESS_COUNT + 2;
+mod linux_runtime {
+    pub const DIRECTORY: &str = "/run/agent";
+    pub const WORKER_EXECUTABLE: &str = "/run/agent/worker";
+}
+
+fn protected_runtime_path(path: &Path) -> bool {
+    ["/usr", "/bin", "/sbin", "/lib", "/lib64", "/etc", "/opt", "/proc", "/dev", "/run"]
+        .iter()
+        .any(|root| path.starts_with(root))
+}
+
+fn fixed_runtime_directory(path: &Path) -> bool {
+    ["/etc", "/etc/ssl", "/opt", "/workspace", "/run", "/run/agent", "/tmp", "/proc", "/dev"]
+        .iter()
+        .any(|directory| path == Path::new(directory))
+}
+
+/// Validate a host workspace root before Bubblewrap exposes it in a worker.
+pub fn validate_workspace_origin_mount(origin: &Path) -> Result<(), String> {
+    const RESERVED: &[&str] = &[
+        "/usr",
+        "/bin",
+        "/sbin",
+        "/lib",
+        "/lib64",
+        "/etc",
+        "/opt",
+        "/proc",
+        "/dev",
+        "/run",
+        "/tmp",
+        "/workspace",
+    ];
+    if !origin.is_absolute()
+        || origin.components().any(|component| {
+            !matches!(component, std::path::Component::RootDir | std::path::Component::Normal(_))
+        })
+        || origin == Path::new("/")
+        || RESERVED.iter().any(|reserved| {
+            let reserved = Path::new(reserved);
+            (reserved != Path::new("/tmp") && origin.starts_with(reserved))
+                || reserved.starts_with(origin)
+        })
+    {
+        return Err(format!(
+            "workspace origin {} overlaps a reserved worker mount",
+            origin.display()
+        ));
+    }
+    Ok(())
+}
+
+pub fn cgroup_process_limit(limits: WorkerLimits) -> u32 {
+    limits.process_count.saturating_add(2)
+}
 
 static NEXT_CGROUP: AtomicU64 = AtomicU64::new(1);
 
@@ -87,8 +151,61 @@ pub struct VerifiedBubblewrap(PathBuf);
 pub struct SandboxCommand {
     program: PathBuf,
     args: Vec<std::ffi::OsString>,
-    #[cfg(target_os = "linux")]
     inherited_fds: Vec<std::os::fd::RawFd>,
+    _pinned_files: PinnedWorkspaceFiles,
+}
+
+#[derive(Default)]
+struct PinnedWorkspaceFiles {
+    external: Vec<File>,
+    executables: Vec<File>,
+}
+
+impl PinnedWorkspaceFiles {
+    fn for_grant(workspace: &WorkspaceGrant) -> Result<Self, String> {
+        let external = workspace
+            .external_path_grants()
+            .iter()
+            .map(|grant| pin_path(grant.source_path(), false))
+            .collect::<Result<Vec<_>, _>>()?;
+        let executables = workspace
+            .executable_grants()
+            .iter()
+            .map(|grant| pin_path(grant.path(), true))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(Self { external, executables })
+    }
+
+    fn raw_fds(&self) -> Vec<std::os::fd::RawFd> {
+        use std::os::fd::AsRawFd;
+
+        self.external.iter().chain(&self.executables).map(AsRawFd::as_raw_fd).collect()
+    }
+}
+
+fn pin_path(path: &Path, executable: bool) -> Result<File, String> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+
+    let before = std::fs::metadata(path)
+        .map_err(|error| format!("cannot inspect sandbox grant {}: {error}", path.display()))?;
+    if !before.is_file() && !before.is_dir() {
+        return Err(format!("sandbox grant {} is not a regular file or directory", path.display()));
+    }
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_PATH | libc::O_CLOEXEC | libc::O_NOFOLLOW)
+        .open(path)
+        .map_err(|error| format!("cannot pin sandbox grant {}: {error}", path.display()))?;
+    let opened = file.metadata().map_err(|error| {
+        format!("cannot inspect pinned sandbox grant {}: {error}", path.display())
+    })?;
+    if (opened.dev(), opened.ino()) != (before.dev(), before.ino()) {
+        return Err(format!("sandbox grant {} changed while being pinned", path.display()));
+    }
+    if executable && (!opened.is_file() || opened.permissions().mode() & 0o111 == 0) {
+        return Err(format!("approved executable {} is not executable", path.display()));
+    }
+    Ok(file)
 }
 
 #[cfg(target_os = "linux")]
@@ -432,7 +549,7 @@ impl CgroupLease {
             require_cgroup_file(&path, "pids.max")?;
             require_cgroup_file(&path, "cgroup.kill")?;
             write_cgroup_value(&path.join("memory.max"), &limits.memory_bytes.to_string())?;
-            write_cgroup_value(&path.join("pids.max"), &limits.cgroup_process_limit().to_string())?;
+            write_cgroup_value(&path.join("pids.max"), &cgroup_process_limit(limits).to_string())?;
             write_cgroup_value(&path.join("memory.oom.group"), "1")?;
             Ok::<(), String>(())
         })();
@@ -988,10 +1105,10 @@ pub fn bubblewrap_mcp_arguments(
     workspace: &WorkspaceGrant,
     broker: &BrokerSocket,
 ) -> Result<SandboxCommand, String> {
-    if workspace.executable_files.len() != 1 {
+    if workspace.executable_grants().len() != 1 {
         return Err("MCP worker requires exactly one pinned server executable".to_owned());
     }
-    if workspace.access != WorkspaceAccess::ReadWrite || workspace.root.is_none() {
+    if workspace.access() != WorkspaceAccess::ReadWrite || workspace.root().is_none() {
         return Err("MCP worker requires a read-write workspace grant".to_owned());
     }
     bubblewrap_arguments_with_entrypoint(bwrap, worker, workspace, Some(broker), "__mcp_worker")
@@ -1000,7 +1117,8 @@ pub fn bubblewrap_mcp_arguments(
 /// Validate the Linux mount paths Picogent assigns to a persistent MCP server.
 /// Neurust treats these paths as backend-owned namespace values.
 pub fn validate_mcp_namespace_paths(server: &McpServerSpec) -> Result<(), String> {
-    if server.command.first().map(String::as_str) != Some("/run/agent/executables/0") {
+    let executable = Path::new(crate::EXECUTABLES_DIRECTORY).join("0");
+    if server.command.first().map(Path::new) != Some(executable.as_path()) {
         return Err("Picogent MCP executable is not at its pinned runtime mount".to_owned());
     }
     let valid_cwd = server.cwd.as_deref().is_some_and(|cwd| {
@@ -1030,10 +1148,10 @@ pub fn bubblewrap_checkpoint_arguments(
     worker: &VerifiedWorker,
     workspace: &WorkspaceGrant,
 ) -> Result<SandboxCommand, String> {
-    if workspace.access == WorkspaceAccess::None || workspace.root.is_none() {
+    if workspace.access() == WorkspaceAccess::None || workspace.root().is_none() {
         return Err("checkpoint worker requires workspace access".to_owned());
     }
-    if workspace.executable_files.len() != 1 {
+    if workspace.executable_grants().len() != 1 {
         return Err("checkpoint worker requires exactly one pinned Git executable".to_owned());
     }
     bubblewrap_arguments_with_entrypoint(bwrap, worker, workspace, None, "__checkpoint_worker")
@@ -1050,12 +1168,13 @@ pub fn bubblewrap_git_status_arguments(
 ) -> Result<SandboxCommand, String> {
     use std::os::fd::AsRawFd;
 
-    if workspace.access != WorkspaceAccess::ReadOnly || workspace.root.is_none() {
+    if workspace.access() != WorkspaceAccess::ReadOnly || workspace.root().is_none() {
         return Err("Git status requires a read-only workspace grant".to_owned());
     }
-    if workspace.executable_files.len() != 1 {
+    if workspace.executable_grants().len() != 1 {
         return Err("Git status requires exactly one pinned executable".to_owned());
     }
+    let pinned = PinnedWorkspaceFiles::for_grant(workspace)?;
     let mut components = working_directory.components();
     let rooted_at_workspace = matches!(components.next(), Some(std::path::Component::RootDir))
         && matches!(
@@ -1089,19 +1208,19 @@ pub fn bubblewrap_git_status_arguments(
     .map(Into::into)
     .collect();
     append_runtime_mounts(&mut args);
-    let root = workspace.root.as_ref().expect("validated workspace root");
+    let root = workspace.root().expect("validated workspace root");
     args.extend([
         "--ro-bind".into(),
         root.as_os_str().to_owned(),
         "/workspace".into(),
         "--dir".into(),
-        linux_runtime::EXECUTABLES_DIRECTORY.into(),
+        crate::EXECUTABLES_DIRECTORY.into(),
         "--ro-bind-fd".into(),
-        workspace.executable_files[0].source.as_raw_fd().to_string().into(),
-        workspace.executable_files[0].mount_path.as_os_str().to_owned(),
+        pinned.executables[0].as_raw_fd().to_string().into(),
+        Path::new(crate::EXECUTABLES_DIRECTORY).join("0").into_os_string(),
     ]);
-    for secret in &workspace.sensitive_files {
-        args.extend(["--ro-bind".into(), "/dev/null".into(), secret.path.as_os_str().to_owned()]);
+    for secret in workspace.sensitive_mounts() {
+        args.extend(["--ro-bind".into(), "/dev/null".into(), secret.path().as_os_str().to_owned()]);
     }
     args.extend([
         "--setenv".into(),
@@ -1127,7 +1246,7 @@ pub fn bubblewrap_git_status_arguments(
         "--".into(),
     ]);
     args.extend([
-        workspace.executable_files[0].mount_path.as_os_str().to_owned(),
+        Path::new(crate::EXECUTABLES_DIRECTORY).join("0").into_os_string(),
         "-C".into(),
         working_directory.as_os_str().to_owned(),
         "-c".into(),
@@ -1141,11 +1260,8 @@ pub fn bubblewrap_git_status_arguments(
     Ok(SandboxCommand {
         program: bwrap.0.clone(),
         args,
-        inherited_fds: workspace
-            .executable_files
-            .iter()
-            .map(|grant| grant.source.as_raw_fd())
-            .collect(),
+        inherited_fds: vec![pinned.executables[0].as_raw_fd()],
+        _pinned_files: pinned,
     })
 }
 
@@ -1157,6 +1273,7 @@ fn bubblewrap_arguments_with_entrypoint(
     entrypoint: &str,
 ) -> Result<SandboxCommand, String> {
     let broker = broker.map(|broker| BrokerSocket::verify(&broker.0)).transpose()?;
+    let pinned = PinnedWorkspaceFiles::for_grant(workspace)?;
 
     let mut args: Vec<std::ffi::OsString> = [
         "--die-with-parent",
@@ -1184,7 +1301,7 @@ fn bubblewrap_arguments_with_entrypoint(
         worker.0.as_os_str().into(),
         linux_runtime::WORKER_EXECUTABLE.into(),
     ]);
-    match (workspace.access, workspace.root.as_ref()) {
+    match (workspace.access(), workspace.root()) {
         (WorkspaceAccess::ReadOnly, Some(root)) => {
             args.extend(["--ro-bind".into(), root.as_os_str().into(), "/workspace".into()])
         }
@@ -1200,9 +1317,8 @@ fn bubblewrap_arguments_with_entrypoint(
         _ => return Err("workspace grant does not match its resolved path".to_owned()),
     }
     let workspace_origin = workspace
-        .root
-        .as_deref()
-        .filter(|_| workspace.access != WorkspaceAccess::None)
+        .root()
+        .filter(|_| workspace.access() != WorkspaceAccess::None)
         .map(Path::to_path_buf);
     if let Some(origin) = workspace_origin.as_deref()
         && origin != Path::new("/workspace")
@@ -1212,29 +1328,30 @@ fn bubblewrap_arguments_with_entrypoint(
         append_mount_parent_directories(&mut args, origin, &mut created_directories);
         args.extend(["--dir".into(), origin.as_os_str().into()]);
         let bind_flag =
-            if workspace.access == WorkspaceAccess::ReadOnly { "--ro-bind" } else { "--bind" };
+            if workspace.access() == WorkspaceAccess::ReadOnly { "--ro-bind" } else { "--bind" };
         args.extend([bind_flag.into(), origin.as_os_str().into(), origin.as_os_str().into()]);
     }
     #[cfg(target_os = "linux")]
     {
         use std::os::fd::AsRawFd;
 
-        if !workspace.executable_files.is_empty() {
-            args.extend(["--dir".into(), "/run/agent/executables".into()]);
+        if !workspace.executable_grants().is_empty() {
+            args.extend(["--dir".into(), crate::EXECUTABLES_DIRECTORY.into()]);
         }
-        for grant in &workspace.executable_files {
+        for (index, _) in workspace.executable_grants().iter().enumerate() {
+            let mount_path = Path::new(crate::EXECUTABLES_DIRECTORY).join(index.to_string());
             args.extend([
                 "--ro-bind-fd".into(),
-                grant.source.as_raw_fd().to_string().into(),
-                grant.mount_path.as_os_str().into(),
+                pinned.executables[index].as_raw_fd().to_string().into(),
+                mount_path.as_os_str().into(),
             ]);
         }
         let mut created_directories = std::collections::HashSet::new();
-        for grant in &workspace.external_files {
-            let mut ancestors = grant.mount_path.ancestors().collect::<Vec<_>>();
+        for (index, grant) in workspace.external_path_grants().iter().enumerate() {
+            let mut ancestors = grant.mount_path().ancestors().collect::<Vec<_>>();
             ancestors.reverse();
             for ancestor in
-                ancestors.into_iter().skip(1).take_while(|path| *path != grant.mount_path)
+                ancestors.into_iter().skip(1).take_while(|path| *path != grant.mount_path())
             {
                 if !protected_runtime_path(ancestor)
                     && !fixed_runtime_directory(ancestor)
@@ -1243,21 +1360,21 @@ fn bubblewrap_arguments_with_entrypoint(
                     args.extend(["--dir".into(), ancestor.as_os_str().into()]);
                 }
             }
-            let bind_flag = if workspace.access == WorkspaceAccess::ReadWrite {
+            let bind_flag = if workspace.access() == WorkspaceAccess::ReadWrite {
                 "--bind-fd"
             } else {
                 "--ro-bind-fd"
             };
             args.extend([
                 bind_flag.into(),
-                grant.source.as_raw_fd().to_string().into(),
-                grant.mount_path.as_os_str().into(),
+                pinned.external[index].as_raw_fd().to_string().into(),
+                grant.mount_path().as_os_str().into(),
             ]);
-            if grant.source_path != grant.mount_path {
-                let mut ancestors = grant.source_path.ancestors().collect::<Vec<_>>();
+            if grant.source_path() != grant.mount_path() {
+                let mut ancestors = grant.source_path().ancestors().collect::<Vec<_>>();
                 ancestors.reverse();
                 for ancestor in
-                    ancestors.into_iter().skip(1).take_while(|path| *path != grant.source_path)
+                    ancestors.into_iter().skip(1).take_while(|path| *path != grant.source_path())
                 {
                     if !protected_runtime_path(ancestor)
                         && !fixed_runtime_directory(ancestor)
@@ -1268,45 +1385,45 @@ fn bubblewrap_arguments_with_entrypoint(
                 }
                 args.extend([
                     bind_flag.into(),
-                    grant.source.as_raw_fd().to_string().into(),
-                    grant.source_path.as_os_str().into(),
+                    pinned.external[index].as_raw_fd().to_string().into(),
+                    grant.source_path().as_os_str().into(),
                 ]);
             }
             if let Some(origin) = workspace_origin.as_deref()
-                && grant.mount_path.starts_with(Path::new("/workspace"))
+                && grant.mount_path().starts_with(Path::new("/workspace"))
             {
                 let relative = grant
-                    .mount_path
+                    .mount_path()
                     .strip_prefix(Path::new("/workspace"))
                     .map_err(|_| "external worker mount is outside /workspace".to_owned())?;
                 if !relative.as_os_str().is_empty() {
                     let origin_mount = origin.join(relative);
                     args.extend([
                         bind_flag.into(),
-                        grant.source.as_raw_fd().to_string().into(),
+                        pinned.external[index].as_raw_fd().to_string().into(),
                         origin_mount.as_os_str().into(),
                     ]);
                 }
             }
         }
     }
-    for secret in &workspace.sensitive_files {
+    for secret in workspace.sensitive_mounts() {
         if workspace
-            .approved_sensitive_paths
+            .approved_sensitive_paths()
             .iter()
-            .any(|approved| secret.path == Path::new("/workspace").join(approved))
+            .any(|approved| secret.path() == Path::new("/workspace").join(approved))
         {
             continue;
         }
-        args.extend(["--ro-bind".into(), "/dev/null".into(), secret.path.as_os_str().into()]);
-        for grant in &workspace.external_files {
-            let Ok(relative) = secret.path.strip_prefix(&grant.mount_path) else { continue };
-            let external_secret = grant.source_path.join(relative);
+        args.extend(["--ro-bind".into(), "/dev/null".into(), secret.path().as_os_str().into()]);
+        for grant in workspace.external_path_grants() {
+            let Ok(relative) = secret.path().strip_prefix(&grant.mount_path()) else { continue };
+            let external_secret = grant.source_path().join(relative);
             args.extend(["--ro-bind".into(), "/dev/null".into(), external_secret.into()]);
         }
         if let Some(origin) = workspace_origin.as_deref() {
             let relative = secret
-                .path
+                .path()
                 .strip_prefix(Path::new("/workspace"))
                 .map_err(|_| "sensitive worker mount is outside /workspace".to_owned())?;
             if !relative.as_os_str().is_empty() {
@@ -1336,49 +1453,13 @@ fn bubblewrap_arguments_with_entrypoint(
         "PATH".into(),
         "/usr/bin".into(),
         "--chdir".into(),
-        if workspace.access == WorkspaceAccess::None { "/tmp" } else { "/workspace" }.into(),
+        if workspace.access() == WorkspaceAccess::None { "/tmp" } else { "/workspace" }.into(),
         "--".into(),
         linux_runtime::WORKER_EXECUTABLE.into(),
         entrypoint.into(),
     ]);
-    #[cfg(target_os = "linux")]
-    let inherited_fds = {
-        use std::os::fd::AsRawFd;
-        workspace
-            .external_files
-            .iter()
-            .map(|grant| grant.source.as_raw_fd())
-            .chain(workspace.executable_files.iter().map(|grant| grant.source.as_raw_fd()))
-            .collect()
-    };
-    Ok(SandboxCommand {
-        program: bwrap.0.clone(),
-        args,
-        #[cfg(target_os = "linux")]
-        inherited_fds,
-    })
-}
-
-pub fn validate_workspace_origin_mount(origin: &Path) -> Result<(), String> {
-    if !origin.is_absolute()
-        || origin.components().any(|component| {
-            !matches!(component, std::path::Component::RootDir | std::path::Component::Normal(_))
-        })
-        || origin == Path::new("/")
-        || origin == Path::new("/tmp")
-        || origin.starts_with(Path::new("/workspace"))
-        || Path::new("/workspace").starts_with(origin)
-        || protected_runtime_path(origin)
-        || ["/usr", "/bin", "/sbin", "/lib", "/lib64", "/etc", "/opt", "/proc", "/dev", "/run"]
-            .iter()
-            .any(|reserved| Path::new(reserved).starts_with(origin))
-    {
-        return Err(format!(
-            "workspace origin {} overlaps a reserved worker mount",
-            origin.display()
-        ));
-    }
-    Ok(())
+    let inherited_fds = { pinned.raw_fds() };
+    Ok(SandboxCommand { program: bwrap.0.clone(), args, inherited_fds, _pinned_files: pinned })
 }
 
 fn append_mount_parent_directories(
@@ -1419,15 +1500,6 @@ fn append_runtime_mounts(args: &mut Vec<std::ffi::OsString>) {
             args.extend(["--ro-bind".into(), certs.into(), certs.into()]);
         }
     }
-}
-
-#[cfg(target_os = "linux")]
-pub fn find_executable(name: &str) -> Result<PathBuf, String> {
-    let path = std::env::var_os("PATH").ok_or_else(|| "PATH is not set".to_owned())?;
-    std::env::split_paths(&path)
-        .map(|dir| dir.join(name))
-        .find(|candidate| candidate.is_file())
-        .ok_or_else(|| format!("executable `{name}` was not found on PATH"))
 }
 
 #[cfg(test)]

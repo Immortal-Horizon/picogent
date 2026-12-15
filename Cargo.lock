@@ -2141,14 +2141,10 @@ name = "picogent-sandbox"
 version = "2.0.0"
 dependencies = [
  "futures-util",
- "libc",
  "neurust",
  "neurust-tools",
  "serde_json",
- "sha2 0.10.9",
  "tempfile",
- "tokio",
- "tracing",
 ]
 
 [[package]]
@@ -2172,8 +2168,16 @@ dependencies = [
 name = "picogent-sandbox-linux"
 version = "2.0.0"
 dependencies = [
+ "futures-util",
  "libc",
+ "neurust",
  "neurust-tools",
+ "picogent-sandbox",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]

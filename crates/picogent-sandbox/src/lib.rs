@@ -10,6 +10,3 @@
 pub mod sandbox_fd_manifest;
 #[allow(unsafe_code)]
 pub mod worker_sandbox;
-
-/// Fixed broker socket path inside Linux worker network namespaces.
-pub const WORKER_BROKER_SOCKET: &str = "/run/agent/broker.sock";

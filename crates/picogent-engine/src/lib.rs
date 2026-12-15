@@ -58,7 +58,7 @@ pub use picogent_sandbox_windows::windows_worker;
 pub use windows_executor::WindowsSandboxExecutor;
 #[cfg(target_os = "linux")]
 mod worker_executor;
-pub use picogent_sandbox::worker_sandbox;
+pub mod worker_sandbox;
 #[cfg(any(target_os = "freebsd", target_os = "openbsd"))]
 pub use picogent_sandbox_bsd::BsdWorkerRuntimeHost;
 #[cfg(target_os = "linux")]

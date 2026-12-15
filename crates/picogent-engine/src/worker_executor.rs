@@ -1140,9 +1140,14 @@ async fn start_mcp_transport(
         config.timeout_ms.unwrap_or(default_timeout.as_millis().min(u64::MAX as u128) as u64);
     let spec = McpServerSpec {
         server_id: format!("mcp_{}", neurust::id::ascending()),
-        command: std::iter::once("/run/agent/executables/0".to_owned())
-            .chain(command.iter().skip(1).cloned())
-            .collect(),
+        command: std::iter::once(
+            Path::new(picogent_sandbox_linux::EXECUTABLES_DIRECTORY)
+                .join("0")
+                .to_string_lossy()
+                .into_owned(),
+        )
+        .chain(command.iter().skip(1).cloned())
+        .collect(),
         cwd: Some(Path::new("/workspace").join(relative_cwd).to_string_lossy().into_owned()),
         environment: config.environment,
         workspace: WorkspaceAccess::ReadWrite,
@@ -1440,7 +1445,8 @@ fn pin_shell_executables(
         if canonical != host_path {
             return Err("shell executable must use its canonical absolute path".to_owned());
         }
-        let mount = Path::new("/run/agent/executables").join(pinned.len().to_string());
+        let mount =
+            Path::new(picogent_sandbox_linux::EXECUTABLES_DIRECTORY).join(pinned.len().to_string());
         pinned.push(canonical);
         request.input["executable"] =
             serde_json::Value::String(mount.to_string_lossy().into_owned());
@@ -1452,7 +1458,8 @@ fn pin_shell_executables(
             let canonical = path.canonicalize().map_err(|error| {
                 format!("cannot resolve configured shell {}: {error}", path.display())
             })?;
-            let mount = Path::new("/run/agent/executables").join(pinned.len().to_string());
+            let mount = Path::new(picogent_sandbox_linux::EXECUTABLES_DIRECTORY)
+                .join(pinned.len().to_string());
             pinned.push(canonical);
             config.path = Some(mount.to_string_lossy().into_owned());
         } else if path.components().count() != 1
@@ -1520,7 +1527,7 @@ fn pin_formatter_executable(
     {
         return Err("relative formatter executable resolves outside the workspace".to_owned());
     }
-    let mount = Path::new("/run/agent/executables/0");
+    let mount = Path::new(picogent_sandbox_linux::EXECUTABLES_DIRECTORY).join("0");
     if let neurust::config::FormatterConfig::Named(ref mut entries) = config {
         let command = entries
             .get_mut(plan.name)
@@ -2384,7 +2391,13 @@ mod tests {
 
         let pinned = pin_shell_executables(&mut request).expect("canonical executable is pinned");
         assert_eq!(pinned, [executable]);
-        assert_eq!(request.input["executable"], "/run/agent/executables/0");
+        assert_eq!(
+            request.input["executable"],
+            Path::new(picogent_sandbox_linux::EXECUTABLES_DIRECTORY)
+                .join("0")
+                .to_string_lossy()
+                .as_ref()
+        );
     }
 
     #[test]
@@ -2487,7 +2500,10 @@ mod tests {
         let neurust::config::FormatterConfig::Named(entries) = config else {
             panic!("named formatter config retained");
         };
-        assert_eq!(entries["rustfmt"].command.as_ref().unwrap()[0], "/run/agent/executables/0");
+        assert_eq!(
+            entries["rustfmt"].command.as_ref().unwrap()[0],
+            Path::new(picogent_sandbox_linux::EXECUTABLES_DIRECTORY).join("0").to_string_lossy()
+        );
     }
 
     #[test]

@@ -4,8 +4,6 @@ use futures_util::future::BoxFuture;
 use neurust_tools::worker_runtime::{BoxedWorkerBrokerIo, WorkerBrokerConnector};
 
 /// Socket path mounted into Picogent's Linux worker network namespace.
-pub(crate) const WORKER_BROKER_SOCKET: &str = picogent_sandbox::WORKER_BROKER_SOCKET;
-
 /// Opens the private IPC channel Picogent provisions for a worker.
 pub struct PicogentWorkerBrokerConnector;
 
@@ -26,12 +24,16 @@ fn inherited_pipe_handle(name: &str) -> Result<std::os::windows::io::OwnedHandle
 impl WorkerBrokerConnector for PicogentWorkerBrokerConnector {
     fn connect<'a>(&'a self) -> BoxFuture<'a, Result<BoxedWorkerBrokerIo, String>> {
         Box::pin(async {
-            #[cfg(unix)]
+            #[cfg(target_os = "linux")]
             {
-                tokio::net::UnixStream::connect(WORKER_BROKER_SOCKET)
+                tokio::net::UnixStream::connect(picogent_sandbox_linux::WORKER_BROKER_SOCKET)
                     .await
                     .map(|stream| Box::new(stream) as BoxedWorkerBrokerIo)
                     .map_err(|error| format!("cannot reach Picogent's egress broker: {error}"))
+            }
+            #[cfg(all(unix, not(target_os = "linux")))]
+            {
+                Err("Picogent's worker egress broker is unavailable on this platform".into())
             }
             #[cfg(windows)]
             {

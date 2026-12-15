@@ -1,14 +1,30 @@
 //! Private stdio entry point for the isolated checkpoint worker.
 
+#[cfg(target_os = "linux")]
 use std::io::{Read, Write};
+#[cfg(target_os = "linux")]
 use std::path::Path;
 
+#[cfg(target_os = "linux")]
 const MAX_REQUEST_BYTES: u64 = 1024 * 1024;
+#[cfg(target_os = "linux")]
 const WORKSPACE: &str = "/workspace";
-const GIT_EXECUTABLE: &str = "/run/agent/executables/0";
 
 /// Run one closed checkpoint operation from the fixed sandbox entry point.
 pub fn run_stdio() -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    {
+        return run_linux_stdio();
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Err("checkpoint worker entry point is available only on Linux".to_owned())
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn run_linux_stdio() -> Result<(), String> {
+    let git_executable = Path::new(picogent_sandbox_linux::EXECUTABLES_DIRECTORY).join("0");
     let mut bytes = Vec::new();
     std::io::stdin()
         .take(MAX_REQUEST_BYTES + 1)
@@ -30,11 +46,11 @@ pub fn run_stdio() -> Result<(), String> {
                 .to_owned(),
         ),
         Ok(metadata) if metadata.is_dir() => {
-            crate::checkpoints::execute(workspace, Path::new(GIT_EXECUTABLE), request)
+            crate::checkpoints::execute(workspace, &git_executable, request)
         }
         Ok(_) => Err("workspace `.git` entry is neither a directory nor a linked-worktree file".to_owned()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            crate::checkpoints::execute(workspace, Path::new(GIT_EXECUTABLE), request)
+            crate::checkpoints::execute(workspace, &git_executable, request)
         }
         Err(error) => Err(format!("cannot inspect workspace `.git` entry: {error}")),
     };

@@ -1,4 +1,5 @@
 //! Git-backed workspace checkpoints.
+#![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};

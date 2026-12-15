@@ -1,9 +1,21 @@
 //! Linux worker runtime support for Picogent’s portable sandbox service.
 //!
-//! Bubblewrap and cgroup worker leases are implemented by the service adapter;
-//! this crate owns Linux namespace setup needed by the worker runtime.
+//! Bubblewrap namespace setup, cgroup v2 worker leases, and the Linux runtime
+//! host for Picogent's portable sandbox service.
+
+#[cfg(target_os = "linux")]
+#[allow(unsafe_code)]
+pub mod backend;
+#[cfg(target_os = "linux")]
+pub use backend::*;
 
 #[allow(unsafe_code)]
 mod runtime;
 
 pub use runtime::LinuxWorkerRuntimeHost;
+
+/// Fixed broker socket path inside Linux worker network namespaces.
+pub const WORKER_BROKER_SOCKET: &str = "/run/agent/broker.sock";
+
+/// Directory where Linux workers receive approved executable descriptors.
+pub const EXECUTABLES_DIRECTORY: &str = "/run/agent/executables";

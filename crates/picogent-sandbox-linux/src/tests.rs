@@ -1,5 +1,6 @@
 mod tests {
     use super::*;
+    use neurust::tool::{ApprovedExternalPath, Tool};
 
     #[test]
     fn cleanup_failures_are_retained_with_the_original_worker_error() {
@@ -83,7 +84,7 @@ mod tests {
     fn picogent_mcp_mount_contract_stays_in_the_linux_host_layer() {
         let mut server = McpServerSpec {
             server_id: "mcp_search".into(),
-            command: vec!["/run/agent/executables/0".into()],
+            command: vec![Path::new(crate::EXECUTABLES_DIRECTORY).join("0").display().to_string()],
             cwd: Some("/workspace/project".into()),
             environment: Default::default(),
             workspace: WorkspaceAccess::ReadWrite,
@@ -95,7 +96,7 @@ mod tests {
 
         server.command[0] = "/usr/bin/untrusted-server".into();
         assert!(validate_mcp_namespace_paths(&server).is_err());
-        server.command[0] = "/run/agent/executables/0".into();
+        server.command[0] = Path::new(crate::EXECUTABLES_DIRECTORY).join("0").display().to_string();
 
         for cwd in [
             "/workspace/../outside",
@@ -122,32 +123,6 @@ mod tests {
             wait_cleanup_error(&wait_error, Err("cgroup is still populated".into())),
             "cannot wait for sandbox worker: wait failed; cannot confirm sandbox cleanup: cgroup is still populated"
         );
-    }
-
-    #[test]
-    fn write_capability_requires_the_admitted_hardlink_snapshot() {
-        let admitted = HardlinkWriteApproval {
-            path: PathBuf::from("src/data.txt"),
-            identity: neurust::tool::worker::HardlinkFileIdentity {
-                device: 1,
-                inode: 2,
-                link_count: 2,
-            },
-        };
-        let replaced = HardlinkWriteApproval {
-            identity: neurust::tool::worker::HardlinkFileIdentity {
-                inode: 3,
-                ..admitted.identity.clone()
-            },
-            ..admitted.clone()
-        };
-        let admitted_slice = std::slice::from_ref(&admitted);
-
-        assert!(validate_hardlink_write_snapshot(admitted_slice, admitted_slice, true).is_ok());
-        assert!(validate_hardlink_write_snapshot(admitted_slice, admitted_slice, false).is_err());
-        assert!(validate_hardlink_write_snapshot(&[replaced], admitted_slice, true).is_err());
-        assert!(validate_hardlink_write_snapshot(&[], admitted_slice, true).is_err());
-        assert!(validate_hardlink_write_snapshot(&[], &[], false).is_ok());
     }
 
     #[cfg(target_os = "linux")]
@@ -405,10 +380,10 @@ mod tests {
             timeout: Duration::from_secs(30),
             output_bytes: 256 * 1024,
         };
-        assert_eq!(limits.cgroup_process_limit(), 3);
-        assert_eq!(WorkerLimits { process_count: 64, ..limits }.cgroup_process_limit(), 66);
+        assert_eq!(cgroup_process_limit(limits), 3);
+        assert_eq!(cgroup_process_limit(WorkerLimits { process_count: 64, ..limits }), 66);
         let maximum = WorkerLimits { process_count: MAX_PROCESS_COUNT, ..limits };
-        assert_eq!(maximum.cgroup_process_limit(), MAX_CGROUP_PROCESS_COUNT);
+        assert_eq!(cgroup_process_limit(maximum), MAX_CGROUP_PROCESS_COUNT);
         assert!(
             WorkerLimits { process_count: MAX_PROCESS_COUNT + 1, ..limits }.validate().is_err()
         );
@@ -483,7 +458,12 @@ wait"#
         args.extend(["--", "/usr/bin/sh", "-c", &script].into_iter().map(std::ffi::OsString::from));
 
         let mut worker = spawn_gated(
-            SandboxCommand { program: bwrap.0.clone(), args, inherited_fds: Vec::new() },
+            SandboxCommand {
+                program: bwrap.0.clone(),
+                args,
+                inherited_fds: Vec::new(),
+                _pinned_files: PinnedWorkspaceFiles::default(),
+            },
             cgroup,
         )
         .await
@@ -494,7 +474,7 @@ wait"#
         );
         assert_eq!(
             std::fs::read_to_string(cgroup_path.join("pids.max")).unwrap().trim(),
-            limits.cgroup_process_limit().to_string()
+            cgroup_process_limit(limits).to_string()
         );
 
         let stdout = worker.take_stdout().expect("worker stdout pipe");
@@ -524,7 +504,7 @@ wait"#
                     std::fs::read_to_string(cgroup_path.join("cgroup.events")).unwrap_or_default(),
                 );
             }
-            assert!(process_ids.len() <= limits.cgroup_process_limit() as usize);
+            assert!(process_ids.len() <= cgroup_process_limit(limits) as usize);
 
             let sleepers = process_ids
                 .iter()
@@ -617,7 +597,12 @@ wait"#
                 .map(std::ffi::OsString::from),
         );
         let mut worker = spawn_gated(
-            SandboxCommand { program: bwrap.0.clone(), args, inherited_fds: Vec::new() },
+            SandboxCommand {
+                program: bwrap.0.clone(),
+                args,
+                inherited_fds: Vec::new(),
+                _pinned_files: PinnedWorkspaceFiles::default(),
+            },
             cgroup,
         )
         .await
@@ -974,7 +959,7 @@ wait"#
         assert!(
             WorkspaceGrant::from_admitted_path(directory.path(), WorkspaceAccess::None, &[], &[],)
                 .expect("no-workspace capability")
-                .root
+                .root()
                 .is_none()
         );
     }
@@ -1000,8 +985,8 @@ wait"#
         let (grant, relative, bom, _) =
             WorkspaceGrant::formatter_scratch(directory.path(), &target, &[])
                 .expect("formatter scratch workspace");
-        let scratch = grant.root.as_deref().expect("scratch root");
-        assert_eq!(grant.access, WorkspaceAccess::TargetWrite);
+        let scratch = grant.root().expect("scratch root");
+        assert_eq!(grant.access(), WorkspaceAccess::TargetWrite);
         assert!(!bom);
         assert_ne!(scratch, directory.path());
         assert_eq!(relative, PathBuf::from("src/main.rs"));
@@ -1046,16 +1031,16 @@ wait"#
         )
         .expect("exact sensitive read grant");
         let masked = grant
-            .sensitive_files
+            .sensitive_mounts()
             .iter()
-            .map(|mount| mount.path.as_path())
+            .map(|mount| mount.path())
             .collect::<std::collections::HashSet<_>>();
         assert!(masked.contains(Path::new("/workspace/.ssh/id_ed25519")));
         assert!(masked.contains(Path::new("/workspace/.gnupg/private-keys-v1.d/key")));
         assert!(masked.contains(Path::new("/workspace/.azure/accessTokens.json")));
         assert!(masked.contains(Path::new("/workspace/.aws/sso/cache/token.json")));
         assert!(masked.contains(Path::new("/workspace/.env")));
-        assert_eq!(grant.approved_sensitive_paths, [PathBuf::from(".env")]);
+        assert_eq!(grant.approved_sensitive_paths(), [PathBuf::from(".env")]);
         let container_plan = grant.container_plan().expect("container workspace plan");
         assert!(!container_plan.writable);
         assert!(container_plan.secret_masks.contains(&PathBuf::from("/workspace/.ssh/id_ed25519")));
@@ -1116,9 +1101,9 @@ wait"#
         )
         .expect("symlink read approval");
 
-        assert_eq!(grant.approved_sensitive_paths, [PathBuf::from("settings.txt")]);
+        assert_eq!(grant.approved_sensitive_paths(), [PathBuf::from("settings.txt")]);
         assert_eq!(
-            grant.sensitive_files.iter().map(|mount| mount.path.as_path()).collect::<Vec<_>>(),
+            grant.sensitive_mounts().iter().map(|mount| mount.path()).collect::<Vec<_>>(),
             [Path::new("/workspace/settings.txt")]
         );
     }
@@ -1146,9 +1131,9 @@ wait"#
         )
         .expect("explicit external directory grant");
         let masked = grant
-            .sensitive_files
+            .sensitive_mounts()
             .iter()
-            .map(|mount| mount.path.as_path())
+            .map(|mount| mount.path())
             .collect::<std::collections::HashSet<_>>();
         assert!(masked.contains(Path::new("/workspace/approved-link/.env")));
         assert!(masked.contains(Path::new("/workspace/public-alias")));
@@ -1156,11 +1141,22 @@ wait"#
 
     #[test]
     fn external_mount_paths_must_be_normalized_and_avoid_reserved_mounts() {
-        assert_eq!(
-            validated_external_mount_path(Path::new("/workspace/.external/file.txt"))
-                .expect("workspace alias is available"),
-            PathBuf::from("/workspace/.external/file.txt")
-        );
+        let directory = tempfile::tempdir().expect("temporary root");
+        let workspace = directory.path().join("workspace");
+        let external = directory.path().join("external.txt");
+        std::fs::create_dir(&workspace).expect("workspace directory");
+        std::fs::write(&external, "approved").expect("external target");
+        let approved = |tool_path: &Path| ApprovedExternalPath {
+            host_path: external.clone(),
+            tool_path: tool_path.to_path_buf(),
+        };
+        assert!(WorkspaceGrant::from_admitted_path(
+            &workspace,
+            WorkspaceAccess::ReadOnly,
+            &[approved(Path::new("/workspace/.external/file.txt"))],
+            &[],
+        )
+        .is_ok());
         for invalid in [
             Path::new("/"),
             Path::new("workspace/file.txt"),
@@ -1169,7 +1165,13 @@ wait"#
             Path::new(crate::WORKER_BROKER_SOCKET),
         ] {
             assert!(
-                validated_external_mount_path(invalid).is_err(),
+                WorkspaceGrant::from_admitted_path(
+                    &workspace,
+                    WorkspaceAccess::ReadOnly,
+                    &[approved(invalid)],
+                    &[],
+                )
+                .is_err(),
                 "accepted {}",
                 invalid.display()
             );
@@ -1330,7 +1332,6 @@ wait"#
     #[cfg(target_os = "linux")]
     #[test]
     fn external_approval_mounts_only_the_pinned_target() {
-        use std::os::fd::AsRawFd;
         use std::os::unix::fs::PermissionsExt;
 
         let directory = tempfile::tempdir().expect("temporary root");
@@ -1379,7 +1380,7 @@ wait"#
         .expect("pinned bind plan");
         let args =
             plan.args.iter().map(|arg| arg.to_string_lossy().into_owned()).collect::<Vec<_>>();
-        let fd = grant.external_files[0].source.as_raw_fd().to_string();
+        let fd = plan.inherited_fds[0].to_string();
         assert!(args.windows(3).any(|triple| {
             triple == ["--ro-bind-fd", fd.as_str(), "/workspace/.external/approved.txt"]
         }));
@@ -1396,12 +1397,20 @@ wait"#
                 triple == ["--ro-bind-fd", fd.as_str(), secret.to_str().unwrap()]
             })
         );
-        let executable_fd = grant.executable_files[0].source.as_raw_fd().to_string();
+        let executable_fd = plan.inherited_fds[1].to_string();
         assert!(args.windows(3).any(|triple| {
-            triple == ["--ro-bind-fd", executable_fd.as_str(), "/run/agent/executables/0"]
+            triple
+                == [
+                    "--ro-bind-fd",
+                    executable_fd.as_str(),
+                    Path::new(crate::EXECUTABLES_DIRECTORY)
+                        .join("0")
+                        .to_str()
+                        .expect("UTF-8 executable mount path"),
+                ]
         }));
-        assert!(plan.inherited_fds.contains(&grant.external_files[0].source.as_raw_fd()));
-        assert!(plan.inherited_fds.contains(&grant.executable_files[0].source.as_raw_fd()));
+        assert!(plan.inherited_fds.contains(&fd.parse().expect("external fd")));
+        assert!(plan.inherited_fds.contains(&executable_fd.parse().expect("executable fd")));
         assert!(!args.iter().any(|arg| arg == sibling.to_str().unwrap()));
         assert!(args.iter().any(|arg| arg == "--dir"));
         assert!(!args.windows(3).any(|triple| {
@@ -1413,8 +1422,6 @@ wait"#
     #[cfg(target_os = "linux")]
     #[test]
     fn linked_worktree_approval_mounts_only_the_pinned_common_directory() {
-        use std::os::fd::AsRawFd;
-
         let directory = tempfile::Builder::new()
             .prefix("picogent-checkpoint-test-")
             .tempdir_in("/var/tmp")
@@ -1450,11 +1457,11 @@ wait"#
         .expect("checkpoint sandbox plan");
         let args =
             plan.args.iter().map(|arg| arg.to_string_lossy().into_owned()).collect::<Vec<_>>();
-        let fd = grant.external_files[0].source.as_raw_fd().to_string();
+        let fd = plan.inherited_fds[0].to_string();
         assert!(
             args.windows(3)
                 .any(|triple| { triple == ["--bind-fd", fd.as_str(), common.to_str().unwrap()] })
         );
-        assert!(plan.inherited_fds.contains(&grant.external_files[0].source.as_raw_fd()));
+        assert!(plan.inherited_fds.contains(&fd.parse().expect("external fd")));
     }
 }

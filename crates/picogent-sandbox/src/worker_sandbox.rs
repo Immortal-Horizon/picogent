@@ -1,35 +1,18 @@
 //! Portable workspace grants, execution routing, and worker resource limits.
 //!
-//! Linux Bubblewrap and cgroup v2 launch primitives are isolated in
-//! [`linux_backend`]. Workspace grants and policy helpers are consumed by all
-//! platform adapters.
-#![cfg_attr(not(target_os = "linux"), allow(dead_code))]
-
+//! Workspace grants, execution routing, and resource limits shared by the
+//! platform sandbox services.
 use neurust::tool::worker::WorkspaceAccess;
 use neurust::tool::{
     ApprovedExternalPath, Tool, ToolContext, ToolExecutionCapabilities,
     worker::HardlinkWriteApproval,
 };
-#[cfg(target_os = "linux")]
-use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
-
-/// Mount layout selected by Picogent's Linux Bubblewrap backend.
-mod linux_runtime {
-    pub const DIRECTORY: &str = "/run/agent";
-    pub const WORKER_EXECUTABLE: &str = "/run/agent/worker";
-    pub const EXECUTABLES_DIRECTORY: &str = "/run/agent/executables";
-}
 
 const MIN_MEMORY_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_MEMORY_BYTES: u64 = 16 * 1024 * 1024 * 1024;
 const MAX_PROCESS_COUNT: u32 = 256;
-const MAX_CGROUP_PROCESS_COUNT: u32 = MAX_PROCESS_COUNT + BUBBLEWRAP_PROCESS_OVERHEAD;
-// The outer Bubblewrap monitor and the PID-namespace init process share the
-// worker cgroup with the tool tree. Keep those fixed launcher processes outside
-// the user-selected worker process budget.
-const BUBBLEWRAP_PROCESS_OVERHEAD: u32 = 2;
 /// Host-installed limits for one call, already selected from the session or
 /// scheduled-task policy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -41,19 +24,11 @@ pub struct WorkerLimits {
 }
 
 impl WorkerLimits {
-    /// The cgroup limit includes Bubblewrap's monitor and PID-namespace init.
-    /// `process_count` remains the budget for the worker process tree itself.
-    pub fn cgroup_process_limit(self) -> u32 {
-        self.process_count.saturating_add(BUBBLEWRAP_PROCESS_OVERHEAD)
-    }
-
     pub fn validate(self) -> Result<Self, String> {
         if !(MIN_MEMORY_BYTES..=MAX_MEMORY_BYTES).contains(&self.memory_bytes) {
             return Err("worker memory limit is outside 16 MiB to 16 GiB".to_owned());
         }
-        if !(1..=MAX_PROCESS_COUNT).contains(&self.process_count)
-            || self.cgroup_process_limit() > MAX_CGROUP_PROCESS_COUNT
-        {
+        if !(1..=MAX_PROCESS_COUNT).contains(&self.process_count) {
             return Err("worker process limit is outside 1 to 256".to_owned());
         }
         if self.timeout < Duration::from_secs(1) || self.timeout > Duration::from_secs(86_400) {
@@ -72,10 +47,65 @@ pub struct WorkspaceGrant {
     root: Option<PathBuf>,
     access: WorkspaceAccess,
     external_files: Vec<ExternalPathGrant>,
-    executable_files: Vec<PinnedExecutableGrant>,
+    executable_files: Vec<ExecutableGrant>,
     sensitive_files: Vec<SensitiveWorkspaceMount>,
     approved_sensitive_paths: Vec<PathBuf>,
     _scratch_workspace: Option<tempfile::TempDir>,
+}
+
+/// A host path admitted for mounting at a worker-visible path.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExternalPathGrant {
+    source_path: PathBuf,
+    mount_path: PathBuf,
+}
+
+impl ExternalPathGrant {
+    #[must_use]
+    pub fn source_path(&self) -> &Path {
+        &self.source_path
+    }
+
+    #[must_use]
+    pub fn mount_path(&self) -> &Path {
+        &self.mount_path
+    }
+}
+
+/// An admitted executable. Platform backends choose its worker-visible path.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExecutableGrant {
+    path: PathBuf,
+}
+
+impl ExecutableGrant {
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+/// A workspace path that must be hidden inside a worker view.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg(not(unix))]
+pub fn first_workspace_hardlink(_root: &Path) -> Result<Option<PathBuf>, String> {
+    Err("workspace hard-link scanning is unavailable on this platform".to_owned())
+}
+
+#[cfg(not(unix))]
+pub fn workspace_hardlinks(_root: &Path) -> Result<Vec<PathBuf>, String> {
+    Err("workspace hard-link scanning is unavailable on this platform".to_owned())
+}
+
+pub struct SensitiveWorkspaceMount {
+    path: PathBuf,
+}
+
+impl SensitiveWorkspaceMount {
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
 }
 
 /// Validated paths for the container executor's direct workspace bind.
@@ -130,10 +160,41 @@ fn validate_hardlink_write_snapshot(
     Ok(())
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn write_capability_requires_the_admitted_hardlink_snapshot() {
+        let admitted = HardlinkWriteApproval {
+            path: PathBuf::from("src/data.txt"),
+            identity: neurust::tool::worker::HardlinkFileIdentity {
+                device: 1,
+                inode: 2,
+                link_count: 2,
+            },
+        };
+        let replaced = HardlinkWriteApproval {
+            identity: neurust::tool::worker::HardlinkFileIdentity {
+                inode: 3,
+                ..admitted.identity.clone()
+            },
+            ..admitted.clone()
+        };
+        let admitted_slice = std::slice::from_ref(&admitted);
+
+        assert!(validate_hardlink_write_snapshot(admitted_slice, admitted_slice, true).is_ok());
+        assert!(validate_hardlink_write_snapshot(admitted_slice, admitted_slice, false).is_err());
+        assert!(validate_hardlink_write_snapshot(&[replaced], admitted_slice, true).is_err());
+        assert!(validate_hardlink_write_snapshot(&[], admitted_slice, true).is_err());
+        assert!(validate_hardlink_write_snapshot(&[], &[], false).is_ok());
+    }
+}
+
 /// Find one pre-existing regular file with another hard link. A writable bind
 /// mount preserves the inode, so an MCP server could otherwise modify data
 /// reachable outside this workspace.
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 pub fn first_workspace_hardlink(root: &Path) -> Result<Option<PathBuf>, String> {
     use std::os::unix::fs::MetadataExt;
 
@@ -166,7 +227,7 @@ pub fn first_workspace_hardlink(root: &Path) -> Result<Option<PathBuf>, String> 
 
 /// Find every workspace file whose inode has another hard link. A finite cap
 /// keeps warning requests bounded; exceeding it fails closed for writes.
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 pub fn workspace_hardlinks(root: &Path) -> Result<Vec<PathBuf>, String> {
     use std::os::unix::fs::MetadataExt;
 
@@ -203,23 +264,6 @@ pub fn workspace_hardlinks(root: &Path) -> Result<Vec<PathBuf>, String> {
     }
     found.sort();
     Ok(found)
-}
-
-struct SensitiveWorkspaceMount {
-    path: PathBuf,
-}
-
-struct ExternalPathGrant {
-    source_path: PathBuf,
-    mount_path: PathBuf,
-    #[cfg(target_os = "linux")]
-    source: std::fs::File,
-}
-
-struct PinnedExecutableGrant {
-    mount_path: PathBuf,
-    #[cfg(target_os = "linux")]
-    source: std::fs::File,
 }
 
 fn normalized_workspace_file(root: &Path, path: &Path, label: &str) -> Result<PathBuf, String> {
@@ -301,15 +345,42 @@ fn copy_formatter_workspace(source_root: &Path, scratch_root: &Path) -> Result<(
 }
 
 impl WorkspaceGrant {
-    #[cfg(target_os = "linux")]
+    #[must_use]
+    pub fn root(&self) -> Option<&Path> {
+        self.root.as_deref()
+    }
+
+    #[must_use]
+    pub fn access(&self) -> WorkspaceAccess {
+        self.access
+    }
+
+    #[must_use]
+    pub fn external_path_grants(&self) -> &[ExternalPathGrant] {
+        &self.external_files
+    }
+
+    #[must_use]
+    pub fn executable_grants(&self) -> &[ExecutableGrant] {
+        &self.executable_files
+    }
+
+    #[must_use]
+    pub fn sensitive_mounts(&self) -> &[SensitiveWorkspaceMount] {
+        &self.sensitive_files
+    }
+
+    #[must_use]
+    pub fn approved_sensitive_paths(&self) -> &[PathBuf] {
+        &self.approved_sensitive_paths
+    }
+
     pub fn external_workspace_roots(
         &self,
     ) -> Result<Vec<neurust::tool::worker::ExternalWorkspaceRoot>, String> {
         let mut roots = Vec::with_capacity(self.external_files.len());
         for grant in &self.external_files {
-            let metadata = grant
-                .source
-                .metadata()
+            let metadata = std::fs::metadata(&grant.source_path)
                 .map_err(|error| format!("cannot inspect pinned external root: {error}"))?;
             let Ok(alias) = grant.mount_path.strip_prefix("/workspace") else {
                 continue;
@@ -321,17 +392,6 @@ impl WorkspaceGrant {
             });
         }
         Ok(roots)
-    }
-
-    #[cfg(not(target_os = "linux"))]
-    pub fn external_workspace_roots(
-        &self,
-    ) -> Result<Vec<neurust::tool::worker::ExternalWorkspaceRoot>, String> {
-        if self.external_files.is_empty() {
-            Ok(Vec::new())
-        } else {
-            Err("external workspace roots require the verified Linux sandbox".to_owned())
-        }
     }
 
     pub fn from_admitted_path(
@@ -512,7 +572,6 @@ impl WorkspaceGrant {
         })
     }
 
-    #[cfg(target_os = "linux")]
     pub fn with_checkpoint_git_dir(mut self, git_dir: Option<&Path>) -> Result<Self, String> {
         let Some(git_dir) = git_dir else { return Ok(self) };
         let root = self
@@ -529,33 +588,8 @@ impl WorkspaceGrant {
         if protected_runtime_path(&canonical) {
             return Err("approved Git metadata directory overlaps a protected runtime path".into());
         }
-        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-        let source = std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_PATH | libc::O_CLOEXEC | libc::O_DIRECTORY | libc::O_NOFOLLOW)
-            .open(&canonical)
-            .map_err(|error| format!("cannot pin approved Git metadata directory: {error}"))?;
-        let opened = source
-            .metadata()
-            .map_err(|error| format!("cannot verify pinned Git metadata directory: {error}"))?;
-        let resolved = std::fs::metadata(&canonical)
-            .map_err(|error| format!("cannot recheck approved Git metadata directory: {error}"))?;
-        if opened.dev() != resolved.dev() || opened.ino() != resolved.ino() {
-            return Err(
-                "Git metadata directory changed while its sandbox mount was prepared".into()
-            );
-        }
-        self.external_files.push(ExternalPathGrant { source_path: canonical, mount_path, source });
+        self.external_files.push(ExternalPathGrant { source_path: canonical, mount_path });
         Ok(self)
-    }
-
-    #[cfg(not(target_os = "linux"))]
-    pub fn with_checkpoint_git_dir(self, git_dir: Option<&Path>) -> Result<Self, String> {
-        if git_dir.is_some() {
-            Err("external Git metadata mounts require the verified Linux sandbox".to_owned())
-        } else {
-            Ok(self)
-        }
     }
 }
 
@@ -747,20 +781,9 @@ fn sensitive_workspace_mounts(
 
 fn admitted_external_files(
     workspace: &Path,
-    access: WorkspaceAccess,
+    _access: WorkspaceAccess,
     approved_paths: &[ApprovedExternalPath],
 ) -> Result<Vec<ExternalPathGrant>, String> {
-    #[cfg(target_os = "linux")]
-    let _ = access;
-
-    #[cfg(not(target_os = "linux"))]
-    if !approved_paths.is_empty() {
-        let _ = (workspace, access);
-        return Err(
-            "approved external file mounts are available only with the Linux sandbox".into()
-        );
-    }
-
     let mut grants: Vec<ExternalPathGrant> = Vec::with_capacity(approved_paths.len());
     for approved in approved_paths {
         let canonical = approved.host_path.canonicalize().map_err(|error| {
@@ -792,45 +815,23 @@ fn admitted_external_files(
                 mount_path.display()
             ));
         }
-        if grants.iter().any(|grant: &ExternalPathGrant| {
-            grant.source_path == canonical && grant.mount_path == mount_path
-        }) {
+        if grants
+            .iter()
+            .any(|grant| grant.source_path == canonical && grant.mount_path == mount_path)
+        {
             continue;
         }
-        #[cfg(target_os = "linux")]
-        let source = {
-            use std::os::unix::fs::OpenOptionsExt;
-            std::fs::OpenOptions::new()
-                .read(true)
-                .custom_flags(libc::O_PATH | libc::O_CLOEXEC)
-                .open(&canonical)
-                .map_err(|error| {
-                    format!("cannot pin approved external target {}: {error}", canonical.display())
-                })?
-        };
-        #[cfg(not(target_os = "linux"))]
-        let _ = access;
-        grants.push(ExternalPathGrant {
-            source_path: canonical,
-            mount_path,
-            #[cfg(target_os = "linux")]
-            source,
-        });
+        grants.push(ExternalPathGrant { source_path: canonical, mount_path });
     }
     Ok(grants)
 }
 
-fn pin_executables(paths: &[PathBuf]) -> Result<Vec<PinnedExecutableGrant>, String> {
+fn pin_executables(paths: &[PathBuf]) -> Result<Vec<ExecutableGrant>, String> {
     if paths.len() > 8 {
         return Err("a worker may pin at most eight executables".to_owned());
     }
-    #[cfg(not(target_os = "linux"))]
-    if !paths.is_empty() {
-        return Err("pinned executables are available only with the Linux sandbox".to_owned());
-    }
-
     let mut grants = Vec::with_capacity(paths.len());
-    for (index, path) in paths.iter().enumerate() {
+    for path in paths {
         let canonical = path.canonicalize().map_err(|error| {
             format!("cannot resolve approved executable {}: {error}", path.display())
         })?;
@@ -840,53 +841,24 @@ fn pin_executables(paths: &[PathBuf]) -> Result<Vec<PinnedExecutableGrant>, Stri
                 path.display()
             ));
         }
-        let metadata = std::fs::metadata(&canonical).map_err(|error| {
-            format!("cannot inspect approved executable {}: {error}", canonical.display())
-        })?;
-        if !metadata.is_file() {
+        if !std::fs::metadata(&canonical)
+            .map_err(|error| {
+                format!("cannot inspect approved executable {}: {error}", canonical.display())
+            })?
+            .is_file()
+        {
             return Err(format!(
                 "approved executable {} is not a regular file",
                 canonical.display()
             ));
         }
-        #[cfg(target_os = "linux")]
-        let source = {
-            use std::os::unix::fs::OpenOptionsExt;
-            std::fs::OpenOptions::new()
-                .read(true)
-                .custom_flags(libc::O_PATH | libc::O_CLOEXEC)
-                .open(&canonical)
-                .map_err(|error| {
-                    format!("cannot pin approved executable {}: {error}", canonical.display())
-                })?
-        };
-        #[cfg(target_os = "linux")]
-        {
-            use std::os::unix::fs::{MetadataExt, PermissionsExt};
-            let opened = source.metadata().map_err(|error| {
-                format!("cannot inspect pinned executable {}: {error}", canonical.display())
-            })?;
-            if !opened.is_file()
-                || (opened.dev(), opened.ino()) != (metadata.dev(), metadata.ino())
-                || opened.permissions().mode() & 0o111 == 0
-            {
-                return Err(format!(
-                    "approved executable {} changed while it was being pinned or is not executable",
-                    canonical.display()
-                ));
-            }
-        }
-        grants.push(PinnedExecutableGrant {
-            mount_path: Path::new("/run/agent/executables").join(index.to_string()),
-            #[cfg(target_os = "linux")]
-            source,
-        });
+        grants.push(ExecutableGrant { path: canonical });
     }
     Ok(grants)
 }
 
 fn protected_runtime_path(path: &Path) -> bool {
-    ["/usr", "/bin", "/sbin", "/lib", "/lib64", "/etc", "/opt", "/proc", "/dev", "/run"]
+    ["/usr", "/bin", "/sbin", "/lib", "/etc", "/opt", "/proc", "/dev", "/run"]
         .iter()
         .any(|root| path.starts_with(root))
 }
@@ -914,12 +886,6 @@ fn validated_external_mount_path(path: &Path) -> Result<PathBuf, String> {
     Ok(path.to_path_buf())
 }
 
-fn fixed_runtime_directory(path: &Path) -> bool {
-    ["/etc", "/etc/ssl", "/opt", "/workspace", "/run", "/run/agent", "/tmp", "/proc", "/dev"]
-        .iter()
-        .any(|directory| path == Path::new(directory))
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ToolExecutionRoute {
     Worker,
@@ -942,7 +908,11 @@ pub fn execution_route(tool: &dyn Tool, input: &serde_json::Value) -> ToolExecut
     }
 }
 
-#[cfg(target_os = "linux")]
-mod linux_backend;
-#[cfg(target_os = "linux")]
-pub use linux_backend::*;
+/// Find an executable using the current process PATH.
+pub fn find_executable(name: &str) -> Result<PathBuf, String> {
+    let path = std::env::var_os("PATH").ok_or_else(|| "PATH is not set".to_owned())?;
+    std::env::split_paths(&path)
+        .map(|dir| dir.join(name))
+        .find(|candidate| candidate.is_file())
+        .ok_or_else(|| format!("executable `{name}` was not found on PATH"))
+}
