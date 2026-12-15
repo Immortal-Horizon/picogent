@@ -42,6 +42,8 @@ pub mod scheduled_tasks;
 pub mod security_policy;
 pub mod settings;
 mod shell_policy;
+/// Contracts used by the one-shot Servo browser worker.
+pub use picogent_browser as browser;
 #[cfg(any(unix, test))]
 mod system_daemon;
 pub mod theme;

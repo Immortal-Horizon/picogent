@@ -28,6 +28,7 @@ picogent-sandbox-windows = { path = "crates/picogent-sandbox-windows", version =
 picogent-sandbox = { path = "crates/picogent-sandbox", version = "2.0.0" }
 picogent-sandbox-bsd = { path = "crates/picogent-sandbox-bsd", version = "2.0.0" }
 picogent-sandbox-linux = { path = "crates/picogent-sandbox-linux", version = "2.0.0" }
+picogent-browser = { path = "crates/picogent-browser", version = "2.0.0" }
 
 fs2 = "0.4"
 clap = { version = "4", features = ["derive", "wrap_help"] }
@@ -47,6 +48,7 @@ png = "0.17"
 arboard = "3"
 keyring = "4.2"
 sha2 = "0.10"
+url = "2"
 
 [workspace.lints.rust]
 # A feature-gate typo must not compile.

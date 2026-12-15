@@ -2096,6 +2096,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "picogent-browser"
+version = "2.0.0"
+dependencies = [
+ "serde",
+ "url",
+]
+
+[[package]]
 name = "picogent-client"
 version = "2.0.0"
 dependencies = [
@@ -2121,6 +2129,7 @@ dependencies = [
  "neurust-providers",
  "neurust-store",
  "neurust-tools",
+ "picogent-browser",
  "picogent-sandbox",
  "picogent-sandbox-bsd",
  "picogent-sandbox-linux",
