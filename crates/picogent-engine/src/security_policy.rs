@@ -1,7 +1,31 @@
 //! Administrator-owned ceilings that constrain user and workspace policy.
 
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+
+/// A capability whose operating-system boundary can be selected independently.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SandboxCapability {
+    WorkspaceFs,
+    Shell,
+    Mcp,
+    Browser,
+    Webfetch,
+    Websearch,
+    Container,
+}
+
+/// Relative strength of the isolation requested for one capability.
+/// Declaration order is used only to intersect administrator ceilings.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SandboxMode {
+    #[default]
+    Secure,
+    Minimal,
+    Off,
+}
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -29,6 +53,10 @@ pub struct SystemSecurityPolicy {
     pub max_process_count: Option<u32>,
     #[serde(default)]
     pub minimum_sandbox: MinimumSandbox,
+    /// Maximum mode permitted for each capability. An omitted capability has
+    /// no additional ceiling; `secure` forbids a weaker session/task choice.
+    #[serde(default)]
+    pub sandbox_mode_max: Option<BTreeMap<SandboxCapability, SandboxMode>>,
 }
 
 impl SystemSecurityPolicy {
@@ -117,6 +145,10 @@ impl SystemSecurityPolicy {
             } else {
                 MinimumSandbox::None
             },
+            sandbox_mode_max: intersect_mode_ceilings(
+                &self.sandbox_mode_max,
+                &other.sandbox_mode_max,
+            ),
         }
     }
 
@@ -167,7 +199,36 @@ impl SystemSecurityPolicy {
         if self.max_process_count.is_some_and(|value| value == 0) {
             return Err("security.max_process_count must be greater than zero".into());
         }
+        if self.minimum_sandbox == MinimumSandbox::Strong
+            && self
+                .sandbox_mode_max
+                .as_ref()
+                .is_some_and(|ceilings| ceilings.values().any(|mode| *mode != SandboxMode::Secure))
+        {
+            return Err(
+                "security.minimum_sandbox = 'strong' conflicts with weaker sandbox mode ceilings"
+                    .into(),
+            );
+        }
         Ok(())
+    }
+
+    /// Checks a session/task selection against the effective administrator and
+    /// user ceilings. Weaker modes remain opt-in at the caller and are never
+    /// selected implicitly by this policy.
+    #[must_use]
+    pub fn allows_sandbox_mode(
+        &self,
+        capability: SandboxCapability,
+        requested: SandboxMode,
+    ) -> bool {
+        if self.minimum_sandbox == MinimumSandbox::Strong && requested != SandboxMode::Secure {
+            return false;
+        }
+        self.sandbox_mode_max
+            .as_ref()
+            .and_then(|ceilings| ceilings.get(&capability))
+            .is_none_or(|maximum| requested <= *maximum)
     }
 
     #[must_use]
@@ -238,6 +299,28 @@ fn min_option<T: Ord + Copy>(left: Option<T>, right: Option<T>) -> Option<T> {
     }
 }
 
+fn intersect_mode_ceilings(
+    left: &Option<BTreeMap<SandboxCapability, SandboxMode>>,
+    right: &Option<BTreeMap<SandboxCapability, SandboxMode>>,
+) -> Option<BTreeMap<SandboxCapability, SandboxMode>> {
+    match (left, right) {
+        (Some(left), Some(right)) => {
+            let mut result = BTreeMap::new();
+            for capability in left.keys().chain(right.keys()) {
+                let maximum = match (left.get(capability), right.get(capability)) {
+                    (Some(left), Some(right)) => (*left).min(*right),
+                    (Some(value), None) | (None, Some(value)) => *value,
+                    (None, None) => continue,
+                };
+                result.insert(*capability, maximum);
+            }
+            Some(result)
+        }
+        (Some(ceilings), None) | (None, Some(ceilings)) => Some(ceilings.clone()),
+        (None, None) => None,
+    }
+}
+
 fn valid_host(host: &str) -> bool {
     if host.parse::<std::net::IpAddr>().is_ok() {
         return true;
@@ -254,7 +337,7 @@ fn valid_host(host: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{MinimumSandbox, SystemSecurityPolicy};
+    use super::{MinimumSandbox, SandboxCapability, SandboxMode, SystemSecurityPolicy};
     use neurust::tool::NetworkDestination;
 
     fn config(source: &str) -> toml::Value {
@@ -347,5 +430,54 @@ mod tests {
             ),
             [NetworkDestination { host: "docs.example.com".into(), port: 443 }]
         );
+    }
+
+    #[test]
+    fn sandbox_mode_ceilings_intersect_per_capability() {
+        let system = SystemSecurityPolicy::from_config(&config(
+            "[security.sandbox_mode_max]\nshell = 'minimal'\nbrowser = 'secure'\n",
+        ))
+        .unwrap();
+        let user = SystemSecurityPolicy::from_user_config(&config(
+            "[extensions.picogent.security.sandbox_mode_max]\nshell = 'secure'\ncontainer = 'off'\n",
+        ))
+        .unwrap();
+        let effective = system.intersect(&user);
+
+        assert!(effective.allows_sandbox_mode(SandboxCapability::Shell, SandboxMode::Secure));
+        assert!(!effective.allows_sandbox_mode(SandboxCapability::Shell, SandboxMode::Minimal));
+        assert!(effective.allows_sandbox_mode(SandboxCapability::Browser, SandboxMode::Secure));
+        assert!(!effective.allows_sandbox_mode(SandboxCapability::Browser, SandboxMode::Minimal));
+        assert!(effective.allows_sandbox_mode(SandboxCapability::Container, SandboxMode::Off));
+        assert!(effective.allows_sandbox_mode(SandboxCapability::Mcp, SandboxMode::Off));
+    }
+
+    #[test]
+    fn strong_minimum_rejects_every_weaker_capability_mode() {
+        let policy =
+            SystemSecurityPolicy::from_config(&config("[security]\nminimum_sandbox = 'strong'\n"))
+                .unwrap();
+
+        for capability in [
+            SandboxCapability::WorkspaceFs,
+            SandboxCapability::Shell,
+            SandboxCapability::Mcp,
+            SandboxCapability::Browser,
+            SandboxCapability::Webfetch,
+            SandboxCapability::Websearch,
+            SandboxCapability::Container,
+        ] {
+            assert!(policy.allows_sandbox_mode(capability, SandboxMode::Secure));
+            assert!(!policy.allows_sandbox_mode(capability, SandboxMode::Minimal));
+            assert!(!policy.allows_sandbox_mode(capability, SandboxMode::Off));
+        }
+    }
+
+    #[test]
+    fn conflicting_strong_minimum_and_weaker_ceiling_is_rejected() {
+        assert!(SystemSecurityPolicy::from_config(&config(
+            "[security]\nminimum_sandbox = 'strong'\n[security.sandbox_mode_max]\nshell = 'minimal'\n",
+        ))
+        .is_err());
     }
 }
