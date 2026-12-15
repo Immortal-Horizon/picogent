@@ -186,6 +186,7 @@ pub fn retrieve_with_servo<B: ResourceBroker + 'static>(
         snapshot.validate(&request)?;
         return Ok(snapshot);
     }
+    ensure_crypto_provider()?;
     let deadline = Instant::now() + Duration::from_millis(request.timeout_ms);
     let delegate = Rc::new(RetrievalDelegate {
         broker: RefCell::new(broker),
@@ -262,6 +263,15 @@ pub fn retrieve_with_servo<B: ResourceBroker + 'static>(
     Ok(snapshot)
 }
 
+fn ensure_crypto_provider() -> Result<(), String> {
+    if rustls::crypto::CryptoProvider::get_default().is_none() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+    }
+    rustls::crypto::CryptoProvider::get_default()
+        .map(|_| ())
+        .ok_or_else(|| "Servo requires a process-wide TLS crypto provider".to_owned())
+}
+
 #[derive(serde::Deserialize)]
 struct ExtractedPage {
     title: String,
@@ -311,5 +321,46 @@ mod tests {
         assert_eq!(snapshot.resource_count, 1);
         assert!(snapshot.text.is_empty());
         assert_eq!(*recorded.lock().expect("request lock"), ["HEAD"]);
+    }
+
+    #[test]
+    fn get_renders_a_page_using_only_brokered_get_or_head_requests() {
+        #[derive(Clone, Default)]
+        struct PageBroker(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+
+        impl ResourceBroker for PageBroker {
+            fn fetch(&mut self, request: ResourceRequest) -> Result<ResourceResponse, String> {
+                self.0.lock().expect("request lock").push(request.method.clone());
+                let body = if request.url == "https://example.org/" && request.method == "GET" {
+                    b"<!doctype html><title>brokered page</title><main>hello from the broker</main>"
+                        .to_vec()
+                } else {
+                    Vec::new()
+                };
+                Ok(ResourceResponse {
+                    status: if body.is_empty() { 204 } else { 200 },
+                    headers: vec![("content-type".into(), "text/html; charset=utf-8".into())],
+                    body,
+                })
+            }
+        }
+
+        let broker = PageBroker::default();
+        let recorded = std::sync::Arc::clone(&broker.0);
+        let request = BrowserRequest {
+            url: "https://example.org/".into(),
+            method: BrowserMethod::Get,
+            timeout_ms: 10_000,
+            max_text_bytes: 4096,
+        };
+
+        let snapshot = retrieve_with_servo(request, broker).expect("GET retrieval");
+
+        assert_eq!(snapshot.status, 200);
+        assert_eq!(snapshot.title, "brokered page");
+        assert!(snapshot.text.contains("hello from the broker"));
+        let methods = recorded.lock().expect("request lock");
+        assert!(!methods.is_empty());
+        assert!(methods.iter().all(|method| matches!(method.as_str(), "GET" | "HEAD")));
     }
 }

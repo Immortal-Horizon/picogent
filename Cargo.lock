@@ -4663,6 +4663,7 @@ version = "2.0.0"
 dependencies = [
  "dpi",
  "http",
+ "rustls",
  "serde",
  "serde_json",
  "servo",
