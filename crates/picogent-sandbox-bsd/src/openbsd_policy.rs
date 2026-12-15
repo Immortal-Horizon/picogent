@@ -3,12 +3,12 @@
 use neurust::tool::worker::WorkspaceAccess;
 use std::ffi::CStr;
 
-pub(crate) const WORKSPACE_ACCESS_ENV: &str = "NEURUST_OPENBSD_WORKSPACE_ACCESS";
-pub(crate) const READ_ONLY_PROMISES: &CStr = c"stdio rpath";
-pub(crate) const READ_WRITE_PROMISES: &CStr = c"stdio rpath wpath cpath";
-pub(crate) const READ_ONLY_UNVEIL: &CStr = c"r";
-pub(crate) const READ_WRITE_UNVEIL: &CStr = c"rwc";
-pub(crate) const SUPPORTED_WORKERS: [&str; 6] = [
+pub const WORKSPACE_ACCESS_ENV: &str = "NEURUST_OPENBSD_WORKSPACE_ACCESS";
+pub const READ_ONLY_PROMISES: &CStr = c"stdio rpath";
+pub const READ_WRITE_PROMISES: &CStr = c"stdio rpath wpath cpath";
+pub const READ_ONLY_UNVEIL: &CStr = c"r";
+pub const READ_WRITE_UNVEIL: &CStr = c"rwc";
+pub const SUPPORTED_WORKERS: [&str; 6] = [
     neurust_tools::worker::READ,
     neurust_tools::worker::GLOB,
     neurust_tools::worker::GREP,
@@ -17,7 +17,7 @@ pub(crate) const SUPPORTED_WORKERS: [&str; 6] = [
     neurust_tools::worker::PATCH,
 ];
 
-pub(crate) fn parse_workspace_access(value: Option<&str>) -> Result<WorkspaceAccess, String> {
+pub fn parse_workspace_access(value: Option<&str>) -> Result<WorkspaceAccess, String> {
     match value {
         Some("read-only") => Ok(WorkspaceAccess::ReadOnly),
         Some("read-write") => Ok(WorkspaceAccess::ReadWrite),
@@ -25,7 +25,7 @@ pub(crate) fn parse_workspace_access(value: Option<&str>) -> Result<WorkspaceAcc
     }
 }
 
-pub(crate) fn workspace_access_value(access: WorkspaceAccess) -> Result<&'static str, String> {
+pub fn workspace_access_value(access: WorkspaceAccess) -> Result<&'static str, String> {
     match access {
         WorkspaceAccess::ReadOnly => Ok("read-only"),
         WorkspaceAccess::ReadWrite => Ok("read-write"),
@@ -35,16 +35,14 @@ pub(crate) fn workspace_access_value(access: WorkspaceAccess) -> Result<&'static
     }
 }
 
-pub(crate) fn call_access_matches_launch(
+pub fn call_access_matches_launch(
     launch_access: WorkspaceAccess,
     call_access: WorkspaceAccess,
 ) -> bool {
     launch_access == call_access && workspace_access_value(launch_access).is_ok()
 }
 
-pub(crate) fn policy_for(
-    access: WorkspaceAccess,
-) -> Result<(&'static CStr, &'static CStr), String> {
+pub fn policy_for(access: WorkspaceAccess) -> Result<(&'static CStr, &'static CStr), String> {
     match access {
         WorkspaceAccess::ReadOnly => Ok((READ_ONLY_PROMISES, READ_ONLY_UNVEIL)),
         WorkspaceAccess::ReadWrite => Ok((READ_WRITE_PROMISES, READ_WRITE_UNVEIL)),

@@ -2108,7 +2108,6 @@ name = "picogent-engine"
 version = "2.0.0"
 dependencies = [
  "base64 0.22.1",
- "capsicum",
  "chrono",
  "chrono-tz",
  "clap",
@@ -2123,8 +2122,8 @@ dependencies = [
  "neurust-store",
  "neurust-tools",
  "picogent-sandbox",
+ "picogent-sandbox-bsd",
  "picogent-sandbox-windows",
- "rustix",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -2146,6 +2145,23 @@ dependencies = [
  "neurust-tools",
  "serde_json",
  "sha2 0.10.9",
+ "tempfile",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "picogent-sandbox-bsd"
+version = "2.0.0"
+dependencies = [
+ "capsicum",
+ "futures-util",
+ "libc",
+ "neurust",
+ "neurust-tools",
+ "picogent-sandbox",
+ "rustix",
+ "serde_json",
  "tempfile",
  "tokio",
  "tracing",

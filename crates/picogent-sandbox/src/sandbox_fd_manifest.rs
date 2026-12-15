@@ -1,19 +1,19 @@
 //! Fixed inherited-descriptor manifest used by the BSD sandbox launchers.
 
-pub(crate) const EXTERNAL_FD_START: i32 = 5;
-pub(crate) const MAX_EXTERNAL_ROOTS: usize = 32;
+pub const EXTERNAL_FD_START: i32 = 5;
+pub const MAX_EXTERNAL_ROOTS: usize = 32;
 #[cfg(any(target_os = "freebsd", target_os = "openbsd"))]
-pub(crate) const EXTERNAL_FDS_ENV: &str = "NEURUST_EXTERNAL_WORKSPACE_FDS";
+pub const EXTERNAL_FDS_ENV: &str = "NEURUST_EXTERNAL_WORKSPACE_FDS";
 #[cfg(any(target_os = "freebsd", target_os = "openbsd"))]
-pub(crate) const EXTERNAL_FD_KINDS_ENV: &str = "NEURUST_EXTERNAL_WORKSPACE_FD_KINDS";
+pub const EXTERNAL_FD_KINDS_ENV: &str = "NEURUST_EXTERNAL_WORKSPACE_FD_KINDS";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ExternalDescriptorKind {
+pub enum ExternalDescriptorKind {
     File,
     Directory,
 }
 
-pub(crate) fn parse_external_descriptor_manifest(
+pub fn parse_external_descriptor_manifest(
     descriptors: Option<&str>,
     kinds: Option<&str>,
 ) -> Result<Vec<(i32, ExternalDescriptorKind)>, String> {

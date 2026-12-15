@@ -10,10 +10,6 @@ use crate::openbsd_policy::{
     SUPPORTED_WORKERS, WORKSPACE_ACCESS_ENV, call_access_matches_launch, parse_workspace_access,
     policy_for, workspace_access_value,
 };
-use crate::sandbox_fd_manifest::{
-    EXTERNAL_FD_KINDS_ENV, EXTERNAL_FD_START, EXTERNAL_FDS_ENV, ExternalDescriptorKind,
-    MAX_EXTERNAL_ROOTS, parse_external_descriptor_manifest,
-};
 use futures_util::future::BoxFuture;
 use neurust::error::Error;
 use neurust::sandbox::{
@@ -25,6 +21,10 @@ use neurust::tool::worker::{
 };
 use neurust::tool::{
     Tool, ToolContext, ToolExecutionCapabilities, ToolExecutor, ToolOutput, WorkerCallIdentity,
+};
+use picogent_sandbox::sandbox_fd_manifest::{
+    EXTERNAL_FD_KINDS_ENV, EXTERNAL_FD_START, EXTERNAL_FDS_ENV, ExternalDescriptorKind,
+    MAX_EXTERNAL_ROOTS, parse_external_descriptor_manifest,
 };
 use std::collections::BTreeSet;
 use std::ffi::CString;
@@ -165,7 +165,7 @@ pub fn enter_worker_capability_mode() -> Result<(), String> {
 }
 
 /// Check host limits used by the OpenBSD worker profile.
-pub(crate) fn verify_kernel() -> Result<(), String> {
+pub fn verify_kernel() -> Result<(), String> {
     let mut current = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
     // SAFETY: `current` points to a writable rlimit structure.
     if unsafe { libc::getrlimit(libc::RLIMIT_DATA, &mut current) } < 0 {
@@ -175,7 +175,7 @@ pub(crate) fn verify_kernel() -> Result<(), String> {
 }
 
 #[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct OpenBsdExecutor;
+pub struct OpenBsdExecutor;
 
 impl OpenBsdExecutor {
     async fn execute_worker(
@@ -187,8 +187,7 @@ impl OpenBsdExecutor {
     ) -> Result<ToolOutput, String> {
         if let Some(policy) = &capabilities.task_policy {
             if policy.tools.iter().any(|grant| {
-                !crate::scheduled_tasks::is_bsd_filesystem_tool(&grant.name)
-                    || grant.process_count != 1
+                !crate::is_bsd_filesystem_tool(&grant.name) || grant.process_count != 1
             }) || !policy.egress.is_empty()
             {
                 return Err(
@@ -202,7 +201,7 @@ impl OpenBsdExecutor {
         if !SUPPORTED_WORKERS.contains(&worker.id.as_str()) {
             return Err(format!("OpenBSD pledge/unveil does not support `{}`", worker.id));
         }
-        crate::worker_sandbox::verify_hardlink_write_snapshot(
+        picogent_sandbox::worker_sandbox::verify_hardlink_write_snapshot(
             tool.as_ref(),
             context,
             &input,
@@ -241,14 +240,14 @@ impl OpenBsdExecutor {
         if let Some(output) = tool.prepare_worker(context, &request.input, &capabilities).await? {
             return Ok(output);
         }
-        crate::worker_sandbox::verify_hardlink_write_snapshot(
+        picogent_sandbox::worker_sandbox::verify_hardlink_write_snapshot(
             tool.as_ref(),
             context,
             &request.input,
             &capabilities,
         )?;
 
-        let limits = crate::worker_sandbox::WorkerLimits {
+        let limits = picogent_sandbox::worker_sandbox::WorkerLimits {
             memory_bytes: request.capabilities.memory_bytes,
             process_count: request.capabilities.process_count,
             timeout: Duration::from_millis(request.capabilities.timeout_ms),
@@ -317,18 +316,18 @@ impl ToolExecutor for OpenBsdExecutor {
         capabilities: ToolExecutionCapabilities,
     ) -> BoxFuture<'a, neurust::Result<ToolOutput>> {
         Box::pin(async move {
-            match crate::worker_sandbox::execution_route(tool.as_ref(), &input) {
-                crate::worker_sandbox::ToolExecutionRoute::DaemonService => {
+            match picogent_sandbox::worker_sandbox::execution_route(tool.as_ref(), &input) {
+                picogent_sandbox::worker_sandbox::ToolExecutionRoute::DaemonService => {
                     return tool.execute_with_capabilities(context, input, capabilities).await;
                 }
-                crate::worker_sandbox::ToolExecutionRoute::Worker => {}
-                crate::worker_sandbox::ToolExecutionRoute::ContainerService => {
+                picogent_sandbox::worker_sandbox::ToolExecutionRoute::Worker => {}
+                picogent_sandbox::worker_sandbox::ToolExecutionRoute::ContainerService => {
                     return Err(Error::tool(
                         tool.name(),
                         "container-backed execution is unavailable on the OpenBSD worker route",
                     ));
                 }
-                crate::worker_sandbox::ToolExecutionRoute::Reject => {
+                picogent_sandbox::worker_sandbox::ToolExecutionRoute::Reject => {
                     return Err(Error::tool(tool.name(), "has no isolated worker contract"));
                 }
             }
@@ -355,7 +354,7 @@ impl SandboxBackend for OpenBsdBackend {
             if requirements.process_count != 1 {
                 return Err("OpenBSD worker pledge profile enforces one process".into());
             }
-            crate::worker_sandbox::WorkerLimits {
+            picogent_sandbox::worker_sandbox::WorkerLimits {
                 memory_bytes: requirements.memory_bytes,
                 process_count: 1,
                 timeout: Duration::from_millis(requirements.timeout_ms),

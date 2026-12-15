@@ -26,6 +26,7 @@ picogent-client = { path = "crates/picogent-client", version = "2.0.0" }
 picogent-tui = { path = "crates/picogent-tui", version = "2.0.0" }
 picogent-sandbox-windows = { path = "crates/picogent-sandbox-windows", version = "2.0.0" }
 picogent-sandbox = { path = "crates/picogent-sandbox", version = "2.0.0" }
+picogent-sandbox-bsd = { path = "crates/picogent-sandbox-bsd", version = "2.0.0" }
 
 fs2 = "0.4"
 clap = { version = "4", features = ["derive", "wrap_help"] }

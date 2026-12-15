@@ -19,6 +19,7 @@ const VERIFIED_SCHEDULED_TOOLS: &[&str] = &[
     "websearch",
     "sandbox",
 ];
+#[cfg(not(any(target_os = "freebsd", target_os = "openbsd")))]
 const FREEBSD_CAPSICUM_SCHEDULED_TOOLS: &[&str] =
     &["read", "glob", "grep", "write", "edit", "patch"];
 
@@ -43,7 +44,14 @@ pub fn supports_freebsd_capsicum_task(task: &TaskDefinition) -> bool {
 /// Whether a single tool grant is within the FreeBSD filesystem-only profile.
 #[must_use]
 pub fn is_bsd_filesystem_tool(name: &str) -> bool {
-    FREEBSD_CAPSICUM_SCHEDULED_TOOLS.contains(&name)
+    #[cfg(any(target_os = "freebsd", target_os = "openbsd"))]
+    {
+        picogent_sandbox_bsd::is_bsd_filesystem_tool(name)
+    }
+    #[cfg(not(any(target_os = "freebsd", target_os = "openbsd")))]
+    {
+        FREEBSD_CAPSICUM_SCHEDULED_TOOLS.contains(&name)
+    }
 }
 
 /// Whether a task fits OpenBSD's workspace-only pledge/unveil profile.

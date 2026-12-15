@@ -6,10 +6,6 @@
 //! profile does not block worker-created sockets or enforce per-worker PID
 //! ceilings, so scheduled use is restricted to built-in filesystem tools.
 
-use crate::sandbox_fd_manifest::{
-    EXTERNAL_FD_KINDS_ENV, EXTERNAL_FD_START, EXTERNAL_FDS_ENV, ExternalDescriptorKind,
-    MAX_EXTERNAL_ROOTS, parse_external_descriptor_manifest,
-};
 use capsicum::CapRights;
 use futures_util::future::BoxFuture;
 use neurust::error::Error;
@@ -22,6 +18,10 @@ use neurust::tool::worker::{
 };
 use neurust::tool::{
     Tool, ToolContext, ToolExecutionCapabilities, ToolExecutor, ToolOutput, WorkerCallIdentity,
+};
+use picogent_sandbox::sandbox_fd_manifest::{
+    EXTERNAL_FD_KINDS_ENV, EXTERNAL_FD_START, EXTERNAL_FDS_ENV, ExternalDescriptorKind,
+    MAX_EXTERNAL_ROOTS, parse_external_descriptor_manifest,
 };
 use std::collections::BTreeSet;
 use std::ffi::CString;
@@ -268,7 +268,7 @@ fn limit_descriptor(fd: RawFd, allowed: &[capsicum::Right]) -> Result<(), String
 }
 
 /// Check whether the FreeBSD worker profile can meet the required controls.
-pub(crate) fn verify_kernel() -> Result<(), String> {
+pub fn verify_kernel() -> Result<(), String> {
     if capsicum::get_mode()
         .map_err(|error| format!("Capsicum capability mode is unavailable: {error}"))?
     {
@@ -285,7 +285,7 @@ pub(crate) fn verify_kernel() -> Result<(), String> {
 }
 
 #[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct CapsicumExecutor;
+pub struct CapsicumExecutor;
 
 impl CapsicumExecutor {
     async fn execute_worker(
@@ -299,10 +299,7 @@ impl CapsicumExecutor {
             return Err("administrator policy requires a strong sandbox; the FreeBSD Capsicum-only profile does not block worker-created network sockets or enforce per-worker PID ceilings".into());
         }
         if let Some(policy) = &capabilities.task_policy
-            && (policy
-                .tools
-                .iter()
-                .any(|grant| !crate::scheduled_tasks::is_bsd_filesystem_tool(&grant.name))
+            && (policy.tools.iter().any(|grant| !crate::is_bsd_filesystem_tool(&grant.name))
                 || !policy.egress.is_empty())
         {
             return Err(
@@ -316,7 +313,7 @@ impl CapsicumExecutor {
         if !SUPPORTED_WORKERS.contains(&worker.id.as_str()) {
             return Err(format!("FreeBSD Capsicum does not support the `{}` worker", worker.id));
         }
-        crate::worker_sandbox::verify_hardlink_write_snapshot(
+        picogent_sandbox::worker_sandbox::verify_hardlink_write_snapshot(
             tool.as_ref(),
             context,
             &input,
@@ -352,7 +349,7 @@ impl CapsicumExecutor {
             );
         }
         if capabilities.task_policy.is_some()
-            && (!crate::scheduled_tasks::is_bsd_filesystem_tool(tool.name())
+            && (!crate::is_bsd_filesystem_tool(tool.name())
                 || !request.capabilities.egress.is_empty())
         {
             return Err(
@@ -364,13 +361,13 @@ impl CapsicumExecutor {
         if let Some(output) = tool.prepare_worker(context, &request.input, &capabilities).await? {
             return Ok(output);
         }
-        crate::worker_sandbox::verify_hardlink_write_snapshot(
+        picogent_sandbox::worker_sandbox::verify_hardlink_write_snapshot(
             tool.as_ref(),
             context,
             &request.input,
             &capabilities,
         )?;
-        let limits = crate::worker_sandbox::WorkerLimits {
+        let limits = picogent_sandbox::worker_sandbox::WorkerLimits {
             memory_bytes: request.capabilities.memory_bytes,
             process_count: request.capabilities.process_count,
             timeout: Duration::from_millis(request.capabilities.timeout_ms),
@@ -445,18 +442,18 @@ impl ToolExecutor for CapsicumExecutor {
         capabilities: ToolExecutionCapabilities,
     ) -> BoxFuture<'a, neurust::Result<ToolOutput>> {
         Box::pin(async move {
-            match crate::worker_sandbox::execution_route(tool.as_ref(), &input) {
-                crate::worker_sandbox::ToolExecutionRoute::DaemonService => {
+            match picogent_sandbox::worker_sandbox::execution_route(tool.as_ref(), &input) {
+                picogent_sandbox::worker_sandbox::ToolExecutionRoute::DaemonService => {
                     return tool.execute_with_capabilities(context, input, capabilities).await;
                 }
-                crate::worker_sandbox::ToolExecutionRoute::Worker => {}
-                crate::worker_sandbox::ToolExecutionRoute::ContainerService => {
+                picogent_sandbox::worker_sandbox::ToolExecutionRoute::Worker => {}
+                picogent_sandbox::worker_sandbox::ToolExecutionRoute::ContainerService => {
                     return Err(Error::tool(
                         tool.name(),
                         "container-backed execution is unavailable on the FreeBSD Capsicum route",
                     ));
                 }
-                crate::worker_sandbox::ToolExecutionRoute::Reject => {
+                picogent_sandbox::worker_sandbox::ToolExecutionRoute::Reject => {
                     return Err(Error::tool(tool.name(), "has no isolated worker contract"));
                 }
             }
@@ -480,7 +477,7 @@ impl SandboxBackend for CapsicumBackend {
     ) -> BoxFuture<'a, Result<(), String>> {
         Box::pin(async move {
             verify_kernel()?;
-            crate::worker_sandbox::WorkerLimits {
+            picogent_sandbox::worker_sandbox::WorkerLimits {
                 memory_bytes: requirements.memory_bytes,
                 process_count: requirements.process_count,
                 timeout: Duration::from_millis(requirements.timeout_ms),

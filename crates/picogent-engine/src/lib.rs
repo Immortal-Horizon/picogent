@@ -30,21 +30,14 @@ pub mod credential_store;
 #[allow(unsafe_code, clippy::items_after_test_module)]
 pub mod daemon;
 pub mod egress_broker;
-#[cfg(target_os = "freebsd")]
-#[allow(unsafe_code)]
-#[doc(hidden)]
-pub mod freebsd_worker;
 pub mod identity;
-mod openbsd_policy;
+#[cfg(target_os = "freebsd")]
+pub use picogent_sandbox_bsd::freebsd_worker;
 #[cfg(target_os = "openbsd")]
-#[allow(unsafe_code)]
-#[doc(hidden)]
-pub mod openbsd_worker;
+pub use picogent_sandbox_bsd::openbsd_worker;
 pub mod paths;
 mod prompt_policy;
 pub mod runtime;
-#[cfg(any(target_os = "freebsd", target_os = "openbsd", test))]
-mod sandbox_fd_manifest;
 pub mod scheduled_tasks;
 pub mod security_policy;
 pub mod settings;

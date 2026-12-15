@@ -1,0 +1,28 @@
+[package]
+name = "picogent-sandbox-bsd"
+description = "FreeBSD Capsicum and OpenBSD pledge/unveil sandbox backends"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[target.'cfg(any(target_os = "freebsd", target_os = "openbsd"))'.dependencies]
+futures-util.workspace = true
+libc = "0.2"
+neurust.workspace = true
+neurust-tools.workspace = true
+picogent-sandbox.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[target.'cfg(target_os = "freebsd")'.dependencies]
+capsicum = "0.4"
+rustix = { version = "1.1", features = ["process"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints]
+workspace = true

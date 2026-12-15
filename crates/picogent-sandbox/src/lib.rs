@@ -4,6 +4,8 @@
 //! receives the state paths it needs and owns the platform launch mechanisms.
 
 // Worker launch code contains the audited OS calls used by the sandbox backends.
+#[doc(hidden)]
+pub mod sandbox_fd_manifest;
 #[allow(unsafe_code)]
 pub mod worker_sandbox;
 
