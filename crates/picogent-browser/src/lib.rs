@@ -8,6 +8,12 @@ use serde::{Deserialize, Serialize};
 use std::time::Duration;
 use url::Url;
 
+#[cfg(feature = "servo-engine")]
+mod servo_engine;
+
+#[cfg(feature = "servo-engine")]
+pub use servo_engine::retrieve_with_servo;
+
 pub const MAX_URL_BYTES: usize = 8 * 1024;
 pub const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_PAGE_TEXT_BYTES: usize = 2 * 1024 * 1024;

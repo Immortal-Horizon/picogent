@@ -1,18 +1,23 @@
 [package]
 name = "picogent-browser"
-description = "Brokered one-shot browser retrieval contracts for Picogent"
+description = "Sandbox-oriented, brokered one-shot Servo retrieval for Picogent"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+default = []
+servo-engine = ["dep:dpi", "dep:http", "dep:servo"]
+
 [dependencies]
 serde.workspace = true
-url.workspace = true
-
-[dev-dependencies]
 serde_json.workspace = true
+url.workspace = true
+http = { version = "1", optional = true }
+dpi = { version = "0.1", optional = true }
+servo = { version = "=0.9.0", default-features = false, features = ["bundled", "js_jit", "harfrust"], optional = true }
 
 [lints]
 workspace = true
