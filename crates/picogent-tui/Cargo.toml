@@ -14,7 +14,7 @@ crossterm = "0.27"
 ignore.workspace = true
 neurust.workspace = true
 neurust-store.workspace = true
-picogent-engine.workspace = true
+picogent-client.workspace = true
 png.workspace = true
 ratatui = { version = "0.26", features = ["all-widgets"] }
 serde.workspace = true

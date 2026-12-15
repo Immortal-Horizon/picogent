@@ -1,0 +1,25 @@
+//! Client-facing Picogent API for terminal and future non-terminal frontends.
+//!
+//! The daemon engine owns sessions and tools. This crate exposes the workspace
+//! snapshot, local client paths, UI runtime, and IPC surface used to communicate
+//! with it.
+
+pub use picogent_engine::{checkpoints, config_model, paths, settings, theme};
+
+/// The RPC calls and response types exposed to interactive frontends.
+pub mod daemon {
+    pub use picogent_engine::daemon::{
+        CreateSessionRequest, InteractionAnswer, ShellChunk, answer_interaction, checkpoint_apply,
+        checkpoint_create, checkpoint_list, create_session, expand_command, follow,
+        interrupt_session, mutate_session, prompt_session, provider_secrets_set, reply_permission,
+        session_cursor, session_inbox, session_revert_state, session_shell_egress,
+        session_shell_jobs, session_shell_kill, session_shell_output, session_transcript, sessions,
+        set_session_shell_egress, usage_report, workspace_agents, workspace_config_remove,
+        workspace_config_restore, workspace_config_set, workspace_mcp_status, workspace_reload,
+    };
+}
+
+/// Frontend-only workspace state. It does not open the daemon's session store.
+pub mod runtime {
+    pub use picogent_engine::runtime::UiRuntime;
+}

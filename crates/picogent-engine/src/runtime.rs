@@ -35,7 +35,6 @@ use neurust::config::Config;
 use neurust::error::Error;
 use neurust::mcp::McpRegistry;
 use neurust::permission::{Mode, Permissions};
-use neurust::provider::registry::Registry;
 use neurust::registry::{ReloadReport, ToolEdit};
 use neurust::session::{Recovery, SessionManager, discover_commands, discover_skills};
 use neurust::skill::Skill;
@@ -47,6 +46,7 @@ use neurust::tool::ToolRegistry;
     not(windows)
 ))]
 use neurust::tool::{Tool, ToolContext, ToolExecutionCapabilities, ToolExecutor, ToolOutput};
+use neurust_providers::provider::registry::Registry;
 use neurust_store::Store;
 use neurust_tools::search::consent::ConsentGate;
 #[cfg(all(
@@ -950,11 +950,11 @@ impl Runtime {
             .map(str::to_string)
             .or_else(|| self.config.model.clone())
             .or_else(|| {
-                neurust::provider::registry::default_model_from_registry(
-                    &self.config,
-                    &self.manager.services_snapshot().providers_snapshot(),
-                )
-                .map(|model| model.to_string_ref())
+                self.manager
+                    .services_snapshot()
+                    .providers_snapshot()
+                    .default_model(&self.config)
+                    .map(|model| model.to_string_ref())
             })
             .unwrap_or_else(|| {
                 "none configured (set `model` or export a provider API key)".to_string()

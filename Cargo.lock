@@ -1739,6 +1739,14 @@ checksum = "743fb55ba31b18fb1ecef6bdc9aa2743314978ac084044301a7eee33fb99a20d"
 name = "neurust"
 version = "1.0.0"
 dependencies = [
+ "neurust-core",
+ "neurust-providers",
+]
+
+[[package]]
+name = "neurust-core"
+version = "1.0.0"
+dependencies = [
  "futures-util",
  "globset",
  "ignore",
@@ -1752,6 +1760,17 @@ dependencies = [
  "tokio",
  "toml",
  "tracing",
+]
+
+[[package]]
+name = "neurust-providers"
+version = "1.0.0"
+dependencies = [
+ "futures-util",
+ "neurust-core",
+ "reqwest",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]
@@ -2076,6 +2095,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "picogent-client"
+version = "2.0.0"
+dependencies = [
+ "picogent-engine",
+]
+
+[[package]]
 name = "picogent-engine"
 version = "2.0.0"
 dependencies = [
@@ -2090,6 +2116,7 @@ dependencies = [
  "keyring",
  "libc",
  "neurust",
+ "neurust-providers",
  "neurust-store",
  "neurust-tools",
  "rustix",
@@ -2114,7 +2141,7 @@ dependencies = [
  "ignore",
  "neurust",
  "neurust-store",
- "picogent-engine",
+ "picogent-client",
  "png 0.17.16",
  "ratatui",
  "serde",
