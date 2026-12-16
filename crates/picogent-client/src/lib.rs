@@ -17,10 +17,10 @@ pub mod daemon {
         reply_permission, run_check, search_sessions, session_cursor, session_export,
         session_inbox, session_plan, session_revert_state, session_sandbox_modes,
         session_shell_egress, session_shell_jobs, session_shell_kill, session_shell_output,
-        session_transcript, sessions, set_session_plan, set_session_sandbox_modes,
-        set_session_shell_egress, usage_report, workspace_agents, workspace_config_remove,
-        workspace_config_restore, workspace_config_set, workspace_config_snapshot,
-        workspace_mcp_status, workspace_reload,
+        session_tool_preflight, session_transcript, sessions, set_session_plan,
+        set_session_sandbox_modes, set_session_shell_egress, usage_report, workspace_agents,
+        workspace_config_remove, workspace_config_restore, workspace_config_set,
+        workspace_config_snapshot, workspace_mcp_status, workspace_reload,
     };
 }
 

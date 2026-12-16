@@ -2910,6 +2910,31 @@ where
                     Err(error) => ("error", serde_json::json!({"error": error})),
                 }
             }
+            "session.tool.preflight" => {
+                let result =
+                    match (
+                        request.workspace.as_deref(),
+                        request.mode.as_deref(),
+                        request.session.as_deref(),
+                    ) {
+                        (Some(workspace), Some(mode), Some(session_id)) => {
+                            session_tool_preflight_in_daemon(
+                                &state,
+                                workspace,
+                                mode,
+                                session_id,
+                                request.data,
+                            )
+                            .await
+                        }
+                        _ => Err("session.tool.preflight requires workspace, mode, and session"
+                            .to_owned()),
+                    };
+                match result {
+                    Ok(()) => ("ok", serde_json::json!(true)),
+                    Err(error) => ("error", serde_json::json!({"error": error})),
+                }
+            }
             "session.interrupt" => {
                 let result = match (
                     request.workspace.as_deref(),
@@ -4634,6 +4659,43 @@ async fn session_check_in_daemon(
     serde_json::to_value(output).map_err(|error| error.to_string())
 }
 
+async fn session_tool_preflight_in_daemon(
+    state: &DaemonState,
+    workspace: &str,
+    mode: &str,
+    session_id: &str,
+    data: serde_json::Value,
+) -> Result<(), String> {
+    const MAX_INPUT_BYTES: usize = 1024 * 1024;
+    let name = data
+        .get("name")
+        .and_then(serde_json::Value::as_str)
+        .filter(|name| !name.trim().is_empty() && name.len() <= 128)
+        .ok_or_else(|| "tool preflight requires a valid tool name".to_owned())?;
+    let input = data
+        .get("input")
+        .cloned()
+        .ok_or_else(|| "tool preflight requires tool input".to_owned())?;
+    if serde_json::to_vec(&input).map_err(|error| error.to_string())?.len() > MAX_INPUT_BYTES {
+        return Err("tool preflight input exceeds the 1 MiB limit".to_owned());
+    }
+    let runtime = state.runtime(workspace, mode).await?;
+    let session = session_in_workspace(&runtime, session_id)?;
+    let shell_egress =
+        runtime.store.session_egress_allowlist(session_id).map_err(|error| error.to_string())?;
+    runtime
+        .manager
+        .set_session_egress_allowlist(session_id, shell_egress)
+        .await
+        .map_err(|error| error.to_string())?;
+    runtime
+        .manager
+        .preflight_tool(&session.id, name, input)
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok(())
+}
+
 async fn interrupt_session_in_daemon(
     state: &DaemonState,
     workspace: &str,
@@ -5115,6 +5177,39 @@ mod tests {
                 "terminal",
                 "unused-session",
                 serde_json::json!({"command": "x".repeat(8_193)}),
+            )
+            .await
+            .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn session_tool_preflight_rejects_missing_and_oversized_inputs() {
+        let home = tempfile::tempdir().expect("user home");
+        let data = tempfile::tempdir().expect("daemon state");
+        let identity = Arc::new(crate::identity::system_user_identity_at(
+            home.path().to_path_buf(),
+            data.path().to_path_buf(),
+        ));
+        let state = DaemonState::new_with_identity(identity).expect("daemon state");
+        assert!(
+            session_tool_preflight_in_daemon(
+                &state,
+                "unused workspace",
+                "terminal",
+                "unused-session",
+                serde_json::json!({"name": "edit"}),
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            session_tool_preflight_in_daemon(
+                &state,
+                "unused workspace",
+                "terminal",
+                "unused-session",
+                serde_json::json!({"name": "edit", "input": "x".repeat(1024 * 1024 + 1)}),
             )
             .await
             .is_err()
@@ -8908,6 +9003,30 @@ pub async fn run_check(
     data.as_str()
         .map(str::to_owned)
         .ok_or_else(|| "daemon returned an invalid check result".to_owned())
+}
+
+/// Runs one tool call through an open session's ordinary policy and sandbox path.
+pub async fn session_tool_preflight(
+    workspace: &std::path::Path,
+    mode: &str,
+    session_id: &str,
+    name: &str,
+    input: serde_json::Value,
+) -> Result<(), String> {
+    let response = request(
+        "session.tool.preflight",
+        Some(&workspace.to_string_lossy()),
+        Some(mode),
+        None,
+        Some(session_id),
+        None,
+        serde_json::json!({"name": name, "input": input}),
+    )
+    .await?;
+    match successful_data(response, "session.tool.preflight")? {
+        serde_json::Value::Bool(true) => Ok(()),
+        _ => Err("daemon returned an invalid tool preflight result".to_owned()),
+    }
 }
 
 /// Interrupt a daemon-owned workspace session.
