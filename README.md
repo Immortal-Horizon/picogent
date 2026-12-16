@@ -836,7 +836,7 @@ when the selected model supports image input.
 | `/agents` | List agents, or switch with `/agents <name>`. |
 | `/model` | List models, or switch with `/model <id>`. |
 | `/queue` | Show what is waiting to be said. |
-| `/stats` | Show token and cost usage. |
+| `/stats` | Show token categories, cache use, per-model cost, and recent daily usage. |
 | `/diff` | Read the last file this session changed. |
 | `/review` | Review changed files and failed tools from the latest turn; open a file diff with Enter. |
 | `/mcp` | Show which MCP servers are connected. |

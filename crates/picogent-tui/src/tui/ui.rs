@@ -2045,7 +2045,7 @@ pub fn palette_entries() -> Vec<(&'static str, &'static str)> {
         ("/agents", "list agents, or /agents <name> to switch"),
         ("/model", "list models, or /model <id> to switch"),
         ("/queue", "what is waiting to be said"),
-        ("/stats", "show token and cost usage"),
+        ("/stats", "show token categories, cache use, cost by model, and recent daily usage"),
         ("/diff", "read the last file this session changed"),
         ("/review", "review changed files and failed tools from the latest turn"),
         ("/mcp", "which MCP servers are connected"),

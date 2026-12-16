@@ -190,6 +190,94 @@ fn collect_review(rows: &[Row]) -> (Vec<ReviewChange>, Vec<String>) {
     (changes, failures)
 }
 
+fn usage_count(row: &serde_json::Value, key: &str) -> u64 {
+    row.get(key).and_then(serde_json::Value::as_u64).unwrap_or_default()
+}
+
+fn format_usage_report(report: &serde_json::Value) -> Option<String> {
+    let input = report.get("input")?.as_u64()?;
+    let output = report.get("output")?.as_u64()?;
+    let cost = report.get("cost")?.as_f64()?;
+    let sessions = usage_count(report, "sessions");
+    let reasoning = usage_count(report, "reasoning");
+    let cache_read = usage_count(report, "cache_read");
+    let mut text = format!(
+        "last 30 days · {sessions} sessions\n{input} input · {output} output · {reasoning} reasoning · {cache_read} cached · ${cost:.4}"
+    );
+    if let Some(rows) = report.get("by_model").and_then(serde_json::Value::as_array)
+        && !rows.is_empty()
+    {
+        text.push_str("\nby model:");
+        for row in rows.iter().take(5) {
+            let key = row.get("key").and_then(serde_json::Value::as_str).unwrap_or("unknown");
+            let row_cost = row.get("cost").and_then(serde_json::Value::as_f64).unwrap_or_default();
+            let messages = usage_count(row, "messages");
+            let input = usage_count(row, "input");
+            let output = usage_count(row, "output");
+            let reasoning = usage_count(row, "reasoning");
+            let cache_read = usage_count(row, "cache_read");
+            write!(
+                text,
+                "\n  {key} · {messages} calls · {input} in / {output} out · {reasoning} reasoning · {cache_read} cached · ${row_cost:.4}"
+            )
+            .ok()?;
+        }
+    }
+    if let Some(rows) = report.get("by_day").and_then(serde_json::Value::as_array) {
+        let recent = rows.iter().rev().take(7).collect::<Vec<_>>();
+        if !recent.is_empty() {
+            text.push_str("\nlast 7 active days:");
+            for row in recent.into_iter().rev() {
+                let day = row.get("key").and_then(serde_json::Value::as_str).unwrap_or("unknown");
+                let row_cost =
+                    row.get("cost").and_then(serde_json::Value::as_f64).unwrap_or_default();
+                write!(
+                    text,
+                    "\n  {day} · {} in / {} out · ${row_cost:.4}",
+                    usage_count(row, "input"),
+                    usage_count(row, "output")
+                )
+                .ok()?;
+            }
+        }
+    }
+    Some(text)
+}
+
+#[cfg(test)]
+mod usage_format_tests {
+    use super::format_usage_report;
+
+    #[test]
+    fn usage_report_includes_token_categories_model_and_recent_day_breakdowns() {
+        let report = serde_json::json!({
+            "sessions": 4,
+            "input": 100,
+            "output": 25,
+            "reasoning": 12,
+            "cache_read": 8,
+            "cost": 0.75,
+            "by_model": [{
+                "key": "provider/model-a",
+                "messages": 3,
+                "input": 80,
+                "output": 20,
+                "reasoning": 10,
+                "cache_read": 6,
+                "cost": 0.5
+            }],
+            "by_day": [{"key": "2026-12-15", "input": 100, "output": 25, "cost": 0.75}]
+        });
+
+        let text = format_usage_report(&report).expect("valid report");
+        assert!(text.contains("4 sessions"));
+        assert!(text.contains("12 reasoning · 8 cached"));
+        assert!(text.contains("provider/model-a · 3 calls"));
+        assert!(text.contains("2026-12-15"));
+        assert!(format_usage_report(&serde_json::json!({"input": 1})).is_none());
+    }
+}
+
 #[cfg(test)]
 mod review_tests {
     use super::{Row, collect_review};
@@ -4189,36 +4277,12 @@ impl App {
                 return;
             }
         };
-        let Some(input) = report.get("input").and_then(serde_json::Value::as_u64) else {
+        let Some(text) = format_usage_report(&report) else {
             self.push_row(Row::Notice {
                 text: "stats failed: daemon returned an invalid report".into(),
             });
             return;
         };
-        let Some(output) = report.get("output").and_then(serde_json::Value::as_u64) else {
-            self.push_row(Row::Notice {
-                text: "stats failed: daemon returned an invalid report".into(),
-            });
-            return;
-        };
-        let Some(cost) = report.get("cost").and_then(serde_json::Value::as_f64) else {
-            self.push_row(Row::Notice {
-                text: "stats failed: daemon returned an invalid report".into(),
-            });
-            return;
-        };
-        let mut text = format!("last 30 days · {} in · {} out · ${:.4}", input, output, cost);
-        if let Some(rows) = report.get("by_model").and_then(serde_json::Value::as_array) {
-            for row in rows.iter().take(3) {
-                let (Some(key), Some(cost)) = (
-                    row.get("key").and_then(serde_json::Value::as_str),
-                    row.get("cost").and_then(serde_json::Value::as_f64),
-                ) else {
-                    continue;
-                };
-                write!(text, "\n  {} · ${:.4}", key, cost).ok();
-            }
-        }
         self.push_row(Row::Notice { text });
     }
 
