@@ -3,11 +3,11 @@ use agent_client_protocol::v1::ConnectionTo;
 use agent_client_protocol::v1::schema::{
     AgentCapabilities, CancelNotification, ContentBlock, ContentChunk, CreateElicitationRequest,
     ElicitationAction, ElicitationFormMode, ElicitationSchema, ElicitationSessionScope,
-    InitializeRequest, InitializeResponse, NewSessionRequest, NewSessionResponse, PermissionOption,
-    PermissionOptionKind, PromptRequest, PromptResponse, RequestPermissionOutcome,
-    RequestPermissionRequest, SelectedPermissionOutcome, SessionNotification, SessionUpdate,
-    StopReason, TextContent, ToolCallId, ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields,
-    ToolKind,
+    InitializeRequest, InitializeResponse, LoadSessionRequest, LoadSessionResponse,
+    NewSessionRequest, NewSessionResponse, PermissionOption, PermissionOptionKind, PromptRequest,
+    PromptResponse, RequestPermissionOutcome, RequestPermissionRequest, SelectedPermissionOutcome,
+    SessionNotification, SessionUpdate, StopReason, TextContent, ToolCall, ToolCallContent,
+    ToolCallId, ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields, ToolKind,
 };
 use agent_client_protocol::{Agent, Error, Stdio};
 use picogent_client::daemon;
@@ -91,6 +91,60 @@ pub async fn serve() -> Result<(), String> {
         .on_receive_request(
             {
                 let sessions = sessions.clone();
+                async move |request: LoadSessionRequest, responder, connection: ConnectionTo<Client>| {
+                    if !request.additional_directories.is_empty()
+                        || !request.mcp_servers.is_empty()
+                        || request.system_prompt.is_some()
+                    {
+                        return responder.respond_with_error(Error::invalid_params().data(
+                            "Picogent ACP currently loads only the workspace root and daemon-owned session configuration",
+                        ));
+                    }
+                    let workspace = match canonical_workspace(&request.cwd) {
+                        Ok(path) => path,
+                        Err(error) => return responder.respond_with_error(Error::invalid_params().data(error)),
+                    };
+                    if let Err(error) = daemon::workspace_reload(&workspace).await {
+                        return responder.respond_with_error(Error::internal_error().data(error));
+                    }
+                    let id = request.session_id.to_string();
+                    let transcript = match daemon::session_transcript(&workspace, &id, 1000).await {
+                        Ok(transcript) => transcript,
+                        Err(error) => return responder.respond_with_error(Error::invalid_params().data(error)),
+                    };
+                    if transcript.pointer("/session/id").and_then(Value::as_str) != Some(id.as_str()) {
+                        return responder.respond_with_error(Error::invalid_params().data(
+                            "daemon returned a transcript for a different session",
+                        ));
+                    }
+                    let returned = transcript.get("messages").and_then(Value::as_array).map_or(0, Vec::len);
+                    let total = transcript.get("message_count").and_then(Value::as_u64).unwrap_or(returned as u64);
+                    if total > returned as u64 {
+                        return responder.respond_with_error(Error::invalid_params().data(
+                            "ACP session loading is limited to 1,000 transcript messages; use a shorter Picogent session",
+                        ));
+                    }
+                    let updates = match loaded_session_updates(&transcript) {
+                        Ok(updates) => updates,
+                        Err(error) => return responder.respond_with_error(Error::internal_error().data(error)),
+                    };
+                    for update in updates {
+                        if let Err(error) = connection.send_notification(SessionNotification::new(id.clone(), update)) {
+                            return responder.respond_with_error(Error::internal_error().data(error.to_string()));
+                        }
+                    }
+                    sessions.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).insert(
+                        id.clone(),
+                        SessionBinding { workspace, daemon_session: id },
+                    );
+                    responder.respond(LoadSessionResponse::new())
+                }
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
+        .on_receive_request(
+            {
+                let sessions = sessions.clone();
                 let supports_question_forms = supports_question_forms.clone();
                 async move |request: PromptRequest, responder, connection: ConnectionTo<Client>| {
                     let Some(binding) = sessions
@@ -158,6 +212,86 @@ fn canonical_workspace(path: &Path) -> Result<PathBuf, String> {
         return Err("ACP workspace must be a directory".into());
     }
     Ok(canonical)
+}
+
+fn loaded_session_updates(transcript: &Value) -> Result<Vec<SessionUpdate>, String> {
+    let messages = transcript
+        .get("messages")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "daemon transcript omitted its messages".to_owned())?;
+    let mut updates = Vec::new();
+    for entry in messages {
+        let message = entry
+            .get("message")
+            .ok_or_else(|| "daemon transcript contained an invalid message".to_owned())?;
+        let role = message.get("role").and_then(Value::as_str).unwrap_or_default();
+        let parts =
+            entry.get("parts").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
+        for part in parts {
+            match part.get("kind").and_then(Value::as_str).unwrap_or_default() {
+                "text" => {
+                    let Some(text) =
+                        part.get("text").and_then(Value::as_str).filter(|text| !text.is_empty())
+                    else {
+                        continue;
+                    };
+                    let update = match role {
+                        "user" => SessionUpdate::UserMessageChunk(ContentChunk::new(
+                            ContentBlock::Text(TextContent::new(text)),
+                        )),
+                        "assistant" => SessionUpdate::AgentMessageChunk(ContentChunk::new(
+                            ContentBlock::Text(TextContent::new(text)),
+                        )),
+                        _ => continue,
+                    };
+                    updates.push(update);
+                }
+                "tool" if role == "assistant" => {
+                    let call_id = part
+                        .get("tool_call_id")
+                        .and_then(Value::as_str)
+                        .or_else(|| part.get("id").and_then(Value::as_str))
+                        .unwrap_or("unknown-tool-call")
+                        .to_owned();
+                    let name =
+                        part.get("tool_name").and_then(Value::as_str).unwrap_or("tool").to_owned();
+                    let status =
+                        match part.get("tool_status").and_then(Value::as_str).unwrap_or_default() {
+                            "pending" => ToolCallStatus::Pending,
+                            "running" => ToolCallStatus::InProgress,
+                            "error" => ToolCallStatus::Failed,
+                            _ => ToolCallStatus::Completed,
+                        };
+                    let raw_input =
+                        part.get("tool_input").and_then(Value::as_str).and_then(|input| {
+                            serde_json::from_str(input)
+                                .ok()
+                                .or_else(|| Some(Value::String(input.to_owned())))
+                        });
+                    let output = part
+                        .get("tool_error")
+                        .and_then(Value::as_str)
+                        .or_else(|| part.get("tool_output").and_then(Value::as_str));
+                    let content = output
+                        .filter(|output| !output.is_empty())
+                        .map(|output| {
+                            vec![ToolCallContent::from(ContentBlock::Text(TextContent::new(
+                                output,
+                            )))]
+                        })
+                        .unwrap_or_default();
+                    let call = ToolCall::new(call_id, name.clone())
+                        .name(name)
+                        .status(status)
+                        .raw_input(raw_input)
+                        .content(content);
+                    updates.push(SessionUpdate::ToolCall(call));
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(updates)
 }
 
 fn prompt_text(blocks: Vec<ContentBlock>) -> Result<String, String> {
@@ -490,7 +624,7 @@ fn is_terminal_event(event: &Value) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_terminal_event, prompt_text, question_form_request};
+    use super::{is_terminal_event, loaded_session_updates, prompt_text, question_form_request};
     use agent_client_protocol::v1::schema::{ContentBlock, ResourceLink, TextContent};
     use serde_json::json;
 
@@ -540,5 +674,34 @@ mod tests {
             "Which checks? Enter multiple answers on separate lines."
         );
         assert_eq!(fields, vec![("answer_1".into(), false), ("answer_2".into(), true)]);
+    }
+
+    #[test]
+    fn session_loading_replays_user_agent_and_tool_records() {
+        let updates = loaded_session_updates(&json!({
+            "messages": [
+                {"message": {"role": "user"}, "parts": [
+                    {"kind": "text", "text": "Fix the bug"}
+                ]},
+                {"message": {"role": "assistant"}, "parts": [
+                    {"kind": "tool", "id": "part-1", "tool_call_id": "call-1", "tool_name": "read", "tool_input": "{\"path\":\"src/lib.rs\"}", "tool_output": "source", "tool_status": "completed"},
+                    {"kind": "text", "text": "I found the issue."}
+                ]},
+                {"message": {"role": "system"}, "parts": [
+                    {"kind": "text", "text": "internal metadata"}
+                ]}
+            ]
+        }))
+        .expect("valid transcript");
+        let wire = updates
+            .iter()
+            .map(|update| serde_json::to_value(update).expect("serialize session update"))
+            .collect::<Vec<_>>();
+        assert_eq!(wire.len(), 3);
+        assert_eq!(wire[0]["sessionUpdate"], "user_message_chunk");
+        assert_eq!(wire[1]["sessionUpdate"], "tool_call");
+        assert_eq!(wire[1]["toolCallId"], "call-1");
+        assert_eq!(wire[1]["rawInput"]["path"], "src/lib.rs");
+        assert_eq!(wire[2]["sessionUpdate"], "agent_message_chunk");
     }
 }
