@@ -809,8 +809,10 @@ text field, arrows move, and `Enter` submits.
 
 Attach workspace context by typing `@{path}` in a prompt. Select a bounded
 text range with `@{path#L10-L20}`; ranges are one-based, inclusive, and limited
-to 200 lines. The TUI also accepts image files and clipboard images when the
-selected model supports image input.
+to 200 lines. Attach a directory with `@{path/}` to include an ignore-aware file
+listing (up to 500 files and 64 KiB); the model can then read selected files
+with its normal tools. The TUI also accepts image files and clipboard images
+when the selected model supports image input.
 
 ### Slash commands
 

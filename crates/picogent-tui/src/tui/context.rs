@@ -8,6 +8,8 @@ pub const MAX_TEXT_FILE_BYTES: u64 = 512 * 1024;
 pub const MAX_IMAGE_BYTES: usize = 12 * 1024 * 1024;
 pub const MAX_ATTACHMENTS: usize = 8;
 pub const MAX_TOTAL_ATTACHMENT_BYTES: usize = 24 * 1024 * 1024;
+pub const MAX_DIRECTORY_FILES: usize = 500;
+pub const MAX_DIRECTORY_LISTING_BYTES: usize = 64 * 1024;
 type FileReference<'a> = (&'a str, Option<(usize, usize)>);
 
 /// Finds visible workspace files while respecting ignore files.
@@ -80,8 +82,24 @@ pub fn resolve_mentions(
         if !canonical_path.starts_with(&canonical_root) {
             return Err(format!("`@{{{reference}}}` points outside the workspace"));
         }
+        if canonical_path.is_dir() {
+            if line_range.is_some() {
+                return Err(format!(
+                    "line ranges cannot be used with directory `@{{{reference}}}`"
+                ));
+            }
+            let listing = directory_listing(root, &canonical_path)?;
+            attachments.push(Attachment {
+                kind: AttachmentKind::File,
+                mime: "text/plain".to_string(),
+                data: listing,
+                name: Some(reference.to_string()),
+            });
+            names.push(reference.to_string());
+            continue;
+        }
         if !canonical_path.is_file() {
-            return Err(format!("`@{{{reference}}}` is not a file"));
+            return Err(format!("`@{{{reference}}}` is not a file or directory"));
         }
         let bytes = std::fs::read(&canonical_path)
             .map_err(|error| format!("could not read `@{{{reference}}}`: {error}"))?;
@@ -124,6 +142,32 @@ pub fn resolve_mentions(
         return Err("attachments exceed the 24 MiB total size limit".into());
     }
     Ok((attachments, names))
+}
+
+fn directory_listing(root: &Path, directory: &Path) -> Result<String, String> {
+    let mut files = workspace_files(root)
+        .into_iter()
+        .filter(|relative| {
+            root.join(relative)
+                .canonicalize()
+                .is_ok_and(|path| path.is_file() && path.starts_with(directory))
+        })
+        .collect::<Vec<_>>();
+    files.sort_by_key(|path| path.to_ascii_lowercase());
+    if files.len() > MAX_DIRECTORY_FILES {
+        return Err(format!(
+            "directory contains more than {MAX_DIRECTORY_FILES} visible files; attach a narrower directory"
+        ));
+    }
+    let listing =
+        if files.is_empty() { "(no visible files)".to_string() } else { files.join("\n") };
+    if listing.len() > MAX_DIRECTORY_LISTING_BYTES {
+        return Err(format!(
+            "directory listing exceeds {} KiB; attach a narrower directory",
+            MAX_DIRECTORY_LISTING_BYTES / 1024
+        ));
+    }
+    Ok(listing)
 }
 
 fn parse_line_range(reference: &str) -> Result<FileReference<'_>, String> {
@@ -248,5 +292,40 @@ mod tests {
         std::fs::write(workspace.path().join("source.rs"), "one\ntwo\n").expect("write source");
         assert!(resolve_mentions("@{source.rs#L1-L3}", workspace.path(), &[]).is_err());
         assert!(resolve_mentions("@{source.rs#L1-L201}", workspace.path(), &[]).is_err());
+    }
+
+    #[test]
+    fn directory_mentions_attach_an_ignore_aware_bounded_file_listing() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        std::fs::create_dir(workspace.path().join(".git")).expect("create repository marker");
+        std::fs::create_dir_all(workspace.path().join("src")).expect("create src");
+        std::fs::write(workspace.path().join("src/lib.rs"), "source").expect("source");
+        std::fs::write(workspace.path().join("src/local.tmp"), "ignored").expect("ignored");
+        std::fs::write(workspace.path().join(".gitignore"), "src/local.tmp\n")
+            .expect("ignore file");
+
+        let (attachments, names) =
+            resolve_mentions("Review @{src}", workspace.path(), &[]).expect("directory context");
+
+        assert_eq!(names, vec!["src"]);
+        assert_eq!(attachments.len(), 1);
+        assert_eq!(attachments[0].data, "src/lib.rs");
+        assert!(!attachments[0].data.contains("local.tmp"));
+    }
+
+    #[test]
+    fn directory_mentions_refuse_unbounded_or_line_ranged_requests() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        std::fs::create_dir_all(workspace.path().join("src")).expect("create src");
+        assert!(resolve_mentions("@{src#L1-L2}", workspace.path(), &[]).is_err());
+        for index in 0..=MAX_DIRECTORY_FILES {
+            std::fs::write(workspace.path().join(format!("src/{index}.txt")), "x")
+                .expect("create listed file");
+        }
+        assert!(
+            resolve_mentions("@{src}", workspace.path(), &[])
+                .unwrap_err()
+                .contains("narrower directory")
+        );
     }
 }
