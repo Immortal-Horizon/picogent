@@ -21,7 +21,7 @@ impl Tool for BrowserTool {
     }
 
     fn guidance(&self) -> &'static str {
-        "Use browser for JavaScript-rendered pages. It supports GET and HEAD only, follows page resources through the approved session egress list, and does not submit forms."
+        "Use browser for JavaScript-rendered pages. It supports GET and HEAD only; page resources follow the session's selected browser network scope, and forms are not submitted."
     }
 
     fn schema(&self) -> Value {

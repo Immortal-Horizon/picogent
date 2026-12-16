@@ -11,7 +11,7 @@ use servo::{
 };
 use std::cell::RefCell;
 use std::io::Read;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -20,6 +20,178 @@ use std::time::{Duration, Instant};
 /// external socket itself.
 pub struct ProxyResourceBroker {
     client: reqwest::blocking::Client,
+}
+
+/// Browser-owned direct egress constrained to public, private, or unrestricted
+/// destinations. The OS sandbox must independently grant only the matching
+/// network capability.
+pub struct DirectResourceBroker {
+    scope: crate::NetworkScope,
+    timeout: Duration,
+}
+
+impl DirectResourceBroker {
+    pub fn new(scope: crate::NetworkScope, timeout: Duration) -> Result<Self, String> {
+        if scope == crate::NetworkScope::BrokeredDestinations {
+            return Err("direct resource broker cannot use brokered_destinations".into());
+        }
+        Ok(Self { scope, timeout })
+    }
+}
+
+impl ResourceBroker for DirectResourceBroker {
+    fn fetch(&mut self, request: ResourceRequest) -> Result<ResourceResponse, String> {
+        let url = request.validate()?;
+        let host = url.host_str().ok_or_else(|| "browser URL has no network host".to_owned())?;
+        let port = url
+            .port_or_known_default()
+            .ok_or_else(|| "browser URL has no known network port".to_owned())?;
+        let addresses = resolve_scoped_addresses(host, port, self.scope)?;
+        if addresses.is_empty() {
+            return Err(format!("browser scope {:?} denies destination {host}", self.scope));
+        }
+        let client = reqwest::blocking::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(self.timeout)
+            .resolve_to_addrs(host, &addresses)
+            .build()
+            .map_err(|error| format!("cannot create direct browser client: {error}"))?;
+        let method_name = request.method.clone();
+        let method = reqwest::Method::from_bytes(method_name.as_bytes())
+            .map_err(|_| "browser resource method is invalid".to_owned())?;
+        let mut outbound = client.request(method, url);
+        for (name, value) in request.headers {
+            let name = HeaderName::from_bytes(name.as_bytes())
+                .map_err(|_| "browser request header name is invalid".to_owned())?;
+            let value = HeaderValue::from_str(&value)
+                .map_err(|_| "browser request header value is invalid".to_owned())?;
+            outbound = outbound.header(name, value);
+        }
+        let mut response =
+            outbound.send().map_err(|error| format!("direct browser request failed: {error}"))?;
+        let status = response.status().as_u16();
+        let headers = response
+            .headers()
+            .iter()
+            .map(|(name, value)| {
+                (
+                    name.as_str().to_owned(),
+                    value.to_str().map(str::to_owned).map_err(|_| {
+                        "browser response contains a non-text header value".to_owned()
+                    }),
+                )
+            })
+            .map(|(name, value)| value.map(|value| (name, value)))
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut body = Vec::new();
+        response
+            .by_ref()
+            .take((MAX_RESPONSE_BYTES + 1) as u64)
+            .read_to_end(&mut body)
+            .map_err(|error| format!("cannot read direct browser response: {error}"))?;
+        if body.len() > MAX_RESPONSE_BYTES {
+            return Err(format!("browser resource exceeds {MAX_RESPONSE_BYTES} bytes"));
+        }
+        let response = ResourceResponse { status, headers, body };
+        response.validate(&method_name)?;
+        Ok(response)
+    }
+}
+
+fn resolve_scoped_addresses(
+    host: &str,
+    port: u16,
+    scope: crate::NetworkScope,
+) -> Result<Vec<SocketAddr>, String> {
+    let resolved = if let Ok(ip) = host.parse::<IpAddr>() {
+        vec![SocketAddr::new(ip, port)]
+    } else {
+        (host, port)
+            .to_socket_addrs()
+            .map_err(|error| format!("cannot resolve browser destination {host}: {error}"))?
+            .collect()
+    };
+    let permitted = resolved
+        .into_iter()
+        .filter(|address| match scope {
+            crate::NetworkScope::BrokeredDestinations => false,
+            crate::NetworkScope::DirectPublic => is_public_address(address.ip()),
+            crate::NetworkScope::PrivateOnly => is_private_address(address.ip()),
+            crate::NetworkScope::Unrestricted => true,
+        })
+        .collect::<Vec<_>>();
+    Ok(permitted)
+}
+
+fn is_private_address(address: IpAddr) -> bool {
+    match address {
+        IpAddr::V4(address) => {
+            address.is_private() || address.is_loopback() || address.is_link_local()
+        }
+        IpAddr::V6(address) => {
+            address.is_loopback()
+                || address.is_unique_local()
+                || address.is_unicast_link_local()
+                || address.to_ipv4_mapped().is_some_and(|mapped| {
+                    mapped.is_private() || mapped.is_loopback() || mapped.is_link_local()
+                })
+        }
+    }
+}
+
+fn is_public_address(address: IpAddr) -> bool {
+    match address {
+        IpAddr::V4(ip) => {
+            !(ip.is_private()
+                || ip.is_loopback()
+                || ip.is_link_local()
+                || ip.is_broadcast()
+                || ip.is_multicast()
+                || ip.is_unspecified()
+                || ip.octets()[0] == 0
+                || ip.octets()[0] >= 240
+                || ip_in_v4_cidr(ip, [100, 64, 0, 0], 10)
+                || ip_in_v4_cidr(ip, [192, 0, 0, 0], 24)
+                || ip_in_v4_cidr(ip, [192, 0, 2, 0], 24)
+                || ip_in_v4_cidr(ip, [192, 88, 99, 0], 24)
+                || ip_in_v4_cidr(ip, [198, 18, 0, 0], 15)
+                || ip_in_v4_cidr(ip, [198, 51, 100, 0], 24)
+                || ip_in_v4_cidr(ip, [203, 0, 113, 0], 24))
+        }
+        IpAddr::V6(ip) => {
+            let segments = ip.segments();
+            ip.segments()[0] & 0xe000 == 0x2000
+                && !(ip.is_loopback()
+                    || ip.is_unspecified()
+                    || ip.is_multicast()
+                    || ip.is_unique_local()
+                    || ip.is_unicast_link_local()
+                    || ipv6_in_prefix(segments, [0x2001, 0x0db8, 0, 0, 0, 0, 0, 0], 32)
+                    || ipv6_in_prefix(segments, [0x2001, 0x0000, 0, 0, 0, 0, 0, 0], 23)
+                    || ipv6_in_prefix(segments, [0x2001, 0x0002, 0, 0, 0, 0, 0, 0], 48))
+        }
+    }
+}
+
+fn ip_in_v4_cidr(address: std::net::Ipv4Addr, network: [u8; 4], prefix: u8) -> bool {
+    let address = u32::from(address);
+    let network = u32::from(std::net::Ipv4Addr::from(network));
+    let mask = u32::MAX << (32 - prefix);
+    address & mask == network & mask
+}
+
+fn ipv6_in_prefix(address: [u16; 8], network: [u16; 8], prefix: u8) -> bool {
+    let whole_segments = usize::from(prefix / 16);
+    if address[..whole_segments] != network[..whole_segments] {
+        return false;
+    }
+    let remaining_bits = prefix % 16;
+    if remaining_bits == 0 {
+        return true;
+    }
+    let mask = u16::MAX << (16 - remaining_bits);
+    address[whole_segments] & mask == network[whole_segments] & mask
 }
 
 impl ProxyResourceBroker {
@@ -391,6 +563,81 @@ mod tests {
         assert_eq!(snapshot.resource_count, 1);
         assert!(snapshot.text.is_empty());
         assert_eq!(*recorded.lock().expect("request lock"), ["HEAD"]);
+    }
+
+    #[test]
+    fn direct_scopes_classify_and_pin_only_matching_ip_ranges() {
+        assert!(is_private_address("127.0.0.1".parse().unwrap()));
+        assert!(is_private_address("10.4.5.6".parse().unwrap()));
+        assert!(is_private_address("192.168.1.10".parse().unwrap()));
+        assert!(is_private_address("fd12::1".parse().unwrap()));
+        assert!(!is_private_address("8.8.8.8".parse().unwrap()));
+
+        assert!(is_public_address("8.8.8.8".parse().unwrap()));
+        assert!(is_public_address("2606:4700:4700::1111".parse().unwrap()));
+        assert!(!is_public_address("127.0.0.1".parse().unwrap()));
+        assert!(!is_public_address("192.168.1.10".parse().unwrap()));
+        assert!(!is_public_address("100.64.0.1".parse().unwrap()));
+        assert!(!is_public_address("2001:db8::1".parse().unwrap()));
+
+        let public =
+            resolve_scoped_addresses("127.0.0.1", 80, crate::NetworkScope::DirectPublic).unwrap();
+        let private =
+            resolve_scoped_addresses("127.0.0.1", 80, crate::NetworkScope::PrivateOnly).unwrap();
+        assert!(public.is_empty());
+        assert_eq!(private, ["127.0.0.1:80".parse().unwrap()]);
+        assert!(
+            resolve_scoped_addresses("127.0.0.1", 80, crate::NetworkScope::Unrestricted)
+                .unwrap()
+                .len()
+                == 1
+        );
+    }
+
+    #[test]
+    fn direct_private_scope_fetches_loopback_and_public_scope_denies_it() {
+        use std::io::{Read as _, Write as _};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind local fixture");
+        let address = listener.local_addr().expect("fixture address");
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept local request");
+            let mut request = [0; 1024];
+            let _ = stream.read(&mut request).expect("read local request");
+            stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nlocal",
+                )
+                .expect("write local response");
+        });
+        let mut private =
+            DirectResourceBroker::new(crate::NetworkScope::PrivateOnly, Duration::from_secs(2))
+                .expect("private direct broker");
+        let response = private
+            .fetch(ResourceRequest {
+                url: format!("http://{address}/"),
+                method: "GET".into(),
+                headers: Vec::new(),
+                redirect_index: 0,
+            })
+            .expect("private scope allows loopback");
+        assert_eq!(response.status, 200);
+        assert_eq!(response.body, b"local");
+        server.join().expect("fixture server");
+
+        let mut public =
+            DirectResourceBroker::new(crate::NetworkScope::DirectPublic, Duration::from_secs(2))
+                .expect("public direct broker");
+        let error = public
+            .fetch(ResourceRequest {
+                url: format!("http://{address}/"),
+                method: "GET".into(),
+                headers: Vec::new(),
+                redirect_index: 0,
+            })
+            .expect_err("public scope denies loopback");
+        assert!(error.contains("denies destination"));
     }
 
     #[test]

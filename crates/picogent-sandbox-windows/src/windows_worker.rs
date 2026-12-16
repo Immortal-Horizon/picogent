@@ -269,6 +269,7 @@ pub struct WindowsWorkerLaunch {
     pub access: neurust::tool::worker::WorkspaceAccess,
     pub scratch: std::path::PathBuf,
     pub egress_broker: bool,
+    pub network_scope: Option<neurust::permission::NetworkScope>,
     pub entrypoint: WorkerEntrypoint,
     pub memory_bytes: u64,
     pub process_count: u32,
@@ -399,6 +400,7 @@ pub(crate) fn spawn_worker(
         access,
         scratch: scratch.to_path_buf(),
         egress_broker: false,
+        network_scope: None,
         entrypoint: WorkerEntrypoint::Standard,
         memory_bytes,
         process_count,
@@ -440,7 +442,7 @@ fn launch_appcontainer_image(
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Foundation::{HANDLE_FLAG_INHERIT, LocalFree, SetHandleInformation};
     use windows_sys::Win32::Security::{
-        Authorization::ConvertStringSidToSidW, SECURITY_CAPABILITIES,
+        Authorization::ConvertStringSidToSidW, SECURITY_CAPABILITIES, SID_AND_ATTRIBUTES,
     };
     use windows_sys::Win32::System::Threading::*;
 
@@ -515,7 +517,42 @@ fn launch_appcontainer_image(
     if unsafe { ConvertStringSidToSidW(wide_sid.as_ptr(), &mut container) } == 0 {
         return Err(io::Error::last_os_error());
     }
-    let capabilities = SECURITY_CAPABILITIES { AppContainerSid: container, ..Default::default() };
+    let capability_names = match launch.network_scope {
+        None | Some(neurust::permission::NetworkScope::BrokeredDestinations) => Vec::new(),
+        Some(neurust::permission::NetworkScope::DirectPublic) => vec!["S-1-15-3-1"],
+        Some(neurust::permission::NetworkScope::PrivateOnly) => vec!["S-1-15-3-3"],
+        Some(neurust::permission::NetworkScope::Unrestricted) => {
+            vec!["S-1-15-3-1", "S-1-15-3-3"]
+        }
+    };
+    let mut capability_sid_ptrs = Vec::with_capacity(capability_names.len());
+    let mut capability_groups = Vec::with_capacity(capability_names.len());
+    for name in capability_names {
+        let wide_name = name.encode_utf16().chain(Some(0)).collect::<Vec<_>>();
+        let mut capability_sid = ptr::null_mut();
+        // SAFETY: `wide_name` is NUL-terminated UTF-16 and `capability_sid` is writable output storage.
+        if unsafe { ConvertStringSidToSidW(wide_name.as_ptr(), &mut capability_sid) } == 0 {
+            for sid in capability_sid_ptrs {
+                // SAFETY: each prior SID was allocated by ConvertStringSidToSidW.
+                unsafe { LocalFree(sid) };
+            }
+            // SAFETY: the AppContainer SID was allocated by ConvertStringSidToSidW.
+            unsafe { LocalFree(container) };
+            return Err(io::Error::last_os_error());
+        }
+        capability_sid_ptrs.push(capability_sid);
+        capability_groups.push(SID_AND_ATTRIBUTES { Sid: capability_sid, Attributes: 4 });
+    }
+    let capabilities = SECURITY_CAPABILITIES {
+        AppContainerSid: container,
+        Capabilities: if capability_groups.is_empty() {
+            ptr::null_mut()
+        } else {
+            capability_groups.as_mut_ptr()
+        },
+        CapabilityCount: capability_groups.len() as u32,
+        Reserved: 0,
+    };
     let package_policy = if workspace_isolation == WorkspaceIsolation::DirectAcl {
         0
     } else {
@@ -685,6 +722,7 @@ fn launch_appcontainer_image(
                         workspace,
                         access,
                         workspace_isolation,
+                        &capability_groups,
                     )
                 };
             if let Err(error) = verification {
@@ -729,6 +767,10 @@ fn launch_appcontainer_image(
     })();
     // SAFETY: ConvertStringSidToSidW allocated `container` for LocalFree.
     unsafe { LocalFree(container) };
+    for sid in capability_sid_ptrs {
+        // SAFETY: every capability SID was allocated by ConvertStringSidToSidW.
+        unsafe { LocalFree(sid) };
+    }
     launch_result
 }
 
@@ -1012,6 +1054,7 @@ fn with_verified_image(
                         workspace,
                         neurust::tool::worker::WorkspaceAccess::None,
                         WorkspaceIsolation::Brokered,
+                        &[],
                     )
                 };
             let outcome = verification.and_then(|()| verified(&child, &thread));
@@ -1050,6 +1093,7 @@ fn verify_container_token(
     workspace: &std::path::Path,
     access: neurust::tool::worker::WorkspaceAccess,
     workspace_isolation: WorkspaceIsolation,
+    expected_capabilities: &[windows_sys::Win32::Security::SID_AND_ATTRIBUTES],
 ) -> io::Result<()> {
     use windows_sys::Win32::Security::*;
     use windows_sys::Win32::System::Threading::OpenProcessToken;
@@ -1089,7 +1133,17 @@ fn verify_container_token(
                     (*storage.as_ptr().cast::<TOKEN_APPCONTAINER_INFORMATION>()).TokenAppContainer;
                 !actual.is_null() && EqualSid(actual, expected) != 0
             } else if class == TokenCapabilities {
-                (*storage.as_ptr().cast::<TOKEN_GROUPS>()).GroupCount == 0
+                let actual = &*storage.as_ptr().cast::<TOKEN_GROUPS>();
+                if actual.GroupCount as usize != expected_capabilities.len() {
+                    false
+                } else {
+                    let actual_groups = actual.Groups.as_ptr();
+                    expected_capabilities.iter().all(|expected| {
+                        (0..actual.GroupCount as usize).any(|index| {
+                            EqualSid((*actual_groups.add(index)).Sid, expected.Sid) != 0
+                        })
+                    })
+                }
             } else {
                 *storage.as_ptr().cast::<u32>() == 1
             }
@@ -1874,6 +1928,7 @@ mod tests {
             access: neurust::tool::worker::WorkspaceAccess::ReadWrite,
             scratch: workspace.path().to_path_buf(),
             egress_broker: false,
+            network_scope: None,
             entrypoint: WorkerEntrypoint::Standard,
             memory_bytes: 256 * 1024 * 1024,
             process_count: 1,

@@ -370,6 +370,12 @@ impl SystemSecurityPolicy {
             ));
         }
         if let Some(network_scope) = selection.network_scope {
+            if capability != SandboxCapability::Browser {
+                return Err(format!(
+                    "network scopes are currently supported only for the browser capability, not {:?}",
+                    capability
+                ));
+            }
             if network_scope == NetworkScope::Unrestricted && !selection.network_scope_acknowledged
             {
                 return Err(format!(
@@ -471,21 +477,20 @@ fn intersect_network_scope_allow(
     right: &Option<BTreeMap<SandboxCapability, Vec<NetworkScope>>>,
 ) -> Option<BTreeMap<SandboxCapability, Vec<NetworkScope>>> {
     match (left, right) {
-        (Some(left), Some(right)) => Some(
-            left.iter()
-                .filter_map(|(capability, left_scopes)| {
-                    let right_scopes = right.get(capability)?;
-                    Some((
-                        *capability,
-                        left_scopes
-                            .iter()
-                            .copied()
-                            .filter(|scope| right_scopes.contains(scope))
-                            .collect(),
-                    ))
-                })
-                .collect(),
-        ),
+        (Some(left), Some(right)) => {
+            let mut intersection = BTreeMap::new();
+            for capability in left.keys().chain(right.keys()) {
+                let scopes = match (left.get(capability), right.get(capability)) {
+                    (Some(left), Some(right)) => {
+                        left.iter().copied().filter(|scope| right.contains(scope)).collect()
+                    }
+                    (Some(scopes), None) | (None, Some(scopes)) => scopes.clone(),
+                    (None, None) => continue,
+                };
+                intersection.insert(*capability, scopes);
+            }
+            Some(intersection)
+        }
         (Some(scopes), None) | (None, Some(scopes)) => Some(scopes.clone()),
         (None, None) => None,
     }
@@ -788,6 +793,40 @@ mod tests {
                     },
                 )
                 .is_ok()
+        );
+    }
+
+    #[test]
+    fn network_scope_ceilings_intersect_without_erasing_unmentioned_capabilities() {
+        let system = SystemSecurityPolicy::from_config(&config(
+            "[security.network_scope_allow]\nbrowser = ['brokered_destinations', 'direct_public']\nshell = ['brokered_destinations']\n",
+        ))
+        .unwrap();
+        let user = SystemSecurityPolicy::from_user_config(&config(
+            "[extensions.picogent.security.network_scope_allow]\nbrowser = ['brokered_destinations', 'private_only']\nmcp = ['private_only']\n",
+        ))
+        .unwrap();
+        let effective = system.intersect(&user);
+
+        assert!(
+            effective.allows_network_scope(
+                SandboxCapability::Browser,
+                NetworkScope::BrokeredDestinations
+            )
+        );
+        assert!(
+            !effective.allows_network_scope(SandboxCapability::Browser, NetworkScope::DirectPublic)
+        );
+        assert!(
+            !effective.allows_network_scope(SandboxCapability::Browser, NetworkScope::PrivateOnly)
+        );
+        assert!(
+            effective
+                .allows_network_scope(SandboxCapability::Shell, NetworkScope::BrokeredDestinations)
+        );
+        assert!(effective.allows_network_scope(SandboxCapability::Mcp, NetworkScope::PrivateOnly));
+        assert!(
+            effective.allows_network_scope(SandboxCapability::Webfetch, NetworkScope::Unrestricted)
         );
     }
 

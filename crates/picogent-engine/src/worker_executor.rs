@@ -1590,6 +1590,15 @@ impl LinuxSandboxBackend<'_> {
         &self,
         spec: SandboxLaunchSpec,
     ) -> Result<Box<dyn SandboxedWorker>, String> {
+        if spec
+            .capabilities
+            .network_scope
+            .is_some_and(|scope| scope != neurust::permission::NetworkScope::BrokeredDestinations)
+        {
+            return Err(
+                "Linux Bubblewrap currently supports only brokered browser egress; direct network scopes require a verified scoped namespace backend".into(),
+            );
+        }
         let (worker_id, session_id) = match &spec.kind {
             SandboxWorkerKind::Tool { session_id, worker } => {
                 if session_id.is_empty() || worker.id.is_empty() || spec.arguments != ["__worker"] {

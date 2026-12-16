@@ -1,8 +1,9 @@
 //! Bounded request and response contracts for Picogent's one-shot browser.
 //!
-//! The Servo adapter must route every HTTP resource through a [`ResourceBroker`]
-//! and intercept it before Servo's built-in network path can run. This crate
-//! deliberately defines no direct-network fallback.
+//! The Servo adapter routes every HTTP resource through a [`ResourceBroker`]
+//! and intercepts it before Servo's built-in network path can run. The selected
+//! broker may be the daemon-fenced broker or a direct broker constrained to the
+//! browser's selected network scope.
 
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
@@ -12,7 +13,7 @@ use url::Url;
 mod servo_engine;
 
 #[cfg(feature = "servo-engine")]
-pub use servo_engine::{ProxyResourceBroker, retrieve_with_servo};
+pub use servo_engine::{DirectResourceBroker, ProxyResourceBroker, retrieve_with_servo};
 
 pub const MAX_URL_BYTES: usize = 8 * 1024;
 pub const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
@@ -28,6 +29,20 @@ pub enum Method {
     #[default]
     Get,
     Head,
+}
+
+/// Network boundary requested for one browser retrieval.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum NetworkScope {
+    /// Use the daemon's execution-fenced destination broker.
+    #[default]
+    BrokeredDestinations,
+    /// Connect directly to globally routable destinations only.
+    DirectPublic,
+    /// Connect directly to loopback, private, and link-local destinations only.
+    PrivateOnly,
+    /// Connect directly to any destination available to the sandbox.
+    Unrestricted,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]

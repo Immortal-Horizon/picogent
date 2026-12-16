@@ -4498,13 +4498,34 @@ fn browser_network_scope_notice(scope: crate::security_policy::NetworkScope) -> 
             "browser requests use daemon-approved destination grants.".into()
         }
         NetworkScope::DirectPublic => {
-            "browser connects directly and must be confined to public destinations by the selected backend.".into()
+            if cfg!(target_os = "linux") {
+                "the Linux Bubblewrap browser route currently blocks direct networking, so calls fail closed for this scope."
+                    .into()
+            } else if cfg!(windows) {
+                "browser connects directly and permits public destinations under the selected platform network boundary.".into()
+            } else {
+                "no verified browser backend is available for direct networking on this platform; calls fail closed.".into()
+            }
         }
         NetworkScope::PrivateOnly => {
-            "browser connects directly and must be confined to private destinations by the selected backend.".into()
+            if cfg!(target_os = "linux") {
+                "the Linux Bubblewrap browser route currently blocks direct networking, so calls fail closed for this scope."
+                    .into()
+            } else if cfg!(windows) {
+                "browser connects directly and permits private/local destinations under the selected platform network boundary.".into()
+            } else {
+                "no verified browser backend is available for direct networking on this platform; calls fail closed.".into()
+            }
         }
         NetworkScope::Unrestricted => {
-            "browser networking is unrestricted within the selected sandbox; the browser may reach any network destination available to that sandbox.".into()
+            if cfg!(target_os = "linux") {
+                "the Linux Bubblewrap browser route currently blocks direct networking, so calls fail closed for this scope."
+                    .into()
+            } else if cfg!(windows) {
+                "browser networking is unrestricted within the selected sandbox; the browser may reach any network destination available to that sandbox.".into()
+            } else {
+                "no verified browser backend is available for direct networking on this platform; calls fail closed.".into()
+            }
         }
     }
 }

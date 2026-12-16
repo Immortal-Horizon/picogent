@@ -7,7 +7,7 @@ use neurust_tools::worker_runtime::WorkerBrokerConnector;
 use serde::Deserialize;
 use serde_json::json;
 use std::sync::Arc;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 use std::time::Duration;
 use tokio::io::{stdin, stdout};
 
@@ -80,14 +80,12 @@ async fn run_browser_request(
     if request.capabilities.sandbox_mode == neurust::permission::SandboxMode::Off {
         return Err((WorkerFailureKind::Setup, "browser worker requires an OS sandbox".into()));
     }
-    if request
-        .capabilities
-        .network_scope
-        .is_some_and(|scope| scope != neurust::permission::NetworkScope::BrokeredDestinations)
-    {
+    let network_scope = request.capabilities.network_scope.unwrap_or_default();
+    #[cfg(target_os = "linux")]
+    if network_scope != neurust::permission::NetworkScope::BrokeredDestinations {
         return Err((
             WorkerFailureKind::Setup,
-            "this browser backend currently supports only brokered_destinations; direct network scopes fail closed until the backend can enforce them".into(),
+            "the Linux browser backend currently supports only brokered_destinations; direct scopes fail closed until a scoped network namespace is verified".into(),
         ));
     }
 
@@ -135,13 +133,22 @@ async fn run_browser_request(
     )
     .await?;
     #[cfg(windows)]
-    let snapshot = retrieve_with_inherited_broker(
+    let snapshot = retrieve_with_windows_scope(
         browser_request,
+        network_scope,
         &request.execution_id,
         request.fence_generation,
         timeout_ms,
     )
     .await?;
+    #[cfg(not(any(target_os = "linux", windows)))]
+    let snapshot = {
+        let _ = (browser_request, network_scope, timeout_ms);
+        return Err((
+            WorkerFailureKind::Setup,
+            "the browser worker has no verified sandbox backend on this platform".into(),
+        ));
+    };
 
     let title = strip_controls(&snapshot.title);
     let text = strip_controls(&snapshot.text);
@@ -226,6 +233,40 @@ async fn retrieve_with_inherited_broker(
             .map_err(|error| format!("cannot start inherited egress runtime: {error}"))?;
         let broker =
             InheritedPipeResourceBroker { egress, runtime: runtime.handle().clone(), timeout_ms };
+        picogent_browser::retrieve_with_servo(request, broker)
+    })
+    .await
+    .map_err(|error| (WorkerFailureKind::Tool, error.to_string()))?
+    .map_err(|error| (WorkerFailureKind::Tool, error))
+}
+
+#[cfg(windows)]
+async fn retrieve_with_windows_scope(
+    request: picogent_browser::BrowserRequest,
+    scope: neurust::permission::NetworkScope,
+    execution_id: &str,
+    fence_generation: u64,
+    timeout_ms: u64,
+) -> Result<picogent_browser::PageSnapshot, (WorkerFailureKind, String)> {
+    if scope == neurust::permission::NetworkScope::BrokeredDestinations {
+        return retrieve_with_inherited_broker(request, execution_id, fence_generation, timeout_ms)
+            .await;
+    }
+    let scope = match scope {
+        neurust::permission::NetworkScope::DirectPublic => {
+            picogent_browser::NetworkScope::DirectPublic
+        }
+        neurust::permission::NetworkScope::PrivateOnly => {
+            picogent_browser::NetworkScope::PrivateOnly
+        }
+        neurust::permission::NetworkScope::Unrestricted => {
+            picogent_browser::NetworkScope::Unrestricted
+        }
+        neurust::permission::NetworkScope::BrokeredDestinations => unreachable!(),
+    };
+    tokio::task::spawn_blocking(move || {
+        let broker =
+            picogent_browser::DirectResourceBroker::new(scope, Duration::from_millis(timeout_ms))?;
         picogent_browser::retrieve_with_servo(request, broker)
     })
     .await

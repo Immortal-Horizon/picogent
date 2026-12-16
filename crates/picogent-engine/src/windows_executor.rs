@@ -387,7 +387,10 @@ impl WindowsSandboxBackend {
                 workspace: canonical_root,
                 access: spec.capabilities.workspace,
                 scratch: scratch.path().to_path_buf(),
-                egress_broker: !spec.capabilities.egress.is_empty(),
+                egress_broker: spec.capabilities.network_scope.is_none_or(|scope| {
+                    scope == neurust::permission::NetworkScope::BrokeredDestinations
+                }) && !spec.capabilities.egress.is_empty(),
+                network_scope: spec.capabilities.network_scope,
                 entrypoint: if is_browser {
                     picogent_sandbox_windows::windows_worker::WorkerEntrypoint::Browser
                 } else {
@@ -457,7 +460,9 @@ impl SandboxedWorker for WindowsSandboxedWorker {
             }
             requirements.verify_request(request)?;
             let destinations = request.capabilities.egress.clone();
-            let broker_egress = !destinations.is_empty();
+            let scope = request.capabilities.network_scope.unwrap_or_default();
+            let broker_egress = scope == neurust::permission::NetworkScope::BrokeredDestinations
+                && !destinations.is_empty();
             let call = SandboxCallAttestation {
                 backend_id: BACKEND_ID.to_owned(),
                 session_id: request.session_id.clone(),
@@ -466,7 +471,7 @@ impl SandboxedWorker for WindowsSandboxedWorker {
                 call_id: request.call_id.clone(),
                 tool: request.tool.id.clone(),
                 controls: [
-                    SandboxControl::NoDirectNetwork,
+                    network_scope_control(scope),
                     SandboxControl::Timeout,
                     SandboxControl::OutputLimit,
                 ]
@@ -790,9 +795,10 @@ fn windows_attestation(
     limits: WorkerLimits,
     direct_workspace: bool,
 ) -> SandboxAttestation {
+    let scope = capabilities.network_scope.unwrap_or_default();
     let mut controls = vec![
         SandboxControl::WorkspaceBoundary,
-        SandboxControl::NoDirectNetwork,
+        network_scope_control(scope),
         SandboxControl::MemoryLimit,
         SandboxControl::ProcessLimit,
         SandboxControl::Timeout,
@@ -826,6 +832,15 @@ fn windows_attestation(
         process_count: Some(limits.process_count),
         timeout_ms: limits.timeout_ms,
         output_bytes: limits.output_bytes,
+    }
+}
+
+fn network_scope_control(scope: neurust::permission::NetworkScope) -> SandboxControl {
+    match scope {
+        neurust::permission::NetworkScope::BrokeredDestinations => SandboxControl::NoDirectNetwork,
+        neurust::permission::NetworkScope::DirectPublic => SandboxControl::DirectPublicNetwork,
+        neurust::permission::NetworkScope::PrivateOnly => SandboxControl::PrivateNetwork,
+        neurust::permission::NetworkScope::Unrestricted => SandboxControl::UnrestrictedNetwork,
     }
 }
 
@@ -881,6 +896,62 @@ mod tests {
         assert!(attestation.controls.contains(&SandboxControl::HardlinkWriteGuard));
         assert!(attestation.controls.contains(&SandboxControl::BrokeredEgress));
         assert_eq!(attestation.workspace_origin, Some(root));
+    }
+
+    #[test]
+    fn windows_network_attestation_matches_each_browser_scope() {
+        for (scope, expected) in [
+            (
+                neurust::permission::NetworkScope::BrokeredDestinations,
+                SandboxControl::NoDirectNetwork,
+            ),
+            (neurust::permission::NetworkScope::DirectPublic, SandboxControl::DirectPublicNetwork),
+            (neurust::permission::NetworkScope::PrivateOnly, SandboxControl::PrivateNetwork),
+            (neurust::permission::NetworkScope::Unrestricted, SandboxControl::UnrestrictedNetwork),
+        ] {
+            let capabilities = neurust::tool::worker::CapabilityManifest {
+                workspace: WorkspaceAccess::None,
+                sandbox_mode: neurust::permission::SandboxMode::Secure,
+                network_scope: Some(scope),
+                workspace_origin: None,
+                external_workspace_roots: Vec::new(),
+                sensitive_read_paths: Vec::new(),
+                allow_hardlink_writes: false,
+                egress: Vec::new(),
+                timeout_ms: 30_000,
+                memory_bytes: 256 * 1024 * 1024,
+                process_count: 1,
+                output_bytes: 64 * 1024,
+            };
+            let limits = limits(
+                capabilities.memory_bytes,
+                capabilities.process_count,
+                capabilities.timeout_ms,
+                capabilities.output_bytes,
+            )
+            .expect("valid resource limits");
+            let attestation = windows_attestation(&capabilities, limits, false);
+            SandboxRequirements::for_capabilities(&capabilities)
+                .verify(&attestation)
+                .expect("attestation matches selected network scope");
+            assert!(attestation.controls.contains(&expected));
+            assert_eq!(
+                attestation
+                    .controls
+                    .iter()
+                    .filter(|control| {
+                        matches!(
+                            control,
+                            SandboxControl::NoDirectNetwork
+                                | SandboxControl::DirectPublicNetwork
+                                | SandboxControl::PrivateNetwork
+                                | SandboxControl::UnrestrictedNetwork
+                        )
+                    })
+                    .count(),
+                1
+            );
+        }
     }
 
     #[test]
