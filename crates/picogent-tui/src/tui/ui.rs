@@ -1049,7 +1049,10 @@ fn render_row_lines(
             ])];
             if !detail.is_empty() {
                 lines.push(Line::from(Span::styled(
-                    format!("  {detail}"),
+                    format!(
+                        "  {}",
+                        detail.lines().find(|line| !line.trim().is_empty()).unwrap_or("")
+                    ),
                     Style::default().fg(if *failed { palette.danger } else { palette.muted }),
                 )));
             }
@@ -1145,23 +1148,40 @@ fn draw_review(frame: &mut Frame, area: Rect, app: &App, palette: &Palette) {
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(Style::default().fg(palette.accent))
-        .title(" latest turn review · ↑↓ select file · Enter inspect diff · Esc close ");
+        .title(" latest turn review · tool output and file diffs · ↑↓ file · Enter inspect · Esc close ");
     let inner = block.inner(area);
     frame.render_widget(Clear, area);
     frame.render_widget(block, area);
 
     let mut lines = vec![Line::from(Span::styled(
-        format!("Failed tools ({})", review.failures.len()),
-        Style::default()
-            .fg(if review.failures.is_empty() { palette.ok } else { palette.danger })
-            .add_modifier(Modifier::BOLD),
+        format!("Tool results ({})", review.results.len()),
+        Style::default().fg(palette.accent).add_modifier(Modifier::BOLD),
     ))];
-    if review.failures.is_empty() {
+    if review.results.is_empty() {
         lines.push(Line::from(Span::styled("  none", Style::default().fg(palette.muted))));
     } else {
-        lines.extend(review.failures.iter().map(|failure| {
-            Line::from(Span::styled(format!("  {failure}"), Style::default().fg(palette.danger)))
-        }));
+        for result in &review.results {
+            let marker = if result.failed { "✗" } else { "✓" };
+            let style =
+                Style::default().fg(if result.failed { palette.danger } else { palette.ok });
+            lines.push(Line::from(vec![
+                Span::styled(format!("  {marker} "), style),
+                Span::styled(result.name.clone(), style.add_modifier(Modifier::BOLD)),
+                Span::styled(format!(" · {}", result.status), Style::default().fg(palette.muted)),
+            ]));
+            for line in result.detail.lines().take(8) {
+                lines.push(Line::from(Span::styled(
+                    format!("    {line}"),
+                    Style::default().fg(if result.failed { palette.danger } else { palette.text }),
+                )));
+            }
+            if result.detail.lines().count() > 8 {
+                lines.push(Line::from(Span::styled(
+                    "    … remaining output is omitted from this view",
+                    Style::default().fg(palette.muted),
+                )));
+            }
+        }
     }
     lines.push(Line::from(Span::styled(
         format!("Changed files ({})", review.changes.len()),
@@ -2047,7 +2067,10 @@ pub fn palette_entries() -> Vec<(&'static str, &'static str)> {
         ("/queue", "what is waiting to be said"),
         ("/stats", "show token categories, cache use, cost by model, and recent daily usage"),
         ("/diff", "read the last file this session changed"),
-        ("/review", "review changed files and failed tools from the latest turn"),
+        (
+            "/review",
+            "review changed files, tool statuses, and bounded outputs from the latest turn",
+        ),
         ("/mcp", "which MCP servers are connected"),
         ("/reload", "re-read config and reconnect MCP servers"),
         ("/theme", "cycle through the color themes"),

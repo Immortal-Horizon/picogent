@@ -838,7 +838,7 @@ when the selected model supports image input.
 | `/queue` | Show what is waiting to be said. |
 | `/stats` | Show token categories, cache use, per-model cost, and recent daily usage. |
 | `/diff` | Read the last file this session changed. |
-| `/review` | Review changed files and failed tools from the latest turn; open a file diff with Enter. |
+| `/review` | Review changed files and bounded tool outputs from the latest turn; open a file diff with Enter. |
 | `/mcp` | Show which MCP servers are connected. |
 | `/reload` | Re-read config and reconnect MCP servers. |
 | `/theme` | Cycle through color themes for this run. |

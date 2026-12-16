@@ -8,6 +8,8 @@ use neurust_store::{PartKind, Role};
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 
+const MAX_REVIEW_TOOL_DETAIL_CHARS: usize = 4_096;
+
 #[derive(serde::Deserialize)]
 struct TranscriptEntry {
     message: neurust::model::Message,
@@ -153,28 +155,59 @@ pub struct ReviewChange {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReviewToolResult {
+    pub name: String,
+    pub status: String,
+    pub detail: String,
+    pub failed: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReviewOverlay {
     pub changes: Vec<ReviewChange>,
-    pub failures: Vec<String>,
+    pub results: Vec<ReviewToolResult>,
     pub selected: usize,
 }
 
-fn collect_review(rows: &[Row]) -> (Vec<ReviewChange>, Vec<String>) {
+fn bounded_tool_detail(text: &str) -> String {
+    let mut detail = String::new();
+    let mut seen = 0;
+    let mut truncated = false;
+    for character in text.chars() {
+        if character.is_control() && !matches!(character, '\n' | '\t') {
+            continue;
+        }
+        if seen == MAX_REVIEW_TOOL_DETAIL_CHARS {
+            truncated = true;
+            break;
+        }
+        detail.push(character);
+        seen += 1;
+    }
+    if truncated {
+        detail.push_str("\n… tool output truncated in review");
+    }
+    detail
+}
+
+fn collect_review(rows: &[Row]) -> (Vec<ReviewChange>, Vec<ReviewToolResult>) {
     use std::collections::BTreeMap;
 
     let start = rows.iter().rposition(|row| matches!(row, Row::User { .. })).unwrap_or(0);
     let mut changes = BTreeMap::<String, (String, String)>::new();
-    let mut failures = Vec::new();
+    let mut results = Vec::new();
     for row in rows.iter().skip(start) {
-        let Row::Tool { name, failed, detail, diff_path, diff_before, diff_after, .. } = row else {
+        let Row::Tool { name, status, failed, detail, diff_path, diff_before, diff_after, .. } =
+            row
+        else {
             continue;
         };
-        if *failed {
-            failures.push(format!(
-                "{name}: {}",
-                first_line(detail).chars().take(180).collect::<String>()
-            ));
-        }
+        results.push(ReviewToolResult {
+            name: name.clone(),
+            status: status.clone(),
+            detail: detail.clone(),
+            failed: *failed,
+        });
         if let (Some(path), Some(before), Some(after)) = (diff_path, diff_before, diff_after) {
             changes
                 .entry(path.clone())
@@ -187,7 +220,7 @@ fn collect_review(rows: &[Row]) -> (Vec<ReviewChange>, Vec<String>) {
         .filter(|(_, (before, after))| before != after)
         .map(|(path, (before, after))| ReviewChange { path, before, after })
         .collect();
-    (changes, failures)
+    (changes, results)
 }
 
 fn usage_count(row: &serde_json::Value, key: &str) -> u64 {
@@ -280,7 +313,7 @@ mod usage_format_tests {
 
 #[cfg(test)]
 mod review_tests {
-    use super::{Row, collect_review};
+    use super::{MAX_REVIEW_TOOL_DETAIL_CHARS, Row, bounded_tool_detail, collect_review};
 
     fn changed(path: &str, before: &str, after: &str, failed: bool) -> Row {
         Row::Tool {
@@ -307,13 +340,25 @@ mod review_tests {
             changed("src/fail.rs", "before", "after", true),
         ];
 
-        let (changes, failures) = collect_review(&rows);
+        let (changes, results) = collect_review(&rows);
         assert_eq!(changes.len(), 2);
         let lib = changes.iter().find(|change| change.path == "src/lib.rs").unwrap();
         assert_eq!(lib.before, "start");
         assert_eq!(lib.after, "finish");
         assert!(!changes.iter().any(|change| change.path == "old.rs"));
-        assert_eq!(failures, vec!["edit: edit conflict"]);
+        let failed = results.iter().find(|result| result.failed).unwrap();
+        assert_eq!(failed.name, "edit");
+        assert_eq!(failed.status, "failed");
+        assert_eq!(failed.detail, "edit conflict");
+    }
+
+    #[test]
+    fn review_tool_details_are_bounded_and_strip_terminal_controls() {
+        let detail = bounded_tool_detail(&format!("pass\x1b[31m\n{}", "x".repeat(5000)));
+        assert!(!detail.contains('\x1b'));
+        assert!(detail.starts_with("pass[31m\n"));
+        assert!(detail.ends_with("… tool output truncated in review"));
+        assert!(detail.chars().count() <= MAX_REVIEW_TOOL_DETAIL_CHARS + 40);
     }
 }
 
@@ -1594,7 +1639,7 @@ impl App {
                             id: key,
                             name: part.tool_name.clone().unwrap_or_else(|| "tool".into()),
                             status: status_text(part.tool_status),
-                            detail: first_line(&detail),
+                            detail: bounded_tool_detail(&detail),
                             failed,
                             diff: source.as_ref().map(|(before, after)| {
                                 self.settings.diff_view.render(before, after, 80)
@@ -1984,9 +2029,9 @@ impl App {
         let status = data.get("tool_status").and_then(|value| value.as_str()).unwrap_or("running");
         let error = data.get("tool_error").and_then(|value| value.as_str());
         let output = data.get("tool_output").and_then(|value| value.as_str());
-        let detail = first_line(error.or(output).unwrap_or_default());
+        let detail = error.or(output).unwrap_or_default();
         let failed = error.is_some();
-        self.upsert_tool(key, name, status, &detail, failed, data.get("metadata"));
+        self.upsert_tool(key, name, status, detail, failed, data.get("metadata"));
     }
 
     /// `Self::upsert_tool`, for a test that drives the same path an event would.
@@ -2015,6 +2060,7 @@ impl App {
         failed: bool,
         metadata: Option<&serde_json::Value>,
     ) {
+        let detail = bounded_tool_detail(detail);
         let key = format!("tool:{id}");
         let source = tool_diff_source(metadata);
         let rendered = source
@@ -2025,7 +2071,7 @@ impl App {
             .and_then(serde_json::Value::as_str)
             .map(str::to_string);
         for row in self.rows.iter_mut() {
-            if row.set_tool_detail(&key, status, detail, failed, rendered.clone(), path.clone()) {
+            if row.set_tool_detail(&key, status, &detail, failed, rendered.clone(), path.clone()) {
                 return;
             }
         }
@@ -2033,7 +2079,7 @@ impl App {
             id: key,
             name: name.to_string(),
             status: status.to_string(),
-            detail: detail.to_string(),
+            detail,
             failed,
             diff: rendered,
             diff_path: path,
@@ -3076,12 +3122,12 @@ impl App {
     }
 
     pub fn show_review(&mut self) {
-        let (changes, failures) = collect_review(&self.rows);
-        if changes.is_empty() && failures.is_empty() {
-            self.set_status("the latest turn has no file changes or failed tools".to_string());
+        let (changes, results) = collect_review(&self.rows);
+        if changes.is_empty() && results.is_empty() {
+            self.set_status("the latest turn has no file changes or tool calls".to_string());
             return;
         }
-        self.enter(Mode::Review(Box::new(ReviewOverlay { changes, failures, selected: 0 })));
+        self.enter(Mode::Review(Box::new(ReviewOverlay { changes, results, selected: 0 })));
     }
 
     #[must_use]
@@ -5225,16 +5271,6 @@ fn status_text(status: Option<neurust_store::ToolStatus>) -> String {
     .to_string()
 }
 
-fn first_line(text: &str) -> String {
-    let line = text.lines().find(|line| !line.trim().is_empty()).unwrap_or("").trim();
-    if line.chars().count() > 120 {
-        let head: String = line.chars().take(117).collect();
-        format!("{head}…")
-    } else {
-        line.to_string()
-    }
-}
-
 #[cfg(test)]
 mod mode_tests {
     use super::{
@@ -5267,7 +5303,7 @@ mod mode_tests {
             })),
             Mode::Review(Box::new(ReviewOverlay {
                 changes: Vec::new(),
-                failures: Vec::new(),
+                results: Vec::new(),
                 selected: 0,
             })),
             Mode::Palette,
