@@ -233,15 +233,25 @@ async fn run_prompt(
             }
             neurust::bus::kind::PERMISSION_ASKED => {
                 let data = event.get("data").cloned().unwrap_or(Value::Null);
-                let reply = request_permission(connection, &acp_session_id, &data).await?;
-                if let Some(id) = data.get("id").and_then(Value::as_str) {
-                    let choice = match reply.as_str() {
-                        "once" => "once",
-                        "always" => "always",
-                        _ => "reject",
-                    };
-                    let _ = daemon::reply_permission(&binding.workspace, id, choice).await;
-                }
+                let Some(id) = data.get("id").and_then(Value::as_str).filter(|id| !id.is_empty())
+                else {
+                    return Err(
+                        Error::internal_error().data("permission event omitted its request id")
+                    );
+                };
+                let reply = match request_permission(connection, &acp_session_id, &data).await {
+                    Ok(reply) => reply,
+                    Err(error) => {
+                        let _ = daemon::reply_permission(&binding.workspace, id, "reject").await;
+                        return Err(error);
+                    }
+                };
+                let choice = match reply.as_str() {
+                    "once" => "once",
+                    "always" => "always",
+                    _ => "reject",
+                };
+                let _ = daemon::reply_permission(&binding.workspace, id, choice).await;
             }
             neurust::bus::kind::QUESTION_ASKED => {
                 let data = event.get("data").cloned().unwrap_or(Value::Null);
