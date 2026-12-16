@@ -653,6 +653,8 @@ pub struct App {
     command_expansion_tx: Option<tokio::sync::mpsc::UnboundedSender<CommandExpansionResult>>,
     pending_command_expansion: bool,
     ready_command_expansion: Option<(String, String, Option<neurust::command::Expansion>)>,
+    check_tx: Option<tokio::sync::mpsc::UnboundedSender<CheckResult>>,
+    pending_check: bool,
     /// Whether the activity inspector should share the transcript on wide terminals.
     pub inspector_open: bool,
     /// Sessions with a turn in flight.
@@ -764,6 +766,12 @@ pub struct CommandExpansionResult {
     pub typed: String,
     pub session_id: String,
     pub result: Result<Option<neurust::command::Expansion>, String>,
+}
+
+pub struct CheckResult {
+    pub command: String,
+    pub session_id: String,
+    pub result: Result<String, String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1281,6 +1289,8 @@ impl App {
             command_expansion_tx: None,
             pending_command_expansion: false,
             ready_command_expansion: None,
+            check_tx: None,
+            pending_check: false,
             inspector_open,
             running: HashSet::new(),
             running_since: None,
@@ -1354,6 +1364,94 @@ impl App {
             }
             Err(error) => self.push_row(Row::Notice { text: error }),
         }
+    }
+
+    pub fn set_check_sender(&mut self, sender: tokio::sync::mpsc::UnboundedSender<CheckResult>) {
+        self.check_tx = Some(sender);
+    }
+
+    pub fn finish_check(&mut self, result: CheckResult) {
+        if !self.pending_check {
+            return;
+        }
+        self.pending_check = false;
+        if self.session_id.as_deref() != Some(result.session_id.as_str()) {
+            self.push_row(Row::Notice {
+                text: "session changed while the check was running; its output remains in the original session"
+                    .into(),
+            });
+            return;
+        }
+        match result.result {
+            Ok(output) => {
+                let summary = if output.trim().is_empty() {
+                    "no output".to_owned()
+                } else {
+                    single_line_detail(&output, 512)
+                };
+                self.push_row(Row::Notice {
+                    text: format!(
+                        "check passed: {} · {summary}",
+                        single_line_detail(&result.command, 160)
+                    ),
+                });
+                self.set_status("check passed".to_owned());
+            }
+            Err(error) => {
+                self.push_row(Row::Notice {
+                    text: format!(
+                        "check failed: {} · {}",
+                        single_line_detail(&result.command, 160),
+                        single_line_detail(&error, 512)
+                    ),
+                });
+                self.set_status("check failed".to_owned());
+            }
+        }
+    }
+
+    fn start_check(&mut self, runtime: &UiRuntime, tokio: &tokio::runtime::Handle, command: &str) {
+        let command = command.trim();
+        if command.is_empty() {
+            self.push_row(Row::Notice { text: "usage: /check <command>".into() });
+            return;
+        }
+        if self.pending_check {
+            self.push_row(Row::Notice { text: "a workspace check is already running".into() });
+            return;
+        }
+        if self.session_id.is_none() {
+            match tokio.block_on(crate::daemon::create_session(
+                &runtime.cwd,
+                "terminal",
+                crate::daemon::CreateSessionRequest::default(),
+            )) {
+                Ok(session) => {
+                    self.session_id = Some(session.id.clone());
+                    self.load_sessions(runtime, 20);
+                }
+                Err(error) => {
+                    self.push_row(Row::Notice {
+                        text: format!("could not create a session: {error}"),
+                    });
+                    return;
+                }
+            }
+        }
+        let Some(sender) = self.check_tx.clone() else {
+            self.push_row(Row::Notice { text: "check channel is unavailable".into() });
+            return;
+        };
+        let Some(session_id) = self.session_id.clone() else { return };
+        let workspace = runtime.cwd.clone();
+        let command = command.to_owned();
+        self.pending_check = true;
+        self.set_status("running workspace check…".to_owned());
+        tokio.spawn(async move {
+            let result =
+                crate::daemon::run_check(&workspace, "terminal", &session_id, &command).await;
+            let _ = sender.send(CheckResult { command, session_id, result });
+        });
     }
 
     /// Whether the open session has a turn in flight.
@@ -2419,6 +2517,9 @@ impl App {
         if self.pending_command_expansion {
             return;
         }
+        if self.pending_check {
+            return;
+        }
         let expansion = match self.ready_command_expansion.take() {
             Some((ready_text, ready_session, expansion))
                 if ready_text == typed && ready_session == session_id =>
@@ -2732,6 +2833,7 @@ impl App {
             }
             "/sessions" => self.show_sessions(),
             "/search" => self.search_sessions(runtime, tokio, argument),
+            "/check" => self.start_check(runtime, tokio, argument),
             "/shell-egress" | "/session-egress" => {
                 let Some(session_id) = self.session_id.clone() else {
                     self.push_row(Row::Notice { text: "open a session first".into() });

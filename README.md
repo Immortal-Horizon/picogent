@@ -825,6 +825,7 @@ when the selected model supports image input.
 | `/commands` | List the commands you have defined. |
 | `/sessions` | Switch session; press `/` in the picker to filter by title, ID, or agent. |
 | `/search <text>` | Search message text and tool output across workspace sessions. Open a result through `/sessions` by filtering on its session ID. |
+| `/check <command>` | Run a workspace check through the current session's shell permission and sandbox policy. |
 | `/rename` | Rename this session. |
 | `/fork` | Copy this session and switch to the copy. |
 | `/revert` | Empty this session's transcript. |

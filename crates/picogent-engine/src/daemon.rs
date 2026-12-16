@@ -2893,6 +2893,23 @@ where
                     Err(error) => ("error", serde_json::json!({"error": error})),
                 }
             }
+            "session.check" => {
+                let result = match (
+                    request.workspace.as_deref(),
+                    request.mode.as_deref(),
+                    request.session.as_deref(),
+                ) {
+                    (Some(workspace), Some(mode), Some(session_id)) => {
+                        session_check_in_daemon(&state, workspace, mode, session_id, request.data)
+                            .await
+                    }
+                    _ => Err("session.check requires workspace, mode, and session".to_owned()),
+                };
+                match result {
+                    Ok(data) => ("ok", data),
+                    Err(error) => ("error", serde_json::json!({"error": error})),
+                }
+            }
             "session.interrupt" => {
                 let result = match (
                     request.workspace.as_deref(),
@@ -4546,6 +4563,38 @@ async fn expand_command_in_daemon(
     serde_json::to_value(expansion).map_err(|error| error.to_string())
 }
 
+async fn session_check_in_daemon(
+    state: &DaemonState,
+    workspace: &str,
+    mode: &str,
+    session_id: &str,
+    data: serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    let command = data
+        .get("command")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| "session.check requires a command".to_owned())?;
+    let command = command.trim();
+    if command.is_empty() || command.chars().count() > 8_192 {
+        return Err("check command must be between 1 and 8192 characters".to_owned());
+    }
+    let runtime = state.runtime(workspace, mode).await?;
+    let session = session_in_workspace(&runtime, session_id)?;
+    let shell_egress =
+        runtime.store.session_egress_allowlist(session_id).map_err(|error| error.to_string())?;
+    runtime
+        .manager
+        .set_session_egress_allowlist(session_id, shell_egress)
+        .await
+        .map_err(|error| error.to_string())?;
+    let output = runtime
+        .manager
+        .preflight_shell(&session.id, command)
+        .await
+        .map_err(|error| error.to_string())?;
+    serde_json::to_value(output).map_err(|error| error.to_string())
+}
+
 async fn interrupt_session_in_daemon(
     state: &DaemonState,
     workspace: &str,
@@ -4997,6 +5046,40 @@ mod tests {
         assert!(validate_session_search(&"x".repeat(257), 10).is_err());
         assert!(validate_session_search("needle", 0).is_err());
         assert_eq!(validate_session_search(" needle ", 10).unwrap(), "needle");
+    }
+
+    #[tokio::test]
+    async fn session_check_rejects_empty_and_oversized_commands_before_runtime_lookup() {
+        let home = tempfile::tempdir().expect("user home");
+        let data = tempfile::tempdir().expect("daemon state");
+        let identity = Arc::new(crate::identity::system_user_identity_at(
+            home.path().to_path_buf(),
+            data.path().to_path_buf(),
+        ));
+        let state = DaemonState::new_with_identity(identity).expect("daemon state");
+        let workspace = "unused workspace";
+        assert!(
+            session_check_in_daemon(
+                &state,
+                workspace,
+                "terminal",
+                "unused-session",
+                serde_json::json!({"command": "  "}),
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            session_check_in_daemon(
+                &state,
+                workspace,
+                "terminal",
+                "unused-session",
+                serde_json::json!({"command": "x".repeat(8_193)}),
+            )
+            .await
+            .is_err()
+        );
     }
 
     #[tokio::test]
@@ -8685,6 +8768,29 @@ pub async fn expand_command(
     .await?;
     let data = successful_data(response, "command.expand")?;
     serde_json::from_value(data).map_err(|error| format!("invalid command expansion: {error}"))
+}
+
+/// Runs one interactive check command through the session's normal shell policy.
+pub async fn run_check(
+    workspace: &std::path::Path,
+    mode: &str,
+    session_id: &str,
+    command: &str,
+) -> Result<String, String> {
+    let response = request(
+        "session.check",
+        Some(&workspace.to_string_lossy()),
+        Some(mode),
+        None,
+        Some(session_id),
+        None,
+        serde_json::json!({"command": command}),
+    )
+    .await?;
+    let data = successful_data(response, "session.check")?;
+    data.as_str()
+        .map(str::to_owned)
+        .ok_or_else(|| "daemon returned an invalid check result".to_owned())
 }
 
 /// Interrupt a daemon-owned workspace session.
