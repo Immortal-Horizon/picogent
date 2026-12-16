@@ -73,6 +73,16 @@ pub struct ShellChunk {
     pub outcome: neurust::shell::Outcome,
 }
 
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct SessionSearchHit {
+    pub session_id: String,
+    pub session_title: Option<String>,
+    pub message_id: String,
+    pub role: String,
+    pub created_at: i64,
+    pub excerpt: String,
+}
+
 struct DaemonState {
     identity: Arc<neurust::Identity>,
     owner_uid: Option<u32>,
@@ -1514,6 +1524,20 @@ impl DaemonState {
     }
 }
 
+fn validate_session_search(query: &str, limit: usize) -> Result<String, String> {
+    let query = query.trim();
+    if query.is_empty() {
+        return Err("search query cannot be empty".to_owned());
+    }
+    if query.chars().count() > 256 {
+        return Err("search query exceeds the 256-character limit".to_owned());
+    }
+    if limit == 0 {
+        return Err("search result limit must be at least 1".to_owned());
+    }
+    Ok(query.to_owned())
+}
+
 fn permission_mode(mode: &str) -> Result<neurust::permission::Mode, String> {
     match mode {
         "terminal" => Ok(neurust::permission::Mode::Prompt),
@@ -2615,6 +2639,30 @@ where
                 match result {
                     Ok(data) if !data.is_null() => ("ok", data),
                     Ok(_) => ("error", serde_json::json!({"error": "could not encode sessions"})),
+                    Err(error) => ("error", serde_json::json!({"error": error})),
+                }
+            }
+            "sessions.search" => {
+                let query = request.data.get("query").and_then(serde_json::Value::as_str);
+                let limit = request.limit.unwrap_or(20).min(100);
+                let result = match (request.workspace.as_deref(), request.mode.as_deref(), query) {
+                    (Some(workspace), Some(mode), Some(query)) => {
+                        async {
+                            let query = validate_session_search(query, limit)?;
+                            let runtime = state.runtime(workspace, mode).await?;
+                            runtime
+                                .store
+                                .search_messages(&runtime.project, &query, limit)
+                                .map_err(|error| error.to_string())
+                        }
+                        .await
+                    }
+                    (_, _, None) => Err("sessions.search requires a query".to_owned()),
+                    _ => Err("sessions.search requires workspace and mode".to_owned()),
+                }
+                .and_then(|hits| serde_json::to_value(hits).map_err(|error| error.to_string()));
+                match result {
+                    Ok(data) => ("ok", data),
                     Err(error) => ("error", serde_json::json!({"error": error})),
                 }
             }
@@ -4942,6 +4990,93 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn session_search_rejects_empty_oversized_queries_and_zero_limits() {
+        assert!(validate_session_search("  ", 10).is_err());
+        assert!(validate_session_search(&"x".repeat(257), 10).is_err());
+        assert!(validate_session_search("needle", 0).is_err());
+        assert_eq!(validate_session_search(" needle ", 10).unwrap(), "needle");
+    }
+
+    #[tokio::test]
+    async fn session_search_rpc_returns_case_insensitive_matches() {
+        let home = tempfile::tempdir().expect("user home");
+        let data = tempfile::tempdir().expect("daemon state");
+        let workspace = tempfile::tempdir().expect("workspace");
+        let identity = Arc::new(crate::identity::system_user_identity_at(
+            home.path().to_path_buf(),
+            data.path().to_path_buf(),
+        ));
+        let state = Arc::new(DaemonState::new_with_identity(identity).expect("daemon state"));
+        let runtime = state
+            .runtime(&workspace.path().to_string_lossy(), "terminal")
+            .await
+            .expect("workspace runtime");
+        let session = runtime
+            .manager
+            .create(neurust::session::CreateOptions::default())
+            .await
+            .expect("session");
+        let message_id = "msg_search_test";
+        runtime
+            .store
+            .insert_message(&neurust_store::Message {
+                id: message_id.to_owned(),
+                session_id: session.id.clone(),
+                role: neurust_store::Role::User,
+                created_at: 1,
+                completed_at: None,
+                agent_id: None,
+                model_ref: None,
+                finish: None,
+                error: None,
+                tokens: Default::default(),
+                cost: 0.0,
+            })
+            .expect("insert message");
+        runtime
+            .store
+            .insert_part(&neurust_store::Part {
+                id: "part_search_test".to_owned(),
+                message_id: message_id.to_owned(),
+                session_id: session.id.clone(),
+                ordinal: 0,
+                kind: neurust_store::PartKind::Text,
+                text: Some("needle in workspace transcript".to_owned()),
+                tool_call_id: None,
+                tool_name: None,
+                tool_input: None,
+                tool_output: None,
+                tool_error: None,
+                tool_status: None,
+                tool_metadata: None,
+                created_at: 1,
+                completed_at: None,
+            })
+            .expect("insert part");
+
+        let response = daemon_rpc(
+            Arc::clone(&state),
+            Request {
+                protocol: PROTOCOL_VERSION,
+                operation: "sessions.search".to_owned(),
+                workspace: Some(workspace.path().to_string_lossy().into_owned()),
+                mode: Some("terminal".to_owned()),
+                limit: Some(20),
+                session: None,
+                after: None,
+                data: serde_json::json!({"query": "NEEDLE"}),
+                client_config: None,
+                client_configs: Vec::new(),
+            },
+        )
+        .await;
+        assert_eq!(response.status, "ok");
+        assert_eq!(response.data.as_array().unwrap().len(), 1);
+        assert_eq!(response.data[0]["session_id"], session.id);
+        assert_eq!(response.data[0]["message_id"], message_id);
+    }
 
     #[test]
     fn system_peer_admission_uses_the_startup_membership_snapshot() {
@@ -7816,6 +7951,34 @@ pub async fn sessions(
             .unwrap_or_else(|| format!("daemon rejected sessions.list: {}", response.status)));
     }
     serde_json::from_value(response.data).map_err(|err| format!("invalid sessions response: {err}"))
+}
+
+/// Searches visible transcript text in one workspace through the daemon.
+pub async fn search_sessions(
+    workspace: &std::path::Path,
+    query: &str,
+    limit: usize,
+) -> Result<Vec<SessionSearchHit>, String> {
+    let response = request(
+        "sessions.search",
+        Some(&workspace.to_string_lossy()),
+        Some("terminal"),
+        Some(limit),
+        None,
+        None,
+        serde_json::json!({"query": query}),
+    )
+    .await?;
+    if response.protocol != PROTOCOL_VERSION || response.status != "ok" {
+        return Err(response
+            .data
+            .get("error")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("daemon rejected sessions.search: {}", response.status)));
+    }
+    serde_json::from_value(response.data)
+        .map_err(|error| format!("invalid session search response: {error}"))
 }
 
 /// Opens a workspace runtime and returns its canonical path and project ID.

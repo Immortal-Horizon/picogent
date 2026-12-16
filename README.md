@@ -824,6 +824,7 @@ when the selected model supports image input.
 | `/skills` | Name a skill to use on the next message. |
 | `/commands` | List the commands you have defined. |
 | `/sessions` | Switch session; press `/` in the picker to filter by title, ID, or agent. |
+| `/search <text>` | Search message text and tool output across workspace sessions. Open a result through `/sessions` by filtering on its session ID. |
 | `/rename` | Rename this session. |
 | `/fork` | Copy this session and switch to the copy. |
 | `/revert` | Empty this session's transcript. |

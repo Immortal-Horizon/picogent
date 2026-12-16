@@ -190,6 +190,29 @@ fn bounded_tool_detail(text: &str) -> String {
     detail
 }
 
+fn single_line_detail(text: &str, max_chars: usize) -> String {
+    bounded_tool_detail(text).replace(['\r', '\n', '\t'], " ").chars().take(max_chars).collect()
+}
+
+fn search_results_text(hits: &[crate::daemon::SessionSearchHit]) -> String {
+    let mut text = format!("{} session message match(es):", hits.len());
+    for hit in hits.iter().take(20) {
+        let title = single_line_detail(hit.session_title.as_deref().unwrap_or("(untitled)"), 100);
+        let _ = write!(
+            text,
+            "\n{} · {} · {} · {}",
+            single_line_detail(&hit.session_id, 80),
+            title,
+            single_line_detail(&hit.role, 20),
+            single_line_detail(&hit.excerpt, 180)
+        );
+    }
+    if hits.len() > 20 {
+        let _ = write!(text, "\n… {} more; narrow the search", hits.len() - 20);
+    }
+    text
+}
+
 fn collect_review(rows: &[Row]) -> (Vec<ReviewChange>, Vec<ReviewToolResult>) {
     use std::collections::BTreeMap;
 
@@ -1189,6 +1212,27 @@ mod session_filter_tests {
     }
 }
 
+#[cfg(test)]
+mod session_search_result_tests {
+    use super::search_results_text;
+
+    #[test]
+    fn search_result_output_is_one_line_and_strips_terminal_controls() {
+        let hits = vec![crate::daemon::SessionSearchHit {
+            session_id: "ses_123".into(),
+            session_title: Some("Parser\x1b[2J\nfix".into()),
+            message_id: "msg_1".into(),
+            role: "assistant".into(),
+            created_at: 1,
+            excerpt: "match\x1b[2J\nnext".into(),
+        }];
+
+        let rendered = search_results_text(&hits);
+        assert!(rendered.contains("ses_123 · Parser[2J fix · assistant · match[2J next"));
+        assert!(!rendered.contains('\x1b'));
+    }
+}
+
 impl App {
     #[must_use]
     pub fn new(runtime: &UiRuntime, tokio: tokio::runtime::Handle) -> Self {
@@ -1971,6 +2015,35 @@ impl App {
         }
     }
 
+    fn search_sessions(
+        &mut self,
+        runtime: &UiRuntime,
+        tokio: &tokio::runtime::Handle,
+        query: &str,
+    ) {
+        if query.trim().is_empty() {
+            self.push_row(Row::Notice { text: "usage: /search <text>".into() });
+            return;
+        }
+        match tokio.block_on(crate::daemon::search_sessions(&runtime.cwd, query, 20)) {
+            Ok(hits) if hits.is_empty() => {
+                self.push_row(Row::Notice {
+                    text: format!("no session messages match {:?}", single_line_detail(query, 256)),
+                });
+            }
+            Ok(hits) => {
+                let count = hits.len();
+                self.push_row(Row::Notice { text: search_results_text(&hits) });
+                self.set_status(format!(
+                    "search found {count} result(s) · use /sessions and filter by session ID or title to open"
+                ));
+            }
+            Err(error) => self.push_row(Row::Notice {
+                text: format!("session search failed: {}", single_line_detail(&error, 512)),
+            }),
+        }
+    }
+
     /// Closes the session panel.
     pub fn hide_sessions(&mut self) {
         if self.mode.is(ModeKind::Sessions) {
@@ -2658,6 +2731,7 @@ impl App {
                 }
             }
             "/sessions" => self.show_sessions(),
+            "/search" => self.search_sessions(runtime, tokio, argument),
             "/shell-egress" | "/session-egress" => {
                 let Some(session_id) = self.session_id.clone() else {
                     self.push_row(Row::Notice { text: "open a session first".into() });
