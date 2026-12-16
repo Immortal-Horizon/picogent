@@ -1218,7 +1218,8 @@ fn draw_files(frame: &mut Frame, area: Rect, app: &App, palette: &Palette) {
 
 fn draw_plan(frame: &mut Frame, area: Rect, app: &App, palette: &Palette) {
     let complete = app.plan_steps.iter().filter(|step| step.complete).count();
-    let title = format!(" Plan · {complete}/{} done ", app.plan_steps.len());
+    let status = if app.plan_approved { "approved" } else { "draft" };
+    let title = format!(" Plan · {status} · {complete}/{} done ", app.plan_steps.len());
     if app.plan_steps.is_empty() {
         frame.render_widget(
             Paragraph::new("No plan yet · use /plan <task>")
@@ -1262,7 +1263,9 @@ fn draw_plan(frame: &mut Frame, area: Rect, app: &App, palette: &Palette) {
                     .borders(Borders::ALL)
                     .border_style(Style::default().fg(palette.border))
                     .title_style(Style::default().fg(palette.muted))
-                    .title(format!("{title} · Space toggle · Esc close")),
+                    .title(format!(
+                        "{title} · Space toggle · /implement approves and runs · Esc close"
+                    )),
             )
             .highlight_style(Style::default().bg(palette.picked).add_modifier(Modifier::BOLD)),
         area,
@@ -1942,7 +1945,10 @@ pub fn palette_entries() -> Vec<(&'static str, &'static str)> {
         ("/jobs", "watch a background command's output"),
         ("/skills", "name a skill to use it on the next message"),
         ("/plan", "ask the read-only planning agent, then track checklist progress"),
-        ("/implement", "switch back to the agent you used before planning"),
+        (
+            "/implement",
+            "approve the saved plan and send its remaining steps to the implementation agent",
+        ),
         ("/commands", "list the commands you have defined"),
         ("/sessions", "switch session"),
         ("/shell-egress", "view or set this session's interactive shell host:port allowlist"),

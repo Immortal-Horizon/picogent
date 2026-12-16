@@ -11,6 +11,8 @@ pub const MAX_PLAN_BYTES: usize = 64 * 1024;
 pub struct Plan {
     pub task: String,
     pub steps: Vec<Step>,
+    #[serde(default)]
+    pub approved: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
@@ -57,16 +59,26 @@ mod tests {
         let plan = Plan {
             task: "add a feature".into(),
             steps: vec![Step { text: "write code".into(), complete: false }],
+            approved: false,
         };
         assert!(plan.validate().is_ok());
 
-        let empty = Plan { task: "task".into(), steps: Vec::new() };
+        let empty = Plan { task: "task".into(), steps: Vec::new(), approved: false };
         assert!(empty.validate().is_err());
 
         let oversized = Plan {
             task: "task".into(),
             steps: vec![Step { text: "x".repeat(MAX_STEP_CHARS + 1), complete: false }],
+            approved: false,
         };
         assert!(oversized.validate().is_err());
+    }
+
+    #[test]
+    fn plans_default_to_unapproved_when_loading_older_records() {
+        let plan: Plan =
+            serde_json::from_str(r#"{"task":"task","steps":[{"text":"step","complete":false}]}"#)
+                .expect("legacy plan fields remain readable");
+        assert!(!plan.approved);
     }
 }

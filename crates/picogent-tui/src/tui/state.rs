@@ -478,6 +478,7 @@ pub struct App {
     pub plan_steps: Vec<PlanStep>,
     pub plan_index: usize,
     plan_task: String,
+    pub plan_approved: bool,
     pub checkpoints: Vec<crate::checkpoints::Checkpoint>,
     pub checkpoint_index: usize,
     plan_active: bool,
@@ -954,6 +955,7 @@ impl App {
             plan_steps: Vec::new(),
             plan_index: 0,
             plan_task: String::new(),
+            plan_approved: false,
             checkpoints: Vec::new(),
             checkpoint_index: 0,
             plan_active: false,
@@ -1235,6 +1237,7 @@ impl App {
         )) {
             Ok(Some(plan)) => {
                 self.plan_task = plan.task;
+                self.plan_approved = plan.approved;
                 self.plan_steps = plan
                     .steps
                     .into_iter()
@@ -1244,6 +1247,7 @@ impl App {
             }
             Ok(None) => {
                 self.plan_task.clear();
+                self.plan_approved = false;
                 self.plan_steps.clear();
                 self.plan_index = 0;
             }
@@ -1974,6 +1978,7 @@ impl App {
         if ok && self.plan_active {
             self.plan_steps = parse_plan_steps(&self.streaming);
             self.plan_index = 0;
+            self.plan_approved = false;
             if self.plan_steps.is_empty() {
                 self.push_row(Row::Notice {
                     text: "plan response had no numbered steps; the full response is in the transcript".into(),
@@ -3025,6 +3030,7 @@ impl App {
         let Some(session_id) = self.session_id.as_deref() else { return };
         let plan = crate::coding_plan::Plan {
             task: self.plan_task.clone(),
+            approved: self.plan_approved,
             steps: self
                 .plan_steps
                 .iter()
@@ -3237,6 +3243,7 @@ impl App {
         self.plan_steps.clear();
         self.plan_index = 0;
         self.plan_task = task.trim().to_string();
+        self.plan_approved = false;
         self.plan_active = true;
         self.composer = task.trim().to_string();
         self.composer_cursor = self.composer.len();
@@ -3244,11 +3251,45 @@ impl App {
     }
 
     fn resume_implementation(&mut self, runtime: &UiRuntime, tokio: &tokio::runtime::Handle) {
+        if self.running() {
+            self.push_row(Row::Notice {
+                text: "wait for the current turn before implementing the plan".into(),
+            });
+            return;
+        }
         let agent = self.previous_agent.clone().unwrap_or_else(|| "general".into());
+        let implementation_prompt = if self.plan_steps.is_empty() {
+            None
+        } else {
+            let remaining = self
+                .plan_steps
+                .iter()
+                .enumerate()
+                .filter(|(_, step)| !step.complete)
+                .map(|(index, step)| format!("{}. {}", index + 1, step.text))
+                .collect::<Vec<_>>();
+            if remaining.is_empty() {
+                self.push_row(Row::Notice { text: "all saved plan steps are complete".into() });
+                return;
+            }
+            Some(format!(
+                "Implement the reviewed plan for: {}\n\nRemaining steps:\n{}",
+                self.plan_task,
+                remaining.join("\n")
+            ))
+        };
         match self.switch_agent(runtime, tokio, &agent) {
             Ok(()) => {
                 self.plan_active = false;
-                self.set_status(format!("implementation mode · agent {agent}"));
+                if let Some(prompt) = implementation_prompt {
+                    self.plan_approved = true;
+                    self.persist_plan(runtime);
+                    self.composer = prompt;
+                    self.composer_cursor = self.composer.len();
+                    self.submit(runtime, tokio);
+                } else {
+                    self.set_status(format!("implementation mode · agent {agent}"));
+                }
             }
             Err(error) => self.push_row(Row::Notice {
                 text: format!("could not resume implementation: {error}"),

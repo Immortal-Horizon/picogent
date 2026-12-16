@@ -828,6 +828,8 @@ selected model supports image input.
 | `/delete` | Delete this session, after asking. |
 | `/compact` | Summarise the transcript now. |
 | `/context` | Show how much of the context window is used. |
+| `/plan <task>` | Ask the read-only planning agent for a checklist and save it with this session. |
+| `/implement` | Approve the saved plan and send its incomplete steps to the implementation agent. |
 | `/agents` | List agents, or switch with `/agents <name>`. |
 | `/model` | List models, or switch with `/model <id>`. |
 | `/queue` | Show what is waiting to be said. |

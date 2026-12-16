@@ -5952,6 +5952,7 @@ mod tests {
                 text: "persist the task list".into(),
                 complete: true,
             }],
+            approved: false,
         };
         session_plan_in_daemon(
             &state,
