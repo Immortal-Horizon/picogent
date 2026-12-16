@@ -26,7 +26,9 @@ impl WorkerBrokerConnector for PicogentWorkerBrokerConnector {
         Box::pin(async {
             #[cfg(target_os = "linux")]
             {
-                tokio::net::UnixStream::connect(picogent_sandbox_linux::WORKER_BROKER_SOCKET)
+                let socket = std::env::var_os("PICOGENT_WORKER_BROKER_SOCKET")
+                    .unwrap_or_else(|| picogent_sandbox_linux::WORKER_BROKER_SOCKET.into());
+                tokio::net::UnixStream::connect(socket)
                     .await
                     .map(|stream| Box::new(stream) as BoxedWorkerBrokerIo)
                     .map_err(|error| format!("cannot reach Picogent's egress broker: {error}"))

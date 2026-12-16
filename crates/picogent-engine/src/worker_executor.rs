@@ -1,7 +1,7 @@
 //! Linux executor for the closed Neurust worker protocol.
 //!
-//! This module is the only path from an admitted tool call to a sandboxed
-//! process. Unsupported hosts keep Neurust's fail-closed compatibility
+//! This module is the only path from an admitted tool call to a supervised
+//! worker process. Unsupported hosts keep Neurust's fail-closed compatibility
 //! executor.
 
 use crate::egress_broker::{self, ExecutionGrant};
@@ -14,7 +14,7 @@ use crate::worker_sandbox::{
     WorkspaceGrant, bubblewrap_arguments, bubblewrap_browser_brokered_arguments,
     bubblewrap_browser_direct_arguments, bubblewrap_checkpoint_arguments,
     bubblewrap_git_status_arguments, bubblewrap_mcp_arguments, bubblewrap_shell_job_arguments,
-    spawn_gated,
+    spawn_gated, unsandboxed_worker_arguments,
 };
 use futures_util::future::BoxFuture;
 use neurust::error::Error;
@@ -47,7 +47,7 @@ pub(crate) struct LinuxSandboxExecutor {
 }
 
 /// Picogent's Linux backend binds the generic SDK lease to the daemon-owned
-/// permission snapshot and the verified Bubblewrap/cgroup implementation.
+/// permission snapshot and its attested Bubblewrap or Off worker profile.
 struct LinuxSandboxBackend<'a> {
     executor: &'a LinuxSandboxExecutor,
     tool: String,
@@ -285,7 +285,6 @@ impl LinuxSandboxExecutor {
     }
 
     pub(crate) async fn verify_backend(&self) -> Result<(), String> {
-        self.bubblewrap().await?;
         CgroupLease::create(
             WorkerLimits {
                 memory_bytes: 256 * 1024 * 1024,
@@ -401,9 +400,6 @@ impl LinuxSandboxExecutor {
                 call_id: context.call_id.clone(),
             },
         )?;
-        if request.capabilities.sandbox_mode == neurust::permission::SandboxMode::Off {
-            return Err("Linux has no verified unsandboxed worker route".into());
-        }
         if request.capabilities.workspace != WorkspaceAccess::None {
             request.capabilities.workspace_origin = Some(
                 context
@@ -883,9 +879,6 @@ impl LinuxSandboxExecutor {
                 call_id: context.call_id.clone(),
             },
         )?;
-        if request.capabilities.sandbox_mode == neurust::permission::SandboxMode::Off {
-            return Err("Linux has no verified unsandboxed background shell route".into());
-        }
         let workspace_root = context
             .workspace_root
             .canonicalize()
@@ -900,7 +893,13 @@ impl LinuxSandboxExecutor {
             .map_err(|error| format!("cannot resolve background shell cwd: {error}"))?;
         let worker_cwd =
             admitted_worker_cwd(&workspace_root, &workdir, &capabilities.approved_external_paths)?;
-        request.input["cwd"] = Value::String(worker_cwd.to_string_lossy().into_owned());
+        let execution_cwd =
+            if request.capabilities.sandbox_mode == neurust::permission::SandboxMode::Off {
+                workdir.clone()
+            } else {
+                worker_cwd
+            };
+        request.input["cwd"] = Value::String(execution_cwd.to_string_lossy().into_owned());
         let pinned_executables = pin_shell_executables(&mut request)?;
         let limits = WorkerLimits {
             memory_bytes: request.capabilities.memory_bytes,
@@ -922,8 +921,17 @@ impl LinuxSandboxExecutor {
         )?;
         request.capabilities.external_workspace_roots = workspace.external_workspace_roots()?;
         let worker = VerifiedWorker::current_executable()?;
-        let bwrap = self.bubblewrap().await?;
-        let plan = bubblewrap_shell_job_arguments(bwrap, &worker, &workspace, &broker)?;
+        let plan = if request.capabilities.sandbox_mode == neurust::permission::SandboxMode::Off {
+            unsandboxed_worker_arguments(
+                &worker,
+                "__shell_job",
+                Some(&workspace_root),
+                Some(&broker),
+            )?
+        } else {
+            let bwrap = self.bubblewrap().await?;
+            bubblewrap_shell_job_arguments(bwrap, &worker, &workspace, &broker)?
+        };
         let cgroup = CgroupLease::create(limits, &crate::paths::state_dir())?;
         crate::worker_sandbox::verify_hardlink_write_snapshot(
             tool.as_ref(),
@@ -1011,8 +1019,11 @@ fn attest_linux_worker(
     limits: WorkerLimits,
     broker_egress: &[NetworkDestination],
 ) -> Result<(), String> {
-    let attestation = linux_lifetime_attestation(&request.capabilities, limits, &BTreeSet::new());
-    SandboxRequirements::for_worker(request).verify(&attestation)?;
+    let unavailable = linux_browser_unavailable_controls(request)?;
+    let attestation = linux_lifetime_attestation(&request.capabilities, limits, &unavailable);
+    let mut requirements = SandboxRequirements::for_worker(request);
+    requirements.allowed_unavailable_controls = unavailable;
+    requirements.verify(&attestation)?;
     attest_linux_call(request, broker_egress)
 }
 
@@ -1023,48 +1034,34 @@ fn linux_lifetime_attestation(
 ) -> SandboxAttestation {
     let mut requirements = SandboxRequirements::for_capabilities(capabilities);
     requirements.allowed_unavailable_controls = allowed_unavailable_controls.clone();
-    let network_control = match capabilities.network_scope {
-        Some(neurust::permission::NetworkScope::DirectPublic) => {
-            SandboxControl::DirectPublicNetwork
-        }
-        Some(neurust::permission::NetworkScope::PrivateOnly) => SandboxControl::PrivateNetwork,
-        Some(neurust::permission::NetworkScope::Unrestricted) => {
-            SandboxControl::UnrestrictedNetwork
-        }
-        None | Some(neurust::permission::NetworkScope::BrokeredDestinations) => {
-            SandboxControl::NoDirectNetwork
-        }
-    };
-    let actual_network_control = if allowed_unavailable_controls.contains(&network_control) {
+    let network_control = if capabilities.sandbox_mode == neurust::permission::SandboxMode::Off {
         SandboxControl::UnrestrictedNetwork
     } else {
-        network_control
+        match capabilities.network_scope {
+            Some(neurust::permission::NetworkScope::DirectPublic) => {
+                SandboxControl::DirectPublicNetwork
+            }
+            Some(neurust::permission::NetworkScope::PrivateOnly) => SandboxControl::PrivateNetwork,
+            Some(neurust::permission::NetworkScope::Unrestricted) => {
+                SandboxControl::UnrestrictedNetwork
+            }
+            None | Some(neurust::permission::NetworkScope::BrokeredDestinations) => {
+                SandboxControl::NoDirectNetwork
+            }
+        }
     };
-    let mut controls = vec![
-        SandboxControl::WorkspaceBoundary,
-        actual_network_control,
-        SandboxControl::MemoryLimit,
-        SandboxControl::ProcessLimit,
-        SandboxControl::Timeout,
-        SandboxControl::ProcessTreeTermination,
-        SandboxControl::OutputLimit,
-    ];
-    if capabilities.workspace != WorkspaceAccess::None {
-        controls.push(SandboxControl::SecretMasking);
+    let mut controls = requirements.controls.clone();
+    for unavailable in allowed_unavailable_controls {
+        controls.remove(unavailable);
     }
-    if !capabilities.egress.is_empty()
-        && capabilities.network_scope.unwrap_or_default()
-            == neurust::permission::NetworkScope::BrokeredDestinations
+    if allowed_unavailable_controls.contains(&SandboxControl::DirectPublicNetwork)
+        || allowed_unavailable_controls.contains(&SandboxControl::PrivateNetwork)
     {
-        controls.push(SandboxControl::BrokeredEgress);
-    }
-    if matches!(capabilities.workspace, WorkspaceAccess::ReadWrite | WorkspaceAccess::TargetWrite)
-        && !capabilities.allow_hardlink_writes
-    {
-        controls.push(SandboxControl::HardlinkWriteGuard);
+        controls.remove(&network_control);
+        controls.insert(SandboxControl::UnrestrictedNetwork);
     }
     let mut attestation = SandboxAttestation::new(
-        "linux.bubblewrap-cgroup-v2",
+        "linux.cgroup-v2-worker",
         controls,
         &requirements,
         limits.memory_bytes,
@@ -1081,7 +1078,14 @@ fn attest_linux_call(
     request: &WorkerRequest,
     broker_egress: &[NetworkDestination],
 ) -> Result<(), String> {
-    let requirements = SandboxCallRequirements::for_worker(request, broker_egress.to_vec());
+    let mut requirements = SandboxCallRequirements::for_worker(request, broker_egress.to_vec());
+    if request.capabilities.sandbox_mode == neurust::permission::SandboxMode::Off {
+        requirements.allowed_unavailable_controls = SandboxRequirements::for_worker(request)
+            .allowed_unavailable_controls
+            .intersection(&requirements.controls)
+            .copied()
+            .collect();
+    }
     requirements.verify_request(request)?;
     requirements.verify(&linux_call_attestation(request, broker_egress))
 }
@@ -1100,6 +1104,9 @@ fn linux_browser_unavailable_controls_for(
     kind: &SandboxWorkerKind,
     capabilities: &CapabilityManifest,
 ) -> Result<BTreeSet<SandboxControl>, String> {
+    if capabilities.sandbox_mode == neurust::permission::SandboxMode::Off {
+        return Ok(SandboxRequirements::for_capabilities(capabilities).allowed_unavailable_controls);
+    }
     let scope = capabilities.network_scope.unwrap_or_default();
     if scope == neurust::permission::NetworkScope::BrokeredDestinations {
         return Ok(BTreeSet::new());
@@ -1404,7 +1411,7 @@ impl SandboxedMcpTransport {
             },
         };
         let call_requirements = SandboxCallRequirements::for_mcp(&request, broker_egress);
-        let backend_id = "linux.bubblewrap-cgroup-v2";
+        let backend_id = "linux.cgroup-v2-worker";
         let verify_call = move |attestation: &SandboxCallAttestation| {
             if attestation.backend_id == backend_id {
                 Ok(())
@@ -1539,11 +1546,16 @@ fn pin_shell_executables(
         if canonical != host_path {
             return Err("shell executable must use its canonical absolute path".to_owned());
         }
-        let mount =
-            Path::new(picogent_sandbox_linux::EXECUTABLES_DIRECTORY).join(pinned.len().to_string());
-        pinned.push(canonical);
-        request.input["executable"] =
-            serde_json::Value::String(mount.to_string_lossy().into_owned());
+        if request.capabilities.sandbox_mode == neurust::permission::SandboxMode::Off {
+            request.input["executable"] =
+                serde_json::Value::String(canonical.to_string_lossy().into_owned());
+        } else {
+            let mount = Path::new(picogent_sandbox_linux::EXECUTABLES_DIRECTORY)
+                .join(pinned.len().to_string());
+            pinned.push(canonical);
+            request.input["executable"] =
+                serde_json::Value::String(mount.to_string_lossy().into_owned());
+        }
     }
 
     if let Some(configured) = config.path.as_deref() {
@@ -1552,10 +1564,14 @@ fn pin_shell_executables(
             let canonical = path.canonicalize().map_err(|error| {
                 format!("cannot resolve configured shell {}: {error}", path.display())
             })?;
-            let mount = Path::new(picogent_sandbox_linux::EXECUTABLES_DIRECTORY)
-                .join(pinned.len().to_string());
-            pinned.push(canonical);
-            config.path = Some(mount.to_string_lossy().into_owned());
+            if request.capabilities.sandbox_mode == neurust::permission::SandboxMode::Off {
+                config.path = Some(canonical.to_string_lossy().into_owned());
+            } else {
+                let mount = Path::new(picogent_sandbox_linux::EXECUTABLES_DIRECTORY)
+                    .join(pinned.len().to_string());
+                pinned.push(canonical);
+                config.path = Some(mount.to_string_lossy().into_owned());
+            }
         } else if path.components().count() != 1
             || path
                 .components()
@@ -1638,7 +1654,7 @@ fn pin_formatter_executable(
 
 impl SandboxBackend for LinuxSandboxBackend<'_> {
     fn backend_id(&self) -> &'static str {
-        "linux.bubblewrap-cgroup-v2"
+        "linux.cgroup-v2-worker"
     }
 
     fn verify_backend<'a>(
@@ -1646,7 +1662,12 @@ impl SandboxBackend for LinuxSandboxBackend<'_> {
         requirements: &'a SandboxRequirements,
     ) -> BoxFuture<'a, Result<(), String>> {
         Box::pin(async move {
-            let _ = self.executor.bubblewrap().await?;
+            if !requirements
+                .allowed_unavailable_controls
+                .contains(&SandboxControl::WorkspaceBoundary)
+            {
+                let _ = self.executor.bubblewrap().await?;
+            }
             let limits = WorkerLimits {
                 memory_bytes: requirements.memory_bytes,
                 process_count: requirements.process_count,
@@ -1761,27 +1782,46 @@ impl LinuxSandboxBackend<'_> {
         let mut endpoint = create_broker_listener(&lease_id)?;
         let broker = BrokerSocket::verify(&endpoint.socket_path)?;
         let worker = VerifiedWorker::current_executable()?;
-        let bwrap = self.executor.bubblewrap().await?;
-        let plan = match &spec.kind {
-            SandboxWorkerKind::Tool { worker: worker_spec, .. }
-                if worker_spec.id == crate::browser_tool::WORKER_ID =>
-            {
-                match spec.capabilities.network_scope.unwrap_or_default() {
-                    neurust::permission::NetworkScope::BrokeredDestinations => {
-                        bubblewrap_browser_brokered_arguments(bwrap, &worker, &workspace, &broker)?
-                    }
-                    neurust::permission::NetworkScope::DirectPublic
-                    | neurust::permission::NetworkScope::PrivateOnly
-                    | neurust::permission::NetworkScope::Unrestricted => {
-                        bubblewrap_browser_direct_arguments(bwrap, &worker, &workspace)?
+        let plan = if spec.capabilities.sandbox_mode == neurust::permission::SandboxMode::Off {
+            let entrypoint = match &spec.kind {
+                SandboxWorkerKind::Tool { worker: worker_spec, .. }
+                    if worker_spec.id == crate::browser_tool::WORKER_ID =>
+                {
+                    "__browser_worker"
+                }
+                SandboxWorkerKind::Tool { .. } => "__worker",
+                SandboxWorkerKind::McpServer { .. } => {
+                    return Err("MCP Off mode is not supported by the Linux worker route".into());
+                }
+            };
+            let workspace_root =
+                (spec.capabilities.workspace != WorkspaceAccess::None).then_some(workspace_root);
+            unsandboxed_worker_arguments(&worker, entrypoint, workspace_root, Some(&broker))?
+        } else {
+            let bwrap = self.executor.bubblewrap().await?;
+            match &spec.kind {
+                SandboxWorkerKind::Tool { worker: worker_spec, .. }
+                    if worker_spec.id == crate::browser_tool::WORKER_ID =>
+                {
+                    match spec.capabilities.network_scope.unwrap_or_default() {
+                        neurust::permission::NetworkScope::BrokeredDestinations => {
+                            bubblewrap_browser_brokered_arguments(
+                                bwrap, &worker, &workspace, &broker,
+                            )?
+                        }
+                        neurust::permission::NetworkScope::DirectPublic
+                        | neurust::permission::NetworkScope::PrivateOnly
+                        | neurust::permission::NetworkScope::Unrestricted => {
+                            bubblewrap_browser_direct_arguments(bwrap, &worker, &workspace)?
+                        }
                     }
                 }
-            }
-            SandboxWorkerKind::Tool { .. } => {
-                bubblewrap_arguments(bwrap, &worker, &workspace, &broker)?
-            }
-            SandboxWorkerKind::McpServer { .. } => {
-                bubblewrap_mcp_arguments(bwrap, &worker, &workspace, &broker)?
+                SandboxWorkerKind::Tool { .. } => {
+                    bubblewrap_arguments(bwrap, &worker, &workspace, &broker)?
+                }
+                SandboxWorkerKind::McpServer { .. } => {
+                    bubblewrap_mcp_arguments(bwrap, &worker, &workspace, &broker)?
+                }
             }
         };
         let cgroup = CgroupLease::create(limits, &crate::paths::state_dir())?;
@@ -2002,21 +2042,31 @@ fn linux_call_attestation(
     request: &WorkerRequest,
     broker_egress: &[NetworkDestination],
 ) -> SandboxCallAttestation {
-    let network_control = match request.capabilities.network_scope.unwrap_or_default() {
-        neurust::permission::NetworkScope::BrokeredDestinations => SandboxControl::NoDirectNetwork,
-        neurust::permission::NetworkScope::DirectPublic
-        | neurust::permission::NetworkScope::PrivateOnly
-        | neurust::permission::NetworkScope::Unrestricted => SandboxControl::UnrestrictedNetwork,
-    };
+    let network_control =
+        if request.capabilities.sandbox_mode == neurust::permission::SandboxMode::Off {
+            SandboxControl::UnrestrictedNetwork
+        } else {
+            match request.capabilities.network_scope.unwrap_or_default() {
+                neurust::permission::NetworkScope::BrokeredDestinations => {
+                    SandboxControl::NoDirectNetwork
+                }
+                neurust::permission::NetworkScope::DirectPublic
+                | neurust::permission::NetworkScope::PrivateOnly
+                | neurust::permission::NetworkScope::Unrestricted => {
+                    SandboxControl::UnrestrictedNetwork
+                }
+            }
+        };
     let mut controls = vec![network_control, SandboxControl::Timeout, SandboxControl::OutputLimit];
-    if !broker_egress.is_empty()
+    if request.capabilities.sandbox_mode != neurust::permission::SandboxMode::Off
+        && !broker_egress.is_empty()
         && request.capabilities.network_scope.unwrap_or_default()
             == neurust::permission::NetworkScope::BrokeredDestinations
     {
         controls.push(SandboxControl::BrokeredEgress);
     }
     SandboxCallAttestation {
-        backend_id: "linux.bubblewrap-cgroup-v2".to_owned(),
+        backend_id: "linux.cgroup-v2-worker".to_owned(),
         session_id: request.session_id.clone(),
         execution_id: request.execution_id.clone(),
         fence_generation: request.fence_generation,
@@ -2039,7 +2089,7 @@ fn linux_mcp_call_attestation(
         controls.push(SandboxControl::BrokeredEgress);
     }
     SandboxCallAttestation {
-        backend_id: "linux.bubblewrap-cgroup-v2".to_owned(),
+        backend_id: "linux.cgroup-v2-worker".to_owned(),
         session_id: call.session_id.clone(),
         execution_id: call.execution_id.clone(),
         fence_generation: call.fence_generation,
@@ -2535,6 +2585,44 @@ mod tests {
         request.capabilities.network_scope = Some(neurust::permission::NetworkScope::Unrestricted);
         request.capabilities.sandbox_mode = neurust::permission::SandboxMode::Secure;
         assert!(linux_browser_unavailable_controls(&request).unwrap().is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn off_profile_attests_full_host_access_and_only_retained_process_controls() {
+        let mut request = shell_request(Value::Null, None);
+        request.capabilities.sandbox_mode = neurust::permission::SandboxMode::Off;
+        request.capabilities.egress =
+            vec![NetworkDestination { host: "example.test".into(), port: 443 }];
+        let unavailable = linux_browser_unavailable_controls(&request).expect("Off controls");
+        let limits = WorkerLimits {
+            memory_bytes: request.capabilities.memory_bytes,
+            process_count: request.capabilities.process_count,
+            timeout: Duration::from_millis(request.capabilities.timeout_ms),
+            output_bytes: request.capabilities.output_bytes as usize,
+        }
+        .validate()
+        .expect("valid worker limits");
+        let attestation = linux_lifetime_attestation(&request.capabilities, limits, &unavailable);
+        let mut requirements = SandboxRequirements::for_worker(&request);
+        requirements.allowed_unavailable_controls = unavailable.clone();
+        requirements.verify(&attestation).expect("honest Off attestation");
+        assert!(attestation.controls.contains(&SandboxControl::UnrestrictedNetwork));
+        assert!(!attestation.controls.contains(&SandboxControl::WorkspaceBoundary));
+        assert!(attestation.controls.contains(&SandboxControl::MemoryLimit));
+        assert!(attestation.controls.contains(&SandboxControl::ProcessLimit));
+        assert!(attestation.controls.contains(&SandboxControl::Timeout));
+        assert!(attestation.controls.contains(&SandboxControl::OutputLimit));
+
+        let call = linux_call_attestation(&request, &request.capabilities.egress);
+        assert!(call.controls.contains(&SandboxControl::UnrestrictedNetwork));
+        assert!(!call.controls.contains(&SandboxControl::BrokeredEgress));
+        let mut call_requirements =
+            SandboxCallRequirements::for_worker(&request, request.capabilities.egress.clone());
+        call_requirements.allowed_unavailable_controls =
+            unavailable.intersection(&call_requirements.controls).copied().collect();
+        call_requirements.verify_request(&request).expect("Off call contract");
+        call_requirements.verify(&call).expect("Off call attestation");
     }
 
     #[test]

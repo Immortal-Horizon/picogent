@@ -4443,6 +4443,10 @@ fn sandbox_mode_notice(
             "Secure mode requires the complete verified profile for {}; the backend may refuse it when unavailable.",
             capability.as_key()
         ),
+        SandboxMode::Off if cfg!(target_os = "linux") => format!(
+            "For Linux worker routes, Off runs the {} worker as the daemon user. It needs delegated cgroup v2; memory/PID limits, timeouts, output caps, and process-tree cleanup remain. The worker can access the daemon user's host files and network, so tool-level workspace, secret, and hard-link checks are not a security boundary. MCP Off is unavailable.",
+            capability.as_key()
+        ),
         SandboxMode::Off => format!(
             "Off mode disables OS sandbox controls for {}. Only remaining daemon-side limits apply, and this backend may not implement an unsandboxed route.",
             capability.as_key()
@@ -4604,6 +4608,7 @@ mod shell_egress_tests {
 mod sandbox_mode_command_tests {
     use super::{
         browser_network_scope_notice, parse_browser_network_scope, parse_sandbox_mode_selection,
+        sandbox_mode_notice,
     };
     use crate::security_policy::{NetworkScope, SandboxCapability, SandboxMode};
 
@@ -4657,6 +4662,17 @@ mod sandbox_mode_command_tests {
             assert!(notice.contains("shares the host network"));
             assert!(notice.contains("compromised"));
             assert!(notice.contains("Minimal"));
+        }
+    }
+
+    #[test]
+    fn linux_off_notice_lists_the_controls_that_remain_and_are_removed() {
+        if cfg!(target_os = "linux") {
+            let notice = sandbox_mode_notice(SandboxCapability::Shell, SandboxMode::Off);
+            assert!(notice.contains("as the daemon user"));
+            assert!(notice.contains("delegated cgroup v2"));
+            assert!(notice.contains("host files and network"));
+            assert!(notice.contains("not a security boundary"));
         }
     }
 }

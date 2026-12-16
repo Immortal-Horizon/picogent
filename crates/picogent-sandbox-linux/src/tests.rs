@@ -461,6 +461,8 @@ wait"#
             SandboxCommand {
                 program: bwrap.0.clone(),
                 args,
+                environment: Vec::new(),
+                working_directory: None,
                 inherited_fds: Vec::new(),
                 _pinned_files: PinnedWorkspaceFiles::default(),
             },
@@ -600,6 +602,8 @@ wait"#
             SandboxCommand {
                 program: bwrap.0.clone(),
                 args,
+                environment: Vec::new(),
+                working_directory: None,
                 inherited_fds: Vec::new(),
                 _pinned_files: PinnedWorkspaceFiles::default(),
             },
@@ -1306,6 +1310,24 @@ wait"#
             linux_runtime::WORKER_EXECUTABLE.to_owned(),
             "__browser_worker".to_owned()
         ]));
+
+        let off_plan = unsandboxed_worker_arguments(
+            &worker,
+            "__worker",
+            Some(&workspace),
+            Some(&BrokerSocket(socket.clone())),
+        )
+        .expect("explicit Off plan");
+        assert_eq!(off_plan.program, worker_path.canonicalize().unwrap());
+        assert_eq!(off_plan.args, ["__worker"]);
+        assert_eq!(off_plan.working_directory.as_deref(), Some(workspace.as_path()));
+        assert!(off_plan.environment.iter().any(|(key, value)| {
+            key == "NEURUST_WORKSPACE_ROOT" && value == workspace.as_os_str()
+        }));
+        assert!(off_plan.environment.iter().any(|(key, value)| {
+            key == "PICOGENT_SANDBOX_MODE" && value == "off"
+        }));
+        assert!(!off_plan.args.iter().any(|argument| argument == "--unshare-all"));
 
         let job_plan = bubblewrap_shell_job_arguments(
             &VerifiedBubblewrap(directory.path().join("bwrap")),

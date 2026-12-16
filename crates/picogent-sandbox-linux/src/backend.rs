@@ -151,6 +151,8 @@ pub struct VerifiedBubblewrap(PathBuf);
 pub struct SandboxCommand {
     program: PathBuf,
     args: Vec<std::ffi::OsString>,
+    environment: Vec<(std::ffi::OsString, std::ffi::OsString)>,
+    working_directory: Option<PathBuf>,
     inherited_fds: Vec<std::os::fd::RawFd>,
     _pinned_files: PinnedWorkspaceFiles,
 }
@@ -447,6 +449,8 @@ pub async fn spawn_gated(
     use tokio::process::Command;
 
     let inherited_fds = command_plan.inherited_fds;
+    let environment = command_plan.environment;
+    let working_directory = command_plan.working_directory;
     let mut command = Command::new("/bin/sh");
     let gate_script = "IFS= read -r gate_release || exit 125; [ \"$gate_release\" = go ] || exit 125; exec \"$@\"";
     command
@@ -456,10 +460,14 @@ pub async fn spawn_gated(
         .arg(command_plan.program)
         .args(command_plan.args)
         .env_clear()
+        .envs(environment)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    if let Some(directory) = working_directory {
+        command.current_dir(directory);
+    }
     // SAFETY: this child hook adjusts close-on-exec flags on daemon-owned file
     // descriptors only. It performs no allocation and does not wait; the shell
     // gate blocks on its piped stdin after exec returns control to the parent,
@@ -1086,6 +1094,52 @@ pub fn bubblewrap_arguments(
     bubblewrap_arguments_with_entrypoint(bwrap, worker, workspace, Some(broker), "__worker", false)
 }
 
+/// Build a host-process plan for an explicitly acknowledged Off profile.
+/// Bubblewrap is omitted, while the caller still attaches the worker to a
+/// resource cgroup and supervises its worker protocol and output.
+pub fn unsandboxed_worker_arguments(
+    worker: &VerifiedWorker,
+    entrypoint: &str,
+    workspace_root: Option<&Path>,
+    broker: Option<&BrokerSocket>,
+) -> Result<SandboxCommand, String> {
+    if !matches!(entrypoint, "__worker" | "__browser_worker" | "__shell_job") {
+        return Err("unsandboxed worker entrypoint is not permitted".into());
+    }
+    let workspace_root = workspace_root
+        .map(|path| {
+            let canonical = path
+                .canonicalize()
+                .map_err(|error| format!("cannot resolve unsandboxed workspace: {error}"))?;
+            if !canonical.is_dir() {
+                return Err("unsandboxed workspace root is not a directory".to_owned());
+            }
+            Ok(canonical)
+        })
+        .transpose()?;
+    let mut environment = vec![
+        ("HOME".into(), "/tmp".into()),
+        ("TMPDIR".into(), "/tmp".into()),
+        ("PATH".into(), "/usr/bin".into()),
+        ("PICOGENT_SANDBOX_MODE".into(), "off".into()),
+    ];
+    if let Some(root) = &workspace_root {
+        environment.push(("NEURUST_WORKSPACE_ROOT".into(), root.as_os_str().to_owned()));
+    }
+    if let Some(broker) = broker {
+        let broker = BrokerSocket::verify(&broker.0)?;
+        environment.push(("PICOGENT_WORKER_BROKER_SOCKET".into(), broker.0.as_os_str().to_owned()));
+    }
+    Ok(SandboxCommand {
+        program: worker.0.clone(),
+        args: vec![entrypoint.into()],
+        environment,
+        working_directory: workspace_root.or_else(|| Some(PathBuf::from("/tmp"))),
+        inherited_fds: Vec::new(),
+        _pinned_files: PinnedWorkspaceFiles::default(),
+    })
+}
+
 /// Build the brokered browser worker with its daemon egress socket mounted.
 #[cfg(target_os = "linux")]
 pub fn bubblewrap_browser_brokered_arguments(
@@ -1311,6 +1365,8 @@ pub fn bubblewrap_git_status_arguments(
     Ok(SandboxCommand {
         program: bwrap.0.clone(),
         args,
+        environment: Vec::new(),
+        working_directory: None,
         inherited_fds: vec![pinned.executables[0].as_raw_fd()],
         _pinned_files: pinned,
     })
@@ -1519,7 +1575,14 @@ fn bubblewrap_arguments_with_entrypoint(
         entrypoint.into(),
     ]);
     let inherited_fds = { pinned.raw_fds() };
-    Ok(SandboxCommand { program: bwrap.0.clone(), args, inherited_fds, _pinned_files: pinned })
+    Ok(SandboxCommand {
+        program: bwrap.0.clone(),
+        args,
+        environment: Vec::new(),
+        working_directory: None,
+        inherited_fds,
+        _pinned_files: pinned,
+    })
 }
 
 fn append_mount_parent_directories(

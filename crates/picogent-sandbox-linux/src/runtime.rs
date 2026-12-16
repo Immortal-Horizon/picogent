@@ -9,11 +9,19 @@ pub struct LinuxWorkerRuntimeHost;
 #[cfg(target_os = "linux")]
 impl neurust_tools::worker_runtime::WorkerRuntimeHost for LinuxWorkerRuntimeHost {
     fn prepare_broker_network(&self) -> Result<(), String> {
+        if std::env::var_os("PICOGENT_SANDBOX_MODE").as_deref() == Some(std::ffi::OsStr::new("off"))
+        {
+            return Ok(());
+        }
         enable_worker_loopback()
     }
 
     fn worker_workspace_root(&self) -> Option<PathBuf> {
-        Some(PathBuf::from("/workspace"))
+        Some(
+            std::env::var_os("NEURUST_WORKSPACE_ROOT")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("/workspace")),
+        )
     }
 }
 
