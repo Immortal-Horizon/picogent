@@ -141,6 +141,92 @@ pub use crate::theme::Theme;
 pub struct DiffOverlay {
     pub path: String,
     pub body: String,
+    before: String,
+    after: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReviewChange {
+    pub path: String,
+    pub before: String,
+    pub after: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReviewOverlay {
+    pub changes: Vec<ReviewChange>,
+    pub failures: Vec<String>,
+    pub selected: usize,
+}
+
+fn collect_review(rows: &[Row]) -> (Vec<ReviewChange>, Vec<String>) {
+    use std::collections::BTreeMap;
+
+    let start = rows.iter().rposition(|row| matches!(row, Row::User { .. })).unwrap_or(0);
+    let mut changes = BTreeMap::<String, (String, String)>::new();
+    let mut failures = Vec::new();
+    for row in rows.iter().skip(start) {
+        let Row::Tool { name, failed, detail, diff_path, diff_before, diff_after, .. } = row else {
+            continue;
+        };
+        if *failed {
+            failures.push(format!(
+                "{name}: {}",
+                first_line(detail).chars().take(180).collect::<String>()
+            ));
+        }
+        if let (Some(path), Some(before), Some(after)) = (diff_path, diff_before, diff_after) {
+            changes
+                .entry(path.clone())
+                .and_modify(|entry| entry.1.clone_from(after))
+                .or_insert_with(|| (before.clone(), after.clone()));
+        }
+    }
+    let changes = changes
+        .into_iter()
+        .filter(|(_, (before, after))| before != after)
+        .map(|(path, (before, after))| ReviewChange { path, before, after })
+        .collect();
+    (changes, failures)
+}
+
+#[cfg(test)]
+mod review_tests {
+    use super::{Row, collect_review};
+
+    fn changed(path: &str, before: &str, after: &str, failed: bool) -> Row {
+        Row::Tool {
+            id: format!("tool:{path}:{after}"),
+            name: "edit".into(),
+            status: if failed { "failed" } else { "completed" }.into(),
+            detail: if failed { "edit conflict" } else { "updated file" }.into(),
+            failed,
+            diff: None,
+            diff_path: Some(path.into()),
+            diff_before: Some(before.into()),
+            diff_after: Some(after.into()),
+        }
+    }
+
+    #[test]
+    fn review_keeps_latest_turn_and_collapses_repeated_file_edits() {
+        let rows = vec![
+            Row::User { id: "old-turn".into(), text: "old request".into() },
+            changed("old.rs", "old", "older", false),
+            Row::User { id: "new-turn".into(), text: "new request".into() },
+            changed("src/lib.rs", "start", "middle", false),
+            changed("src/lib.rs", "middle", "finish", false),
+            changed("src/fail.rs", "before", "after", true),
+        ];
+
+        let (changes, failures) = collect_review(&rows);
+        assert_eq!(changes.len(), 2);
+        let lib = changes.iter().find(|change| change.path == "src/lib.rs").unwrap();
+        assert_eq!(lib.before, "start");
+        assert_eq!(lib.after, "finish");
+        assert!(!changes.iter().any(|change| change.path == "old.rs"));
+        assert_eq!(failures, vec!["edit: edit conflict"]);
+    }
 }
 
 /// What is in front of the transcript.
@@ -193,6 +279,8 @@ pub enum Mode {
     Output(Box<crate::tui::jobs::OutputView>),
     /// What a file looked like before and after the session touched it.
     Diff(Box<DiffOverlay>),
+    /// The latest user turn's file changes and failed tool calls.
+    Review(Box<ReviewOverlay>),
     /// The command palette.
     Palette,
     /// Interactive configuration editor.
@@ -253,6 +341,7 @@ impl Mode {
             Mode::Jobs => ModeKind::Jobs,
             Mode::Output(_) => ModeKind::Output,
             Mode::Diff(_) => ModeKind::Diff,
+            Mode::Review(_) => ModeKind::Review,
             Mode::Palette => ModeKind::Palette,
             Mode::Settings => ModeKind::Settings,
             Mode::ProviderSetup => ModeKind::ProviderSetup,
@@ -283,6 +372,7 @@ pub enum ModeKind {
     Jobs,
     Output,
     Diff,
+    Review,
     Palette,
     Settings,
     ProviderSetup,
@@ -296,7 +386,7 @@ impl ModeKind {
     /// [`Mode::kind`], because `kind()` is a hand-written mirror of the enum and
     /// a variant added to one and forgotten in the other would become a mode
     /// that cannot be recognised — and so can never be closed.
-    pub const ALL: [ModeKind; 16] = [
+    pub const ALL: [ModeKind; 17] = [
         ModeKind::Transcript,
         ModeKind::Picking,
         ModeKind::Sessions,
@@ -307,6 +397,7 @@ impl ModeKind {
         ModeKind::Jobs,
         ModeKind::Output,
         ModeKind::Diff,
+        ModeKind::Review,
         ModeKind::Palette,
         ModeKind::Settings,
         ModeKind::ProviderSetup,
@@ -328,6 +419,7 @@ impl ModeKind {
             ModeKind::Jobs => "jobs",
             ModeKind::Output => "output",
             ModeKind::Diff => "diff",
+            ModeKind::Review => "review",
             ModeKind::Palette => "palette",
             ModeKind::Settings => "settings",
             ModeKind::ProviderSetup => "provider-setup",
@@ -346,7 +438,7 @@ impl ModeKind {
     /// which overlays take the whole window.
     #[must_use]
     pub fn is_full_screen(self) -> bool {
-        matches!(self, ModeKind::Output | ModeKind::Diff)
+        matches!(self, ModeKind::Output | ModeKind::Diff | ModeKind::Review)
     }
 
     /// Whether keys go to the composer.
@@ -2662,6 +2754,7 @@ impl App {
             "/undo" => self.undo(runtime, tokio),
             "/stats" => self.stats(runtime, tokio),
             "/diff" => self.show_diff(),
+            "/review" => self.show_review(),
             "/reload" => self.reload(runtime, tokio),
             "/agents" => self.agents(runtime, tokio, argument),
             "/model" => self.model(runtime, tokio, argument),
@@ -2878,14 +2971,64 @@ impl App {
     pub fn show_diff(&mut self) {
         let Some(latest) = self.rows.iter().rev().find_map(|row| match row {
             Row::Tool { diff: Some(body), diff_path: Some(path), .. } => {
-                Some((path.clone(), body.clone()))
+                let (before, after) = self.diff_source_for(path)?;
+                Some((path.clone(), body.clone(), before.clone(), after.clone()))
             }
             _ => None,
         }) else {
             self.set_status("no file changes in this session".to_string());
             return;
         };
-        self.enter(Mode::Diff(Box::new(DiffOverlay { path: latest.0, body: latest.1 })));
+        self.enter(Mode::Diff(Box::new(DiffOverlay {
+            path: latest.0,
+            body: latest.1,
+            before: latest.2,
+            after: latest.3,
+        })));
+    }
+
+    pub fn show_review(&mut self) {
+        let (changes, failures) = collect_review(&self.rows);
+        if changes.is_empty() && failures.is_empty() {
+            self.set_status("the latest turn has no file changes or failed tools".to_string());
+            return;
+        }
+        self.enter(Mode::Review(Box::new(ReviewOverlay { changes, failures, selected: 0 })));
+    }
+
+    #[must_use]
+    pub fn review(&self) -> Option<&ReviewOverlay> {
+        match &self.mode {
+            Mode::Review(review) => Some(review),
+            _ => None,
+        }
+    }
+
+    pub fn move_review(&mut self, delta: isize) {
+        let Some(review) = self.review() else { return };
+        let count = review.changes.len();
+        if count == 0 {
+            return;
+        }
+        if let Mode::Review(review) = &mut self.mode {
+            review.selected =
+                (review.selected as isize + delta).clamp(0, count as isize - 1) as usize;
+        }
+    }
+
+    pub fn open_review_diff(&mut self) {
+        let Some(change) =
+            self.review().and_then(|review| review.changes.get(review.selected)).cloned()
+        else {
+            return;
+        };
+        let body = self.settings.diff_view.render(&change.before, &change.after, 80);
+        self.enter(Mode::Diff(Box::new(DiffOverlay {
+            path: change.path,
+            body,
+            before: change.before,
+            after: change.after,
+        })));
     }
 
     /// The open diff, if any.
@@ -2903,9 +3046,8 @@ impl App {
     /// for the old one would keep a layout that no longer fits — and a diff
     /// clipped to a stale width is a diff the reader cannot trust.
     pub fn rerender_diff(&mut self, width: u16) {
-        let Some(path) = self.diff().map(|diff| diff.path.clone()) else { return };
         let Some((before, after)) =
-            self.diff_source_for(&path).map(|(a, b)| (a.clone(), b.clone()))
+            self.diff().map(|diff| (diff.before.clone(), diff.after.clone()))
         else {
             return;
         };
@@ -5031,7 +5173,10 @@ fn first_line(text: &str) -> String {
 
 #[cfg(test)]
 mod mode_tests {
-    use super::{Confirm, ConfirmKind, DiffOverlay, MessageMenu, Mode, ModeKind, parse_plan_steps};
+    use super::{
+        Confirm, ConfirmKind, DiffOverlay, MessageMenu, Mode, ModeKind, ReviewOverlay,
+        parse_plan_steps,
+    };
     use crate::tui::jobs::OutputView;
 
     /// Every variant, in the order the enum declares them.
@@ -5050,7 +5195,17 @@ mod mode_tests {
             Mode::Checkpoints,
             Mode::Jobs,
             Mode::Output(Box::new(output_view())),
-            Mode::Diff(Box::new(DiffOverlay { path: String::new(), body: String::new() })),
+            Mode::Diff(Box::new(DiffOverlay {
+                path: String::new(),
+                body: String::new(),
+                before: String::new(),
+                after: String::new(),
+            })),
+            Mode::Review(Box::new(ReviewOverlay {
+                changes: Vec::new(),
+                failures: Vec::new(),
+                selected: 0,
+            })),
             Mode::Palette,
             Mode::Settings,
             Mode::ProviderSetup,
@@ -5154,7 +5309,8 @@ mod mode_tests {
     #[test]
     fn only_the_viewers_are_full_screen() {
         for mode in every_mode() {
-            let expected = matches!(mode.kind(), ModeKind::Output | ModeKind::Diff);
+            let expected =
+                matches!(mode.kind(), ModeKind::Output | ModeKind::Diff | ModeKind::Review);
             assert_eq!(
                 mode.is_full_screen(),
                 expected,

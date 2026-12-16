@@ -87,6 +87,7 @@ pub fn draw_with(frame: &mut Frame, app: &mut App, runtime: Option<&crate::runti
         // log invites the reader to think the log ends where the panel does.
         ModeKind::Output => draw_output(frame, whole, app, &palette),
         ModeKind::Diff => draw_diff(frame, whole, app, &palette),
+        ModeKind::Review => draw_review(frame, whole, app, &palette),
         ModeKind::Palette => draw_command_palette(frame, whole, app, &palette),
         ModeKind::Settings => draw_settings(frame, whole, app, runtime, &palette),
         ModeKind::ProviderSetup => draw_provider_setup(frame, whole, app, runtime, &palette),
@@ -1139,6 +1140,65 @@ fn draw_diff(frame: &mut Frame, area: Rect, app: &App, palette: &Palette) {
     );
 }
 
+fn draw_review(frame: &mut Frame, area: Rect, app: &App, palette: &Palette) {
+    let Some(review) = app.review() else { return };
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(palette.accent))
+        .title(" latest turn review · ↑↓ select file · Enter inspect diff · Esc close ");
+    let inner = block.inner(area);
+    frame.render_widget(Clear, area);
+    frame.render_widget(block, area);
+
+    let mut lines = vec![Line::from(Span::styled(
+        format!("Failed tools ({})", review.failures.len()),
+        Style::default()
+            .fg(if review.failures.is_empty() { palette.ok } else { palette.danger })
+            .add_modifier(Modifier::BOLD),
+    ))];
+    if review.failures.is_empty() {
+        lines.push(Line::from(Span::styled("  none", Style::default().fg(palette.muted))));
+    } else {
+        lines.extend(review.failures.iter().map(|failure| {
+            Line::from(Span::styled(format!("  {failure}"), Style::default().fg(palette.danger)))
+        }));
+    }
+    lines.push(Line::from(Span::styled(
+        format!("Changed files ({})", review.changes.len()),
+        Style::default().fg(palette.accent).add_modifier(Modifier::BOLD),
+    )));
+    if review.changes.is_empty() {
+        lines.push(Line::from(Span::styled("  none", Style::default().fg(palette.muted))));
+    } else {
+        lines.extend(review.changes.iter().enumerate().map(|(index, change)| {
+            let selected = index == review.selected;
+            let additions =
+                change.after.lines().count().saturating_sub(change.before.lines().count());
+            Line::from(vec![
+                Span::styled(
+                    if selected { "› " } else { "  " },
+                    Style::default().fg(palette.accent),
+                ),
+                Span::styled(
+                    change.path.clone(),
+                    Style::default()
+                        .fg(if selected { palette.accent } else { palette.text })
+                        .add_modifier(if selected { Modifier::BOLD } else { Modifier::empty() }),
+                ),
+                Span::styled(
+                    format!(
+                        "  {} → {} lines",
+                        change.before.lines().count(),
+                        change.after.lines().count()
+                    ),
+                    Style::default().fg(if additions > 0 { palette.ok } else { palette.muted }),
+                ),
+            ])
+        }));
+    }
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+}
+
 /// Colours a diff line by its gutter, and nothing else.
 ///
 /// The colour has to come from the line's own first character rather than from
@@ -1987,6 +2047,7 @@ pub fn palette_entries() -> Vec<(&'static str, &'static str)> {
         ("/queue", "what is waiting to be said"),
         ("/stats", "show token and cost usage"),
         ("/diff", "read the last file this session changed"),
+        ("/review", "review changed files and failed tools from the latest turn"),
         ("/mcp", "which MCP servers are connected"),
         ("/reload", "re-read config and reconnect MCP servers"),
         ("/theme", "cycle through the color themes"),

@@ -400,8 +400,19 @@ pub fn handle_key(
         ModeKind::Checkpoints => handle_checkpoints_key(app, key),
         ModeKind::Output => handle_output_key(app, runtime, tokio, key),
         ModeKind::Diff => handle_diff_key(app, key),
+        ModeKind::Review => handle_review_key(app, key),
         ModeKind::Jobs => handle_jobs_key(app, runtime, tokio, key),
         ModeKind::Transcript => handle_transcript_key(app, runtime, tokio, key, ctrl),
+    }
+}
+
+fn handle_review_key(app: &mut App, key: KeyEvent) {
+    match key.code {
+        KeyCode::Up | KeyCode::Char('k') => app.move_review(-1),
+        KeyCode::Down | KeyCode::Char('j') => app.move_review(1),
+        KeyCode::Enter => app.open_review_diff(),
+        KeyCode::Esc | KeyCode::Tab => app.close_mode(),
+        _ => {}
     }
 }
 
