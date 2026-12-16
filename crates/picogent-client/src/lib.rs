@@ -4,7 +4,9 @@
 //! snapshot, local client paths, UI runtime, and IPC surface used to communicate
 //! with it.
 
-pub use picogent_engine::{checkpoints, config_model, paths, security_policy, settings, theme};
+pub use picogent_engine::{
+    checkpoints, coding_plan, config_model, paths, security_policy, settings, theme,
+};
 
 /// The RPC calls and response types exposed to interactive frontends.
 pub mod daemon {
@@ -12,11 +14,12 @@ pub mod daemon {
         CreateSessionRequest, InteractionAnswer, ShellChunk, answer_interaction, checkpoint_apply,
         checkpoint_create, checkpoint_list, create_session, expand_command, follow,
         interrupt_session, mutate_session, prompt_session, provider_secrets_set, reply_permission,
-        session_cursor, session_inbox, session_revert_state, session_sandbox_modes,
+        session_cursor, session_inbox, session_plan, session_revert_state, session_sandbox_modes,
         session_shell_egress, session_shell_jobs, session_shell_kill, session_shell_output,
-        session_transcript, sessions, set_session_sandbox_modes, set_session_shell_egress,
-        usage_report, workspace_agents, workspace_config_remove, workspace_config_restore,
-        workspace_config_set, workspace_config_snapshot, workspace_mcp_status, workspace_reload,
+        session_transcript, sessions, set_session_plan, set_session_sandbox_modes,
+        set_session_shell_egress, usage_report, workspace_agents, workspace_config_remove,
+        workspace_config_restore, workspace_config_set, workspace_config_snapshot,
+        workspace_mcp_status, workspace_reload,
     };
 }
 

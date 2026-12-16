@@ -2653,6 +2653,31 @@ where
                     Err(error) => ("error", serde_json::json!({"error": error})),
                 }
             }
+            "session.plan.get" | "session.plan.set" => {
+                let result = match (
+                    request.workspace.as_deref(),
+                    request.mode.as_deref(),
+                    request.session.as_deref(),
+                ) {
+                    (Some(workspace), Some(mode), Some(session_id)) => {
+                        session_plan_in_daemon(
+                            &state,
+                            workspace,
+                            mode,
+                            session_id,
+                            (request.operation == "session.plan.set").then_some(request.data),
+                        )
+                        .await
+                    }
+                    _ => {
+                        Err(format!("{} requires workspace, mode, and session", request.operation))
+                    }
+                };
+                match result {
+                    Ok(data) => ("ok", data),
+                    Err(error) => ("error", serde_json::json!({"error": error})),
+                }
+            }
             "session.shell_egress.get" => {
                 let result = match (
                     request.workspace.as_deref(),
@@ -3910,6 +3935,43 @@ async fn create_session_in_daemon(
     }
     let session = runtime.manager.create(request.into()).await.map_err(|err| err.to_string())?;
     serde_json::to_value(session).map_err(|err| err.to_string())
+}
+
+async fn session_plan_in_daemon(
+    state: &DaemonState,
+    workspace: &str,
+    mode: &str,
+    session_id: &str,
+    update: Option<serde_json::Value>,
+) -> Result<serde_json::Value, String> {
+    let runtime = state.runtime(workspace, mode).await?;
+    let session = session_in_workspace(&runtime, session_id)?;
+    let key = crate::coding_plan::key(&runtime.project, &session.id);
+    if let Some(data) = update {
+        let plan: crate::coding_plan::Plan = serde_json::from_value(data)
+            .map_err(|error| format!("invalid session plan: {error}"))?;
+        plan.validate()?;
+        let value = serde_json::to_string(&plan).map_err(|error| error.to_string())?;
+        runtime
+            .store
+            .set_kv(&key, &value)
+            .map_err(|error| format!("could not save session plan: {error}"))?;
+        return serde_json::to_value(plan).map_err(|error| error.to_string());
+    }
+
+    let value = runtime
+        .store
+        .get_kv(&key)
+        .map_err(|error| format!("could not load session plan: {error}"))?;
+    match value {
+        Some(value) => {
+            let plan: crate::coding_plan::Plan = serde_json::from_str(&value)
+                .map_err(|error| format!("stored session plan is invalid: {error}"))?;
+            plan.validate()?;
+            serde_json::to_value(plan).map_err(|error| error.to_string())
+        }
+        None => Ok(serde_json::Value::Null),
+    }
 }
 
 async fn session_shell_egress_in_daemon(
@@ -5851,6 +5913,79 @@ mod tests {
                 "terminal",
                 &session.id,
                 None,
+            )
+            .await
+            .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn coding_plan_is_durable_bounded_and_workspace_scoped() {
+        let workspace = tempfile::tempdir().expect("temporary workspace");
+        let other_workspace = tempfile::tempdir().expect("other workspace");
+        let state = Arc::new(DaemonState {
+            identity: Arc::new(crate::identity::identity()),
+            owner_uid: None,
+            store: Arc::new(neurust_store::Store::memory().expect("shared store")),
+            buses: tokio::sync::Mutex::default(),
+            runtimes: tokio::sync::Mutex::default(),
+            runtime_gate: tokio::sync::RwLock::default(),
+            revoked_workspaces: tokio::sync::Mutex::default(),
+            workspace_configs: tokio::sync::Mutex::default(),
+            credential_broker: tokio::sync::Mutex::default(),
+            tasks: tokio::sync::RwLock::new(TaskSnapshot {
+                generation: 0,
+                config: crate::scheduled_tasks::TaskFile::default(),
+                last_error: None,
+            }),
+        });
+        let workspace_path = workspace.path().to_string_lossy();
+        let runtime = state.runtime(&workspace_path, "terminal").await.expect("runtime");
+        let session = runtime
+            .manager
+            .create(neurust::session::CreateOptions::default())
+            .await
+            .expect("session");
+        let plan = crate::coding_plan::Plan {
+            task: "implement persistent plans".into(),
+            steps: vec![crate::coding_plan::Step {
+                text: "persist the task list".into(),
+                complete: true,
+            }],
+        };
+        session_plan_in_daemon(
+            &state,
+            &workspace_path,
+            "terminal",
+            &session.id,
+            Some(serde_json::to_value(&plan).unwrap()),
+        )
+        .await
+        .expect("save plan");
+        assert_eq!(
+            session_plan_in_daemon(&state, &workspace_path, "terminal", &session.id, None)
+                .await
+                .expect("load plan"),
+            serde_json::to_value(&plan).unwrap()
+        );
+        assert!(
+            session_plan_in_daemon(
+                &state,
+                &other_workspace.path().to_string_lossy(),
+                "terminal",
+                &session.id,
+                None,
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            session_plan_in_daemon(
+                &state,
+                &workspace_path,
+                "terminal",
+                &session.id,
+                Some(serde_json::json!({"task": "empty plan", "steps": []})),
             )
             .await
             .is_err()
@@ -8165,6 +8300,54 @@ pub async fn prompt_session(
     )
     .await?;
     successful_data(response, "session.prompt").map(|_| ())
+}
+
+/// Read the durable coding plan attached to a session.
+pub async fn session_plan(
+    workspace: &std::path::Path,
+    mode: &str,
+    session_id: &str,
+) -> Result<Option<crate::coding_plan::Plan>, String> {
+    let response = request(
+        "session.plan.get",
+        Some(&workspace.to_string_lossy()),
+        Some(mode),
+        None,
+        Some(session_id),
+        None,
+        serde_json::Value::Null,
+    )
+    .await?;
+    let value = successful_data(response, "session.plan.get")?;
+    if value.is_null() {
+        return Ok(None);
+    }
+    let plan: crate::coding_plan::Plan = serde_json::from_value(value)
+        .map_err(|error| format!("invalid session plan response: {error}"))?;
+    plan.validate()?;
+    Ok(Some(plan))
+}
+
+/// Save or replace a session's durable coding plan.
+pub async fn set_session_plan(
+    workspace: &std::path::Path,
+    mode: &str,
+    session_id: &str,
+    plan: &crate::coding_plan::Plan,
+) -> Result<(), String> {
+    plan.validate()?;
+    let data = serde_json::to_value(plan).map_err(|error| error.to_string())?;
+    let response = request(
+        "session.plan.set",
+        Some(&workspace.to_string_lossy()),
+        Some(mode),
+        None,
+        Some(session_id),
+        None,
+        data,
+    )
+    .await?;
+    successful_data(response, "session.plan.set").map(|_| ())
 }
 
 /// Read the session's interactive shell destination list.

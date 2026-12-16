@@ -18,6 +18,7 @@ pub use browser_tool::BrowserTool;
 pub mod checkpoint_worker;
 pub mod checkpoints;
 pub mod cli;
+pub mod coding_plan;
 pub mod commands;
 #[cfg(target_os = "linux")]
 mod container_proxy;

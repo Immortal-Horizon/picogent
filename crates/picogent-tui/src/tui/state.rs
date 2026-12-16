@@ -477,6 +477,7 @@ pub struct App {
     pub file_index: usize,
     pub plan_steps: Vec<PlanStep>,
     pub plan_index: usize,
+    plan_task: String,
     pub checkpoints: Vec<crate::checkpoints::Checkpoint>,
     pub checkpoint_index: usize,
     plan_active: bool,
@@ -952,6 +953,7 @@ impl App {
             file_index: 0,
             plan_steps: Vec::new(),
             plan_index: 0,
+            plan_task: String::new(),
             checkpoints: Vec::new(),
             checkpoint_index: 0,
             plan_active: false,
@@ -1221,9 +1223,34 @@ impl App {
         self.spent = Spent::default();
         self.can_undo = false;
         let Some(session_id) = self.session_id.clone() else {
+            self.plan_steps.clear();
+            self.plan_task.clear();
             self.set_status("no session".to_string());
             return;
         };
+        match self.tokio.block_on(crate::daemon::session_plan(
+            &runtime.cwd,
+            "terminal",
+            &session_id,
+        )) {
+            Ok(Some(plan)) => {
+                self.plan_task = plan.task;
+                self.plan_steps = plan
+                    .steps
+                    .into_iter()
+                    .map(|step| PlanStep { text: step.text, complete: step.complete })
+                    .collect();
+                self.plan_index = self.plan_index.min(self.plan_steps.len().saturating_sub(1));
+            }
+            Ok(None) => {
+                self.plan_task.clear();
+                self.plan_steps.clear();
+                self.plan_index = 0;
+            }
+            Err(error) => self.push_row(Row::Notice {
+                text: format!("could not load the session plan: {error}"),
+            }),
+        }
         self.can_undo = self
             .tokio
             .block_on(crate::daemon::session_revert_state(&runtime.cwd, &session_id, None))
@@ -1464,7 +1491,7 @@ impl App {
                 // belongs to rather than only the open one.
                 self.set_status("working".to_string());
             }
-            kind::SESSION_EXECUTION_SUCCEEDED => self.finish("done", true),
+            kind::SESSION_EXECUTION_SUCCEEDED => self.finish(runtime, "done", true),
             kind::SESSION_EXECUTION_FAILED => {
                 let error = event
                     .data
@@ -1472,9 +1499,9 @@ impl App {
                     .and_then(|value| value.as_str())
                     .unwrap_or("failed")
                     .to_string();
-                self.finish(&error, false);
+                self.finish(runtime, &error, false);
             }
-            kind::SESSION_EXECUTION_INTERRUPTED => self.finish("interrupted", false),
+            kind::SESSION_EXECUTION_INTERRUPTED => self.finish(runtime, "interrupted", false),
             _ => {}
         }
         // Refresh the session list so titles and costs stay current.
@@ -1942,7 +1969,7 @@ impl App {
         self.ask = Some(Ask { id: id.to_string(), action: action.to_string(), resources, message });
     }
 
-    fn finish(&mut self, message: &str, ok: bool) {
+    fn finish(&mut self, runtime: &UiRuntime, message: &str, ok: bool) {
         let mut plan_ready = false;
         if ok && self.plan_active {
             self.plan_steps = parse_plan_steps(&self.streaming);
@@ -1953,6 +1980,7 @@ impl App {
                 });
             } else {
                 plan_ready = true;
+                self.persist_plan(runtime);
             }
         }
         self.streaming.clear();
@@ -2993,6 +3021,29 @@ impl App {
         }
     }
 
+    pub fn persist_plan(&mut self, runtime: &UiRuntime) {
+        let Some(session_id) = self.session_id.as_deref() else { return };
+        let plan = crate::coding_plan::Plan {
+            task: self.plan_task.clone(),
+            steps: self
+                .plan_steps
+                .iter()
+                .map(|step| crate::coding_plan::Step {
+                    text: step.text.clone(),
+                    complete: step.complete,
+                })
+                .collect(),
+        };
+        if let Err(error) = self.tokio.block_on(crate::daemon::set_session_plan(
+            &runtime.cwd,
+            "terminal",
+            session_id,
+            &plan,
+        )) {
+            self.push_row(Row::Notice { text: format!("could not save session plan: {error}") });
+        }
+    }
+
     fn create_checkpoint(&mut self, runtime: &UiRuntime, name: &str) {
         self.create_checkpoint_with_approvals(
             runtime,
@@ -3185,6 +3236,7 @@ impl App {
         }
         self.plan_steps.clear();
         self.plan_index = 0;
+        self.plan_task = task.trim().to_string();
         self.plan_active = true;
         self.composer = task.trim().to_string();
         self.composer_cursor = self.composer.len();

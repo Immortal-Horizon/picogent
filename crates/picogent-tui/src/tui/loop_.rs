@@ -396,7 +396,7 @@ pub fn handle_key(
         ModeKind::Sessions => handle_sessions_key(app, runtime, key),
         ModeKind::Skills => handle_skills_key(app, key),
         ModeKind::Files => handle_files_key(app, key),
-        ModeKind::Plan => handle_plan_key(app, key),
+        ModeKind::Plan => handle_plan_key(app, runtime, key),
         ModeKind::Checkpoints => handle_checkpoints_key(app, key),
         ModeKind::Output => handle_output_key(app, runtime, tokio, key),
         ModeKind::Diff => handle_diff_key(app, key),
@@ -479,11 +479,14 @@ fn handle_files_key(app: &mut App, key: KeyEvent) {
     }
 }
 
-fn handle_plan_key(app: &mut App, key: KeyEvent) {
+fn handle_plan_key(app: &mut App, runtime: &UiRuntime, key: KeyEvent) {
     match key.code {
         KeyCode::Up => app.move_plan_step(-1),
         KeyCode::Down => app.move_plan_step(1),
-        KeyCode::Enter | KeyCode::Char(' ') => app.toggle_plan_step(),
+        KeyCode::Enter | KeyCode::Char(' ') => {
+            app.toggle_plan_step();
+            app.persist_plan(runtime);
+        }
         KeyCode::Esc | KeyCode::Tab => app.close_mode(),
         _ => {}
     }
