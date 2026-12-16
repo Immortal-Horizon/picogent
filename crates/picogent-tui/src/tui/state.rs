@@ -213,6 +213,28 @@ fn search_results_text(hits: &[crate::daemon::SessionSearchHit]) -> String {
     text
 }
 
+fn session_export_target(
+    argument: &str,
+    session_id: &str,
+    workspace: &std::path::Path,
+) -> Result<(&'static str, std::path::PathBuf), String> {
+    let argument = argument.trim();
+    let (format, path) = match argument.split_once(char::is_whitespace) {
+        Some(("json", path)) => ("json", path.trim()),
+        Some(("markdown", path)) => ("markdown", path.trim()),
+        None if argument == "json" => ("json", ""),
+        None if argument == "markdown" => ("markdown", ""),
+        _ => ("markdown", argument),
+    };
+    let extension = if format == "json" { "json" } else { "md" };
+    let path = if path.is_empty() {
+        std::path::PathBuf::from(format!("session-{session_id}.{extension}"))
+    } else {
+        std::path::PathBuf::from(path)
+    };
+    Ok((format, if path.is_absolute() { path } else { workspace.join(path) }))
+}
+
 fn collect_review(rows: &[Row]) -> (Vec<ReviewChange>, Vec<ReviewToolResult>) {
     use std::collections::BTreeMap;
 
@@ -655,6 +677,7 @@ pub struct App {
     ready_command_expansion: Option<(String, String, Option<neurust::command::Expansion>)>,
     check_tx: Option<tokio::sync::mpsc::UnboundedSender<CheckResult>>,
     pending_check: bool,
+    export_tx: Option<tokio::sync::mpsc::UnboundedSender<ExportResult>>,
     /// Whether the activity inspector should share the transcript on wide terminals.
     pub inspector_open: bool,
     /// Sessions with a turn in flight.
@@ -771,6 +794,12 @@ pub struct CommandExpansionResult {
 pub struct CheckResult {
     pub command: String,
     pub session_id: String,
+    pub result: Result<String, String>,
+}
+
+pub struct ExportResult {
+    pub session_id: String,
+    pub output_path: std::path::PathBuf,
     pub result: Result<String, String>,
 }
 
@@ -1241,6 +1270,38 @@ mod session_search_result_tests {
     }
 }
 
+#[cfg(test)]
+mod session_export_target_tests {
+    use super::session_export_target;
+    use std::path::Path;
+
+    #[test]
+    fn export_target_defaults_to_markdown_and_accepts_format_and_paths() {
+        let workspace = Path::new("workspace");
+        assert_eq!(
+            session_export_target("", "ses_1", workspace).unwrap(),
+            ("markdown", workspace.join("session-ses_1.md"))
+        );
+        assert_eq!(
+            session_export_target("json", "ses_1", workspace).unwrap(),
+            ("json", workspace.join("session-ses_1.json"))
+        );
+        assert_eq!(
+            session_export_target("markdown reports/session.md", "ses_1", workspace).unwrap(),
+            ("markdown", workspace.join("reports/session.md"))
+        );
+        assert_eq!(
+            session_export_target(
+                &format!("json {}", std::env::temp_dir().join("session export.json").display()),
+                "ses_1",
+                workspace,
+            )
+            .unwrap(),
+            ("json", std::env::temp_dir().join("session export.json"))
+        );
+    }
+}
+
 impl App {
     #[must_use]
     pub fn new(runtime: &UiRuntime, tokio: tokio::runtime::Handle) -> Self {
@@ -1291,6 +1352,7 @@ impl App {
             ready_command_expansion: None,
             check_tx: None,
             pending_check: false,
+            export_tx: None,
             inspector_open,
             running: HashSet::new(),
             running_since: None,
@@ -1408,6 +1470,69 @@ impl App {
                 self.set_status("check failed".to_owned());
             }
         }
+    }
+
+    pub fn set_export_sender(&mut self, sender: tokio::sync::mpsc::UnboundedSender<ExportResult>) {
+        self.export_tx = Some(sender);
+    }
+
+    pub fn finish_export(&mut self, result: ExportResult) {
+        match result.result {
+            Ok(content) => match std::fs::write(&result.output_path, content) {
+                Ok(()) => {
+                    self.push_row(Row::Notice {
+                        text: format!(
+                            "exported session {} to {}",
+                            single_line_detail(&result.session_id, 80),
+                            single_line_detail(&result.output_path.display().to_string(), 256)
+                        ),
+                    });
+                    self.set_status("session export written".to_owned());
+                }
+                Err(error) => self.push_row(Row::Notice {
+                    text: format!(
+                        "could not write session export to {}: {}",
+                        single_line_detail(&result.output_path.display().to_string(), 256),
+                        single_line_detail(&error.to_string(), 512)
+                    ),
+                }),
+            },
+            Err(error) => self.push_row(Row::Notice {
+                text: format!("session export failed: {}", single_line_detail(&error, 512)),
+            }),
+        }
+    }
+
+    fn start_export(
+        &mut self,
+        runtime: &UiRuntime,
+        tokio: &tokio::runtime::Handle,
+        argument: &str,
+    ) {
+        let Some(session_id) = self.session_id.clone() else {
+            self.push_row(Row::Notice { text: "open a session first".into() });
+            return;
+        };
+        let Some(sender) = self.export_tx.clone() else {
+            self.push_row(Row::Notice { text: "export channel is unavailable".into() });
+            return;
+        };
+        let (format, output_path) = match session_export_target(argument, &session_id, &runtime.cwd)
+        {
+            Ok(target) => target,
+            Err(error) => {
+                self.push_row(Row::Notice { text: error });
+                return;
+            }
+        };
+        let workspace = runtime.cwd.clone();
+        let requested_session = session_id.clone();
+        self.set_status(format!("exporting session {}…", single_line_detail(&session_id, 80)));
+        tokio.spawn(async move {
+            let result =
+                crate::daemon::session_export(&workspace, &requested_session, format).await;
+            let _ = sender.send(ExportResult { session_id, output_path, result });
+        });
     }
 
     fn start_check(&mut self, runtime: &UiRuntime, tokio: &tokio::runtime::Handle, command: &str) {
@@ -2834,6 +2959,7 @@ impl App {
             "/sessions" => self.show_sessions(),
             "/search" => self.search_sessions(runtime, tokio, argument),
             "/check" => self.start_check(runtime, tokio, argument),
+            "/export" => self.start_export(runtime, tokio, argument),
             "/shell-egress" | "/session-egress" => {
                 let Some(session_id) = self.session_id.clone() else {
                     self.push_row(Row::Notice { text: "open a session first".into() });

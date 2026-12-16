@@ -3032,6 +3032,27 @@ where
                     Err(error) => ("error", serde_json::json!({"error": error})),
                 }
             }
+            "session.export" => {
+                let result = match (
+                    request.workspace.as_deref(),
+                    request.mode.as_deref(),
+                    request.session.as_deref(),
+                ) {
+                    (Some(workspace), Some(mode), Some(session_id)) => {
+                        let format = request
+                            .data
+                            .get("format")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or("markdown");
+                        session_export_in_daemon(&state, workspace, mode, session_id, format).await
+                    }
+                    _ => Err("session.export requires workspace, mode, and session".to_owned()),
+                };
+                match result {
+                    Ok(content) => ("ok", serde_json::Value::String(content)),
+                    Err(error) => ("error", serde_json::json!({"error": error})),
+                }
+            }
             "session.inbox" => {
                 let result = match (
                     request.workspace.as_deref(),
@@ -4224,6 +4245,24 @@ async fn session_transcript_in_daemon(
     }))
 }
 
+async fn session_export_in_daemon(
+    state: &DaemonState,
+    workspace: &str,
+    mode: &str,
+    session_id: &str,
+    format: &str,
+) -> Result<String, String> {
+    let format = match format {
+        "markdown" => crate::cli::ExportFormat::Markdown,
+        "json" => crate::cli::ExportFormat::Json,
+        _ => return Err("session export format must be `markdown` or `json`".to_owned()),
+    };
+    let runtime = state.runtime(workspace, mode).await?;
+    session_in_workspace(&runtime, session_id)?;
+    let data = crate::commands::sessions::session_data(&runtime, session_id)?;
+    crate::commands::sessions::render_export(&data, format)
+}
+
 async fn session_inbox_in_daemon(
     state: &DaemonState,
     workspace: &str,
@@ -5076,6 +5115,62 @@ mod tests {
                 "terminal",
                 "unused-session",
                 serde_json::json!({"command": "x".repeat(8_193)}),
+            )
+            .await
+            .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn session_export_returns_complete_markdown_and_json_transcripts() {
+        let home = tempfile::tempdir().expect("user home");
+        let data = tempfile::tempdir().expect("daemon state");
+        let workspace = tempfile::tempdir().expect("workspace");
+        let identity = Arc::new(crate::identity::system_user_identity_at(
+            home.path().to_path_buf(),
+            data.path().to_path_buf(),
+        ));
+        let state = DaemonState::new_with_identity(identity).expect("daemon state");
+        let runtime = state
+            .runtime(&workspace.path().to_string_lossy(), "terminal")
+            .await
+            .expect("workspace runtime");
+        let session = runtime
+            .manager
+            .create(neurust::session::CreateOptions::default())
+            .await
+            .expect("session");
+
+        let markdown = session_export_in_daemon(
+            &state,
+            &workspace.path().to_string_lossy(),
+            "terminal",
+            &session.id,
+            "markdown",
+        )
+        .await
+        .expect("Markdown export");
+        assert!(markdown.contains(&session.id));
+        let json = session_export_in_daemon(
+            &state,
+            &workspace.path().to_string_lossy(),
+            "terminal",
+            &session.id,
+            "json",
+        )
+        .await
+        .expect("JSON export");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&json).unwrap()["session"]["id"],
+            session.id
+        );
+        assert!(
+            session_export_in_daemon(
+                &state,
+                &workspace.path().to_string_lossy(),
+                "terminal",
+                &session.id,
+                "yaml",
             )
             .await
             .is_err()
@@ -8218,6 +8313,28 @@ pub async fn session_transcript(
             }));
     }
     Ok(response.data)
+}
+
+/// Exports a complete workspace-scoped transcript through the daemon.
+pub async fn session_export(
+    workspace: &std::path::Path,
+    id: &str,
+    format: &str,
+) -> Result<String, String> {
+    let response = request(
+        "session.export",
+        Some(&workspace.to_string_lossy()),
+        Some("terminal"),
+        None,
+        Some(id),
+        None,
+        serde_json::json!({"format": format}),
+    )
+    .await?;
+    let data = successful_data(response, "session.export")?;
+    data.as_str()
+        .map(str::to_owned)
+        .ok_or_else(|| "daemon returned an invalid session export".to_owned())
 }
 
 /// Reads pending prompts for one workspace-scoped session through the daemon.

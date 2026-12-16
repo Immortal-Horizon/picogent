@@ -139,7 +139,7 @@ pub fn show(runtime: &Runtime, id: &str, format: Format) -> Result<(), String> {
     show_data(&session_data(runtime, id)?, format)
 }
 
-fn session_data(runtime: &Runtime, id: &str) -> Result<serde_json::Value, String> {
+pub(crate) fn session_data(runtime: &Runtime, id: &str) -> Result<serde_json::Value, String> {
     let session = runtime
         .store
         .session(id)
@@ -178,12 +178,7 @@ pub fn export(
     output: Option<&Path>,
 ) -> Result<(), String> {
     let data = session_data(runtime, id)?;
-    let content = match format {
-        ExportFormat::Json => {
-            serde_json::to_string_pretty(&data).map_err(|error| error.to_string())?
-        }
-        ExportFormat::Markdown => render_markdown(&data)?,
-    };
+    let content = render_export(&data, format)?;
     if let Some(path) = output {
         std::fs::write(path, content).map_err(|error| {
             format!("could not write session export to {}: {error}", path.display())
@@ -192,6 +187,13 @@ pub fn export(
         print!("{content}");
     }
     Ok(())
+}
+
+pub fn render_export(data: &serde_json::Value, format: ExportFormat) -> Result<String, String> {
+    match format {
+        ExportFormat::Json => serde_json::to_string_pretty(data).map_err(|error| error.to_string()),
+        ExportFormat::Markdown => render_markdown(data),
+    }
 }
 
 fn render_markdown(data: &serde_json::Value) -> Result<String, String> {
@@ -366,5 +368,18 @@ mod export_tests {
         let markdown = render_markdown(&data).expect("render export");
         assert!(markdown.contains("## Assistant\n\nI found it."));
         assert!(markdown.contains("`````text\nresult\n````\nend\n`````"));
+    }
+
+    #[test]
+    fn export_renderer_supports_markdown_and_json_for_frontends() {
+        let data = json!({
+            "session": {"id": "ses_2", "title": "Export me"},
+            "messages": []
+        });
+
+        let markdown = render_export(&data, ExportFormat::Markdown).expect("render Markdown");
+        assert!(markdown.starts_with("# Export me"));
+        let json = render_export(&data, ExportFormat::Json).expect("render JSON");
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&json).unwrap(), data);
     }
 }

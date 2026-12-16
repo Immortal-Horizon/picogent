@@ -826,6 +826,7 @@ when the selected model supports image input.
 | `/sessions` | Switch session; press `/` in the picker to filter by title, ID, or agent. |
 | `/search <text>` | Search message text and tool output across workspace sessions. Open a result through `/sessions` by filtering on its session ID. |
 | `/check <command>` | Run a workspace check through the current session's shell permission and sandbox policy. |
+| `/export [markdown|json] [path]` | Export the complete current session transcript; defaults to a Markdown file in the workspace. |
 | `/rename` | Rename this session. |
 | `/fork` | Copy this session and switch to the copy. |
 | `/revert` | Empty this session's transcript. |

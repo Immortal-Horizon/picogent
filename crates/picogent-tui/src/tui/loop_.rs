@@ -4,7 +4,7 @@
 //! output appears while the turn is still running.
 
 use crate::runtime::UiRuntime;
-use crate::tui::state::{App, CheckResult, Confirm, MessageMenu, ModeKind, Row};
+use crate::tui::state::{App, CheckResult, Confirm, ExportResult, MessageMenu, ModeKind, Row};
 use crate::tui::ui;
 use crossterm::event::{
     self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind,
@@ -67,6 +67,8 @@ fn event_loop(
     app.set_command_expansion_sender(command_expansion_tx);
     let (check_tx, mut check_rx) = tokio::sync::mpsc::unbounded_channel::<CheckResult>();
     app.set_check_sender(check_tx);
+    let (export_tx, mut export_rx) = tokio::sync::mpsc::unbounded_channel::<ExportResult>();
+    app.set_export_sender(export_tx);
     let (follow_tx, mut follow_rx) = tokio::sync::mpsc::unbounded_channel();
     let mut followed_session: Option<String> = None;
     let mut follow_task: Option<tokio::task::JoinHandle<()>> = None;
@@ -189,6 +191,11 @@ fn event_loop(
 
         while let Ok(result) = check_rx.try_recv() {
             app.finish_check(result);
+            dirty = true;
+        }
+
+        while let Ok(result) = export_rx.try_recv() {
+            app.finish_export(result);
             dirty = true;
         }
 
