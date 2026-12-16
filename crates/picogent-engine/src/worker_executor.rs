@@ -472,7 +472,11 @@ impl LinuxSandboxExecutor {
             capabilities: request.capabilities.clone(),
             executable: std::env::current_exe()
                 .map_err(|error| format!("cannot resolve Picogent executable: {error}"))?,
-            arguments: vec!["__worker".to_owned()],
+            arguments: vec![if request.tool.id == crate::browser_tool::WORKER_ID {
+                "__browser_worker".to_owned()
+            } else {
+                "__worker".to_owned()
+            }],
             environment: Vec::new(),
             executable_paths: pinned_executables,
             working_directory: None,

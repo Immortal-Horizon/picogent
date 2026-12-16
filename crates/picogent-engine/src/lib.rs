@@ -12,6 +12,8 @@
 //! - [`theme`] — the product's theme, which the interface renders.
 
 mod agent_profiles;
+mod browser_tool;
+pub use browser_tool::BrowserTool;
 #[doc(hidden)]
 pub mod checkpoint_worker;
 pub mod checkpoints;

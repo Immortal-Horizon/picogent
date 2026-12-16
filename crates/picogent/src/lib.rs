@@ -7,6 +7,9 @@ pub mod runtime {
 }
 pub use picogent_tui::tui;
 
+#[cfg(target_os = "linux")]
+pub mod browser_worker;
+
 use picogent_engine::cli::Cli;
 use picogent_engine::runtime::FrontEnd;
 /// Routes CLI requests to the per-user daemon or starts a UI client.

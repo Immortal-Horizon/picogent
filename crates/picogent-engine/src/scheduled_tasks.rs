@@ -19,6 +19,8 @@ const VERIFIED_SCHEDULED_TOOLS: &[&str] = &[
     "websearch",
     "sandbox",
 ];
+#[cfg(target_os = "linux")]
+const LINUX_VERIFIED_SCHEDULED_TOOLS: &[&str] = &["browser"];
 #[cfg(not(any(target_os = "freebsd", target_os = "openbsd")))]
 const FREEBSD_CAPSICUM_SCHEDULED_TOOLS: &[&str] =
     &["read", "glob", "grep", "write", "edit", "patch"];
@@ -26,7 +28,19 @@ const FREEBSD_CAPSICUM_SCHEDULED_TOOLS: &[&str] =
 /// Whether a task grant names a tool with a verified isolated execution route.
 #[must_use]
 pub fn has_verified_scheduled_backend(name: &str) -> bool {
-    VERIFIED_SCHEDULED_TOOLS.contains(&name) || is_mcp_tool_name(name)
+    VERIFIED_SCHEDULED_TOOLS.contains(&name)
+        || linux_verified_scheduled_tool(name)
+        || is_mcp_tool_name(name)
+}
+
+#[cfg(target_os = "linux")]
+fn linux_verified_scheduled_tool(name: &str) -> bool {
+    LINUX_VERIFIED_SCHEDULED_TOOLS.contains(&name)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn linux_verified_scheduled_tool(_name: &str) -> bool {
+    false
 }
 
 /// Whether a task can run with FreeBSD's weaker, filesystem-only Capsicum
@@ -700,6 +714,11 @@ pub fn plan_due_occurrence(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn browser_scheduled_route_is_available_only_on_linux() {
+        assert_eq!(has_verified_scheduled_backend("browser"), cfg!(target_os = "linux"));
+    }
 
     const VALID: &str = r#"
 [[tasks]]

@@ -27,7 +27,9 @@ neurust-tools.workspace = true
 picogent-engine.workspace = true
 picogent-client.workspace = true
 picogent-tui.workspace = true
+picogent-browser = { workspace = true, features = ["servo-engine"] }
 serde_json.workspace = true
+serde.workspace = true
 tokio.workspace = true
 tracing-subscriber.workspace = true
 
@@ -43,7 +45,6 @@ libc = "0.2"
 neurust-store.workspace = true
 png.workspace = true
 ratatui = { version = "0.26", features = ["all-widgets"] }
-serde.workspace = true
 sha2.workspace = true
 tempfile = "3"
 toml.workspace = true

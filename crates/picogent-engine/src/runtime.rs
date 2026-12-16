@@ -422,6 +422,8 @@ impl Runtime {
         // ignore all five.
         let tools =
             Arc::new(neurust_tools::from_config_with_consent(&config, Some(consent), &identity));
+        #[cfg(target_os = "linux")]
+        tools.register(ToolEdit::Add(Arc::new(crate::BrowserTool)));
         let system_allowed_tools = Arc::new(std::sync::RwLock::new(
             config_walk.effective_security_policy.allowed_tools.clone(),
         ));

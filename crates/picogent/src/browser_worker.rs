@@ -1,0 +1,171 @@
+use neurust::tool::ToolOutput;
+use neurust::tool::worker::{
+    PROTOCOL_VERSION, WorkerFailureKind, WorkerOutcome, WorkerRequest, WorkerResponse,
+    WorkspaceAccess, read_request, write_response,
+};
+use neurust_tools::worker_runtime::WorkerBrokerConnector;
+use serde::Deserialize;
+use serde_json::json;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::io::{stdin, stdout};
+
+const WORKER_ID: &str = "picogent.browser";
+const MAX_TOOL_TEXT_BYTES: usize = 1024 * 1024;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BrowserInput {
+    url: String,
+    #[serde(default = "default_method")]
+    method: String,
+    timeout: Option<u64>,
+    max_text_bytes: Option<usize>,
+}
+
+fn default_method() -> String {
+    "GET".to_owned()
+}
+
+/// Runs the one-shot Servo worker over the daemon's bounded worker protocol.
+pub async fn run_stdio() -> Result<(), String> {
+    let mut input = stdin();
+    let request = read_request(&mut input).await?;
+    let response = run_request(&request).await;
+    let mut output = stdout();
+    write_response(&mut output, &request, &response).await
+}
+
+async fn run_request(request: &WorkerRequest) -> WorkerResponse {
+    let result = run_browser_request(request).await;
+    WorkerResponse {
+        protocol: PROTOCOL_VERSION,
+        execution_id: request.execution_id.clone(),
+        fence_generation: request.fence_generation,
+        call_id: request.call_id.clone(),
+        outcome: match result {
+            Ok(output) => WorkerOutcome::Completed { output },
+            Err((kind, message)) => WorkerOutcome::Failed { kind, message },
+        },
+    }
+}
+
+async fn run_browser_request(
+    request: &WorkerRequest,
+) -> Result<ToolOutput, (WorkerFailureKind, String)> {
+    if request.tool.id != WORKER_ID {
+        return Err((
+            WorkerFailureKind::Setup,
+            "browser worker received an unknown worker ID".into(),
+        ));
+    }
+    if !request.tool.config.is_null() {
+        return Err((
+            WorkerFailureKind::Setup,
+            "browser worker does not accept configuration".into(),
+        ));
+    }
+    if request.capabilities.workspace != WorkspaceAccess::None {
+        return Err((
+            WorkerFailureKind::Setup,
+            "browser worker must not receive workspace access".into(),
+        ));
+    }
+    if request.capabilities.sandbox_mode == neurust::permission::SandboxMode::Off {
+        return Err((WorkerFailureKind::Setup, "browser worker requires an OS sandbox".into()));
+    }
+
+    let parsed: BrowserInput = serde_json::from_value(request.input.clone()).map_err(|error| {
+        (WorkerFailureKind::Setup, format!("browser input is invalid: {error}"))
+    })?;
+    let method = match parsed.method.as_str() {
+        "GET" | "HEAD" => parsed.method,
+        _ => {
+            return Err((WorkerFailureKind::Setup, "browser supports GET and HEAD only".into()));
+        }
+    };
+    let timeout_ms = parsed.timeout.unwrap_or(30_000.min(request.capabilities.timeout_ms));
+    if timeout_ms < 1_000 || timeout_ms > request.capabilities.timeout_ms {
+        return Err((
+            WorkerFailureKind::Setup,
+            "browser timeout exceeds the admitted worker limit".into(),
+        ));
+    }
+    let max_text_bytes = parsed.max_text_bytes.unwrap_or(MAX_TOOL_TEXT_BYTES);
+    if !(1..=MAX_TOOL_TEXT_BYTES).contains(&max_text_bytes) {
+        return Err((
+            WorkerFailureKind::Setup,
+            format!("max_text_bytes must be between 1 and {MAX_TOOL_TEXT_BYTES}"),
+        ));
+    }
+    let browser_request = picogent_browser::BrowserRequest {
+        url: parsed.url,
+        method: match method.as_str() {
+            "GET" => picogent_browser::Method::Get,
+            "HEAD" => picogent_browser::Method::Head,
+            _ => unreachable!("method was validated above"),
+        },
+        timeout_ms,
+        max_text_bytes,
+    };
+    browser_request.validate().map_err(|error| (WorkerFailureKind::Setup, error))?;
+
+    let host = picogent_engine::LinuxWorkerRuntimeHost;
+    neurust_tools::worker_runtime::WorkerRuntimeHost::prepare_broker_network(&host)
+        .map_err(|error| (WorkerFailureKind::Setup, error))?;
+    let connector: Arc<dyn WorkerBrokerConnector> =
+        Arc::new(picogent_engine::PicogentWorkerBrokerConnector);
+    let connector_for_proxy = Arc::clone(&connector);
+    let proxy = neurust::tool::worker::start_socks5_proxy(
+        request.execution_id.clone(),
+        request.fence_generation,
+        move || {
+            let connector = Arc::clone(&connector_for_proxy);
+            async move { connector.connect().await }
+        },
+    )
+    .await
+    .map_err(|error| (WorkerFailureKind::Setup, error))?;
+    let address = proxy.address();
+    let timeout = Duration::from_millis(timeout_ms);
+    let retrieved = tokio::task::spawn_blocking(move || {
+        let broker = picogent_browser::ProxyResourceBroker::new(address, timeout)?;
+        picogent_browser::retrieve_with_servo(browser_request, broker)
+    })
+    .await
+    .map_err(|error| (WorkerFailureKind::Tool, error.to_string()))?;
+    proxy.shutdown().await;
+    let snapshot = retrieved.map_err(|error| (WorkerFailureKind::Tool, error))?;
+
+    let title = strip_controls(&snapshot.title);
+    let text = strip_controls(&snapshot.text);
+    let output_text = if title.is_empty() {
+        format!(
+            "URL: {}\nFinal URL: {}\nHTTP status: {}\n\n{text}",
+            snapshot.requested_url, snapshot.final_url, snapshot.status
+        )
+    } else {
+        format!(
+            "URL: {}\nFinal URL: {}\nHTTP status: {}\nTitle: {}\n\n{text}",
+            snapshot.requested_url, snapshot.final_url, snapshot.status, title
+        )
+    };
+    Ok(ToolOutput {
+        text: output_text,
+        attachments: Vec::new(),
+        metadata: json!({
+            "requested_url": snapshot.requested_url,
+            "final_url": snapshot.final_url,
+            "status": snapshot.status,
+            "title": title,
+            "resource_count": snapshot.resource_count,
+        }),
+    })
+}
+
+fn strip_controls(value: &str) -> String {
+    value
+        .chars()
+        .filter(|character| !character.is_control() || matches!(character, '\n' | '\t'))
+        .collect()
+}

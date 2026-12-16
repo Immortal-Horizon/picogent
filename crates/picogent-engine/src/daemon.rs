@@ -6784,7 +6784,7 @@ fn pipe_name() -> String {
 }
 
 #[cfg(windows)]
-pub(crate) async fn serve_owned(exit_on_stdin_close: bool) -> Result<(), String> {
+pub async fn serve_owned(exit_on_stdin_close: bool) -> Result<(), String> {
     let name = pipe_name();
     let state = Arc::new(DaemonState::new()?);
     let mut server = create_user_pipe(&name, true)?;
@@ -8827,7 +8827,7 @@ fn render_remote_transcript(
 }
 
 #[cfg(not(any(unix, windows)))]
-pub(crate) async fn serve_owned(_exit_on_stdin_close: bool) -> Result<(), String> {
+pub async fn serve_owned(_exit_on_stdin_close: bool) -> Result<(), String> {
     Err("the daemon server is not implemented for this platform yet".to_string())
 }
 

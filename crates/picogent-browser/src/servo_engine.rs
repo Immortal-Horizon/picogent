@@ -1,6 +1,6 @@
 use crate::{
     BrowserRequest, MAX_RESOURCE_COUNT, MAX_RESPONSE_BYTES, Method, PageSnapshot, ResourceBroker,
-    ResourceRequest,
+    ResourceRequest, ResourceResponse,
 };
 use dpi::PhysicalSize;
 use http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
@@ -10,8 +10,78 @@ use servo::{
     WebViewDelegate,
 };
 use std::cell::RefCell;
+use std::io::Read;
+use std::net::SocketAddr;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
+
+/// Fetches each intercepted resource through the worker's daemon-backed SOCKS5
+/// endpoint. The browser process never resolves a destination or opens an
+/// external socket itself.
+pub struct ProxyResourceBroker {
+    client: reqwest::blocking::Client,
+}
+
+impl ProxyResourceBroker {
+    pub fn new(proxy: SocketAddr, timeout: Duration) -> Result<Self, String> {
+        let proxy = reqwest::Proxy::all(format!("socks5h://{proxy}"))
+            .map_err(|error| format!("invalid worker egress proxy: {error}"))?;
+        let client = reqwest::blocking::Client::builder()
+            .no_proxy()
+            .proxy(proxy)
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(timeout)
+            .build()
+            .map_err(|error| format!("cannot create browser resource client: {error}"))?;
+        Ok(Self { client })
+    }
+}
+
+impl ResourceBroker for ProxyResourceBroker {
+    fn fetch(&mut self, request: ResourceRequest) -> Result<ResourceResponse, String> {
+        let url = request.validate()?;
+        let method_name = request.method.clone();
+        let method = reqwest::Method::from_bytes(method_name.as_bytes())
+            .map_err(|_| "browser resource method is invalid".to_owned())?;
+        let mut outbound = self.client.request(method, url);
+        for (name, value) in request.headers {
+            let name = HeaderName::from_bytes(name.as_bytes())
+                .map_err(|_| "browser request header name is invalid".to_owned())?;
+            let value = HeaderValue::from_str(&value)
+                .map_err(|_| "browser request header value is invalid".to_owned())?;
+            outbound = outbound.header(name, value);
+        }
+        let mut response = outbound
+            .send()
+            .map_err(|error| format!("daemon-brokered browser request failed: {error}"))?;
+        let status = response.status().as_u16();
+        let headers = response
+            .headers()
+            .iter()
+            .map(|(name, value)| {
+                (
+                    name.as_str().to_owned(),
+                    value.to_str().map(str::to_owned).map_err(|_| {
+                        "browser response contains a non-text header value".to_owned()
+                    }),
+                )
+            })
+            .map(|(name, value)| value.map(|value| (name, value)))
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut body = Vec::new();
+        response
+            .by_ref()
+            .take((MAX_RESPONSE_BYTES + 1) as u64)
+            .read_to_end(&mut body)
+            .map_err(|error| format!("cannot read brokered browser response: {error}"))?;
+        if body.len() > MAX_RESPONSE_BYTES {
+            return Err(format!("browser resource exceeds {MAX_RESPONSE_BYTES} bytes"));
+        }
+        let response = ResourceResponse { status, headers, body };
+        response.validate(&method_name)?;
+        Ok(response)
+    }
+}
 
 struct RetrievalDelegate<B> {
     broker: RefCell<B>,
