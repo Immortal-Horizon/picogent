@@ -519,12 +519,12 @@ async fn run_prompt(
                         return Err(error);
                     }
                 };
-                let choice = match reply.as_str() {
-                    "once" => "once",
-                    "always" => "always",
-                    _ => "reject",
-                };
-                let _ = daemon::reply_permission(&binding.workspace, id, choice).await;
+                let _ = daemon::reply_permission(
+                    &binding.workspace,
+                    id,
+                    daemon_permission_choice(&reply),
+                )
+                .await;
             }
             neurust::bus::kind::QUESTION_ASKED => {
                 let data = event.get("data").cloned().unwrap_or(Value::Null);
@@ -729,6 +729,14 @@ async fn request_permission(
     }
 }
 
+fn daemon_permission_choice(acp_option_id: &str) -> &'static str {
+    match acp_option_id {
+        "once" => "once",
+        "always" => "always",
+        _ => "reject",
+    }
+}
+
 fn is_terminal_event(event: &Value) -> bool {
     matches!(
         event.get("type").and_then(Value::as_str),
@@ -741,8 +749,8 @@ fn is_terminal_event(event: &Value) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        bounded_acp_text, is_terminal_event, loaded_session_updates, prompt_input,
-        question_form_request, tool_call_result_update, tool_call_started_update,
+        bounded_acp_text, daemon_permission_choice, is_terminal_event, loaded_session_updates,
+        prompt_input, question_form_request, tool_call_result_update, tool_call_started_update,
     };
     use agent_client_protocol::v1::schema::{
         ContentBlock, ImageContent, ResourceLink, TextContent,
@@ -793,6 +801,14 @@ mod tests {
         assert!(is_terminal_event(&json!({"type": "session.execution.failed"})));
         assert!(is_terminal_event(&json!({"type": "session.execution.interrupted"})));
         assert!(!is_terminal_event(&json!({"type": "text.delta"})));
+    }
+
+    #[test]
+    fn editor_permission_choices_map_to_daemon_policy_replies() {
+        assert_eq!(daemon_permission_choice("once"), "once");
+        assert_eq!(daemon_permission_choice("always"), "always");
+        assert_eq!(daemon_permission_choice("reject"), "reject");
+        assert_eq!(daemon_permission_choice("unknown"), "reject");
     }
 
     #[test]
