@@ -81,12 +81,9 @@ impl WindowsSandboxExecutor {
         )
         .map_err(|error| format!("Windows job limits are unavailable: {error}"))?;
         drop(job);
-        let workspace = tempfile::tempdir().map_err(|error| error.to_string())?;
-        picogent_sandbox_windows::windows_worker::workspace_sid(workspace.path())
-            .map_err(|error| format!("AppContainer identity support is unavailable: {error}"))?;
         tracing::debug!(
             target: "picogent::sandbox",
-            "Windows job limits and AppContainer identity support are available; each workspace still requires explicit profile registration"
+            "Windows Job Object limits are available; secure workers also require an explicitly registered AppContainer profile"
         );
         Ok(())
     }
@@ -161,12 +158,7 @@ impl ToolExecutor for WindowsSandboxExecutor {
                     },
                 )
                 .map_err(|error| Error::tool(tool.name(), error))?;
-            if request.capabilities.sandbox_mode == neurust::permission::SandboxMode::Off {
-                return Err(Error::tool(
-                    tool.name(),
-                    "the Windows worker backend has no verified unsandboxed worker route",
-                ));
-            }
+            let off = request.capabilities.sandbox_mode == neurust::permission::SandboxMode::Off;
             if direct_workspace
                 && request.capabilities.sandbox_mode == neurust::permission::SandboxMode::Secure
             {
@@ -214,7 +206,10 @@ impl ToolExecutor for WindowsSandboxExecutor {
                 environment: Vec::new(),
                 executable_paths: Vec::new(),
                 working_directory: None,
-                allowed_unavailable_controls: if direct_workspace
+                allowed_unavailable_controls: if off {
+                    SandboxRequirements::for_capabilities(&request.capabilities)
+                        .allowed_unavailable_controls
+                } else if direct_workspace
                     && request.capabilities.sandbox_mode
                         == neurust::permission::SandboxMode::Minimal
                 {
@@ -227,8 +222,16 @@ impl ToolExecutor for WindowsSandboxExecutor {
             let mut lease =
                 backend.launch(spec).await.map_err(|error| Error::tool(tool.name(), error))?;
             let destinations = request.capabilities.egress.clone();
-            let call_requirements =
+            let mut call_requirements =
                 SandboxCallRequirements::for_worker(&request, destinations.clone());
+            if off {
+                call_requirements.allowed_unavailable_controls =
+                    SandboxRequirements::for_worker(&request)
+                        .allowed_unavailable_controls
+                        .intersection(&call_requirements.controls)
+                        .copied()
+                        .collect();
+            }
             let backend_id = backend.backend_id().to_owned();
             let verify = move |attestation: &SandboxCallAttestation| {
                 if attestation.backend_id == backend_id {
@@ -317,11 +320,15 @@ impl WindowsSandboxBackend {
                     && spec.arguments == [worker_entrypoint_argument(&worker.id)] => {}
             _ => return Err("Windows worker launch identity or entrypoint is invalid".into()),
         }
+        let off = spec.capabilities.sandbox_mode == neurust::permission::SandboxMode::Off;
         if !spec.environment.is_empty()
             || !spec.executable_paths.is_empty()
             || spec.working_directory.is_some()
             || spec.allowed_unavailable_controls
-                != if direct_workspace
+                != if off {
+                    SandboxRequirements::for_capabilities(&spec.capabilities)
+                        .allowed_unavailable_controls
+                } else if direct_workspace
                     && spec.capabilities.sandbox_mode == neurust::permission::SandboxMode::Minimal
                 {
                     [SandboxControl::SecretMasking].into_iter().collect()
@@ -367,10 +374,18 @@ impl WindowsSandboxBackend {
             spec.capabilities.timeout_ms,
             spec.capabilities.output_bytes,
         )?;
-        let sid = picogent_sandbox_windows::windows_worker::workspace_sid(&canonical_root)
-            .map_err(|error| format!("cannot derive the AppContainer identity: {error}"))?;
-        let scratch = worker_scratch(&sid)?;
-        let workspace_isolation = if direct_workspace {
+        let sid = if off {
+            String::new()
+        } else {
+            picogent_sandbox_windows::windows_worker::workspace_sid(&canonical_root)
+                .map_err(|error| format!("cannot derive the AppContainer identity: {error}"))?
+        };
+        let scratch = if off {
+            tempfile::tempdir().map_err(|error| format!("cannot create worker scratch: {error}"))?
+        } else {
+            worker_scratch(&sid)?
+        };
+        let workspace_isolation = if direct_workspace || off {
             picogent_sandbox_windows::windows_worker::WorkspaceIsolation::DirectAcl
         } else {
             picogent_sandbox_windows::windows_worker::WorkspaceIsolation::Brokered
@@ -382,6 +397,11 @@ impl WindowsSandboxBackend {
         );
         let process = picogent_sandbox_windows::windows_worker::spawn_worker_for_image(
             picogent_sandbox_windows::windows_worker::WindowsWorkerLaunch {
+                sandbox_mode: if off {
+                    picogent_sandbox_windows::windows_worker::WorkerSandboxMode::Off
+                } else {
+                    picogent_sandbox_windows::windows_worker::WorkerSandboxMode::AppContainer
+                },
                 image: approved_image,
                 sid,
                 workspace: canonical_root,
@@ -402,12 +422,12 @@ impl WindowsSandboxBackend {
             },
         )
         .map_err(|error| {
-            if error.raw_os_error() == Some(2) {
+            if !off && error.raw_os_error() == Some(2) {
                 format!(
                     "cannot start the AppContainer worker; register this workspace first with `picogent worker register`: {error}"
                 )
             } else {
-                format!("cannot start verified AppContainer worker: {error}")
+                format!("cannot start verified Windows worker: {error}")
             }
         })?;
         let attestation = windows_attestation(&spec.capabilities, effective, direct_workspace);
@@ -461,6 +481,7 @@ impl SandboxedWorker for WindowsSandboxedWorker {
             requirements.verify_request(request)?;
             let destinations = request.capabilities.egress.clone();
             let scope = request.capabilities.network_scope.unwrap_or_default();
+            let off = request.capabilities.sandbox_mode == neurust::permission::SandboxMode::Off;
             let broker_egress = scope == neurust::permission::NetworkScope::BrokeredDestinations
                 && !destinations.is_empty();
             let call = SandboxCallAttestation {
@@ -471,7 +492,11 @@ impl SandboxedWorker for WindowsSandboxedWorker {
                 call_id: request.call_id.clone(),
                 tool: request.tool.id.clone(),
                 controls: [
-                    network_scope_control(scope),
+                    if off {
+                        SandboxControl::UnrestrictedNetwork
+                    } else {
+                        network_scope_control(scope)
+                    },
                     SandboxControl::Timeout,
                     SandboxControl::OutputLimit,
                 ]
@@ -795,33 +820,33 @@ fn windows_attestation(
     limits: WorkerLimits,
     direct_workspace: bool,
 ) -> SandboxAttestation {
-    let scope = capabilities.network_scope.unwrap_or_default();
-    let mut controls = vec![
-        SandboxControl::WorkspaceBoundary,
-        network_scope_control(scope),
-        SandboxControl::MemoryLimit,
-        SandboxControl::ProcessLimit,
-        SandboxControl::Timeout,
-        SandboxControl::ProcessTreeTermination,
-        SandboxControl::OutputLimit,
-    ];
-    let unavailable_controls = if direct_workspace {
-        vec![SandboxControl::SecretMasking].into_iter().collect()
+    let off = capabilities.sandbox_mode == neurust::permission::SandboxMode::Off;
+    let scope = if off {
+        neurust::permission::NetworkScope::Unrestricted
     } else {
-        controls.push(SandboxControl::SecretMasking);
-        Default::default()
+        capabilities.network_scope.unwrap_or_default()
     };
-    if matches!(capabilities.workspace, WorkspaceAccess::ReadWrite | WorkspaceAccess::TargetWrite)
-        && !capabilities.allow_hardlink_writes
-    {
-        controls.push(SandboxControl::HardlinkWriteGuard);
+    let mut requirements = SandboxRequirements::for_capabilities(capabilities);
+    let mut unavailable_controls = requirements.allowed_unavailable_controls.clone();
+    if direct_workspace {
+        unavailable_controls.insert(SandboxControl::SecretMasking);
     }
-    if !capabilities.egress.is_empty() {
-        controls.push(SandboxControl::BrokeredEgress);
+    requirements.allowed_unavailable_controls = unavailable_controls.clone();
+    let mut controls = requirements.controls;
+    for unavailable in &unavailable_controls {
+        controls.remove(unavailable);
     }
+    if direct_workspace {
+        controls.remove(&SandboxControl::SecretMasking);
+    }
+    controls.insert(if off {
+        SandboxControl::UnrestrictedNetwork
+    } else {
+        network_scope_control(scope)
+    });
     SandboxAttestation {
         backend_id: BACKEND_ID.to_owned(),
-        controls: controls.into_iter().collect(),
+        controls,
         unavailable_controls,
         workspace: capabilities.workspace,
         workspace_origin: capabilities.workspace_origin.clone(),
@@ -984,6 +1009,50 @@ mod tests {
         requirements.verify(&attestation).expect("degraded profile is explicitly attested");
         assert!(!attestation.controls.contains(&SandboxControl::SecretMasking));
         assert!(attestation.unavailable_controls.contains(&SandboxControl::SecretMasking));
+    }
+
+    #[test]
+    fn off_windows_attestation_discloses_unconfined_workspace_and_network() {
+        let capabilities = neurust::tool::worker::CapabilityManifest {
+            workspace: WorkspaceAccess::ReadWrite,
+            sandbox_mode: neurust::permission::SandboxMode::Off,
+            network_scope: Some(neurust::permission::NetworkScope::BrokeredDestinations),
+            workspace_origin: Some(PathBuf::from(r"C:\work")),
+            external_workspace_roots: Vec::new(),
+            sensitive_read_paths: Vec::new(),
+            allow_hardlink_writes: false,
+            egress: vec![neurust::tool::NetworkDestination {
+                host: "example.com".into(),
+                port: 443,
+            }],
+            timeout_ms: 30_000,
+            memory_bytes: 256 * 1024 * 1024,
+            process_count: 1,
+            output_bytes: 64 * 1024,
+        };
+        let limits = limits(
+            capabilities.memory_bytes,
+            capabilities.process_count,
+            capabilities.timeout_ms,
+            capabilities.output_bytes,
+        )
+        .expect("valid resource limits");
+        let attestation = windows_attestation(&capabilities, limits, false);
+        let requirements = SandboxRequirements::for_capabilities(&capabilities);
+
+        requirements.verify(&attestation).expect("Off profile explicitly reports missing controls");
+        for control in [
+            SandboxControl::WorkspaceBoundary,
+            SandboxControl::SecretMasking,
+            SandboxControl::HardlinkWriteGuard,
+            SandboxControl::BrokeredEgress,
+        ] {
+            assert!(attestation.unavailable_controls.contains(&control), "{control:?}");
+            assert!(!attestation.controls.contains(&control), "{control:?}");
+        }
+        assert!(attestation.controls.contains(&SandboxControl::UnrestrictedNetwork));
+        assert!(attestation.controls.contains(&SandboxControl::MemoryLimit));
+        assert!(attestation.controls.contains(&SandboxControl::ProcessLimit));
     }
 
     #[test]

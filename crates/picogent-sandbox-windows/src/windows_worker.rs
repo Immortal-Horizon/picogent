@@ -248,6 +248,12 @@ pub enum WorkspaceIsolation {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WorkerSandboxMode {
+    AppContainer,
+    Off,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WorkerEntrypoint {
     Standard,
     Browser,
@@ -263,6 +269,7 @@ impl WorkerEntrypoint {
 }
 
 pub struct WindowsWorkerLaunch {
+    pub sandbox_mode: WorkerSandboxMode,
     pub image: std::path::PathBuf,
     pub sid: String,
     pub workspace: std::path::PathBuf,
@@ -381,9 +388,8 @@ impl WindowsWorkerProcess {
     }
 }
 
-/// Start Picogent's own worker executable suspended in the registered
-/// AppContainer, attach it to a kill-on-close job, and resume only after the
-/// token, workspace denial, and loopback policy have been checked.
+/// Start Picogent's own worker executable suspended, attach it to a kill-on-close
+/// job, and resume only after the selected isolation profile has been verified.
 pub(crate) fn spawn_worker(
     sid: &str,
     workspace: &std::path::Path,
@@ -394,6 +400,7 @@ pub(crate) fn spawn_worker(
 ) -> io::Result<WindowsWorkerProcess> {
     let image = std::env::current_exe()?.canonicalize()?;
     spawn_worker_for_image(WindowsWorkerLaunch {
+        sandbox_mode: WorkerSandboxMode::AppContainer,
         image,
         sid: sid.to_owned(),
         workspace: workspace.to_path_buf(),
@@ -419,7 +426,7 @@ pub fn spawn_worker_for_image(mut launch: WindowsWorkerLaunch) -> io::Result<Win
         ));
     }
     let mut command_line = quote_worker_command_line(&launch.image, launch.entrypoint);
-    launch_appcontainer_image(&launch, &mut command_line)
+    launch_worker_image(&launch, &mut command_line)
 }
 
 fn quote_worker_command_line(image: &std::path::Path, entrypoint: WorkerEntrypoint) -> Vec<u16> {
@@ -435,7 +442,7 @@ fn quote_worker_command_line(image: &std::path::Path, entrypoint: WorkerEntrypoi
     line
 }
 
-fn launch_appcontainer_image(
+fn launch_worker_image(
     launch: &WindowsWorkerLaunch,
     command_line: &mut [u16],
 ) -> io::Result<WindowsWorkerProcess> {
@@ -453,6 +460,7 @@ fn launch_appcontainer_image(
     let scratch = launch.scratch.as_path();
     let egress_enabled = launch.egress_broker;
     let workspace_isolation = launch.workspace_isolation;
+    let appcontainer_enabled = launch.sandbox_mode == WorkerSandboxMode::AppContainer;
     let job = create_worker_job(launch.memory_bytes, launch.process_count)?;
     let job_handle = job.as_raw_handle();
     let (child_stdin, mut parent_stdin) = create_worker_pipe()?;
@@ -511,18 +519,24 @@ fn launch_appcontainer_image(
         return Err(io::Error::last_os_error());
     }
 
-    let wide_sid: Vec<_> = sid.encode_utf16().chain(Some(0)).collect();
     let mut container = ptr::null_mut();
-    // SAFETY: `wide_sid` is NUL-terminated UTF-16 and `container` is writable output storage.
-    if unsafe { ConvertStringSidToSidW(wide_sid.as_ptr(), &mut container) } == 0 {
-        return Err(io::Error::last_os_error());
+    if appcontainer_enabled {
+        let wide_sid: Vec<_> = sid.encode_utf16().chain(Some(0)).collect();
+        // SAFETY: `wide_sid` is NUL-terminated UTF-16 and `container` is writable output storage.
+        if unsafe { ConvertStringSidToSidW(wide_sid.as_ptr(), &mut container) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
     }
-    let capability_names = match launch.network_scope {
-        None | Some(neurust::permission::NetworkScope::BrokeredDestinations) => Vec::new(),
-        Some(neurust::permission::NetworkScope::DirectPublic) => vec!["S-1-15-3-1"],
-        Some(neurust::permission::NetworkScope::PrivateOnly) => vec!["S-1-15-3-3"],
-        Some(neurust::permission::NetworkScope::Unrestricted) => {
-            vec!["S-1-15-3-1", "S-1-15-3-3"]
+    let capability_names = if !appcontainer_enabled {
+        Vec::new()
+    } else {
+        match launch.network_scope {
+            None | Some(neurust::permission::NetworkScope::BrokeredDestinations) => Vec::new(),
+            Some(neurust::permission::NetworkScope::DirectPublic) => vec!["S-1-15-3-1"],
+            Some(neurust::permission::NetworkScope::PrivateOnly) => vec!["S-1-15-3-3"],
+            Some(neurust::permission::NetworkScope::Unrestricted) => {
+                vec!["S-1-15-3-1", "S-1-15-3-3"]
+            }
         }
     };
     let mut capability_sid_ptrs = Vec::with_capacity(capability_names.len());
@@ -536,8 +550,10 @@ fn launch_appcontainer_image(
                 // SAFETY: each prior SID was allocated by ConvertStringSidToSidW.
                 unsafe { LocalFree(sid) };
             }
-            // SAFETY: the AppContainer SID was allocated by ConvertStringSidToSidW.
-            unsafe { LocalFree(container) };
+            if !container.is_null() {
+                // SAFETY: the AppContainer SID was allocated by ConvertStringSidToSidW.
+                unsafe { LocalFree(container) };
+            }
             return Err(io::Error::last_os_error());
         }
         capability_sid_ptrs.push(capability_sid);
@@ -559,16 +575,19 @@ fn launch_appcontainer_image(
         windows_sys::Win32::System::WindowsProgramming::PROCESS_CREATION_ALL_APPLICATION_PACKAGES_OPT_OUT
     };
     let launch_result = (|| {
+        let attribute_count = if appcontainer_enabled { 4 } else { 2 };
         let mut bytes = 0;
         // SAFETY: null list is the documented size-query form; `bytes` is writable output storage.
-        unsafe { InitializeProcThreadAttributeList(ptr::null_mut(), 4, 0, &mut bytes) };
+        unsafe {
+            InitializeProcThreadAttributeList(ptr::null_mut(), attribute_count, 0, &mut bytes)
+        };
         if bytes == 0 {
             return Err(io::Error::last_os_error());
         }
         let mut storage = vec![0usize; bytes.div_ceil(size_of::<usize>())];
         let list = storage.as_mut_ptr().cast();
         // SAFETY: `storage` is aligned and large enough for the byte count returned by the size query.
-        if unsafe { InitializeProcThreadAttributeList(list, 4, 0, &mut bytes) } == 0 {
+        if unsafe { InitializeProcThreadAttributeList(list, attribute_count, 0, &mut bytes) } == 0 {
             return Err(io::Error::last_os_error());
         }
         let process_result = (|| {
@@ -587,28 +606,31 @@ fn launch_appcontainer_image(
                 inherited_handles.push(worker_to_host_writer.as_raw_handle());
                 inherited_handles.push(host_to_worker_reader.as_raw_handle());
             }
-            for (attribute, value, len) in [
-                (
-                    PROC_THREAD_ATTRIBUTE_ALL_APPLICATION_PACKAGES_POLICY,
-                    (&raw const package_policy).cast(),
-                    size_of_val(&package_policy),
-                ),
+            let mut attributes = vec![
                 (
                     PROC_THREAD_ATTRIBUTE_JOB_LIST,
                     (&raw const job_handle).cast(),
                     size_of_val(&job_handle),
                 ),
                 (
+                    PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                    inherited_handles.as_ptr().cast(),
+                    inherited_handles.len() * size_of::<*mut std::ffi::c_void>(),
+                ),
+            ];
+            if appcontainer_enabled {
+                attributes.push((
+                    PROC_THREAD_ATTRIBUTE_ALL_APPLICATION_PACKAGES_POLICY,
+                    (&raw const package_policy).cast(),
+                    size_of_val(&package_policy),
+                ));
+                attributes.push((
                     PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
                     (&raw const capabilities).cast(),
                     size_of_val(&capabilities),
-                ),
-                (
-                    PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
-                    inherited_handles.as_ptr().cast(),
-                    (inherited_handles.len() * size_of::<*mut std::ffi::c_void>()) as usize,
-                ),
-            ] {
+                ));
+            }
+            for (attribute, value, len) in attributes {
                 // SAFETY: `list` is initialized and each value pointer/length matches its live input.
                 if unsafe {
                     UpdateProcThreadAttribute(
@@ -649,13 +671,14 @@ fn launch_appcontainer_image(
                         worker_to_host.as_raw_handle() as usize,
                     )
                 });
+            let worker_workspace = if appcontainer_enabled {
+                appcontainer_workspace_path(workspace)
+            } else {
+                workspace.to_path_buf()
+            };
             let working_directory =
                 (workspace_isolation == WorkspaceIsolation::DirectAcl).then(|| {
-                    appcontainer_workspace_path(workspace)
-                        .as_os_str()
-                        .encode_wide()
-                        .chain(Some(0))
-                        .collect::<Vec<_>>()
+                    worker_workspace.as_os_str().encode_wide().chain(Some(0)).collect::<Vec<_>>()
                 });
             let working_directory_ptr =
                 working_directory.as_ref().map_or(ptr::null(), |directory| directory.as_ptr());
@@ -663,7 +686,8 @@ fn launch_appcontainer_image(
                 scratch,
                 workspace_handles,
                 egress_handles,
-                (workspace_isolation == WorkspaceIsolation::DirectAcl).then_some(workspace),
+                (workspace_isolation == WorkspaceIsolation::DirectAcl).then_some(&worker_workspace),
+                appcontainer_enabled,
             )?;
             // SAFETY: all strings, structures, handles, and the mutable command line remain alive and valid through the call.
             if unsafe {
@@ -685,7 +709,7 @@ fn launch_appcontainer_image(
             } == 0
             {
                 return Err(io::Error::other(format!(
-                    "cannot create suspended AppContainer worker: {}",
+                    "cannot create suspended Windows worker: {}",
                     io::Error::last_os_error()
                 )));
             }
@@ -714,7 +738,7 @@ fn launch_appcontainer_image(
                     Err(io::Error::last_os_error())
                 } else if assigned == 0 {
                     Err(io::Error::other("worker created outside its job"))
-                } else {
+                } else if appcontainer_enabled {
                     verify_container_token(
                         &process,
                         container,
@@ -724,6 +748,8 @@ fn launch_appcontainer_image(
                         workspace_isolation,
                         &capability_groups,
                     )
+                } else {
+                    Ok(())
                 };
             if let Err(error) = verification {
                 // SAFETY: the process was created suspended and remains owned until reaped below.
@@ -765,8 +791,10 @@ fn launch_appcontainer_image(
         unsafe { DeleteProcThreadAttributeList(list) };
         process_result
     })();
-    // SAFETY: ConvertStringSidToSidW allocated `container` for LocalFree.
-    unsafe { LocalFree(container) };
+    if !container.is_null() {
+        // SAFETY: ConvertStringSidToSidW allocated `container` for LocalFree.
+        unsafe { LocalFree(container) };
+    }
     for sid in capability_sid_ptrs {
         // SAFETY: every capability SID was allocated by ConvertStringSidToSidW.
         unsafe { LocalFree(sid) };
@@ -799,6 +827,7 @@ fn worker_environment(
     workspace_handles: Option<(usize, usize)>,
     egress_handles: Option<(usize, usize)>,
     direct_workspace_root: Option<&std::path::Path>,
+    appcontainer_enabled: bool,
 ) -> io::Result<Vec<u16>> {
     use std::os::windows::ffi::OsStrExt;
 
@@ -831,17 +860,20 @@ fn worker_environment(
     }
     if let Some(root) = direct_workspace_root {
         variables.push(("PICOGENT_WORKER_DIRECT_WORKSPACE".to_owned(), "1".into()));
-        let root = appcontainer_workspace_path(root);
-        variables.push(("NEURUST_WORKSPACE_ROOT".to_owned(), root.into_os_string()));
-        let system_root = std::env::var_os("SystemRoot")
-            .ok_or_else(|| io::Error::other("Windows SystemRoot is unavailable"))?;
-        let system_root = std::path::PathBuf::from(system_root);
-        let search_path = std::env::join_paths([
-            system_root.join("System32"),
-            system_root.join("System32").join("WindowsPowerShell").join("v1.0"),
-        ])
-        .map_err(|error| io::Error::other(format!("cannot construct worker PATH: {error}")))?;
-        variables.push(("Path".to_owned(), search_path));
+        variables.push(("NEURUST_WORKSPACE_ROOT".to_owned(), root.as_os_str().to_owned()));
+        if appcontainer_enabled {
+            let system_root = std::env::var_os("SystemRoot")
+                .ok_or_else(|| io::Error::other("Windows SystemRoot is unavailable"))?;
+            let system_root = std::path::PathBuf::from(system_root);
+            let search_path = std::env::join_paths([
+                system_root.join("System32"),
+                system_root.join("System32").join("WindowsPowerShell").join("v1.0"),
+            ])
+            .map_err(|error| io::Error::other(format!("cannot construct worker PATH: {error}")))?;
+            variables.push(("Path".to_owned(), search_path));
+        } else if let Some(search_path) = std::env::var_os("PATH") {
+            variables.push(("Path".to_owned(), search_path));
+        }
     }
     variables.sort_by_key(|left| left.0.to_ascii_lowercase());
     let mut block = Vec::new();
@@ -1465,7 +1497,7 @@ mod tests {
     fn worker_environment_carries_only_inherited_private_broker_handles() {
         let workspace = tempfile::tempdir().unwrap();
         let environment =
-            worker_environment(workspace.path(), Some((123, 456)), Some((789, 1011)), None)
+            worker_environment(workspace.path(), Some((123, 456)), Some((789, 1011)), None, true)
                 .unwrap();
         let decoded = String::from_utf16_lossy(&environment);
         assert!(decoded.contains("PICOGENT_EGRESS_READ_HANDLE=789"));
@@ -1481,7 +1513,7 @@ mod tests {
         let scratch = tempfile::tempdir().unwrap();
         let workspace = tempfile::tempdir().unwrap();
         let environment =
-            worker_environment(scratch.path(), None, None, Some(workspace.path())).unwrap();
+            worker_environment(scratch.path(), None, None, Some(workspace.path()), true).unwrap();
         let decoded = String::from_utf16_lossy(&environment);
         assert!(decoded.contains("PICOGENT_WORKER_DIRECT_WORKSPACE=1"));
         assert!(
@@ -1499,6 +1531,20 @@ mod tests {
         )));
         assert!(!decoded.contains("NEURUST_WORKSPACE_ROOT=\\\\?\\"));
         assert!(!decoded.contains("PICOGENT_WORKER_WORKSPACE_REQUEST_HANDLE="));
+    }
+
+    #[test]
+    fn off_worker_environment_keeps_host_path_and_workspace_path() {
+        let scratch = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let environment =
+            worker_environment(scratch.path(), None, None, Some(workspace.path()), false).unwrap();
+        let decoded = String::from_utf16_lossy(&environment);
+        let path = std::env::var("PATH").expect("PATH");
+        assert!(decoded.contains(&format!("Path={path}")));
+        assert!(
+            decoded.contains(&format!("NEURUST_WORKSPACE_ROOT={}", workspace.path().display()))
+        );
     }
 
     #[test]
@@ -1877,6 +1923,28 @@ mod tests {
     }
 
     #[test]
+    fn off_worker_starts_without_an_appcontainer_profile_and_keeps_job_limits() {
+        let workspace = tempfile::tempdir().expect("workspace directory");
+        let worker = spawn_worker_for_image(WindowsWorkerLaunch {
+            sandbox_mode: WorkerSandboxMode::Off,
+            image: std::env::current_exe().expect("test executable"),
+            sid: String::new(),
+            workspace: workspace.path().to_path_buf(),
+            access: neurust::tool::worker::WorkspaceAccess::None,
+            scratch: workspace.path().to_path_buf(),
+            egress_broker: false,
+            network_scope: Some(neurust::permission::NetworkScope::Unrestricted),
+            entrypoint: WorkerEntrypoint::Standard,
+            memory_bytes: 256 * 1024 * 1024,
+            process_count: 1,
+            workspace_isolation: WorkspaceIsolation::Brokered,
+        })
+        .expect("start an Off worker without registering an AppContainer profile");
+
+        worker.terminate_and_reap().expect("terminate the job-limited worker");
+    }
+
+    #[test]
     fn appcontainer_network_capabilities_match_each_selected_scope() {
         use windows_sys::Win32::Security::{
             FreeSid,
@@ -1918,6 +1986,7 @@ mod tests {
             neurust::permission::NetworkScope::Unrestricted,
         ] {
             let worker = spawn_worker_for_image(WindowsWorkerLaunch {
+                sandbox_mode: WorkerSandboxMode::AppContainer,
                 image: image.clone(),
                 sid: sid.clone(),
                 workspace: workspace.path().to_path_buf(),
@@ -1983,6 +2052,7 @@ mod tests {
         assert!(grant.status.success(), "{}", String::from_utf8_lossy(&grant.stderr));
 
         let mut worker = spawn_worker_for_image(WindowsWorkerLaunch {
+            sandbox_mode: WorkerSandboxMode::AppContainer,
             image: std::env::current_exe().expect("test executable"),
             sid,
             workspace: workspace.path().to_path_buf(),

@@ -4447,6 +4447,10 @@ fn sandbox_mode_notice(
             "For Linux worker routes, Off runs the {} worker as the daemon user. It needs delegated cgroup v2; memory/PID limits, timeouts, output caps, and process-tree cleanup remain. The worker can access the daemon user's host files and network, so tool-level workspace, secret, and hard-link checks are not a security boundary. MCP Off is unavailable.",
             capability.as_key()
         ),
+        SandboxMode::Off if cfg!(windows) => format!(
+            "On Windows, Off runs the {} worker as the daemon user without AppContainer. Job Object memory/PID limits, timeouts, output caps, and process-tree cleanup remain. The worker can access the daemon user's host files and network, so tool-level workspace, secret, and hard-link checks are not a security boundary.",
+            capability.as_key()
+        ),
         SandboxMode::Off => format!(
             "Off mode disables OS sandbox controls for {}. Only remaining daemon-side limits apply, and this backend may not implement an unsandboxed route.",
             capability.as_key()
@@ -4671,6 +4675,17 @@ mod sandbox_mode_command_tests {
             let notice = sandbox_mode_notice(SandboxCapability::Shell, SandboxMode::Off);
             assert!(notice.contains("as the daemon user"));
             assert!(notice.contains("delegated cgroup v2"));
+            assert!(notice.contains("host files and network"));
+            assert!(notice.contains("not a security boundary"));
+        }
+    }
+
+    #[test]
+    fn windows_off_notice_discloses_daemon_user_access_and_retained_limits() {
+        if cfg!(windows) {
+            let notice = sandbox_mode_notice(SandboxCapability::Shell, SandboxMode::Off);
+            assert!(notice.contains("without AppContainer"));
+            assert!(notice.contains("Job Object memory/PID limits"));
             assert!(notice.contains("host files and network"));
             assert!(notice.contains("not a security boundary"));
         }
