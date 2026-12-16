@@ -611,6 +611,10 @@ pub fn tool_access_policy(task: &TaskDefinition) -> neurust::permission::ToolAcc
                     neurust::permission::SandboxSelection {
                         mode: selection.mode.to_neurust(),
                         acknowledged: selection.acknowledged,
+                        network_scope: selection
+                            .network_scope
+                            .map(crate::security_policy::NetworkScope::to_neurust),
+                        network_scope_acknowledged: selection.network_scope_acknowledged,
                     },
                 )
             })
@@ -893,6 +897,7 @@ overdue = "within_grace"
             crate::security_policy::SandboxSelection {
                 mode: crate::security_policy::SandboxMode::Minimal,
                 acknowledged: true,
+                ..Default::default()
             },
         );
         let policy = tool_access_policy(&task);

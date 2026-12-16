@@ -1219,12 +1219,10 @@ impl DaemonState {
         candidate: &crate::scheduled_tasks::TaskFile,
     ) -> Result<(), String> {
         for task in candidate.tasks.iter().filter(|task| task.enabled) {
-            if task
-                .policy
-                .sandbox_modes
-                .values()
-                .all(|selection| selection.mode == crate::security_policy::SandboxMode::Secure)
-            {
+            if task.policy.sandbox_modes.values().all(|selection| {
+                selection.mode == crate::security_policy::SandboxMode::Secure
+                    && selection.network_scope.is_none()
+            }) {
                 continue;
             }
             let workspace = canonical_workspace_path(&task.workspace)?;
@@ -4010,6 +4008,10 @@ async fn session_sandbox_modes_in_daemon(
                     neurust::permission::SandboxSelection {
                         mode: selection.mode.to_neurust(),
                         acknowledged: selection.acknowledged,
+                        network_scope: selection
+                            .network_scope
+                            .map(crate::security_policy::NetworkScope::to_neurust),
+                        network_scope_acknowledged: selection.network_scope_acknowledged,
                     },
                 )
             })
@@ -4048,6 +4050,21 @@ async fn session_sandbox_modes_in_daemon(
                         }
                     },
                     acknowledged: selection.acknowledged,
+                    network_scope: selection.network_scope.map(|scope| match scope {
+                        neurust::permission::NetworkScope::BrokeredDestinations => {
+                            crate::security_policy::NetworkScope::BrokeredDestinations
+                        }
+                        neurust::permission::NetworkScope::DirectPublic => {
+                            crate::security_policy::NetworkScope::DirectPublic
+                        }
+                        neurust::permission::NetworkScope::PrivateOnly => {
+                            crate::security_policy::NetworkScope::PrivateOnly
+                        }
+                        neurust::permission::NetworkScope::Unrestricted => {
+                            crate::security_policy::NetworkScope::Unrestricted
+                        }
+                    }),
+                    network_scope_acknowledged: selection.network_scope_acknowledged,
                 },
             ))
         })

@@ -33,7 +33,9 @@ impl SandboxCapability {
 
 /// Relative strength of the isolation requested for one capability.
 /// Declaration order is used only to intersect administrator ceilings.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize, Serialize,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum SandboxMode {
     #[default]
@@ -62,16 +64,55 @@ impl SandboxMode {
     }
 }
 
+/// Network scope selected independently of a capability's OS sandbox mode.
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize, Serialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum NetworkScope {
+    #[default]
+    BrokeredDestinations,
+    DirectPublic,
+    PrivateOnly,
+    Unrestricted,
+}
+
+impl NetworkScope {
+    #[must_use]
+    pub const fn as_key(self) -> &'static str {
+        match self {
+            Self::BrokeredDestinations => "brokered_destinations",
+            Self::DirectPublic => "direct_public",
+            Self::PrivateOnly => "private_only",
+            Self::Unrestricted => "unrestricted",
+        }
+    }
+
+    #[must_use]
+    pub const fn to_neurust(self) -> neurust::permission::NetworkScope {
+        match self {
+            Self::BrokeredDestinations => neurust::permission::NetworkScope::BrokeredDestinations,
+            Self::DirectPublic => neurust::permission::NetworkScope::DirectPublic,
+            Self::PrivateOnly => neurust::permission::NetworkScope::PrivateOnly,
+            Self::Unrestricted => neurust::permission::NetworkScope::Unrestricted,
+        }
+    }
+}
+
 /// A session or task's durable mode choice for one capability.
 ///
 /// Weaker modes require an explicit acknowledgement at the host boundary;
 /// this value alone does not grant unavailable controls to a sandbox backend.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct SandboxSelection {
     pub mode: SandboxMode,
     #[serde(default)]
     pub acknowledged: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network_scope: Option<NetworkScope>,
+    #[serde(default)]
+    pub network_scope_acknowledged: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
@@ -104,6 +145,10 @@ pub struct SystemSecurityPolicy {
     /// no additional ceiling; `secure` forbids a weaker session/task choice.
     #[serde(default)]
     pub sandbox_mode_max: Option<BTreeMap<SandboxCapability, SandboxMode>>,
+    /// Allowed network scopes per capability. Missing capabilities have no
+    /// additional ceiling; an empty list denies every scope for that capability.
+    #[serde(default)]
+    pub network_scope_allow: Option<BTreeMap<SandboxCapability, Vec<NetworkScope>>>,
 }
 
 impl SystemSecurityPolicy {
@@ -196,6 +241,10 @@ impl SystemSecurityPolicy {
                 &self.sandbox_mode_max,
                 &other.sandbox_mode_max,
             ),
+            network_scope_allow: intersect_network_scope_allow(
+                &self.network_scope_allow,
+                &other.network_scope_allow,
+            ),
         }
     }
 
@@ -257,6 +306,17 @@ impl SystemSecurityPolicy {
                     .into(),
             );
         }
+        if let Some(network_scope_allow) = &self.network_scope_allow {
+            for (capability, scopes) in network_scope_allow {
+                let unique = scopes.iter().copied().collect::<std::collections::HashSet<_>>();
+                if unique.len() != scopes.len() {
+                    return Err(format!(
+                        "security.network_scope_allow for {:?} contains a duplicate scope",
+                        capability
+                    ));
+                }
+            }
+        }
         Ok(())
     }
 
@@ -278,6 +338,18 @@ impl SystemSecurityPolicy {
             .is_none_or(|maximum| requested <= *maximum)
     }
 
+    #[must_use]
+    pub fn allows_network_scope(
+        &self,
+        capability: SandboxCapability,
+        requested: NetworkScope,
+    ) -> bool {
+        self.network_scope_allow
+            .as_ref()
+            .and_then(|ceilings| ceilings.get(&capability))
+            .is_none_or(|scopes| scopes.contains(&requested))
+    }
+
     /// Validate a session or task mode choice against its acknowledgement and
     /// the effective system and user ceilings.
     pub fn validate_sandbox_selection(
@@ -296,6 +368,23 @@ impl SystemSecurityPolicy {
                 "system or user policy does not allow the {:?} sandbox mode for {:?}",
                 selection.mode, capability
             ));
+        }
+        if let Some(network_scope) = selection.network_scope {
+            if network_scope == NetworkScope::Unrestricted && !selection.network_scope_acknowledged
+            {
+                return Err(format!(
+                    "selecting unrestricted network scope for {:?} requires explicit acknowledgement",
+                    capability
+                ));
+            }
+            if !self.allows_network_scope(capability, network_scope) {
+                return Err(format!(
+                    "system or user policy does not allow {:?} network scope for {:?}",
+                    network_scope, capability
+                ));
+            }
+        } else if selection.network_scope_acknowledged {
+            return Err("network-scope acknowledgement has no selected scope".into());
         }
         Ok(())
     }
@@ -362,7 +451,43 @@ impl SystemSecurityPolicy {
                     .map(|(capability, mode)| (capability.as_key().to_owned(), mode.to_neurust()))
                     .collect()
             }),
+            network_scope_allow: self.network_scope_allow.as_ref().map(|ceilings| {
+                ceilings
+                    .iter()
+                    .map(|(capability, scopes)| {
+                        (
+                            capability.as_key().to_owned(),
+                            scopes.iter().copied().map(NetworkScope::to_neurust).collect(),
+                        )
+                    })
+                    .collect()
+            }),
         }
+    }
+}
+
+fn intersect_network_scope_allow(
+    left: &Option<BTreeMap<SandboxCapability, Vec<NetworkScope>>>,
+    right: &Option<BTreeMap<SandboxCapability, Vec<NetworkScope>>>,
+) -> Option<BTreeMap<SandboxCapability, Vec<NetworkScope>>> {
+    match (left, right) {
+        (Some(left), Some(right)) => Some(
+            left.iter()
+                .filter_map(|(capability, left_scopes)| {
+                    let right_scopes = right.get(capability)?;
+                    Some((
+                        *capability,
+                        left_scopes
+                            .iter()
+                            .copied()
+                            .filter(|scope| right_scopes.contains(scope))
+                            .collect(),
+                    ))
+                })
+                .collect(),
+        ),
+        (Some(scopes), None) | (None, Some(scopes)) => Some(scopes.clone()),
+        (None, None) => None,
     }
 }
 
@@ -413,7 +538,8 @@ fn valid_host(host: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        MinimumSandbox, SandboxCapability, SandboxMode, SandboxSelection, SystemSecurityPolicy,
+        MinimumSandbox, NetworkScope, SandboxCapability, SandboxMode, SandboxSelection,
+        SystemSecurityPolicy,
     };
     use neurust::tool::NetworkDestination;
 
@@ -561,7 +687,11 @@ mod tests {
             policy
                 .validate_sandbox_selection(
                     SandboxCapability::Shell,
-                    SandboxSelection { mode: SandboxMode::Minimal, acknowledged: false },
+                    SandboxSelection {
+                        mode: SandboxMode::Minimal,
+                        acknowledged: false,
+                        ..Default::default()
+                    },
                 )
                 .is_err()
         );
@@ -569,7 +699,11 @@ mod tests {
             policy
                 .validate_sandbox_selection(
                     SandboxCapability::Shell,
-                    SandboxSelection { mode: SandboxMode::Minimal, acknowledged: true },
+                    SandboxSelection {
+                        mode: SandboxMode::Minimal,
+                        acknowledged: true,
+                        ..Default::default()
+                    },
                 )
                 .is_ok()
         );
@@ -577,7 +711,11 @@ mod tests {
             policy
                 .validate_sandbox_selection(
                     SandboxCapability::Browser,
-                    SandboxSelection { mode: SandboxMode::Minimal, acknowledged: true },
+                    SandboxSelection {
+                        mode: SandboxMode::Minimal,
+                        acknowledged: true,
+                        ..Default::default()
+                    },
                 )
                 .is_err()
         );
@@ -585,7 +723,69 @@ mod tests {
             policy
                 .validate_sandbox_selection(
                     SandboxCapability::Browser,
-                    SandboxSelection { mode: SandboxMode::Secure, acknowledged: false },
+                    SandboxSelection {
+                        mode: SandboxMode::Secure,
+                        acknowledged: false,
+                        ..Default::default()
+                    },
+                )
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn browser_network_scopes_are_capped_and_unrestricted_requires_acknowledgement() {
+        let policy = SystemSecurityPolicy::from_config(&config(
+            "[security.network_scope_allow]\nbrowser = ['brokered_destinations', 'direct_public', 'private_only']\n",
+        ))
+        .unwrap();
+
+        for scope in [
+            NetworkScope::BrokeredDestinations,
+            NetworkScope::DirectPublic,
+            NetworkScope::PrivateOnly,
+        ] {
+            assert!(
+                policy
+                    .validate_sandbox_selection(
+                        SandboxCapability::Browser,
+                        SandboxSelection { network_scope: Some(scope), ..Default::default() },
+                    )
+                    .is_ok()
+            );
+        }
+        assert!(
+            policy
+                .validate_sandbox_selection(
+                    SandboxCapability::Browser,
+                    SandboxSelection {
+                        network_scope: Some(NetworkScope::Unrestricted),
+                        network_scope_acknowledged: true,
+                        ..Default::default()
+                    },
+                )
+                .is_err()
+        );
+        assert!(
+            SystemSecurityPolicy::default()
+                .validate_sandbox_selection(
+                    SandboxCapability::Browser,
+                    SandboxSelection {
+                        network_scope: Some(NetworkScope::Unrestricted),
+                        ..Default::default()
+                    },
+                )
+                .is_err()
+        );
+        assert!(
+            SystemSecurityPolicy::default()
+                .validate_sandbox_selection(
+                    SandboxCapability::Browser,
+                    SandboxSelection {
+                        network_scope: Some(NetworkScope::Unrestricted),
+                        network_scope_acknowledged: true,
+                        ..Default::default()
+                    },
                 )
                 .is_ok()
         );

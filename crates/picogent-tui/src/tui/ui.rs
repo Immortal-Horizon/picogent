@@ -1947,6 +1947,7 @@ pub fn palette_entries() -> Vec<(&'static str, &'static str)> {
         ("/sessions", "switch session"),
         ("/shell-egress", "view or set this session's interactive shell host:port allowlist"),
         ("/sandbox-mode", "view or set this session's sandbox mode per capability"),
+        ("/browser-network-mode", "set this session's browser network scope"),
         ("/rename", "rename this session"),
         ("/fork", "copy this session and switch to the copy"),
         ("/checkpoint", "save tracked edits and untracked files as a workspace snapshot"),

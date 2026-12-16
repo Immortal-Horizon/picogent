@@ -80,6 +80,16 @@ async fn run_browser_request(
     if request.capabilities.sandbox_mode == neurust::permission::SandboxMode::Off {
         return Err((WorkerFailureKind::Setup, "browser worker requires an OS sandbox".into()));
     }
+    if request
+        .capabilities
+        .network_scope
+        .is_some_and(|scope| scope != neurust::permission::NetworkScope::BrokeredDestinations)
+    {
+        return Err((
+            WorkerFailureKind::Setup,
+            "this browser backend currently supports only brokered_destinations; direct network scopes fail closed until the backend can enforce them".into(),
+        ));
+    }
 
     let parsed: BrowserInput = serde_json::from_value(request.input.clone()).map_err(|error| {
         (WorkerFailureKind::Setup, format!("browser input is invalid: {error}"))

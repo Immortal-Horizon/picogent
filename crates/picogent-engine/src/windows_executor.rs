@@ -851,6 +851,7 @@ mod tests {
         let capabilities = neurust::tool::worker::CapabilityManifest {
             workspace: WorkspaceAccess::ReadWrite,
             sandbox_mode: neurust::permission::SandboxMode::Secure,
+            network_scope: None,
             workspace_origin: Some(root.clone()),
             external_workspace_roots: Vec::new(),
             sensitive_read_paths: Vec::new(),
@@ -887,6 +888,7 @@ mod tests {
         let capabilities = neurust::tool::worker::CapabilityManifest {
             workspace: WorkspaceAccess::ReadWrite,
             sandbox_mode: neurust::permission::SandboxMode::Secure,
+            network_scope: None,
             workspace_origin: Some(PathBuf::from(r"C:\work")),
             external_workspace_roots: Vec::new(),
             sensitive_read_paths: Vec::new(),
