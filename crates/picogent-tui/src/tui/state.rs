@@ -733,6 +733,7 @@ pub struct App {
     /// Text filter for the session picker. `/` enables typing into it.
     pub session_filter: String,
     pub session_filtering: bool,
+    pub session_tree: bool,
     pub session_id: Option<String>,
     /// Cached undo availability for the open transcript, refreshed on load.
     can_undo: bool,
@@ -1367,9 +1368,48 @@ fn session_matches_filter(session: &neurust_store::Session, query: &str) -> bool
         || session.agent_id.as_deref().unwrap_or_default().to_lowercase().contains(&query)
 }
 
+fn session_tree_order(sessions: &[neurust_store::Session]) -> Vec<(usize, usize)> {
+    use std::collections::{HashMap, HashSet};
+
+    let indexes: HashMap<&str, usize> =
+        sessions.iter().enumerate().map(|(index, session)| (session.id.as_str(), index)).collect();
+    let mut children = HashMap::<usize, Vec<usize>>::new();
+    let mut roots = Vec::new();
+    for (index, session) in sessions.iter().enumerate() {
+        match session.forked_from.as_deref().and_then(|parent| indexes.get(parent).copied()) {
+            Some(parent) if parent != index => children.entry(parent).or_default().push(index),
+            _ => roots.push(index),
+        }
+    }
+    let newest_first =
+        |left: &usize, right: &usize| sessions[*right].updated_at.cmp(&sessions[*left].updated_at);
+    roots.sort_by(newest_first);
+    for siblings in children.values_mut() {
+        siblings.sort_by(newest_first);
+    }
+
+    let mut pending: Vec<(usize, usize)> =
+        roots.into_iter().rev().map(|index| (index, 0)).collect();
+    let mut visited = HashSet::with_capacity(sessions.len());
+    let mut ordered = Vec::with_capacity(sessions.len());
+    while let Some((index, depth)) = pending.pop() {
+        if !visited.insert(index) {
+            continue;
+        }
+        ordered.push((index, depth));
+        if let Some(siblings) = children.get(&index) {
+            pending.extend(siblings.iter().rev().map(|child| (*child, depth.saturating_add(1))));
+        }
+    }
+    ordered.extend(
+        (0..sessions.len()).filter(|index| !visited.contains(index)).map(|index| (index, 0)),
+    );
+    ordered
+}
+
 #[cfg(test)]
 mod session_filter_tests {
-    use super::session_matches_filter;
+    use super::{session_matches_filter, session_tree_order};
 
     #[test]
     fn session_picker_filter_matches_title_id_and_agent_case_insensitively() {
@@ -1388,6 +1428,27 @@ mod session_filter_tests {
         assert!(session_matches_filter(&session, "BUILD"));
         assert!(session_matches_filter(&session, "  "));
         assert!(!session_matches_filter(&session, "missing"));
+    }
+
+    #[test]
+    fn session_tree_groups_forks_under_their_parent_without_losing_orphans() {
+        let sessions: Vec<neurust_store::Session> = serde_json::from_value(serde_json::json!([
+            {"id":"child","forked_from":"root","project_id":"p","created_at":2,"updated_at":8},
+            {"id":"other","project_id":"p","created_at":1,"updated_at":7},
+            {"id":"root","project_id":"p","created_at":1,"updated_at":6},
+            {"id":"grandchild","forked_from":"child","project_id":"p","created_at":3,"updated_at":9},
+            {"id":"orphan","forked_from":"missing","project_id":"p","created_at":4,"updated_at":5}
+        ]))
+        .expect("valid session fixtures");
+
+        let ordered = session_tree_order(&sessions)
+            .into_iter()
+            .map(|(index, depth)| (sessions[index].id.as_str(), depth))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            ordered,
+            vec![("other", 0), ("root", 0), ("child", 1), ("grandchild", 2), ("orphan", 0)]
+        );
     }
 }
 
@@ -1463,6 +1524,7 @@ impl App {
             session_index: 0,
             session_filter: String::new(),
             session_filtering: false,
+            session_tree: false,
             session_id,
             can_undo: false,
             // Taken once here rather than per `/skills`: the picker snapshots the
@@ -2453,22 +2515,57 @@ impl App {
     ///
     /// Refusing says why. A `Tab` that silently does nothing is indistinguishable
     /// from a broken key, and the reason is one config line away.
-    pub fn show_sessions(&mut self) {
+    pub fn show_sessions(&mut self, runtime: &UiRuntime) {
         if self.settings.sidebar == crate::settings::Sidebar::Hidden {
             self.set_status("The session panel is hidden by the sidebar setting.".to_string());
             return;
         }
+        self.session_tree = false;
+        self.load_sessions(runtime, self.settings.sessions);
         self.enter(Mode::Sessions);
+    }
+
+    pub fn show_session_tree(&mut self, runtime: &UiRuntime) {
+        if self.settings.sidebar == crate::settings::Sidebar::Hidden {
+            self.set_status("The session panel is hidden by the sidebar setting.".to_string());
+            return;
+        }
+        self.load_sessions(runtime, 1000);
+        self.session_tree = true;
+        self.session_filter.clear();
+        self.session_filtering = false;
+        self.session_index = 0;
+        self.enter(Mode::Sessions);
+    }
+
+    pub fn toggle_session_tree(&mut self, runtime: &UiRuntime) {
+        self.session_tree = !self.session_tree;
+        if self.session_tree {
+            self.load_sessions(runtime, 1000);
+        } else {
+            self.load_sessions(runtime, self.settings.sessions);
+        }
+        self.session_index = 0;
     }
 
     /// Original session indices visible under the current picker filter.
     #[must_use]
     pub fn visible_session_indices(&self) -> Vec<usize> {
-        self.sessions
-            .iter()
-            .enumerate()
-            .filter(|(_, session)| session_matches_filter(session, &self.session_filter))
-            .map(|(index, _)| index)
+        self.visible_session_entries().into_iter().map(|(index, _)| index).collect()
+    }
+
+    #[must_use]
+    pub fn visible_session_entries(&self) -> Vec<(usize, usize)> {
+        let ordered = if self.session_tree {
+            session_tree_order(&self.sessions)
+        } else {
+            (0..self.sessions.len()).map(|index| (index, 0)).collect()
+        };
+        ordered
+            .into_iter()
+            .filter(|(index, _)| {
+                session_matches_filter(&self.sessions[*index], &self.session_filter)
+            })
             .collect()
     }
 
@@ -3212,7 +3309,8 @@ impl App {
                     self.interrupt(runtime, tokio);
                 }
             }
-            "/sessions" => self.show_sessions(),
+            "/sessions" => self.show_sessions(runtime),
+            "/tree" => self.show_session_tree(runtime),
             "/search" => self.search_sessions(runtime, tokio, argument),
             "/check" => self.start_check(runtime, tokio, argument),
             "/export" => self.start_export(runtime, tokio, argument),

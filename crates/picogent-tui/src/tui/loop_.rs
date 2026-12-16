@@ -501,6 +501,7 @@ fn handle_sessions_key(app: &mut App, runtime: &UiRuntime, key: KeyEvent) {
         }
         KeyCode::Enter => app.open_selected_session(runtime),
         KeyCode::Char('/') => app.session_filtering = true,
+        KeyCode::Char('t') => app.toggle_session_tree(runtime),
         KeyCode::Esc | KeyCode::Tab => app.hide_sessions(),
         _ => {}
     }
@@ -706,7 +707,7 @@ fn handle_transcript_key(
                 app.rows.push(Row::Notice { text: err });
             }
         }
-        KeyCode::Tab => app.show_sessions(),
+        KeyCode::Tab => app.show_sessions(runtime),
         KeyCode::Up if app.composer.is_empty() || app.prompt_history_index.is_some() => {
             app.history_move(-1)
         }

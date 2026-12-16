@@ -1435,14 +1435,19 @@ fn draw_checkpoints(frame: &mut Frame, area: Rect, app: &App, palette: &Palette)
 
 fn draw_sessions(frame: &mut Frame, area: Rect, app: &App, palette: &Palette) {
     let compact = area.width < 52;
-    let visible = app.visible_session_indices();
+    let visible = app.visible_session_entries();
     let items: Vec<ListItem> = visible
         .iter()
         .enumerate()
-        .map(|(index, source_index)| {
+        .map(|(index, (source_index, depth))| {
             let session = &app.sessions[*source_index];
             let selected = index == app.session_index;
             let title = session.title.clone().unwrap_or_else(|| "(untitled)".into());
+            let tree_prefix = if app.session_tree {
+                format!("{}↳ ", "  ".repeat((*depth).min(8)))
+            } else {
+                String::new()
+            };
             let title_style = Style::default()
                 .fg(if selected { palette.accent } else { palette.text })
                 .add_modifier(if selected { Modifier::BOLD } else { Modifier::empty() });
@@ -1455,7 +1460,10 @@ fn draw_sessions(frame: &mut Frame, area: Rect, app: &App, palette: &Palette) {
                             Style::default().fg(palette.accent),
                         ),
                         Span::styled(
-                            truncate(&title, area.width.saturating_sub(5) as usize),
+                            truncate(
+                                &format!("{tree_prefix}{title}"),
+                                area.width.saturating_sub(5) as usize,
+                            ),
                             title_style,
                         ),
                         Span::styled(
@@ -1479,7 +1487,7 @@ fn draw_sessions(frame: &mut Frame, area: Rect, app: &App, palette: &Palette) {
                         format!("{}  ", short(&session.id)),
                         Style::default().fg(palette.muted),
                     ),
-                    Span::styled(title, title_style),
+                    Span::styled(format!("{tree_prefix}{title}"), title_style),
                     Span::styled(
                         format!("  {} in / {} out", session.tokens.input, session.tokens.output),
                         Style::default().fg(palette.muted),
@@ -1494,7 +1502,8 @@ fn draw_sessions(frame: &mut Frame, area: Rect, app: &App, palette: &Palette) {
         .border_style(Style::default().fg(palette.border))
         .title_style(Style::default().fg(palette.muted))
         .title(format!(
-            " sessions {}{} · ↑↓ select · / filter · Enter open · Esc back ",
+            " {}{}{} · ↑↓ select · / filter · t tree/list · Enter open · Esc back ",
+            if app.session_tree { "session tree" } else { "sessions" },
             if app.session_filtering { "filter: " } else { "" },
             app.session_filter
         ));
@@ -2061,6 +2070,7 @@ pub fn palette_entries() -> Vec<(&'static str, &'static str)> {
         ),
         ("/commands", "list the commands you have defined"),
         ("/sessions", "switch session; press / in the picker to filter by title, ID, or agent"),
+        ("/tree", "browse sessions grouped by their fork lineage"),
         ("/search", "search message text and tool output across workspace sessions"),
         ("/check", "run a workspace check command through this session's shell policy"),
         ("/export", "write the current session transcript as Markdown or JSON"),
