@@ -191,13 +191,15 @@ state and tool execution.
 
 The ACP adapter accepts the requested workspace root, text and resource-link
 prompt blocks, daemon permission prompts, and form-based question elicitation
-when the editor advertises that capability. Questions are cancelled with a
-notice for clients that do not support forms. Editors can load existing
-daemon-owned sessions and replay up to 1,000 messages, including tool calls;
+when the editor advertises that capability. Image prompt blocks are stored as
+durable attachments and passed to image-capable providers; invalid or oversized
+payloads are rejected. Questions are cancelled with a notice for clients that
+do not support forms. Editors can load daemon-owned sessions and replay up to
+1,000 messages, including tool calls;
 larger transcripts are rejected instead of silently truncated. Tool starts,
 results, and bounded output are also streamed during prompts. Additional
-workspace roots, client-provided MCP servers, custom system prompts, and image
-blocks are not supported yet; configure workspace policy and MCP through
+workspace roots, client-provided MCP servers, and custom system prompts are not
+supported yet; configure workspace policy and MCP through
 Picogent before connecting an editor.
 
 ### `picogent run`

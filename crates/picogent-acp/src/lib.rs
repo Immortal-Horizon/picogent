@@ -10,6 +10,7 @@ use agent_client_protocol::v1::schema::{
     ToolCallId, ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields, ToolKind,
 };
 use agent_client_protocol::{Agent, Error, Stdio};
+use base64::Engine as _;
 use picogent_client::daemon;
 use serde_json::Value;
 use std::collections::HashMap;
@@ -155,8 +156,8 @@ pub async fn serve() -> Result<(), String> {
                     else {
                         return responder.respond_with_error(Error::invalid_params().data("unknown ACP session"));
                     };
-                    let text = match prompt_text(request.prompt) {
-                        Ok(text) => text,
+                    let input = match prompt_input(request.prompt) {
+                        Ok(input) => input,
                         Err(error) => return responder.respond_with_error(Error::invalid_params().data(error)),
                     };
                     let session_id = request.session_id.to_string();
@@ -166,7 +167,7 @@ pub async fn serve() -> Result<(), String> {
                         let response = run_prompt(
                             &binding,
                             session_id,
-                            text,
+                            input,
                             &prompt_connection,
                             supports_question_forms,
                         )
@@ -358,8 +359,12 @@ fn bounded_acp_text(text: &str) -> String {
     bounded
 }
 
-fn prompt_text(blocks: Vec<ContentBlock>) -> Result<String, String> {
+fn prompt_input(blocks: Vec<ContentBlock>) -> Result<neurust::session::PromptInput, String> {
+    const MAX_IMAGE_BYTES: usize = 16 * 1024 * 1024;
+    const MAX_TOTAL_IMAGE_BYTES: usize = 32 * 1024 * 1024;
     let mut text = String::new();
+    let mut attachments = Vec::new();
+    let mut image_bytes = 0usize;
     for block in blocks {
         match block {
             ContentBlock::Text(block) => text.push_str(&block.text),
@@ -369,23 +374,54 @@ fn prompt_text(blocks: Vec<ContentBlock>) -> Result<String, String> {
                 }
                 text.push_str(&format!("[context resource: {} ({})]", link.name, link.uri));
             }
+            ContentBlock::Image(image) => {
+                if !is_image_mime_type(&image.mime_type) {
+                    return Err("ACP image blocks must use an image MIME type".into());
+                }
+                if image.data.is_empty() || image.data.len() > MAX_IMAGE_BYTES {
+                    return Err("ACP image data is empty or exceeds the 16 MiB limit".into());
+                }
+                let decoded_size = base64::engine::general_purpose::STANDARD
+                    .decode(&image.data)
+                    .map_err(|_| "ACP image data is not valid base64".to_owned())?
+                    .len();
+                image_bytes = image_bytes
+                    .checked_add(decoded_size)
+                    .filter(|size| *size <= MAX_TOTAL_IMAGE_BYTES)
+                    .ok_or_else(|| "ACP prompt images exceed the 32 MiB total limit".to_owned())?;
+                attachments.push(neurust::session::Attachment {
+                    kind: neurust::session::AttachmentKind::Image,
+                    mime: image.mime_type.clone(),
+                    data: format!("data:{};base64,{}", image.mime_type, image.data),
+                    name: None,
+                });
+            }
             _ => {
                 return Err(
-                    "Picogent ACP currently supports text and resource-link prompt blocks".into()
+                    "Picogent ACP supports text, image, and resource-link prompt blocks".into()
                 );
             }
         }
     }
-    if text.trim().is_empty() {
-        return Err("ACP prompt must include text".into());
+    if text.trim().is_empty() && attachments.is_empty() {
+        return Err("ACP prompt must include text or an image".into());
     }
-    Ok(text)
+    Ok(neurust::session::PromptInput { text, attachments, ..Default::default() })
+}
+
+fn is_image_mime_type(value: &str) -> bool {
+    let Some((media_type, subtype)) = value.split_once('/') else {
+        return false;
+    };
+    media_type.eq_ignore_ascii_case("image")
+        && !subtype.is_empty()
+        && subtype.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"!#$&^_.+-".contains(&byte))
 }
 
 async fn run_prompt(
     binding: &SessionBinding,
     acp_session_id: String,
-    text: String,
+    input: neurust::session::PromptInput,
     connection: &ConnectionTo<Client>,
     supports_question_forms: bool,
 ) -> Result<PromptResponse, Error> {
@@ -424,7 +460,7 @@ async fn run_prompt(
         &binding.workspace,
         "terminal",
         &binding.daemon_session,
-        neurust::session::PromptInput::new(text),
+        input,
         false,
     )
     .await
@@ -705,26 +741,50 @@ fn is_terminal_event(event: &Value) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        bounded_acp_text, is_terminal_event, loaded_session_updates, prompt_text,
+        bounded_acp_text, is_terminal_event, loaded_session_updates, prompt_input,
         question_form_request, tool_call_result_update, tool_call_started_update,
     };
-    use agent_client_protocol::v1::schema::{ContentBlock, ResourceLink, TextContent};
+    use agent_client_protocol::v1::schema::{
+        ContentBlock, ImageContent, ResourceLink, TextContent,
+    };
     use serde_json::json;
 
     #[test]
-    fn prompt_text_preserves_text_and_formats_resource_links() {
-        let prompt = prompt_text(vec![
+    fn prompt_input_preserves_text_and_formats_resource_links() {
+        let prompt = prompt_input(vec![
             ContentBlock::Text(TextContent::new("Inspect this")),
             ContentBlock::ResourceLink(ResourceLink::new("notes", "file:///notes.md")),
         ])
         .expect("text and linked context are supported");
-        assert_eq!(prompt, "Inspect this\n[context resource: notes (file:///notes.md)]");
+        assert_eq!(prompt.text, "Inspect this\n[context resource: notes (file:///notes.md)]");
+        assert!(prompt.attachments.is_empty());
     }
 
     #[test]
-    fn prompt_text_rejects_empty_input() {
-        assert!(prompt_text(Vec::new()).is_err());
-        assert!(prompt_text(vec![ContentBlock::Text(TextContent::new("  "))]).is_err());
+    fn prompt_input_accepts_images_and_validates_their_encoding() {
+        let prompt =
+            prompt_input(vec![ContentBlock::Image(ImageContent::new("aGVsbG8=", "image/png"))])
+                .expect("image-only prompt is valid");
+        assert!(prompt.text.is_empty());
+        assert_eq!(prompt.attachments.len(), 1);
+        assert_eq!(prompt.attachments[0].mime, "image/png");
+        assert_eq!(prompt.attachments[0].data, "data:image/png;base64,aGVsbG8=");
+        assert!(prompt_input(Vec::new()).is_err());
+        assert!(prompt_input(vec![ContentBlock::Text(TextContent::new("  "))]).is_err());
+        assert!(
+            prompt_input(vec![ContentBlock::Image(ImageContent::new("bad", "image/png"))]).is_err()
+        );
+        assert!(
+            prompt_input(vec![ContentBlock::Image(ImageContent::new("aGVsbG8=", "text/plain"))])
+                .is_err()
+        );
+        assert!(
+            prompt_input(vec![ContentBlock::Image(ImageContent::new(
+                "aGVsbG8=",
+                "image/png; charset=utf-8",
+            ))])
+            .is_err()
+        );
     }
 
     #[test]
