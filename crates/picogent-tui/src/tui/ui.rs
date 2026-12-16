@@ -1236,6 +1236,14 @@ fn draw_plan(frame: &mut Frame, area: Rect, app: &App, palette: &Palette) {
         .map(|(index, step)| {
             let selected = index == app.plan_index;
             let marker = if step.complete { "[x]" } else { "[ ]" };
+            let dependency_label = if step.depends_on.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    " ← #{}",
+                    step.depends_on.iter().map(usize::to_string).collect::<Vec<_>>().join(", #")
+                )
+            };
             ListItem::new(Line::from(vec![
                 Span::styled(
                     if selected { "› " } else { "  " },
@@ -1246,7 +1254,7 @@ fn draw_plan(frame: &mut Frame, area: Rect, app: &App, palette: &Palette) {
                     Style::default().fg(if step.complete { palette.ok } else { palette.muted }),
                 ),
                 Span::styled(
-                    step.text.clone(),
+                    format!("{}{}", step.text, dependency_label),
                     Style::default()
                         .fg(if selected { palette.accent } else { palette.text })
                         .add_modifier(if selected { Modifier::BOLD } else { Modifier::empty() }),

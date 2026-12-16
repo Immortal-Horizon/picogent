@@ -484,8 +484,11 @@ fn handle_plan_key(app: &mut App, runtime: &UiRuntime, key: KeyEvent) {
         KeyCode::Up => app.move_plan_step(-1),
         KeyCode::Down => app.move_plan_step(1),
         KeyCode::Enter | KeyCode::Char(' ') => {
-            app.toggle_plan_step();
-            app.persist_plan(runtime);
+            if app.toggle_plan_step() {
+                app.persist_plan(runtime);
+            } else {
+                app.set_status("complete the selected step's dependencies first");
+            }
         }
         KeyCode::Esc | KeyCode::Tab => app.close_mode(),
         _ => {}

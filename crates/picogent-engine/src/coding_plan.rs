@@ -21,6 +21,8 @@ pub struct Step {
     pub text: String,
     #[serde(default)]
     pub complete: bool,
+    #[serde(default)]
+    pub depends_on: Vec<usize>,
 }
 
 impl Plan {
@@ -38,12 +40,50 @@ impl Plan {
         {
             return Err(format!("plan steps must contain 1 to {MAX_STEP_CHARS} characters"));
         }
+        for (index, step) in self.steps.iter().enumerate() {
+            let mut seen = std::collections::HashSet::new();
+            for dependency in &step.depends_on {
+                if *dependency == 0 || *dependency > self.steps.len() || *dependency == index + 1 {
+                    return Err(format!("plan step {} has an invalid dependency", index + 1));
+                }
+                if !seen.insert(dependency) {
+                    return Err(format!("plan step {} repeats a dependency", index + 1));
+                }
+                if step.complete && !self.steps[*dependency - 1].complete {
+                    return Err(format!(
+                        "plan step {} is complete while dependency {dependency} is incomplete",
+                        index + 1
+                    ));
+                }
+            }
+        }
+        let mut marks = vec![0; self.steps.len()];
+        for index in 0..self.steps.len() {
+            if has_cycle(index, &self.steps, &mut marks) {
+                return Err("plan dependencies contain a cycle".into());
+            }
+        }
         let encoded = serde_json::to_vec(self).map_err(|error| error.to_string())?;
         if encoded.len() > MAX_PLAN_BYTES {
             return Err(format!("plan exceeds the {MAX_PLAN_BYTES}-byte limit"));
         }
         Ok(())
     }
+}
+
+fn has_cycle(index: usize, steps: &[Step], marks: &mut [u8]) -> bool {
+    match marks[index] {
+        1 => return true,
+        2 => return false,
+        _ => marks[index] = 1,
+    }
+    for dependency in &steps[index].depends_on {
+        if has_cycle(dependency - 1, steps, marks) {
+            return true;
+        }
+    }
+    marks[index] = 2;
+    false
 }
 
 pub(crate) fn key(project: &str, session: &str) -> String {
@@ -58,7 +98,11 @@ mod tests {
     fn accepts_bounded_plan_and_rejects_empty_or_oversized_steps() {
         let plan = Plan {
             task: "add a feature".into(),
-            steps: vec![Step { text: "write code".into(), complete: false }],
+            steps: vec![Step {
+                text: "write code".into(),
+                complete: false,
+                depends_on: Vec::new(),
+            }],
             approved: false,
         };
         assert!(plan.validate().is_ok());
@@ -68,7 +112,11 @@ mod tests {
 
         let oversized = Plan {
             task: "task".into(),
-            steps: vec![Step { text: "x".repeat(MAX_STEP_CHARS + 1), complete: false }],
+            steps: vec![Step {
+                text: "x".repeat(MAX_STEP_CHARS + 1),
+                complete: false,
+                depends_on: Vec::new(),
+            }],
             approved: false,
         };
         assert!(oversized.validate().is_err());
@@ -80,5 +128,37 @@ mod tests {
             serde_json::from_str(r#"{"task":"task","steps":[{"text":"step","complete":false}]}"#)
                 .expect("legacy plan fields remain readable");
         assert!(!plan.approved);
+    }
+
+    #[test]
+    fn plans_reject_invalid_and_cyclic_dependencies() {
+        let invalid = Plan {
+            task: "task".into(),
+            steps: vec![
+                Step { text: "first".into(), complete: false, depends_on: vec![3] },
+                Step { text: "second".into(), complete: false, depends_on: Vec::new() },
+            ],
+            approved: false,
+        };
+        assert!(invalid.validate().is_err());
+        let cycle = Plan {
+            task: "task".into(),
+            steps: vec![
+                Step { text: "first".into(), complete: false, depends_on: vec![2] },
+                Step { text: "second".into(), complete: false, depends_on: vec![1] },
+            ],
+            approved: false,
+        };
+        assert!(cycle.validate().is_err());
+
+        let incomplete_dependency = Plan {
+            task: "task".into(),
+            steps: vec![
+                Step { text: "first".into(), complete: false, depends_on: Vec::new() },
+                Step { text: "second".into(), complete: true, depends_on: vec![1] },
+            ],
+            approved: false,
+        };
+        assert!(incomplete_dependency.validate().is_err());
     }
 }

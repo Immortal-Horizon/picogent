@@ -841,6 +841,10 @@ selected model supports image input.
 | `/theme` | Cycle through color themes for this run. |
 | `/quit` | Leave Picogent. |
 
+Planning steps may mark prerequisites with `(depends on: 1, 2)`. The plan panel
+shows these links and blocks completion until the referenced steps are marked
+complete.
+
 The palette filters on both command names and descriptions, and the command it
 highlights is the command it runs. Those two lists used to be different, which
 is the worst class of bug a picker can have.

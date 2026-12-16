@@ -5951,6 +5951,7 @@ mod tests {
             steps: vec![crate::coding_plan::Step {
                 text: "persist the task list".into(),
                 complete: true,
+                depends_on: Vec::new(),
             }],
             approved: false,
         };

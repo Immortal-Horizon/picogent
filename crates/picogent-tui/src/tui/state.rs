@@ -519,6 +519,7 @@ pub struct CommandExpansionResult {
 pub struct PlanStep {
     pub text: String,
     pub complete: bool,
+    pub depends_on: Vec<usize>,
 }
 
 /// Running totals for one view of a session.
@@ -1241,7 +1242,11 @@ impl App {
                 self.plan_steps = plan
                     .steps
                     .into_iter()
-                    .map(|step| PlanStep { text: step.text, complete: step.complete })
+                    .map(|step| PlanStep {
+                        text: step.text,
+                        complete: step.complete,
+                        depends_on: step.depends_on,
+                    })
                     .collect();
                 self.plan_index = self.plan_index.min(self.plan_steps.len().saturating_sub(1));
             }
@@ -1984,8 +1989,20 @@ impl App {
                     text: "plan response had no numbered steps; the full response is in the transcript".into(),
                 });
             } else {
-                plan_ready = true;
-                self.persist_plan(runtime);
+                match self.current_plan().validate() {
+                    Ok(()) => {
+                        plan_ready = true;
+                        self.persist_plan(runtime);
+                    }
+                    Err(error) => {
+                        self.plan_steps.clear();
+                        self.push_row(Row::Notice {
+                            text: format!(
+                                "plan response has invalid dependencies and was not saved: {error}"
+                            ),
+                        });
+                    }
+                }
             }
         }
         self.streaming.clear();
@@ -3020,15 +3037,38 @@ impl App {
             .clamp(0, self.plan_steps.len() as isize - 1) as usize;
     }
 
-    pub fn toggle_plan_step(&mut self) {
+    pub fn toggle_plan_step(&mut self) -> bool {
+        let Some(step) = self.plan_steps.get(self.plan_index) else { return false };
+        if !step.complete
+            && step.depends_on.iter().any(|dependency| {
+                self.plan_steps.get(dependency.saturating_sub(1)).is_none_or(|step| !step.complete)
+            })
+        {
+            return false;
+        }
         if let Some(step) = self.plan_steps.get_mut(self.plan_index) {
             step.complete = !step.complete;
+            true
+        } else {
+            false
         }
     }
 
     pub fn persist_plan(&mut self, runtime: &UiRuntime) {
         let Some(session_id) = self.session_id.as_deref() else { return };
-        let plan = crate::coding_plan::Plan {
+        let plan = self.current_plan();
+        if let Err(error) = self.tokio.block_on(crate::daemon::set_session_plan(
+            &runtime.cwd,
+            "terminal",
+            session_id,
+            &plan,
+        )) {
+            self.push_row(Row::Notice { text: format!("could not save session plan: {error}") });
+        }
+    }
+
+    fn current_plan(&self) -> crate::coding_plan::Plan {
+        crate::coding_plan::Plan {
             task: self.plan_task.clone(),
             approved: self.plan_approved,
             steps: self
@@ -3037,16 +3077,9 @@ impl App {
                 .map(|step| crate::coding_plan::Step {
                     text: step.text.clone(),
                     complete: step.complete,
+                    depends_on: step.depends_on.clone(),
                 })
                 .collect(),
-        };
-        if let Err(error) = self.tokio.block_on(crate::daemon::set_session_plan(
-            &runtime.cwd,
-            "terminal",
-            session_id,
-            &plan,
-        )) {
-            self.push_row(Row::Notice { text: format!("could not save session plan: {error}") });
         }
     }
 
@@ -3245,7 +3278,10 @@ impl App {
         self.plan_task = task.trim().to_string();
         self.plan_approved = false;
         self.plan_active = true;
-        self.composer = task.trim().to_string();
+        self.composer = format!(
+            "Create a concise numbered implementation plan for this task: {}\n\nUse one step per line. Mark dependencies with `(depends on: 1, 2)` using one-based step numbers when order matters.",
+            task.trim()
+        );
         self.composer_cursor = self.composer.len();
         self.submit(runtime, tokio);
     }
@@ -3266,7 +3302,21 @@ impl App {
                 .iter()
                 .enumerate()
                 .filter(|(_, step)| !step.complete)
-                .map(|(index, step)| format!("{}. {}", index + 1, step.text))
+                .map(|(index, step)| {
+                    let dependencies = if step.depends_on.is_empty() {
+                        String::new()
+                    } else {
+                        format!(
+                            " (depends on: {})",
+                            step.depends_on
+                                .iter()
+                                .map(usize::to_string)
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        )
+                    };
+                    format!("{}. {}{}", index + 1, step.text, dependencies)
+                })
                 .collect::<Vec<_>>();
             if remaining.is_empty() {
                 self.push_row(Row::Notice { text: "all saved plan steps are complete".into() });
@@ -4862,9 +4912,26 @@ fn parse_plan_steps(text: &str) -> Vec<PlanStep> {
                 return None;
             };
             body = body.trim();
-            (!body.is_empty()).then(|| PlanStep { text: body.to_string(), complete })
+            let (body, depends_on) = parse_step_dependencies(body);
+            (!body.is_empty()).then(|| PlanStep { text: body.to_string(), complete, depends_on })
         })
         .collect()
+}
+
+fn parse_step_dependencies(body: &str) -> (&str, Vec<usize>) {
+    let Some((text, suffix)) = body.rsplit_once(" (depends on: ") else {
+        return (body, Vec::new());
+    };
+    let Some(dependencies) = suffix.strip_suffix(')') else { return (body, Vec::new()) };
+    let dependencies = dependencies
+        .split(',')
+        .map(str::trim)
+        .map(str::parse::<usize>)
+        .collect::<Result<Vec<_>, _>>();
+    match dependencies {
+        Ok(dependencies) if !dependencies.is_empty() => (text.trim_end(), dependencies),
+        _ => (body, Vec::new()),
+    }
 }
 
 fn status_text(status: Option<neurust_store::ToolStatus>) -> String {
@@ -4890,7 +4957,7 @@ fn first_line(text: &str) -> String {
 
 #[cfg(test)]
 mod mode_tests {
-    use super::{Confirm, ConfirmKind, DiffOverlay, MessageMenu, Mode, ModeKind};
+    use super::{Confirm, ConfirmKind, DiffOverlay, MessageMenu, Mode, ModeKind, parse_plan_steps};
     use crate::tui::jobs::OutputView;
 
     /// Every variant, in the order the enum declares them.
@@ -5032,5 +5099,13 @@ mod mode_tests {
     fn the_default_mode_is_the_transcript() {
         assert!(Mode::default().is(ModeKind::Transcript));
         assert!(Mode::default().is_transcript());
+    }
+
+    #[test]
+    fn plan_parser_keeps_one_based_dependencies_and_strips_the_annotation() {
+        let steps = parse_plan_steps("1. inspect\n2. implement (depends on: 1)");
+        assert_eq!(steps.len(), 2);
+        assert_eq!(steps[1].text, "implement");
+        assert_eq!(steps[1].depends_on, vec![1]);
     }
 }
