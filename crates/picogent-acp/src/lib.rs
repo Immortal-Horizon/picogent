@@ -1,8 +1,9 @@
 use agent_client_protocol::Client;
 use agent_client_protocol::v1::ConnectionTo;
 use agent_client_protocol::v1::schema::{
-    AgentCapabilities, CancelNotification, ContentBlock, ContentChunk, InitializeRequest,
-    InitializeResponse, NewSessionRequest, NewSessionResponse, PermissionOption,
+    AgentCapabilities, CancelNotification, ContentBlock, ContentChunk, CreateElicitationRequest,
+    ElicitationAction, ElicitationFormMode, ElicitationSchema, ElicitationSessionScope,
+    InitializeRequest, InitializeResponse, NewSessionRequest, NewSessionResponse, PermissionOption,
     PermissionOptionKind, PromptRequest, PromptResponse, RequestPermissionOutcome,
     RequestPermissionRequest, SelectedPermissionOutcome, SessionNotification, SessionUpdate,
     StopReason, TextContent, ToolCallId, ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields,
@@ -13,6 +14,7 @@ use picogent_client::daemon;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 #[derive(Clone)]
@@ -26,13 +28,25 @@ type Sessions = Arc<Mutex<HashMap<String, SessionBinding>>>;
 /// Serve ACP over stdin/stdout. Agent execution remains in the Picogent daemon.
 pub async fn serve() -> Result<(), String> {
     let sessions: Sessions = Arc::default();
+    let supports_question_forms = Arc::new(AtomicBool::new(false));
     Agent
         .v1()
         .name("picogent")
         .on_receive_request(
-            async move |request: InitializeRequest, responder, _connection| {
+            {
+                let supports_question_forms = supports_question_forms.clone();
+                async move |request: InitializeRequest, responder, _connection| {
+                    supports_question_forms.store(
+                        request
+                            .client_capabilities
+                            .elicitation
+                            .as_ref()
+                            .is_some_and(|elicitation| elicitation.supports_form()),
+                        Ordering::Release,
+                    );
                 responder.respond(InitializeResponse::new(request.protocol_version)
                     .agent_capabilities(AgentCapabilities::new()))
+                }
             },
             agent_client_protocol::on_receive_request!(),
         )
@@ -77,6 +91,7 @@ pub async fn serve() -> Result<(), String> {
         .on_receive_request(
             {
                 let sessions = sessions.clone();
+                let supports_question_forms = supports_question_forms.clone();
                 async move |request: PromptRequest, responder, connection: ConnectionTo<Client>| {
                     let Some(binding) = sessions
                         .lock()
@@ -92,9 +107,16 @@ pub async fn serve() -> Result<(), String> {
                     };
                     let session_id = request.session_id.to_string();
                     let prompt_connection = connection.clone();
+                    let supports_question_forms = supports_question_forms.load(Ordering::Acquire);
                     let spawn = connection.spawn(async move {
-                        let response =
-                            run_prompt(&binding, session_id, text, &prompt_connection).await;
+                        let response = run_prompt(
+                            &binding,
+                            session_id,
+                            text,
+                            &prompt_connection,
+                            supports_question_forms,
+                        )
+                        .await;
                         responder.respond_with_result(response)
                     });
                     spawn?;
@@ -167,6 +189,7 @@ async fn run_prompt(
     acp_session_id: String,
     text: String,
     connection: &ConnectionTo<Client>,
+    supports_question_forms: bool,
 ) -> Result<PromptResponse, Error> {
     let after = daemon::session_cursor(&binding.workspace, &binding.daemon_session)
         .await
@@ -255,28 +278,37 @@ async fn run_prompt(
             }
             neurust::bus::kind::QUESTION_ASKED => {
                 let data = event.get("data").cloned().unwrap_or(Value::Null);
-                if let Some(questions) = data.get("questions").and_then(Value::as_array) {
-                    for question in questions {
-                        if let Some(id) = question.get("id").and_then(Value::as_str) {
-                            let _ = daemon::answer_interaction(
-                                &binding.workspace,
-                                id,
-                                daemon::InteractionAnswer::Cancelled,
-                            )
-                            .await;
-                        }
-                    }
+                let interaction_id = data.get("id").and_then(Value::as_str).unwrap_or_default();
+                if interaction_id.is_empty() {
+                    return Err(Error::internal_error().data("question event omitted its id"));
                 }
-                connection
-                    .send_notification(SessionNotification::new(
-                        acp_session_id.clone(),
-                        SessionUpdate::AgentMessageChunk(ContentChunk::new(
-                            ContentBlock::Text(TextContent::new(
-                                "Picogent question dialogs are unavailable in this ACP client; the question was cancelled.",
+                let answers = if supports_question_forms {
+                    request_question_answers(connection, &acp_session_id, &data).await?
+                } else {
+                    None
+                };
+                let question_cancelled = answers.is_none();
+                let outcome = answers.map_or(daemon::InteractionAnswer::Cancelled, |answers| {
+                    daemon::InteractionAnswer::Answered { answers }
+                });
+                daemon::answer_interaction(&binding.workspace, interaction_id, outcome)
+                    .await
+                    .map_err(|error| Error::internal_error().data(error))?;
+                if !supports_question_forms || question_cancelled {
+                    let reason = if supports_question_forms {
+                        "The ACP question was cancelled."
+                    } else {
+                        "This ACP client does not support form elicitation; the question was cancelled."
+                    };
+                    connection
+                        .send_notification(SessionNotification::new(
+                            acp_session_id.clone(),
+                            SessionUpdate::AgentMessageChunk(ContentChunk::new(
+                                ContentBlock::Text(TextContent::new(reason)),
                             )),
-                        )),
-                    ))
-                    .map_err(|error| Error::internal_error().data(error.to_string()))?;
+                        ))
+                        .map_err(|error| Error::internal_error().data(error.to_string()))?;
+                }
             }
             neurust::bus::kind::SESSION_EXECUTION_INTERRUPTED => {
                 stop_reason = StopReason::Cancelled
@@ -293,6 +325,123 @@ async fn run_prompt(
         Ok(Err(error)) => Err(Error::internal_error().data(error)),
         Err(error) => Err(Error::internal_error().data(error.to_string())),
     }
+}
+
+async fn request_question_answers(
+    connection: &ConnectionTo<Client>,
+    session_id: &str,
+    data: &Value,
+) -> Result<Option<Vec<String>>, Error> {
+    let Some(questions) = data.get("questions").and_then(Value::as_array) else {
+        return Ok(None);
+    };
+    if questions.is_empty() {
+        return Ok(None);
+    }
+    let (request, fields) = question_form_request(session_id, questions)?;
+    let response = connection.send_request(request).block_task().await?;
+    let ElicitationAction::Accept(accepted) = response.action else {
+        return Ok(None);
+    };
+    let content = accepted.content.unwrap_or_default();
+    let mut answers = Vec::new();
+    for (key, multiple) in fields {
+        let Some(value) = content.get(&key) else {
+            continue;
+        };
+        let value = match value {
+            agent_client_protocol::v1::schema::ElicitationContentValue::String(value) => {
+                value.clone()
+            }
+            agent_client_protocol::v1::schema::ElicitationContentValue::StringArray(values) => {
+                values.join("\n")
+            }
+            value => serde_json::to_string(value)
+                .map_err(|error| Error::internal_error().data(error.to_string()))?,
+        };
+        if multiple {
+            answers.extend(
+                value.lines().map(str::trim).filter(|answer| !answer.is_empty()).map(str::to_owned),
+            );
+        } else if !value.trim().is_empty() {
+            answers.push(value);
+        }
+    }
+    if answers.is_empty() { Ok(None) } else { Ok(Some(answers)) }
+}
+
+fn question_form_request(
+    session_id: &str,
+    questions: &[Value],
+) -> Result<(CreateElicitationRequest, Vec<(String, bool)>), Error> {
+    let mut properties = serde_json::Map::new();
+    let mut required = Vec::new();
+    let mut fields = Vec::new();
+    let mut messages = Vec::new();
+    for (index, question) in questions.iter().enumerate() {
+        let key = format!("answer_{}", index + 1);
+        let prompt =
+            question.get("question").and_then(Value::as_str).unwrap_or("Please provide an answer.");
+        let title = question
+            .get("header")
+            .and_then(Value::as_str)
+            .filter(|header| !header.trim().is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("Question {}", index + 1));
+        let multiple = question.get("multiple").and_then(Value::as_bool).unwrap_or(false);
+        let suggestions = question
+            .get("options")
+            .and_then(Value::as_array)
+            .map(|options| {
+                options
+                    .iter()
+                    .filter_map(|option| {
+                        let label = option.get("label")?.as_str()?;
+                        let description = option.get("description").and_then(Value::as_str);
+                        Some(match description {
+                            Some(description) if !description.is_empty() => {
+                                format!("{label} — {description}")
+                            }
+                            _ => label.to_owned(),
+                        })
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        let description = if multiple {
+            format!("{prompt} Enter multiple answers on separate lines.")
+        } else {
+            prompt.to_owned()
+        };
+        let description = if suggestions.is_empty() {
+            description
+        } else {
+            format!(
+                "{description} Suggested answers (you may enter another): {}",
+                suggestions.join("; ")
+            )
+        };
+        properties.insert(
+            key.clone(),
+            serde_json::json!({"type": "string", "title": title, "description": description}),
+        );
+        required.push(key.clone());
+        fields.push((key, multiple));
+        messages.push(format!("{title}: {prompt}"));
+    }
+    let schema: ElicitationSchema = serde_json::from_value(serde_json::json!({
+        "type": "object",
+        "title": "Picogent question",
+        "description": messages.join("\n"),
+        "properties": properties,
+        "required": required,
+    }))
+    .map_err(|error| Error::internal_error().data(error.to_string()))?;
+    let request = CreateElicitationRequest::new(
+        ElicitationFormMode::new(ElicitationSessionScope::new(session_id.to_owned()), schema),
+        messages.join("\n"),
+    );
+    Ok((request, fields))
 }
 
 async fn request_permission(
@@ -341,7 +490,7 @@ fn is_terminal_event(event: &Value) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_terminal_event, prompt_text};
+    use super::{is_terminal_event, prompt_text, question_form_request};
     use agent_client_protocol::v1::schema::{ContentBlock, ResourceLink, TextContent};
     use serde_json::json;
 
@@ -367,5 +516,29 @@ mod tests {
         assert!(is_terminal_event(&json!({"type": "session.execution.failed"})));
         assert!(is_terminal_event(&json!({"type": "session.execution.interrupted"})));
         assert!(!is_terminal_event(&json!({"type": "text.delta"})));
+    }
+
+    #[test]
+    fn question_forms_keep_answers_open_ended_and_preserve_multiple_fields() {
+        let (request, fields) = question_form_request(
+            "session-1",
+            &[
+                json!({"header": "Platform", "question": "Where should this run?"}),
+                json!({"question": "Which checks?", "multiple": true}),
+            ],
+        )
+        .expect("valid ACP form");
+        let wire = serde_json::to_value(request).expect("serialize ACP request");
+        assert_eq!(wire["sessionId"], "session-1");
+        assert_eq!(wire["requestedSchema"]["properties"]["answer_1"]["title"], "Platform");
+        assert_eq!(
+            wire["requestedSchema"]["properties"]["answer_1"]["description"],
+            "Where should this run?"
+        );
+        assert_eq!(
+            wire["requestedSchema"]["properties"]["answer_2"]["description"],
+            "Which checks? Enter multiple answers on separate lines."
+        );
+        assert_eq!(fields, vec![("answer_1".into(), false), ("answer_2".into(), true)]);
     }
 }

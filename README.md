@@ -189,11 +189,13 @@ text back to the editor, forwards cancellation, and sends daemon permission
 prompts to the editor for a response. The daemon remains the owner of session
 state and tool execution.
 
-The initial ACP adapter accepts the requested workspace root, text and resource
-link prompt blocks, and daemon permission prompts. Additional workspace roots,
-client-provided MCP servers, custom system prompts, image blocks, question
-dialogs, and session loading are not supported yet; configure workspace policy
-and MCP through Picogent before connecting an editor.
+The ACP adapter accepts the requested workspace root, text and resource-link
+prompt blocks, daemon permission prompts, and form-based question elicitation
+when the editor advertises that capability. Questions are cancelled with a
+notice for clients that do not support forms. Additional workspace roots,
+client-provided MCP servers, custom system prompts, image blocks, and session
+loading are not supported yet; configure workspace policy and MCP through
+Picogent before connecting an editor.
 
 ### `picogent run`
 
