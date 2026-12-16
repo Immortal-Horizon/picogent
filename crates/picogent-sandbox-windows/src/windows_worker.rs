@@ -1877,6 +1877,67 @@ mod tests {
     }
 
     #[test]
+    fn appcontainer_network_capabilities_match_each_selected_scope() {
+        use windows_sys::Win32::Security::{
+            FreeSid,
+            Isolation::{CreateAppContainerProfile, DeleteAppContainerProfile},
+        };
+
+        let workspace = tempfile::tempdir().expect("workspace directory");
+        let name = profile_name(workspace.path()).expect("profile name");
+        let mut profile_sid = ptr::null_mut();
+        // SAFETY: `name` is NUL-terminated UTF-16 and `profile_sid` is writable output storage.
+        let created = unsafe {
+            CreateAppContainerProfile(
+                name.as_ptr(),
+                name.as_ptr(),
+                name.as_ptr(),
+                ptr::null(),
+                0,
+                &mut profile_sid,
+            )
+        };
+        assert_eq!(created, 0, "cannot create worker profile: {created:#x}");
+        // SAFETY: the successful profile creation returned this owned SID.
+        unsafe { FreeSid(profile_sid) };
+        struct ProfileCleanup(Vec<u16>);
+        impl Drop for ProfileCleanup {
+            fn drop(&mut self) {
+                // SAFETY: this test owns the profile identified by this name.
+                unsafe { DeleteAppContainerProfile(self.0.as_ptr()) };
+            }
+        }
+        let _profile_cleanup = ProfileCleanup(name);
+        let sid = workspace_sid(workspace.path()).expect("worker SID");
+        let image = std::env::current_exe().expect("test executable");
+
+        for scope in [
+            neurust::permission::NetworkScope::BrokeredDestinations,
+            neurust::permission::NetworkScope::DirectPublic,
+            neurust::permission::NetworkScope::PrivateOnly,
+            neurust::permission::NetworkScope::Unrestricted,
+        ] {
+            let worker = spawn_worker_for_image(WindowsWorkerLaunch {
+                image: image.clone(),
+                sid: sid.clone(),
+                workspace: workspace.path().to_path_buf(),
+                access: neurust::tool::worker::WorkspaceAccess::None,
+                scratch: workspace.path().to_path_buf(),
+                egress_broker: false,
+                network_scope: Some(scope),
+                entrypoint: WorkerEntrypoint::Standard,
+                memory_bytes: 256 * 1024 * 1024,
+                process_count: 1,
+                workspace_isolation: WorkspaceIsolation::Brokered,
+            })
+            .unwrap_or_else(|error| {
+                panic!("AppContainer token did not match {scope:?} network scope: {error}")
+            });
+            worker.terminate_and_reap().expect("terminate and reap worker");
+        }
+    }
+
+    #[test]
     fn appcontainer_direct_acl_profile_requires_and_uses_workspace_grant() {
         use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
         use windows_sys::Win32::Security::{
