@@ -4,6 +4,7 @@ use crate::cli::{ExportFormat, Format};
 use crate::commands::{age, session_json};
 use crate::runtime::Runtime;
 use serde_json::json;
+use std::path::Path;
 
 pub fn list(runtime: &Runtime, limit: usize, format: Format) -> Result<(), String> {
     let project = runtime.project_id()?;
@@ -169,14 +170,26 @@ fn session_data(runtime: &Runtime, id: &str) -> Result<serde_json::Value, String
     Ok(data)
 }
 
-/// Exports a transcript as JSON or Markdown to stdout.
-pub fn export(runtime: &Runtime, id: &str, format: ExportFormat) -> Result<(), String> {
+/// Exports a transcript as JSON or Markdown to stdout or a file.
+pub fn export(
+    runtime: &Runtime,
+    id: &str,
+    format: ExportFormat,
+    output: Option<&Path>,
+) -> Result<(), String> {
     let data = session_data(runtime, id)?;
-    match format {
+    let content = match format {
         ExportFormat::Json => {
-            println!("{}", serde_json::to_string_pretty(&data).map_err(|error| error.to_string())?)
+            serde_json::to_string_pretty(&data).map_err(|error| error.to_string())?
         }
-        ExportFormat::Markdown => print!("{}", render_markdown(&data)?),
+        ExportFormat::Markdown => render_markdown(&data)?,
+    };
+    if let Some(path) = output {
+        std::fs::write(path, content).map_err(|error| {
+            format!("could not write session export to {}: {error}", path.display())
+        })?;
+    } else {
+        print!("{content}");
     }
     Ok(())
 }

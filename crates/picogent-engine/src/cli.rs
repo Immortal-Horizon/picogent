@@ -69,12 +69,15 @@ pub enum Commands {
         #[arg(long, value_enum, default_value_t = Format::Table)]
         format: Format,
     },
-    /// Export a session transcript to stdout
+    /// Export a session transcript to stdout or a file
     Export {
         id: String,
         /// Output format: json | markdown
         #[arg(long, value_enum, default_value_t = ExportFormat::Markdown)]
         format: ExportFormat,
+        /// Write the export to this path instead of stdout
+        #[arg(short, long)]
+        output: Option<PathBuf>,
     },
     /// Fork a session at a message boundary and print the new session's id
     Fork {
@@ -382,5 +385,20 @@ mod tests {
         let json =
             Cli::try_parse_from(["picogent", "export", "ses_1", "--format", "json"]).unwrap();
         assert!(matches!(json.command, Some(Commands::Export { format: ExportFormat::Json, .. })));
+        let file = Cli::try_parse_from([
+            "picogent",
+            "export",
+            "ses_1",
+            "--format",
+            "json",
+            "--output",
+            "session.json",
+        ])
+        .unwrap();
+        assert!(matches!(
+            file.command,
+            Some(Commands::Export { output: Some(path), .. })
+                if path.as_path() == std::path::Path::new("session.json")
+        ));
     }
 }
