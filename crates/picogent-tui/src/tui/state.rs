@@ -4512,7 +4512,7 @@ fn browser_network_scope_notice(scope: crate::security_policy::NetworkScope) -> 
                 "the Linux Bubblewrap browser route currently blocks direct networking, so calls fail closed for this scope."
                     .into()
             } else if cfg!(windows) {
-                "browser connects directly and permits private/local destinations under the selected platform network boundary.".into()
+                "browser connects directly to private-network destinations; Windows AppContainer loopback is currently blocked, so localhost targets fail.".into()
             } else {
                 "no verified browser backend is available for direct networking on this platform; calls fail closed.".into()
             }
