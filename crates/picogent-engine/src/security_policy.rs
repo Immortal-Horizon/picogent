@@ -369,6 +369,19 @@ impl SystemSecurityPolicy {
                 selection.mode, capability
             ));
         }
+        if cfg!(target_os = "linux")
+            && capability == SandboxCapability::Browser
+            && matches!(
+                selection.network_scope,
+                Some(NetworkScope::DirectPublic | NetworkScope::PrivateOnly)
+            )
+            && selection.mode != SandboxMode::Minimal
+        {
+            return Err(
+                "Linux direct_public and private_only browser scopes require acknowledged Minimal mode because their address filtering is enforced inside the browser process"
+                    .into(),
+            );
+        }
         if let Some(network_scope) = selection.network_scope {
             if capability != SandboxCapability::Browser {
                 return Err(format!(
@@ -750,11 +763,22 @@ mod tests {
             NetworkScope::DirectPublic,
             NetworkScope::PrivateOnly,
         ] {
+            let direct_linux = cfg!(target_os = "linux")
+                && matches!(scope, NetworkScope::DirectPublic | NetworkScope::PrivateOnly);
             assert!(
                 policy
                     .validate_sandbox_selection(
                         SandboxCapability::Browser,
-                        SandboxSelection { network_scope: Some(scope), ..Default::default() },
+                        SandboxSelection {
+                            mode: if direct_linux {
+                                SandboxMode::Minimal
+                            } else {
+                                SandboxMode::Secure
+                            },
+                            acknowledged: direct_linux,
+                            network_scope: Some(scope),
+                            ..Default::default()
+                        },
                     )
                     .is_ok()
             );
@@ -771,6 +795,20 @@ mod tests {
                 )
                 .is_err()
         );
+        if cfg!(target_os = "linux") {
+            assert!(
+                policy
+                    .validate_sandbox_selection(
+                        SandboxCapability::Browser,
+                        SandboxSelection {
+                            network_scope: Some(NetworkScope::DirectPublic),
+                            ..Default::default()
+                        },
+                    )
+                    .is_err(),
+                "Linux direct scopes must not be admitted under Secure mode"
+            );
+        }
         assert!(
             SystemSecurityPolicy::default()
                 .validate_sandbox_selection(

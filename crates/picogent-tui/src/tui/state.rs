@@ -4451,6 +4451,9 @@ fn sandbox_mode_notice(
             "FreeBSD Capsicum does not block worker-created network sockets or enforce descendant process counts for {}.",
             capability.as_key()
         ),
+        SandboxMode::Minimal if cfg!(target_os = "linux") && capability == Capability::Browser => {
+            "For direct_public or private_only browser networking, Bubblewrap shares the host network. Address filtering runs inside the browser process and can be bypassed if that worker is compromised.".into()
+        }
         SandboxMode::Minimal if cfg!(windows) && capability == Capability::Shell => {
             "Windows direct-workspace shell workers cannot mask common secret files from the worker.".into()
         }
@@ -4499,8 +4502,7 @@ fn browser_network_scope_notice(scope: crate::security_policy::NetworkScope) -> 
         }
         NetworkScope::DirectPublic => {
             if cfg!(target_os = "linux") {
-                "the Linux Bubblewrap browser route currently blocks direct networking, so calls fail closed for this scope."
-                    .into()
+                "Bubblewrap shares the host network; the browser filters public addresses in-process. This filter can be bypassed if the worker is compromised and requires acknowledged Minimal browser mode.".into()
             } else if cfg!(windows) {
                 "browser connects directly and permits public destinations under the selected platform network boundary.".into()
             } else {
@@ -4509,8 +4511,7 @@ fn browser_network_scope_notice(scope: crate::security_policy::NetworkScope) -> 
         }
         NetworkScope::PrivateOnly => {
             if cfg!(target_os = "linux") {
-                "the Linux Bubblewrap browser route currently blocks direct networking, so calls fail closed for this scope."
-                    .into()
+                "Bubblewrap shares the host network; the browser filters for private/local addresses in-process. This filter can be bypassed if the worker is compromised and requires acknowledged Minimal browser mode.".into()
             } else if cfg!(windows) {
                 "browser connects directly to private-network destinations; Windows AppContainer loopback is currently blocked, so localhost targets fail.".into()
             } else {
@@ -4519,8 +4520,7 @@ fn browser_network_scope_notice(scope: crate::security_policy::NetworkScope) -> 
         }
         NetworkScope::Unrestricted => {
             if cfg!(target_os = "linux") {
-                "the Linux Bubblewrap browser route currently blocks direct networking, so calls fail closed for this scope."
-                    .into()
+                "the browser can use any network destination available to the host; Bubblewrap does not isolate its network namespace. This scope requires explicit network acknowledgement.".into()
             } else if cfg!(windows) {
                 "browser networking is unrestricted within the selected sandbox; the browser may reach any network destination available to that sandbox.".into()
             } else {
@@ -4602,7 +4602,9 @@ mod shell_egress_tests {
 
 #[cfg(test)]
 mod sandbox_mode_command_tests {
-    use super::{parse_browser_network_scope, parse_sandbox_mode_selection};
+    use super::{
+        browser_network_scope_notice, parse_browser_network_scope, parse_sandbox_mode_selection,
+    };
     use crate::security_policy::{NetworkScope, SandboxCapability, SandboxMode};
 
     #[test]
@@ -4646,6 +4648,16 @@ mod sandbox_mode_command_tests {
         assert!(parse_browser_network_scope("unrestricted").is_err());
         assert!(parse_browser_network_scope("private_only acknowledge").is_err());
         assert!(parse_browser_network_scope("unknown").is_err());
+    }
+
+    #[test]
+    fn linux_direct_scope_notice_discloses_shared_network_and_worker_bypass() {
+        if cfg!(target_os = "linux") {
+            let notice = browser_network_scope_notice(NetworkScope::DirectPublic);
+            assert!(notice.contains("shares the host network"));
+            assert!(notice.contains("compromised"));
+            assert!(notice.contains("Minimal"));
+        }
     }
 }
 

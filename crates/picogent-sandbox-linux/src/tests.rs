@@ -1269,6 +1269,44 @@ wait"#
             args.ends_with(&[linux_runtime::WORKER_EXECUTABLE.to_owned(), "__worker".to_owned()])
         );
 
+        let brokered_browser = bubblewrap_browser_brokered_arguments(
+            &VerifiedBubblewrap(directory.path().join("bwrap")),
+            &worker,
+            &grant,
+            &BrokerSocket(socket.clone()),
+        )
+        .expect("brokered browser plan");
+        let brokered_args = brokered_browser
+            .args
+            .iter()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        assert!(!brokered_args.iter().any(|arg| arg == "--share-net"));
+        assert!(brokered_args.iter().any(|arg| arg == crate::WORKER_BROKER_SOCKET));
+        assert!(brokered_args.ends_with(&[
+            linux_runtime::WORKER_EXECUTABLE.to_owned(),
+            "__browser_worker".to_owned()
+        ]));
+
+        let direct_browser = bubblewrap_browser_direct_arguments(
+            &VerifiedBubblewrap(directory.path().join("bwrap")),
+            &worker,
+            &grant,
+        )
+        .expect("direct browser plan");
+        let direct_args = direct_browser
+            .args
+            .iter()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        assert!(direct_args.iter().any(|arg| arg == "--unshare-all"));
+        assert!(direct_args.iter().any(|arg| arg == "--share-net"));
+        assert!(!direct_args.iter().any(|arg| arg == crate::WORKER_BROKER_SOCKET));
+        assert!(direct_args.ends_with(&[
+            linux_runtime::WORKER_EXECUTABLE.to_owned(),
+            "__browser_worker".to_owned()
+        ]));
+
         let job_plan = bubblewrap_shell_job_arguments(
             &VerifiedBubblewrap(directory.path().join("bwrap")),
             &worker,

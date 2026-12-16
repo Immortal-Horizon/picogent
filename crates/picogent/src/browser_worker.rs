@@ -81,14 +81,6 @@ async fn run_browser_request(
         return Err((WorkerFailureKind::Setup, "browser worker requires an OS sandbox".into()));
     }
     let network_scope = request.capabilities.network_scope.unwrap_or_default();
-    #[cfg(target_os = "linux")]
-    if network_scope != neurust::permission::NetworkScope::BrokeredDestinations {
-        return Err((
-            WorkerFailureKind::Setup,
-            "the Linux browser backend currently supports only brokered_destinations; direct scopes fail closed until a scoped network namespace is verified".into(),
-        ));
-    }
-
     let parsed: BrowserInput = serde_json::from_value(request.input.clone()).map_err(|error| {
         (WorkerFailureKind::Setup, format!("browser input is invalid: {error}"))
     })?;
@@ -125,13 +117,22 @@ async fn run_browser_request(
     browser_request.validate().map_err(|error| (WorkerFailureKind::Setup, error))?;
 
     #[cfg(target_os = "linux")]
-    let snapshot = retrieve_with_linux_broker(
-        browser_request,
-        &request.execution_id,
-        request.fence_generation,
-        timeout_ms,
-    )
-    .await?;
+    let snapshot = match network_scope {
+        neurust::permission::NetworkScope::BrokeredDestinations => {
+            retrieve_with_linux_broker(
+                browser_request,
+                &request.execution_id,
+                request.fence_generation,
+                timeout_ms,
+            )
+            .await?
+        }
+        scope @ (neurust::permission::NetworkScope::DirectPublic
+        | neurust::permission::NetworkScope::PrivateOnly
+        | neurust::permission::NetworkScope::Unrestricted) => {
+            retrieve_with_linux_direct(browser_request, scope, timeout_ms).await?
+        }
+    };
     #[cfg(windows)]
     let snapshot = retrieve_with_windows_scope(
         browser_request,
@@ -209,6 +210,34 @@ async fn retrieve_with_linux_broker(
     .map_err(|error| (WorkerFailureKind::Tool, error.to_string()))?;
     proxy.shutdown().await;
     retrieved.map_err(|error| (WorkerFailureKind::Tool, error))
+}
+
+#[cfg(target_os = "linux")]
+async fn retrieve_with_linux_direct(
+    request: picogent_browser::BrowserRequest,
+    scope: neurust::permission::NetworkScope,
+    timeout_ms: u64,
+) -> Result<picogent_browser::PageSnapshot, (WorkerFailureKind, String)> {
+    let scope = match scope {
+        neurust::permission::NetworkScope::DirectPublic => {
+            picogent_browser::NetworkScope::DirectPublic
+        }
+        neurust::permission::NetworkScope::PrivateOnly => {
+            picogent_browser::NetworkScope::PrivateOnly
+        }
+        neurust::permission::NetworkScope::Unrestricted => {
+            picogent_browser::NetworkScope::Unrestricted
+        }
+        neurust::permission::NetworkScope::BrokeredDestinations => unreachable!(),
+    };
+    tokio::task::spawn_blocking(move || {
+        let broker =
+            picogent_browser::DirectResourceBroker::new(scope, Duration::from_millis(timeout_ms))?;
+        picogent_browser::retrieve_with_servo(request, broker)
+    })
+    .await
+    .map_err(|error| (WorkerFailureKind::Tool, error.to_string()))?
+    .map_err(|error| (WorkerFailureKind::Tool, error))
 }
 
 #[cfg(windows)]

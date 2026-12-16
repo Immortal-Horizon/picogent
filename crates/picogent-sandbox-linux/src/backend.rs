@@ -1083,7 +1083,37 @@ pub fn bubblewrap_arguments(
     workspace: &WorkspaceGrant,
     broker: &BrokerSocket,
 ) -> Result<SandboxCommand, String> {
-    bubblewrap_arguments_with_entrypoint(bwrap, worker, workspace, Some(broker), "__worker")
+    bubblewrap_arguments_with_entrypoint(bwrap, worker, workspace, Some(broker), "__worker", false)
+}
+
+/// Build the brokered browser worker with its daemon egress socket mounted.
+#[cfg(target_os = "linux")]
+pub fn bubblewrap_browser_brokered_arguments(
+    bwrap: &VerifiedBubblewrap,
+    worker: &VerifiedWorker,
+    workspace: &WorkspaceGrant,
+    broker: &BrokerSocket,
+) -> Result<SandboxCommand, String> {
+    bubblewrap_arguments_with_entrypoint(
+        bwrap,
+        worker,
+        workspace,
+        Some(broker),
+        "__browser_worker",
+        false,
+    )
+}
+
+/// Build a direct-network browser worker. Bubblewrap shares the host network;
+/// destination-class filtering remains in the browser process and is therefore
+/// a Minimal-profile control with a known bypass if that process is compromised.
+#[cfg(target_os = "linux")]
+pub fn bubblewrap_browser_direct_arguments(
+    bwrap: &VerifiedBubblewrap,
+    worker: &VerifiedWorker,
+    workspace: &WorkspaceGrant,
+) -> Result<SandboxCommand, String> {
+    bubblewrap_arguments_with_entrypoint(bwrap, worker, workspace, None, "__browser_worker", true)
 }
 
 /// Build the same fixed sandbox for a long-lived shell-job runner.
@@ -1093,7 +1123,14 @@ pub fn bubblewrap_shell_job_arguments(
     workspace: &WorkspaceGrant,
     broker: &BrokerSocket,
 ) -> Result<SandboxCommand, String> {
-    bubblewrap_arguments_with_entrypoint(bwrap, worker, workspace, Some(broker), "__shell_job")
+    bubblewrap_arguments_with_entrypoint(
+        bwrap,
+        worker,
+        workspace,
+        Some(broker),
+        "__shell_job",
+        false,
+    )
 }
 
 /// Build the fixed launcher for one persistent MCP server. The configured
@@ -1111,7 +1148,14 @@ pub fn bubblewrap_mcp_arguments(
     if workspace.access() != WorkspaceAccess::ReadWrite || workspace.root().is_none() {
         return Err("MCP worker requires a read-write workspace grant".to_owned());
     }
-    bubblewrap_arguments_with_entrypoint(bwrap, worker, workspace, Some(broker), "__mcp_worker")
+    bubblewrap_arguments_with_entrypoint(
+        bwrap,
+        worker,
+        workspace,
+        Some(broker),
+        "__mcp_worker",
+        false,
+    )
 }
 
 /// Validate the Linux mount paths Picogent assigns to a persistent MCP server.
@@ -1154,7 +1198,14 @@ pub fn bubblewrap_checkpoint_arguments(
     if workspace.executable_grants().len() != 1 {
         return Err("checkpoint worker requires exactly one pinned Git executable".to_owned());
     }
-    bubblewrap_arguments_with_entrypoint(bwrap, worker, workspace, None, "__checkpoint_worker")
+    bubblewrap_arguments_with_entrypoint(
+        bwrap,
+        worker,
+        workspace,
+        None,
+        "__checkpoint_worker",
+        false,
+    )
 }
 
 /// Build the closed, read-only Git status query used to add repository context
@@ -1271,6 +1322,7 @@ fn bubblewrap_arguments_with_entrypoint(
     workspace: &WorkspaceGrant,
     broker: Option<&BrokerSocket>,
     entrypoint: &str,
+    share_network: bool,
 ) -> Result<SandboxCommand, String> {
     let broker = broker.map(|broker| BrokerSocket::verify(&broker.0)).transpose()?;
     let pinned = PinnedWorkspaceFiles::for_grant(workspace)?;
@@ -1294,6 +1346,14 @@ fn bubblewrap_arguments_with_entrypoint(
     .into_iter()
     .map(Into::into)
     .collect();
+
+    if share_network {
+        let unshare_all = args
+            .iter()
+            .position(|argument| argument == "--unshare-all")
+            .ok_or_else(|| "Bubblewrap plan omitted its private namespace setup".to_owned())?;
+        args.insert(unshare_all + 1, "--share-net".into());
+    }
 
     append_runtime_mounts(&mut args);
     args.extend([

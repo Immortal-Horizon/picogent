@@ -11,7 +11,8 @@ use crate::worker_sandbox::append_cleanup_failure;
 use crate::worker_sandbox::execution_route;
 use crate::worker_sandbox::{
     BrokerSocket, CgroupLease, GatedWorker, VerifiedBubblewrap, VerifiedWorker, WorkerLimits,
-    WorkspaceGrant, bubblewrap_arguments, bubblewrap_checkpoint_arguments,
+    WorkspaceGrant, bubblewrap_arguments, bubblewrap_browser_brokered_arguments,
+    bubblewrap_browser_direct_arguments, bubblewrap_checkpoint_arguments,
     bubblewrap_git_status_arguments, bubblewrap_mcp_arguments, bubblewrap_shell_job_arguments,
     spawn_gated,
 };
@@ -32,6 +33,7 @@ use neurust::tool::{
     ToolExecutor, ToolOutput,
 };
 use serde_json::Value;
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -444,7 +446,13 @@ impl LinuxSandboxExecutor {
         .validate()?;
         let deadline = tokio::time::Instant::now() + limits.timeout;
         let policy = capabilities.egress_policy(tool.name());
-        let broker_egress = broker_destinations(&policy, tool.name());
+        let broker_egress = if request.capabilities.network_scope.unwrap_or_default()
+            == neurust::permission::NetworkScope::BrokeredDestinations
+        {
+            broker_destinations(&policy, tool.name())
+        } else {
+            Vec::new()
+        };
         let workspace = WorkspaceGrant::from_admitted_path_with_executables(
             &context.workspace_root,
             request.capabilities.workspace,
@@ -480,7 +488,7 @@ impl LinuxSandboxExecutor {
             environment: Vec::new(),
             executable_paths: pinned_executables,
             working_directory: None,
-            allowed_unavailable_controls: Default::default(),
+            allowed_unavailable_controls: linux_browser_unavailable_controls(&request)?,
         };
         let backend = LinuxSandboxBackend { executor: self, tool: tool.name().to_owned() };
         let mut lease = tokio::time::timeout_at(deadline, backend.launch(spec))
@@ -613,6 +621,7 @@ impl LinuxSandboxExecutor {
                 capabilities: CapabilityManifest {
                     workspace: WorkspaceAccess::TargetWrite,
                     sandbox_mode: request.capabilities.sandbox_mode,
+                    network_scope: None,
                     workspace_origin: Some(workspace_root.clone()),
                     external_workspace_roots: Vec::new(),
                     sensitive_read_paths: Vec::new(),
@@ -1002,7 +1011,7 @@ fn attest_linux_worker(
     limits: WorkerLimits,
     broker_egress: &[NetworkDestination],
 ) -> Result<(), String> {
-    let attestation = linux_lifetime_attestation(&request.capabilities, limits);
+    let attestation = linux_lifetime_attestation(&request.capabilities, limits, &BTreeSet::new());
     SandboxRequirements::for_worker(request).verify(&attestation)?;
     attest_linux_call(request, broker_egress)
 }
@@ -1010,11 +1019,30 @@ fn attest_linux_worker(
 fn linux_lifetime_attestation(
     capabilities: &CapabilityManifest,
     limits: WorkerLimits,
+    allowed_unavailable_controls: &BTreeSet<SandboxControl>,
 ) -> SandboxAttestation {
-    let requirements = SandboxRequirements::for_capabilities(capabilities);
+    let mut requirements = SandboxRequirements::for_capabilities(capabilities);
+    requirements.allowed_unavailable_controls = allowed_unavailable_controls.clone();
+    let network_control = match capabilities.network_scope {
+        Some(neurust::permission::NetworkScope::DirectPublic) => {
+            SandboxControl::DirectPublicNetwork
+        }
+        Some(neurust::permission::NetworkScope::PrivateOnly) => SandboxControl::PrivateNetwork,
+        Some(neurust::permission::NetworkScope::Unrestricted) => {
+            SandboxControl::UnrestrictedNetwork
+        }
+        None | Some(neurust::permission::NetworkScope::BrokeredDestinations) => {
+            SandboxControl::NoDirectNetwork
+        }
+    };
+    let actual_network_control = if allowed_unavailable_controls.contains(&network_control) {
+        SandboxControl::UnrestrictedNetwork
+    } else {
+        network_control
+    };
     let mut controls = vec![
         SandboxControl::WorkspaceBoundary,
-        SandboxControl::NoDirectNetwork,
+        actual_network_control,
         SandboxControl::MemoryLimit,
         SandboxControl::ProcessLimit,
         SandboxControl::Timeout,
@@ -1024,7 +1052,10 @@ fn linux_lifetime_attestation(
     if capabilities.workspace != WorkspaceAccess::None {
         controls.push(SandboxControl::SecretMasking);
     }
-    if !capabilities.egress.is_empty() {
+    if !capabilities.egress.is_empty()
+        && capabilities.network_scope.unwrap_or_default()
+            == neurust::permission::NetworkScope::BrokeredDestinations
+    {
         controls.push(SandboxControl::BrokeredEgress);
     }
     if matches!(capabilities.workspace, WorkspaceAccess::ReadWrite | WorkspaceAccess::TargetWrite)
@@ -1032,7 +1063,7 @@ fn linux_lifetime_attestation(
     {
         controls.push(SandboxControl::HardlinkWriteGuard);
     }
-    SandboxAttestation::new(
+    let mut attestation = SandboxAttestation::new(
         "linux.bubblewrap-cgroup-v2",
         controls,
         &requirements,
@@ -1040,7 +1071,9 @@ fn linux_lifetime_attestation(
         limits.process_count,
         limits.timeout.as_millis().try_into().unwrap_or(u64::MAX),
         limits.output_bytes.try_into().unwrap_or(u32::MAX),
-    )
+    );
+    attestation.unavailable_controls = allowed_unavailable_controls.clone();
+    attestation
 }
 
 /// Verify the exact call fence after broker activation and before dispatch.
@@ -1051,6 +1084,54 @@ fn attest_linux_call(
     let requirements = SandboxCallRequirements::for_worker(request, broker_egress.to_vec());
     requirements.verify_request(request)?;
     requirements.verify(&linux_call_attestation(request, broker_egress))
+}
+
+fn linux_browser_unavailable_controls(
+    request: &WorkerRequest,
+) -> Result<BTreeSet<SandboxControl>, String> {
+    let kind = SandboxWorkerKind::Tool {
+        session_id: request.session_id.clone(),
+        worker: request.tool.clone(),
+    };
+    linux_browser_unavailable_controls_for(&kind, &request.capabilities)
+}
+
+fn linux_browser_unavailable_controls_for(
+    kind: &SandboxWorkerKind,
+    capabilities: &CapabilityManifest,
+) -> Result<BTreeSet<SandboxControl>, String> {
+    let scope = capabilities.network_scope.unwrap_or_default();
+    if scope == neurust::permission::NetworkScope::BrokeredDestinations {
+        return Ok(BTreeSet::new());
+    }
+    if !matches!(kind, SandboxWorkerKind::Tool { worker, .. }
+        if worker.id == crate::browser_tool::WORKER_ID)
+    {
+        return Err("direct network scopes are supported only by the browser worker".into());
+    }
+    let unavailable = match scope {
+        neurust::permission::NetworkScope::DirectPublic => {
+            if capabilities.sandbox_mode != neurust::permission::SandboxMode::Minimal {
+                return Err(
+                    "Linux direct_public browser networking requires acknowledged Minimal mode"
+                        .into(),
+                );
+            }
+            Some(SandboxControl::DirectPublicNetwork)
+        }
+        neurust::permission::NetworkScope::PrivateOnly => {
+            if capabilities.sandbox_mode != neurust::permission::SandboxMode::Minimal {
+                return Err(
+                    "Linux private_only browser networking requires acknowledged Minimal mode"
+                        .into(),
+                );
+            }
+            Some(SandboxControl::PrivateNetwork)
+        }
+        neurust::permission::NetworkScope::Unrestricted => None,
+        neurust::permission::NetworkScope::BrokeredDestinations => None,
+    };
+    Ok(unavailable.into_iter().collect())
 }
 
 fn broker_destinations(
@@ -1169,6 +1250,7 @@ async fn start_mcp_transport(
     let capabilities = CapabilityManifest {
         workspace: WorkspaceAccess::ReadWrite,
         sandbox_mode: neurust::permission::SandboxMode::Secure,
+        network_scope: None,
         workspace_origin: Some(workspace_root.clone()),
         external_workspace_roots: Vec::new(),
         sensitive_read_paths: Vec::new(),
@@ -1590,18 +1672,17 @@ impl LinuxSandboxBackend<'_> {
         &self,
         spec: SandboxLaunchSpec,
     ) -> Result<Box<dyn SandboxedWorker>, String> {
-        if spec
-            .capabilities
-            .network_scope
-            .is_some_and(|scope| scope != neurust::permission::NetworkScope::BrokeredDestinations)
-        {
-            return Err(
-                "Linux Bubblewrap currently supports only brokered browser egress; direct network scopes require a verified scoped namespace backend".into(),
-            );
-        }
         let (worker_id, session_id) = match &spec.kind {
             SandboxWorkerKind::Tool { session_id, worker } => {
-                if session_id.is_empty() || worker.id.is_empty() || spec.arguments != ["__worker"] {
+                let expected_entrypoint = if worker.id == crate::browser_tool::WORKER_ID {
+                    "__browser_worker"
+                } else {
+                    "__worker"
+                };
+                if session_id.is_empty()
+                    || worker.id.is_empty()
+                    || spec.arguments.as_slice() != [expected_entrypoint]
+                {
                     return Err(
                         "sandbox worker launch identity or entrypoint is invalid".to_owned()
                     );
@@ -1624,6 +1705,11 @@ impl LinuxSandboxBackend<'_> {
                 (server.server_id.clone(), format!("mcp_{}", server.server_id))
             }
         };
+        let allowed_unavailable_controls =
+            linux_browser_unavailable_controls_for(&spec.kind, &spec.capabilities)?;
+        if spec.allowed_unavailable_controls != allowed_unavailable_controls {
+            return Err("sandbox launch has an invalid unavailable-control declaration".into());
+        }
         if !spec.environment.is_empty() || spec.working_directory.is_some() {
             return Err("Picogent worker launch contains unsupported host settings".to_owned());
         }
@@ -1666,14 +1752,31 @@ impl LinuxSandboxBackend<'_> {
         if workspace.external_workspace_roots()? != spec.capabilities.external_workspace_roots {
             return Err("sandbox workspace roots changed after launch admission".to_owned());
         }
-        let attestation = linux_lifetime_attestation(&spec.capabilities, limits);
-        SandboxRequirements::for_capabilities(&spec.capabilities).verify(&attestation)?;
+        let attestation =
+            linux_lifetime_attestation(&spec.capabilities, limits, &allowed_unavailable_controls);
+        let mut requirements = SandboxRequirements::for_capabilities(&spec.capabilities);
+        requirements.allowed_unavailable_controls = allowed_unavailable_controls.clone();
+        requirements.verify(&attestation)?;
         let lease_id = format!("lease_{}", neurust::id::ascending());
         let mut endpoint = create_broker_listener(&lease_id)?;
         let broker = BrokerSocket::verify(&endpoint.socket_path)?;
         let worker = VerifiedWorker::current_executable()?;
         let bwrap = self.executor.bubblewrap().await?;
         let plan = match &spec.kind {
+            SandboxWorkerKind::Tool { worker: worker_spec, .. }
+                if worker_spec.id == crate::browser_tool::WORKER_ID =>
+            {
+                match spec.capabilities.network_scope.unwrap_or_default() {
+                    neurust::permission::NetworkScope::BrokeredDestinations => {
+                        bubblewrap_browser_brokered_arguments(bwrap, &worker, &workspace, &broker)?
+                    }
+                    neurust::permission::NetworkScope::DirectPublic
+                    | neurust::permission::NetworkScope::PrivateOnly
+                    | neurust::permission::NetworkScope::Unrestricted => {
+                        bubblewrap_browser_direct_arguments(bwrap, &worker, &workspace)?
+                    }
+                }
+            }
             SandboxWorkerKind::Tool { .. } => {
                 bubblewrap_arguments(bwrap, &worker, &workspace, &broker)?
             }
@@ -1899,9 +2002,17 @@ fn linux_call_attestation(
     request: &WorkerRequest,
     broker_egress: &[NetworkDestination],
 ) -> SandboxCallAttestation {
-    let mut controls =
-        vec![SandboxControl::NoDirectNetwork, SandboxControl::Timeout, SandboxControl::OutputLimit];
-    if !broker_egress.is_empty() {
+    let network_control = match request.capabilities.network_scope.unwrap_or_default() {
+        neurust::permission::NetworkScope::BrokeredDestinations => SandboxControl::NoDirectNetwork,
+        neurust::permission::NetworkScope::DirectPublic
+        | neurust::permission::NetworkScope::PrivateOnly
+        | neurust::permission::NetworkScope::Unrestricted => SandboxControl::UnrestrictedNetwork,
+    };
+    let mut controls = vec![network_control, SandboxControl::Timeout, SandboxControl::OutputLimit];
+    if !broker_egress.is_empty()
+        && request.capabilities.network_scope.unwrap_or_default()
+            == neurust::permission::NetworkScope::BrokeredDestinations
+    {
         controls.push(SandboxControl::BrokeredEgress);
     }
     SandboxCallAttestation {
@@ -2387,6 +2498,7 @@ mod tests {
             capabilities: CapabilityManifest {
                 workspace: WorkspaceAccess::ReadWrite,
                 sandbox_mode: neurust::permission::SandboxMode::Secure,
+                network_scope: None,
                 workspace_origin: None,
                 external_workspace_roots: Vec::new(),
                 sensitive_read_paths: Vec::new(),
@@ -2398,6 +2510,31 @@ mod tests {
                 output_bytes: 64 * 1024,
             },
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn direct_browser_scope_requires_minimal_and_is_the_only_scope_with_missing_filter() {
+        let mut request = shell_request(Value::Null, None);
+        request.tool.id = crate::browser_tool::WORKER_ID.to_owned();
+        request.capabilities.network_scope = Some(neurust::permission::NetworkScope::DirectPublic);
+        request.capabilities.sandbox_mode = neurust::permission::SandboxMode::Minimal;
+        assert_eq!(
+            linux_browser_unavailable_controls(&request).unwrap(),
+            BTreeSet::from([SandboxControl::DirectPublicNetwork])
+        );
+
+        request.capabilities.sandbox_mode = neurust::permission::SandboxMode::Secure;
+        assert!(linux_browser_unavailable_controls(&request).is_err());
+
+        request.capabilities.sandbox_mode = neurust::permission::SandboxMode::Minimal;
+        request.tool.id = neurust_tools::worker::SHELL.to_owned();
+        assert!(linux_browser_unavailable_controls(&request).is_err());
+
+        request.tool.id = crate::browser_tool::WORKER_ID.to_owned();
+        request.capabilities.network_scope = Some(neurust::permission::NetworkScope::Unrestricted);
+        request.capabilities.sandbox_mode = neurust::permission::SandboxMode::Secure;
+        assert!(linux_browser_unavailable_controls(&request).unwrap().is_empty());
     }
 
     #[test]
@@ -2504,6 +2641,7 @@ mod tests {
             capabilities: CapabilityManifest {
                 workspace: WorkspaceAccess::TargetWrite,
                 sandbox_mode: neurust::permission::SandboxMode::Secure,
+                network_scope: None,
                 workspace_origin: Some(workspace.path().to_path_buf()),
                 external_workspace_roots: Vec::new(),
                 sensitive_read_paths: Vec::new(),
