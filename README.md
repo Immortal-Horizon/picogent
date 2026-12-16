@@ -168,6 +168,7 @@ accepted by every command.
 | `picogent sessions` | List recent sessions for this project. |
 | `picogent search <TEXT>` | Search message text and tool output across this project's sessions. |
 | `picogent session <ID>` | Print one session's transcript. |
+| `picogent export <ID>` | Export a session transcript as Markdown or JSON to stdout. |
 | `picogent replay <ID>` | Print the durable event log. |
 | `picogent fork <ID>` | Copy a session at a message boundary. |
 | `picogent revert <ID>` | Truncate a transcript from a message. |

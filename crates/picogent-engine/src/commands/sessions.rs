@@ -1,6 +1,6 @@
 //! `picogent sessions` and `picogent session <id>`.
 
-use crate::cli::Format;
+use crate::cli::{ExportFormat, Format};
 use crate::commands::{age, session_json};
 use crate::runtime::Runtime;
 use serde_json::json;
@@ -135,6 +135,10 @@ fn summarise(payload: &str) -> String {
 }
 
 pub fn show(runtime: &Runtime, id: &str, format: Format) -> Result<(), String> {
+    show_data(&session_data(runtime, id)?, format)
+}
+
+fn session_data(runtime: &Runtime, id: &str) -> Result<serde_json::Value, String> {
     let session = runtime
         .store
         .session(id)
@@ -162,7 +166,99 @@ pub fn show(runtime: &Runtime, id: &str, format: Format) -> Result<(), String> {
         "duration": age(session.created_at, session.updated_at),
         "messages": messages,
     });
-    show_data(&data, format)
+    Ok(data)
+}
+
+/// Exports a transcript as JSON or Markdown to stdout.
+pub fn export(runtime: &Runtime, id: &str, format: ExportFormat) -> Result<(), String> {
+    let data = session_data(runtime, id)?;
+    match format {
+        ExportFormat::Json => {
+            println!("{}", serde_json::to_string_pretty(&data).map_err(|error| error.to_string())?)
+        }
+        ExportFormat::Markdown => print!("{}", render_markdown(&data)?),
+    }
+    Ok(())
+}
+
+fn render_markdown(data: &serde_json::Value) -> Result<String, String> {
+    let session = data.get("session").ok_or("session export has no session")?;
+    let messages = data
+        .get("messages")
+        .and_then(serde_json::Value::as_array)
+        .ok_or("session export has no messages")?;
+    let id = session.get("id").and_then(serde_json::Value::as_str).unwrap_or("unknown");
+    let title = session.get("title").and_then(serde_json::Value::as_str).unwrap_or(id);
+    let mut output = format!("# {title}\n\nSession: `{id}`\n");
+    if let Some(agent) = session.get("agent").and_then(serde_json::Value::as_str) {
+        output.push_str(&format!("\nAgent: `{agent}`\n"));
+    }
+    if let Some(model) = session.get("model").and_then(serde_json::Value::as_str) {
+        output.push_str(&format!("\nModel: `{model}`\n"));
+    }
+    output.push('\n');
+
+    for entry in messages {
+        let role = entry.get("role").and_then(serde_json::Value::as_str).unwrap_or("assistant");
+        let parts = entry
+            .get("parts")
+            .and_then(serde_json::Value::as_array)
+            .ok_or("session export message has no parts")?;
+        for part in parts {
+            match part.get("kind").and_then(serde_json::Value::as_str).unwrap_or("") {
+                "text" => {
+                    if let Some(text) = part.get("text").and_then(serde_json::Value::as_str)
+                        && !text.trim().is_empty()
+                    {
+                        output.push_str(&format!("## {}\n\n{}\n\n", title_case(role), text));
+                    }
+                }
+                "tool" => {
+                    let name =
+                        part.get("tool_name").and_then(serde_json::Value::as_str).unwrap_or("tool");
+                    let status = part
+                        .get("tool_status")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("unknown");
+                    output.push_str(&format!("### Tool: {name} ({status})\n\n"));
+                    for field in ["tool_input", "tool_output", "tool_error"] {
+                        if let Some(value) = part.get(field).and_then(serde_json::Value::as_str)
+                            && !value.is_empty()
+                        {
+                            output.push_str(&format!("{}\n\n", markdown_code_block(value)));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(output)
+}
+
+fn markdown_code_block(value: &str) -> String {
+    let mut longest = 0;
+    let mut run = 0;
+    for character in value.chars() {
+        if character == '`' {
+            run += 1;
+        } else {
+            longest = longest.max(run);
+            run = 0;
+        }
+    }
+    longest = longest.max(run);
+    let fence = "`".repeat(longest.max(2) + 1);
+    format!("{fence}text\n{value}\n{fence}")
+}
+
+fn title_case(role: &str) -> &str {
+    match role {
+        "user" => "User",
+        "assistant" => "Assistant",
+        "system" => "System",
+        _ => "Message",
+    }
 }
 
 pub fn show_data(data: &serde_json::Value, format: Format) -> Result<(), String> {
@@ -233,4 +329,29 @@ pub fn show_data(data: &serde_json::Value, format: Format) -> Result<(), String>
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod export_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn markdown_export_preserves_tool_output_inside_a_safe_code_fence() {
+        let data = json!({
+            "session": {"id": "ses_1", "title": "A session", "agent": "build"},
+            "messages": [{
+                "role": "assistant",
+                "parts": [
+                    {"kind": "text", "text": "I found it."},
+                    {"kind": "tool", "tool_name": "shell", "tool_status": "completed",
+                     "tool_output": "result\n````\nend"}
+                ]
+            }]
+        });
+
+        let markdown = render_markdown(&data).expect("render export");
+        assert!(markdown.contains("## Assistant\n\nI found it."));
+        assert!(markdown.contains("`````text\nresult\n````\nend\n`````"));
+    }
 }

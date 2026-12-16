@@ -69,6 +69,13 @@ pub enum Commands {
         #[arg(long, value_enum, default_value_t = Format::Table)]
         format: Format,
     },
+    /// Export a session transcript to stdout
+    Export {
+        id: String,
+        /// Output format: json | markdown
+        #[arg(long, value_enum, default_value_t = ExportFormat::Markdown)]
+        format: ExportFormat,
+    },
     /// Fork a session at a message boundary and print the new session's id
     Fork {
         /// Session to fork
@@ -319,6 +326,12 @@ pub enum Format {
     Silent,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum ExportFormat {
+    Json,
+    Markdown,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -357,5 +370,17 @@ mod tests {
             cli.command,
             Some(Commands::Search { query, limit: 12, format: Format::Json }) if query == "needle"
         ));
+    }
+
+    #[test]
+    fn transcript_export_defaults_to_markdown_and_accepts_json() {
+        let markdown = Cli::try_parse_from(["picogent", "export", "ses_1"]).unwrap();
+        assert!(matches!(
+            markdown.command,
+            Some(Commands::Export { format: ExportFormat::Markdown, .. })
+        ));
+        let json =
+            Cli::try_parse_from(["picogent", "export", "ses_1", "--format", "json"]).unwrap();
+        assert!(matches!(json.command, Some(Commands::Export { format: ExportFormat::Json, .. })));
     }
 }
