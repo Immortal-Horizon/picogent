@@ -38,6 +38,39 @@ pub fn list_rows(sessions: &[neurust_store::Session], format: Format) -> Result<
     Ok(())
 }
 
+/// Search visible transcript text across sessions in the current workspace.
+pub fn search(runtime: &Runtime, query: &str, limit: usize, format: Format) -> Result<(), String> {
+    let query = query.trim();
+    if query.is_empty() {
+        return Err("search query cannot be empty".into());
+    }
+    if query.chars().count() > 256 {
+        return Err("search query exceeds the 256-character limit".into());
+    }
+    if limit == 0 {
+        return Err("search result limit must be at least 1".into());
+    }
+    let project = runtime.project_id()?;
+    let hits = runtime
+        .store
+        .search_messages(&project, query, limit.min(100))
+        .map_err(|error| error.to_string())?;
+    if format == Format::Json {
+        println!("{}", serde_json::to_string_pretty(&hits).map_err(|error| error.to_string())?);
+        return Ok(());
+    }
+    if hits.is_empty() {
+        println!("no session messages match {query:?}");
+        return Ok(());
+    }
+    println!("{:<28} {:<28} {:<10} EXCERPT", "SESSION", "MESSAGE", "ROLE");
+    for hit in hits {
+        let excerpt = hit.excerpt.replace(['\r', '\n'], " ");
+        println!("{:<28} {:<28} {:<10} {}", hit.session_id, hit.message_id, hit.role, excerpt);
+    }
+    Ok(())
+}
+
 /// Prints a session's durable event log.
 ///
 /// This is the replay surface: what the log holds is what a restart would

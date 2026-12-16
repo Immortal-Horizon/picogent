@@ -166,6 +166,7 @@ accepted by every command.
 | `picogent tui` | Open the terminal interface explicitly. |
 | `picogent run [PROMPT]` | Run one session headlessly. |
 | `picogent sessions` | List recent sessions for this project. |
+| `picogent search <TEXT>` | Search message text and tool output across this project's sessions. |
 | `picogent session <ID>` | Print one session's transcript. |
 | `picogent replay <ID>` | Print the durable event log. |
 | `picogent fork <ID>` | Copy a session at a message boundary. |

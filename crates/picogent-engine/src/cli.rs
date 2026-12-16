@@ -51,6 +51,17 @@ pub enum Commands {
         #[arg(long, default_value_t = Format::Table)]
         format: Format,
     },
+    /// Search message text and tool output in this workspace's sessions
+    Search {
+        /// Literal, ASCII case-insensitive text to find
+        query: String,
+        /// Maximum results to print
+        #[arg(long, default_value = "30")]
+        limit: usize,
+        /// Output format: default | json
+        #[arg(long, value_enum, default_value_t = Format::Table)]
+        format: Format,
+    },
     /// Show a session's transcript
     Session {
         id: String,
@@ -334,5 +345,17 @@ mod tests {
     fn system_daemon_command_is_explicit() {
         let cli = Cli::try_parse_from(["picogent", "system-serve"]).unwrap();
         assert!(matches!(cli.command, Some(Commands::SystemServe {})));
+    }
+
+    #[test]
+    fn session_search_command_accepts_query_limit_and_json_format() {
+        let cli = Cli::try_parse_from([
+            "picogent", "search", "needle", "--limit", "12", "--format", "json",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Commands::Search { query, limit: 12, format: Format::Json }) if query == "needle"
+        ));
     }
 }
