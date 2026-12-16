@@ -821,7 +821,7 @@ selected model supports image input.
 | `/jobs` | Watch a background command's output. |
 | `/skills` | Name a skill to use on the next message. |
 | `/commands` | List the commands you have defined. |
-| `/sessions` | Switch session. |
+| `/sessions` | Switch session; press `/` in the picker to filter by title, ID, or agent. |
 | `/rename` | Rename this session. |
 | `/fork` | Copy this session and switch to the copy. |
 | `/revert` | Empty this session's transcript. |

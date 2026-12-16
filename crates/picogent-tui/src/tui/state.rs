@@ -372,6 +372,9 @@ pub struct App {
     /// Sessions available for switching, newest first.
     pub sessions: Vec<neurust_store::Session>,
     pub session_index: usize,
+    /// Text filter for the session picker. `/` enables typing into it.
+    pub session_filter: String,
+    pub session_filtering: bool,
     pub session_id: Option<String>,
     /// Cached undo availability for the open transcript, refreshed on load.
     can_undo: bool,
@@ -926,6 +929,41 @@ fn floor_char_boundary(text: &str, mut index: usize) -> usize {
     index
 }
 
+fn session_matches_filter(session: &neurust_store::Session, query: &str) -> bool {
+    let query = query.trim();
+    if query.is_empty() {
+        return true;
+    }
+    let query = query.to_lowercase();
+    session.id.to_lowercase().contains(&query)
+        || session.title.as_deref().unwrap_or_default().to_lowercase().contains(&query)
+        || session.agent_id.as_deref().unwrap_or_default().to_lowercase().contains(&query)
+}
+
+#[cfg(test)]
+mod session_filter_tests {
+    use super::session_matches_filter;
+
+    #[test]
+    fn session_picker_filter_matches_title_id_and_agent_case_insensitively() {
+        let session: neurust_store::Session = serde_json::from_value(serde_json::json!({
+            "id": "ses_abc123",
+            "project_id": "prj_demo",
+            "title": "Fix Parser",
+            "agent_id": "build",
+            "created_at": 1,
+            "updated_at": 2
+        }))
+        .expect("valid session fixture");
+
+        assert!(session_matches_filter(&session, "parser"));
+        assert!(session_matches_filter(&session, "ABC123"));
+        assert!(session_matches_filter(&session, "BUILD"));
+        assert!(session_matches_filter(&session, "  "));
+        assert!(!session_matches_filter(&session, "missing"));
+    }
+}
+
 impl App {
     #[must_use]
     pub fn new(runtime: &UiRuntime, tokio: tokio::runtime::Handle) -> Self {
@@ -943,6 +981,8 @@ impl App {
             settings,
             sessions,
             session_index: 0,
+            session_filter: String::new(),
+            session_filtering: false,
             session_id,
             can_undo: false,
             // Taken once here rather than per `/skills`: the picker snapshots the
@@ -1673,9 +1713,43 @@ impl App {
         self.enter(Mode::Sessions);
     }
 
+    /// Original session indices visible under the current picker filter.
+    #[must_use]
+    pub fn visible_session_indices(&self) -> Vec<usize> {
+        self.sessions
+            .iter()
+            .enumerate()
+            .filter(|(_, session)| session_matches_filter(session, &self.session_filter))
+            .map(|(index, _)| index)
+            .collect()
+    }
+
+    pub fn filter_sessions(&mut self, text: &str) {
+        self.session_filter.push_str(text);
+        self.session_index = 0;
+    }
+
+    pub fn backspace_session_filter(&mut self) {
+        self.session_filter.pop();
+        self.session_index = 0;
+    }
+
+    pub fn clear_session_filter(&mut self) {
+        self.session_filter.clear();
+        self.session_index = 0;
+        self.session_filtering = false;
+    }
+
+    pub fn open_selected_session(&mut self, runtime: &UiRuntime) {
+        if let Some(index) = self.visible_session_indices().get(self.session_index).copied() {
+            self.open(runtime, index);
+        }
+    }
+
     /// Closes the session panel.
     pub fn hide_sessions(&mut self) {
         if self.mode.is(ModeKind::Sessions) {
+            self.session_filtering = false;
             self.close_mode();
         }
     }

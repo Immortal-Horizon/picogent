@@ -433,14 +433,37 @@ fn handle_pick_key(app: &mut App, key: KeyEvent) {
 }
 
 fn handle_sessions_key(app: &mut App, runtime: &UiRuntime, key: KeyEvent) {
+    if app.session_filtering {
+        match key.code {
+            KeyCode::Enter => app.session_filtering = false,
+            KeyCode::Esc => {
+                if app.session_filter.is_empty() {
+                    app.session_filtering = false;
+                } else {
+                    app.clear_session_filter();
+                }
+            }
+            KeyCode::Backspace => {
+                app.backspace_session_filter();
+                if app.session_filter.is_empty() {
+                    app.session_filtering = false;
+                }
+            }
+            KeyCode::Char(c) if !ctrl(key) => app.filter_sessions(&c.to_string()),
+            _ => {}
+        }
+        return;
+    }
     match key.code {
         KeyCode::Up | KeyCode::Char('k') => {
             app.session_index = app.session_index.saturating_sub(1);
         }
         KeyCode::Down | KeyCode::Char('j') => {
-            app.session_index = (app.session_index + 1).min(app.sessions.len().saturating_sub(1));
+            app.session_index =
+                (app.session_index + 1).min(app.visible_session_indices().len().saturating_sub(1));
         }
-        KeyCode::Enter => app.open(runtime, app.session_index),
+        KeyCode::Enter => app.open_selected_session(runtime),
+        KeyCode::Char('/') => app.session_filtering = true,
         KeyCode::Esc | KeyCode::Tab => app.hide_sessions(),
         _ => {}
     }

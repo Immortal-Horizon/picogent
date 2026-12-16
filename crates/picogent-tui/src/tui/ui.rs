@@ -1344,11 +1344,12 @@ fn draw_checkpoints(frame: &mut Frame, area: Rect, app: &App, palette: &Palette)
 
 fn draw_sessions(frame: &mut Frame, area: Rect, app: &App, palette: &Palette) {
     let compact = area.width < 52;
-    let items: Vec<ListItem> = app
-        .sessions
+    let visible = app.visible_session_indices();
+    let items: Vec<ListItem> = visible
         .iter()
         .enumerate()
-        .map(|(index, session)| {
+        .map(|(index, source_index)| {
+            let session = &app.sessions[*source_index];
             let selected = index == app.session_index;
             let title = session.title.clone().unwrap_or_else(|| "(untitled)".into());
             let title_style = Style::default()
@@ -1401,16 +1402,26 @@ fn draw_sessions(frame: &mut Frame, area: Rect, app: &App, palette: &Palette) {
         .borders(Borders::ALL)
         .border_style(Style::default().fg(palette.border))
         .title_style(Style::default().fg(palette.muted))
-        .title(" sessions · ↑↓ select · Enter open · Esc back ");
+        .title(format!(
+            " sessions {}{} · ↑↓ select · / filter · Enter open · Esc back ",
+            if app.session_filtering { "filter: " } else { "" },
+            app.session_filter
+        ));
     if items.is_empty() {
         frame.render_widget(
-            Paragraph::new("No sessions yet.").style(palette.base()).block(block),
+            Paragraph::new(if app.sessions.is_empty() {
+                "No sessions yet.".to_string()
+            } else {
+                "No sessions match this filter.".to_string()
+            })
+            .style(palette.base())
+            .block(block),
             area,
         );
         return;
     }
     let mut state = ListState::default();
-    state.select(Some(app.session_index.min(app.sessions.len() - 1)));
+    state.select(Some(app.session_index.min(items.len() - 1)));
     frame.render_stateful_widget(
         List::new(items)
             .block(block)
@@ -1958,7 +1969,7 @@ pub fn palette_entries() -> Vec<(&'static str, &'static str)> {
             "approve the saved plan and send its remaining steps to the implementation agent",
         ),
         ("/commands", "list the commands you have defined"),
-        ("/sessions", "switch session"),
+        ("/sessions", "switch session; press / in the picker to filter by title, ID, or agent"),
         ("/shell-egress", "view or set this session's interactive shell host:port allowlist"),
         ("/sandbox-mode", "view or set this session's sandbox mode per capability"),
         ("/browser-network-mode", "set this session's browser network scope"),
