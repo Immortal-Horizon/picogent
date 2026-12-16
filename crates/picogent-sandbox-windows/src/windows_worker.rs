@@ -247,6 +247,21 @@ pub enum WorkspaceIsolation {
     DirectAcl,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WorkerEntrypoint {
+    Standard,
+    Browser,
+}
+
+impl WorkerEntrypoint {
+    fn argument(self) -> &'static str {
+        match self {
+            Self::Standard => "__worker",
+            Self::Browser => "__browser_worker",
+        }
+    }
+}
+
 pub struct WindowsWorkerLaunch {
     pub image: std::path::PathBuf,
     pub sid: String,
@@ -254,6 +269,7 @@ pub struct WindowsWorkerLaunch {
     pub access: neurust::tool::worker::WorkspaceAccess,
     pub scratch: std::path::PathBuf,
     pub egress_broker: bool,
+    pub entrypoint: WorkerEntrypoint,
     pub memory_bytes: u64,
     pub process_count: u32,
     pub workspace_isolation: WorkspaceIsolation,
@@ -383,6 +399,7 @@ pub(crate) fn spawn_worker(
         access,
         scratch: scratch.to_path_buf(),
         egress_broker: false,
+        entrypoint: WorkerEntrypoint::Standard,
         memory_bytes,
         process_count,
         workspace_isolation: WorkspaceIsolation::Brokered,
@@ -399,11 +416,11 @@ pub fn spawn_worker_for_image(mut launch: WindowsWorkerLaunch) -> io::Result<Win
             "worker workspace and scratch paths must be directories",
         ));
     }
-    let mut command_line = quote_worker_command_line(&launch.image);
+    let mut command_line = quote_worker_command_line(&launch.image, launch.entrypoint);
     launch_appcontainer_image(&launch, &mut command_line)
 }
 
-fn quote_worker_command_line(image: &std::path::Path) -> Vec<u16> {
+fn quote_worker_command_line(image: &std::path::Path, entrypoint: WorkerEntrypoint) -> Vec<u16> {
     use std::os::windows::ffi::OsStrExt;
 
     let mut command = image.as_os_str().encode_wide().collect::<Vec<_>>();
@@ -411,7 +428,7 @@ fn quote_worker_command_line(image: &std::path::Path) -> Vec<u16> {
     line.push(u16::from(b'"'));
     line.append(&mut command);
     line.extend(['"' as u16, ' ' as u16]);
-    line.extend("__worker".encode_utf16());
+    line.extend(entrypoint.argument().encode_utf16());
     line.push(0);
     line
 }
@@ -1857,6 +1874,7 @@ mod tests {
             access: neurust::tool::worker::WorkspaceAccess::ReadWrite,
             scratch: workspace.path().to_path_buf(),
             egress_broker: false,
+            entrypoint: WorkerEntrypoint::Standard,
             memory_bytes: 256 * 1024 * 1024,
             process_count: 1,
             workspace_isolation: WorkspaceIsolation::DirectAcl,

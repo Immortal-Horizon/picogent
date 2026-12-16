@@ -33,7 +33,12 @@ const SUPPORTED_WORKERS: &[&str] = &[
     neurust_tools::worker::WEBFETCH,
     neurust_tools::worker::WEBSEARCH,
     neurust_tools::worker::SHELL,
+    crate::browser_tool::WORKER_ID,
 ];
+
+fn worker_entrypoint_argument(worker_id: &str) -> &'static str {
+    if worker_id == crate::browser_tool::WORKER_ID { "__browser_worker" } else { "__worker" }
+}
 
 pub struct WindowsSandboxExecutor {
     worker_executable: Option<std::path::PathBuf>,
@@ -205,7 +210,7 @@ impl ToolExecutor for WindowsSandboxExecutor {
                 },
                 capabilities: request.capabilities.clone(),
                 executable: executable.clone(),
-                arguments: vec!["__worker".to_owned()],
+                arguments: vec![worker_entrypoint_argument(&request.tool.id).to_owned()],
                 environment: Vec::new(),
                 executable_paths: Vec::new(),
                 working_directory: None,
@@ -309,7 +314,7 @@ impl WindowsSandboxBackend {
             SandboxWorkerKind::Tool { session_id, worker }
                 if !session_id.is_empty()
                     && SUPPORTED_WORKERS.contains(&worker.id.as_str())
-                    && spec.arguments == ["__worker"] => {}
+                    && spec.arguments == [worker_entrypoint_argument(&worker.id)] => {}
             _ => return Err("Windows worker launch identity or entrypoint is invalid".into()),
         }
         if !spec.environment.is_empty()
@@ -370,6 +375,11 @@ impl WindowsSandboxBackend {
         } else {
             picogent_sandbox_windows::windows_worker::WorkspaceIsolation::Brokered
         };
+        let is_browser = matches!(
+            &spec.kind,
+            SandboxWorkerKind::Tool { worker, .. }
+                if worker.id == crate::browser_tool::WORKER_ID
+        );
         let process = picogent_sandbox_windows::windows_worker::spawn_worker_for_image(
             picogent_sandbox_windows::windows_worker::WindowsWorkerLaunch {
                 image: approved_image,
@@ -378,6 +388,11 @@ impl WindowsSandboxBackend {
                 access: spec.capabilities.workspace,
                 scratch: scratch.path().to_path_buf(),
                 egress_broker: !spec.capabilities.egress.is_empty(),
+                entrypoint: if is_browser {
+                    picogent_sandbox_windows::windows_worker::WorkerEntrypoint::Browser
+                } else {
+                    picogent_sandbox_windows::windows_worker::WorkerEntrypoint::Standard
+                },
                 memory_bytes: effective.memory_bytes,
                 process_count: effective.process_count,
                 workspace_isolation,
@@ -714,12 +729,13 @@ fn validate_egress_runtime(
     destinations: &[neurust::tool::NetworkDestination],
 ) -> Result<(), String> {
     if destinations.is_empty()
+        || tool == crate::browser_tool::WORKER_ID
         || matches!(tool, neurust_tools::worker::WEBFETCH | neurust_tools::worker::WEBSEARCH)
     {
         Ok(())
     } else {
         Err(
-            "Windows AppContainer workers cannot bind the local proxy sockets required by this tool; egress stays disabled until it uses inherited broker streams directly".into(),
+            "Windows AppContainer egress is unavailable for this tool until it uses inherited broker streams directly".into(),
         )
     }
 }

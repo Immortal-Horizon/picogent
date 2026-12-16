@@ -7,8 +7,14 @@ use neurust_tools::worker_runtime::WorkerBrokerConnector;
 use serde::Deserialize;
 use serde_json::json;
 use std::sync::Arc;
+#[cfg(target_os = "linux")]
 use std::time::Duration;
 use tokio::io::{stdin, stdout};
+
+#[cfg(windows)]
+use picogent_browser::{ResourceBroker, ResourceRequest, ResourceResponse};
+#[cfg(windows)]
+use tokio::runtime::Handle;
 
 const WORKER_ID: &str = "picogent.browser";
 const MAX_TOOL_TEXT_BYTES: usize = 1024 * 1024;
@@ -110,32 +116,22 @@ async fn run_browser_request(
     };
     browser_request.validate().map_err(|error| (WorkerFailureKind::Setup, error))?;
 
-    let host = picogent_engine::LinuxWorkerRuntimeHost;
-    neurust_tools::worker_runtime::WorkerRuntimeHost::prepare_broker_network(&host)
-        .map_err(|error| (WorkerFailureKind::Setup, error))?;
-    let connector: Arc<dyn WorkerBrokerConnector> =
-        Arc::new(picogent_engine::PicogentWorkerBrokerConnector);
-    let connector_for_proxy = Arc::clone(&connector);
-    let proxy = neurust::tool::worker::start_socks5_proxy(
-        request.execution_id.clone(),
+    #[cfg(target_os = "linux")]
+    let snapshot = retrieve_with_linux_broker(
+        browser_request,
+        &request.execution_id,
         request.fence_generation,
-        move || {
-            let connector = Arc::clone(&connector_for_proxy);
-            async move { connector.connect().await }
-        },
+        timeout_ms,
     )
-    .await
-    .map_err(|error| (WorkerFailureKind::Setup, error))?;
-    let address = proxy.address();
-    let timeout = Duration::from_millis(timeout_ms);
-    let retrieved = tokio::task::spawn_blocking(move || {
-        let broker = picogent_browser::ProxyResourceBroker::new(address, timeout)?;
-        picogent_browser::retrieve_with_servo(browser_request, broker)
-    })
-    .await
-    .map_err(|error| (WorkerFailureKind::Tool, error.to_string()))?;
-    proxy.shutdown().await;
-    let snapshot = retrieved.map_err(|error| (WorkerFailureKind::Tool, error))?;
+    .await?;
+    #[cfg(windows)]
+    let snapshot = retrieve_with_inherited_broker(
+        browser_request,
+        &request.execution_id,
+        request.fence_generation,
+        timeout_ms,
+    )
+    .await?;
 
     let title = strip_controls(&snapshot.title);
     let text = strip_controls(&snapshot.text);
@@ -161,6 +157,99 @@ async fn run_browser_request(
             "resource_count": snapshot.resource_count,
         }),
     })
+}
+
+#[cfg(target_os = "linux")]
+async fn retrieve_with_linux_broker(
+    request: picogent_browser::BrowserRequest,
+    execution_id: &str,
+    fence_generation: u64,
+    timeout_ms: u64,
+) -> Result<picogent_browser::PageSnapshot, (WorkerFailureKind, String)> {
+    let host = picogent_engine::LinuxWorkerRuntimeHost;
+    neurust_tools::worker_runtime::WorkerRuntimeHost::prepare_broker_network(&host)
+        .map_err(|error| (WorkerFailureKind::Setup, error))?;
+    let connector: Arc<dyn WorkerBrokerConnector> =
+        Arc::new(picogent_engine::PicogentWorkerBrokerConnector);
+    let connector_for_proxy = Arc::clone(&connector);
+    let proxy = neurust::tool::worker::start_socks5_proxy(
+        execution_id.to_owned(),
+        fence_generation,
+        move || {
+            let connector = Arc::clone(&connector_for_proxy);
+            async move { connector.connect().await }
+        },
+    )
+    .await
+    .map_err(|error| (WorkerFailureKind::Setup, error))?;
+    let address = proxy.address();
+    let timeout = Duration::from_millis(timeout_ms);
+    let retrieved = tokio::task::spawn_blocking(move || {
+        let broker = picogent_browser::ProxyResourceBroker::new(address, timeout)?;
+        picogent_browser::retrieve_with_servo(request, broker)
+    })
+    .await
+    .map_err(|error| (WorkerFailureKind::Tool, error.to_string()))?;
+    proxy.shutdown().await;
+    retrieved.map_err(|error| (WorkerFailureKind::Tool, error))
+}
+
+#[cfg(windows)]
+async fn retrieve_with_inherited_broker(
+    request: picogent_browser::BrowserRequest,
+    execution_id: &str,
+    fence_generation: u64,
+    timeout_ms: u64,
+) -> Result<picogent_browser::PageSnapshot, (WorkerFailureKind, String)> {
+    let connector: Arc<dyn WorkerBrokerConnector> =
+        Arc::new(picogent_engine::PicogentWorkerBrokerConnector);
+    let egress = neurust_tools::worker_http::WorkerHttpEgress::new(
+        connector,
+        execution_id.to_owned(),
+        fence_generation,
+    );
+    tokio::task::spawn_blocking(move || {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .map_err(|error| format!("cannot start inherited egress runtime: {error}"))?;
+        let broker =
+            InheritedPipeResourceBroker { egress, runtime: runtime.handle().clone(), timeout_ms };
+        picogent_browser::retrieve_with_servo(request, broker)
+    })
+    .await
+    .map_err(|error| (WorkerFailureKind::Tool, error.to_string()))?
+    .map_err(|error| (WorkerFailureKind::Tool, error))
+}
+
+#[cfg(windows)]
+struct InheritedPipeResourceBroker {
+    egress: neurust_tools::worker_http::WorkerHttpEgress,
+    runtime: Handle,
+    timeout_ms: u64,
+}
+
+#[cfg(windows)]
+impl ResourceBroker for InheritedPipeResourceBroker {
+    fn fetch(&mut self, request: ResourceRequest) -> Result<ResourceResponse, String> {
+        request.validate()?;
+        let response = self.runtime.block_on(neurust_tools::worker_http::worker_http_resource(
+            &self.egress,
+            &request.url,
+            &request.method,
+            &request.headers,
+            self.timeout_ms,
+            picogent_browser::MAX_RESPONSE_BYTES,
+        ))?;
+        let response = ResourceResponse {
+            status: response.status,
+            headers: response.headers,
+            body: response.body,
+        };
+        response.validate(&request.method)?;
+        Ok(response)
+    }
 }
 
 fn strip_controls(value: &str) -> String {

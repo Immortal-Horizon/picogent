@@ -21,7 +21,7 @@ fn main() {
         return;
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("__browser_worker")) {
         let runtime = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
             Ok(runtime) => runtime,

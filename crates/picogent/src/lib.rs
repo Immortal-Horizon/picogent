@@ -7,7 +7,7 @@ pub mod runtime {
 }
 pub use picogent_tui::tui;
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 pub mod browser_worker;
 
 use picogent_engine::cli::Cli;
