@@ -276,14 +276,16 @@ fn loaded_session_updates(transcript: &Value) -> Result<Vec<SessionUpdate>, Stri
                         .filter(|output| !output.is_empty())
                         .map(|output| {
                             vec![ToolCallContent::from(ContentBlock::Text(TextContent::new(
-                                output,
+                                bounded_acp_text(output),
                             )))]
                         })
                         .unwrap_or_default();
+                    let raw_output = output.map(|output| Value::String(bounded_acp_text(output)));
                     let call = ToolCall::new(call_id, name.clone())
                         .name(name)
                         .status(status)
                         .raw_input(raw_input)
+                        .raw_output(raw_output)
                         .content(content);
                     updates.push(SessionUpdate::ToolCall(call));
                 }
@@ -292,6 +294,68 @@ fn loaded_session_updates(transcript: &Value) -> Result<Vec<SessionUpdate>, Stri
         }
     }
     Ok(updates)
+}
+
+fn tool_call_started_update(data: &Value) -> Option<SessionUpdate> {
+    let id = data.get("id").and_then(Value::as_str)?.to_owned();
+    let name = data.get("name").and_then(Value::as_str).unwrap_or("tool").to_owned();
+    let input = data.get("input").cloned();
+    Some(SessionUpdate::ToolCall(
+        ToolCall::new(id, name.clone())
+            .name(name)
+            .kind(ToolKind::Other)
+            .status(ToolCallStatus::InProgress)
+            .raw_input(input),
+    ))
+}
+
+fn tool_call_result_update(part: &Value) -> Option<SessionUpdate> {
+    if part.get("kind").and_then(Value::as_str) != Some("tool") {
+        return None;
+    }
+    let id = part
+        .get("tool_call_id")
+        .and_then(Value::as_str)
+        .or_else(|| part.get("id").and_then(Value::as_str))?
+        .to_owned();
+    let name = part.get("tool_name").and_then(Value::as_str).unwrap_or("tool").to_owned();
+    let status = match part.get("tool_status").and_then(Value::as_str).unwrap_or_default() {
+        "pending" => ToolCallStatus::Pending,
+        "running" => ToolCallStatus::InProgress,
+        "error" => ToolCallStatus::Failed,
+        _ => ToolCallStatus::Completed,
+    };
+    let output = part
+        .get("tool_error")
+        .and_then(Value::as_str)
+        .or_else(|| part.get("tool_output").and_then(Value::as_str));
+    let content = output.filter(|output| !output.is_empty()).map(|output| {
+        vec![ToolCallContent::from(ContentBlock::Text(TextContent::new(bounded_acp_text(output))))]
+    });
+    let raw_input = part.get("tool_input").and_then(Value::as_str).map(|input| {
+        serde_json::from_str(input).unwrap_or_else(|_| Value::String(input.to_owned()))
+    });
+    let raw_output = output.map(|output| Value::String(bounded_acp_text(output)));
+    Some(SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
+        id,
+        ToolCallUpdateFields::new()
+            .name(name.clone())
+            .title(name)
+            .status(status)
+            .raw_input(raw_input)
+            .raw_output(raw_output)
+            .content(content),
+    )))
+}
+
+fn bounded_acp_text(text: &str) -> String {
+    const MAX_CHARS: usize = 32_768;
+    let mut characters = text.chars();
+    let mut bounded = characters.by_ref().take(MAX_CHARS).collect::<String>();
+    if characters.next().is_some() {
+        bounded.push_str("\n… output truncated in ACP");
+    }
+    bounded
 }
 
 fn prompt_text(blocks: Vec<ContentBlock>) -> Result<String, String> {
@@ -385,6 +449,22 @@ async fn run_prompt(
                                 ContentBlock::Text(TextContent::new(delta)),
                             )),
                         ))
+                        .map_err(|error| Error::internal_error().data(error.to_string()))?;
+                }
+            }
+            neurust::bus::kind::TOOL_CALLED => {
+                let data = event.get("data").cloned().unwrap_or(Value::Null);
+                if let Some(update) = tool_call_started_update(&data) {
+                    connection
+                        .send_notification(SessionNotification::new(acp_session_id.clone(), update))
+                        .map_err(|error| Error::internal_error().data(error.to_string()))?;
+                }
+            }
+            neurust::bus::kind::MESSAGE_PART_UPDATED => {
+                let data = event.get("data").cloned().unwrap_or(Value::Null);
+                if let Some(update) = tool_call_result_update(&data) {
+                    connection
+                        .send_notification(SessionNotification::new(acp_session_id.clone(), update))
                         .map_err(|error| Error::internal_error().data(error.to_string()))?;
                 }
             }
@@ -624,7 +704,10 @@ fn is_terminal_event(event: &Value) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_terminal_event, loaded_session_updates, prompt_text, question_form_request};
+    use super::{
+        bounded_acp_text, is_terminal_event, loaded_session_updates, prompt_text,
+        question_form_request, tool_call_result_update, tool_call_started_update,
+    };
     use agent_client_protocol::v1::schema::{ContentBlock, ResourceLink, TextContent};
     use serde_json::json;
 
@@ -703,5 +786,38 @@ mod tests {
         assert_eq!(wire[1]["toolCallId"], "call-1");
         assert_eq!(wire[1]["rawInput"]["path"], "src/lib.rs");
         assert_eq!(wire[2]["sessionUpdate"], "agent_message_chunk");
+    }
+
+    #[test]
+    fn live_tool_events_map_to_bounded_acp_call_updates() {
+        let started = tool_call_started_update(&json!({
+            "id": "call-7",
+            "name": "shell",
+            "input": {"command": "cargo test"},
+            "state": "running"
+        }))
+        .expect("tool start maps to ACP");
+        let started = serde_json::to_value(started).expect("serialize start");
+        assert_eq!(started["sessionUpdate"], "tool_call");
+        assert_eq!(started["toolCallId"], "call-7");
+        assert_eq!(started["status"], "in_progress");
+
+        let finished = tool_call_result_update(&json!({
+            "kind": "tool",
+            "tool_call_id": "call-7",
+            "tool_name": "shell",
+            "tool_status": "error",
+            "tool_error": "command failed"
+        }))
+        .expect("tool result maps to ACP");
+        let finished = serde_json::to_value(finished).expect("serialize result");
+        assert_eq!(finished["sessionUpdate"], "tool_call_update");
+        assert_eq!(finished["toolCallId"], "call-7");
+        assert_eq!(finished["status"], "failed");
+        assert_eq!(finished["content"][0]["content"]["text"], "command failed");
+        assert!(tool_call_result_update(&json!({"kind": "text"})).is_none());
+
+        let bounded = bounded_acp_text(&"x".repeat(32_769));
+        assert!(bounded.ends_with("… output truncated in ACP"));
     }
 }
