@@ -177,6 +177,14 @@ pub struct ReviewOverlay {
     pub selected: usize,
 }
 
+fn review_restore_scope(review: &ReviewOverlay, whole_turn: bool) -> Option<Vec<ReviewChange>> {
+    if whole_turn {
+        Some(review.changes.clone())
+    } else {
+        review.changes.get(review.selected).cloned().map(|change| vec![change])
+    }
+}
+
 fn bounded_tool_detail(text: &str) -> String {
     let mut detail = String::new();
     let mut seen = 0;
@@ -367,8 +375,8 @@ mod usage_format_tests {
 #[cfg(test)]
 mod review_tests {
     use super::{
-        MAX_REVIEW_TOOL_DETAIL_CHARS, ReviewChange, Row, bounded_tool_detail, collect_review,
-        parse_check_diagnostics, review_restore_input,
+        MAX_REVIEW_TOOL_DETAIL_CHARS, ReviewChange, ReviewOverlay, Row, bounded_tool_detail,
+        collect_review, parse_check_diagnostics, review_restore_input, review_restore_scope,
     };
     use sha2::{Digest, Sha256};
 
@@ -435,6 +443,26 @@ mod review_tests {
             }))
         );
         assert!(review_restore_input(&ReviewChange { before: String::new(), ..change }).is_none());
+    }
+
+    #[test]
+    fn review_restore_can_target_selected_file_or_every_file_in_the_turn() {
+        let first =
+            ReviewChange { path: "src/one.rs".into(), before: "a".into(), after: "b".into() };
+        let second =
+            ReviewChange { path: "src/two.rs".into(), before: "c".into(), after: "d".into() };
+        let review = ReviewOverlay {
+            changes: vec![first.clone(), second.clone()],
+            results: Vec::new(),
+            selected: 1,
+        };
+
+        assert_eq!(review_restore_scope(&review, false), Some(vec![second.clone()]));
+        assert_eq!(review_restore_scope(&review, true), Some(vec![first, second]));
+        assert_eq!(
+            review_restore_scope(&ReviewOverlay { changes: Vec::new(), ..review }, false),
+            None
+        );
     }
 
     #[test]
@@ -3845,13 +3873,9 @@ impl App {
             });
             return;
         };
-        let Some(changes) = self.review().and_then(|review| {
-            if whole_turn {
-                Some(review.changes.clone())
-            } else {
-                review.changes.get(review.selected).cloned().map(|change| vec![change])
-            }
-        }) else {
+        let Some(changes) =
+            self.review().and_then(|review| review_restore_scope(review, whole_turn))
+        else {
             self.push_row(Row::Notice {
                 text: "this review entry cannot be restored with a content-checked edit".into(),
             });
