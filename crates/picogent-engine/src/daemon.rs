@@ -4651,12 +4651,36 @@ async fn session_check_in_daemon(
         .set_session_egress_allowlist(session_id, shell_egress)
         .await
         .map_err(|error| error.to_string())?;
-    let output = runtime
+    let part = runtime
         .manager
-        .preflight_shell(&session.id, command)
+        .preflight_tool(&session.id, "shell", serde_json::json!({"command": command}))
         .await
         .map_err(|error| error.to_string())?;
-    serde_json::to_value(output).map_err(|error| error.to_string())
+    let metadata = part
+        .tool_metadata
+        .ok_or_else(|| "shell check returned no execution metadata".to_owned())?;
+    serde_json::to_value(check_output_from_metadata(&metadata)).map_err(|error| error.to_string())
+}
+
+fn check_output_from_metadata(metadata: &serde_json::Value) -> CheckOutput {
+    CheckOutput {
+        exit_code: metadata
+            .get("exitCode")
+            .and_then(serde_json::Value::as_i64)
+            .and_then(|code| i32::try_from(code).ok()),
+        timed_out: metadata.get("timedOut").and_then(serde_json::Value::as_bool).unwrap_or(false),
+        truncated: metadata.get("truncated").and_then(serde_json::Value::as_bool).unwrap_or(false),
+        stdout: metadata
+            .get("stdout")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .to_owned(),
+        stderr: metadata
+            .get("stderr")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .to_owned(),
+    }
 }
 
 async fn session_tool_preflight_in_daemon(
@@ -5140,6 +5164,22 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn check_output_preserves_exit_status_streams_and_limits() {
+        let output = check_output_from_metadata(&serde_json::json!({
+            "exitCode": 2,
+            "timedOut": false,
+            "truncated": true,
+            "stdout": "build output",
+            "stderr": "src/main.rs:4: error: broken",
+        }));
+        assert_eq!(output.exit_code, Some(2));
+        assert!(!output.timed_out);
+        assert!(output.truncated);
+        assert_eq!(output.stdout, "build output");
+        assert_eq!(output.stderr, "src/main.rs:4: error: broken");
+    }
 
     #[test]
     fn session_search_rejects_empty_oversized_queries_and_zero_limits() {
@@ -8982,13 +9022,23 @@ pub async fn expand_command(
     serde_json::from_value(data).map_err(|error| format!("invalid command expansion: {error}"))
 }
 
+/// Bounded process result from an interactive `/check` command.
+#[derive(Clone, Debug, serde::Deserialize, serde::Serialize, PartialEq, Eq)]
+pub struct CheckOutput {
+    pub exit_code: Option<i32>,
+    pub timed_out: bool,
+    pub truncated: bool,
+    pub stdout: String,
+    pub stderr: String,
+}
+
 /// Runs one interactive check command through the session's normal shell policy.
 pub async fn run_check(
     workspace: &std::path::Path,
     mode: &str,
     session_id: &str,
     command: &str,
-) -> Result<String, String> {
+) -> Result<CheckOutput, String> {
     let response = request(
         "session.check",
         Some(&workspace.to_string_lossy()),
@@ -9000,9 +9050,7 @@ pub async fn run_check(
     )
     .await?;
     let data = successful_data(response, "session.check")?;
-    data.as_str()
-        .map(str::to_owned)
-        .ok_or_else(|| "daemon returned an invalid check result".to_owned())
+    serde_json::from_value(data).map_err(|_| "daemon returned an invalid check result".to_owned())
 }
 
 /// Runs one tool call through an open session's ordinary policy and sandbox path.

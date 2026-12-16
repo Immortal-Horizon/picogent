@@ -361,7 +361,7 @@ mod usage_format_tests {
 mod review_tests {
     use super::{
         MAX_REVIEW_TOOL_DETAIL_CHARS, ReviewChange, Row, bounded_tool_detail, collect_review,
-        review_restore_input,
+        parse_check_diagnostics, review_restore_input,
     };
     use sha2::{Digest, Sha256};
 
@@ -428,6 +428,36 @@ mod review_tests {
             }))
         );
         assert!(review_restore_input(&ReviewChange { before: String::new(), ..change }).is_none());
+    }
+
+    #[test]
+    fn check_diagnostics_join_rustc_headers_with_locations() {
+        let parsed = parse_check_diagnostics(
+            "error[E0425]: cannot find value `thing`\n --> src/main.rs:12:9\nerror: could not compile `demo`\n",
+        );
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].severity, super::DiagnosticSeverity::Error);
+        assert_eq!(parsed[0].code.as_deref(), Some("E0425"));
+        assert_eq!(parsed[0].path.as_deref(), Some("src/main.rs"));
+        assert_eq!(parsed[0].line, Some(12));
+        assert_eq!(parsed[0].column, Some(9));
+        assert_eq!(parsed[0].message, "cannot find value `thing`");
+    }
+
+    #[test]
+    fn check_diagnostics_parse_gcc_and_typescript_locations() {
+        let parsed = parse_check_diagnostics(
+            "src/lib.c:8:3: warning: unused value\nweb/app.ts(4,7): error TS2304: missing name\n",
+        );
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].severity, super::DiagnosticSeverity::Warning);
+        assert_eq!(parsed[0].path.as_deref(), Some("src/lib.c"));
+        assert_eq!(parsed[0].line, Some(8));
+        assert_eq!(parsed[0].column, Some(3));
+        assert_eq!(parsed[1].code.as_deref(), Some("TS2304"));
+        assert_eq!(parsed[1].path.as_deref(), Some("web/app.ts"));
+        assert_eq!(parsed[1].line, Some(4));
+        assert_eq!(parsed[1].column, Some(7));
     }
 }
 
@@ -820,7 +850,7 @@ pub struct CommandExpansionResult {
 pub struct CheckResult {
     pub command: String,
     pub session_id: String,
-    pub result: Result<String, String>,
+    pub result: Result<crate::daemon::CheckOutput, String>,
 }
 
 pub struct ReviewRestoreResult {
@@ -829,6 +859,23 @@ pub struct ReviewRestoreResult {
     pub restored: usize,
     pub total: usize,
     pub result: Result<(), String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DiagnosticSeverity {
+    Error,
+    Warning,
+    Note,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CheckDiagnostic {
+    severity: DiagnosticSeverity,
+    code: Option<String>,
+    message: String,
+    path: Option<String>,
+    line: Option<usize>,
+    column: Option<usize>,
 }
 
 pub struct ExportResult {
@@ -1509,18 +1556,34 @@ impl App {
         }
         match result.result {
             Ok(output) => {
-                let summary = if output.trim().is_empty() {
+                let combined = [output.stdout.as_str(), output.stderr.as_str()]
+                    .into_iter()
+                    .filter(|text| !text.trim().is_empty())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let diagnostics = parse_check_diagnostics(&combined);
+                let passed = output.exit_code == Some(0) && !output.timed_out;
+                let status = if passed { "passed" } else { "failed" };
+                let summary = if combined.trim().is_empty() {
                     "no output".to_owned()
                 } else {
-                    single_line_detail(&output, 512)
+                    single_line_detail(&combined, 512)
                 };
                 self.push_row(Row::Notice {
                     text: format!(
-                        "check passed: {} · {summary}",
-                        single_line_detail(&result.command, 160)
+                        "check {status}: {} · exit {} · {summary}{}{}",
+                        single_line_detail(&result.command, 160),
+                        output
+                            .exit_code
+                            .map_or_else(|| "unknown".to_owned(), |code| code.to_string()),
+                        if output.timed_out { " · timed out" } else { "" },
+                        if output.truncated { " · output truncated" } else { "" },
                     ),
                 });
-                self.set_status("check passed".to_owned());
+                for diagnostic in diagnostics {
+                    self.push_row(Row::Notice { text: format_diagnostic(&diagnostic) });
+                }
+                self.set_status(format!("check {status}"));
             }
             Err(error) => {
                 self.push_row(Row::Notice {
@@ -5787,6 +5850,176 @@ fn review_restore_input(change: &ReviewChange) -> Option<serde_json::Value> {
         "newString": change.before,
         "expectedFileSha256": format!("{:x}", Sha256::digest(change.after.as_bytes())),
     }))
+}
+
+const MAX_PARSED_DIAGNOSTICS: usize = 200;
+
+fn parse_check_diagnostics(output: &str) -> Vec<CheckDiagnostic> {
+    let mut diagnostics = Vec::new();
+    let mut pending: Option<CheckDiagnostic> = None;
+    for line in output.lines() {
+        if let Some((prefix, severity_text)) = split_native_diagnostic(line)
+            && let Some(mut diagnostic) = parse_severity(&severity_text)
+        {
+            flush_pending(&mut pending, &mut diagnostics);
+            if let Some((path, line, column)) = parse_location(&prefix) {
+                diagnostic.path = Some(path);
+                diagnostic.line = Some(line);
+                diagnostic.column = column;
+            }
+            push_diagnostic(&mut diagnostics, diagnostic);
+            if diagnostics.len() == MAX_PARSED_DIAGNOSTICS {
+                break;
+            }
+            continue;
+        }
+
+        let trimmed = line.trim();
+        if let Some(severity) = parse_severity(trimmed) {
+            flush_pending(&mut pending, &mut diagnostics);
+            if !is_compiler_summary(&severity.message) {
+                pending = Some(severity);
+            }
+            continue;
+        }
+
+        if let Some(location) =
+            trimmed.strip_prefix("-->").or_else(|| trimmed.strip_prefix("| -->"))
+            && let Some((path, line, column)) = parse_location(location.trim())
+            && let Some(diagnostic) = pending.as_mut()
+            && diagnostic.path.is_none()
+        {
+            diagnostic.path = Some(path);
+            diagnostic.line = Some(line);
+            diagnostic.column = column;
+            flush_pending(&mut pending, &mut diagnostics);
+            if diagnostics.len() == MAX_PARSED_DIAGNOSTICS {
+                break;
+            }
+        }
+    }
+    flush_pending(&mut pending, &mut diagnostics);
+    diagnostics.truncate(MAX_PARSED_DIAGNOSTICS);
+    diagnostics
+}
+
+fn split_native_diagnostic(line: &str) -> Option<(String, String)> {
+    for (marker, severity) in [
+        (": error:", "error:"),
+        (": warning:", "warning:"),
+        (": note:", "note:"),
+        ("): error", "error"),
+        ("): warning", "warning"),
+        ("): note", "note"),
+    ] {
+        if let Some(index) = line.find(marker) {
+            let prefix = if marker.starts_with(")") { &line[..index + 1] } else { &line[..index] };
+            let suffix = line[index + marker.len()..].trim();
+            let text = format!("{severity} {suffix}");
+            return Some((prefix.to_owned(), text));
+        }
+    }
+    None
+}
+
+fn parse_severity(line: &str) -> Option<CheckDiagnostic> {
+    let (severity, rest) = [
+        ("error", DiagnosticSeverity::Error),
+        ("warning", DiagnosticSeverity::Warning),
+        ("note", DiagnosticSeverity::Note),
+    ]
+    .into_iter()
+    .find_map(|(label, severity)| {
+        line.strip_prefix(label)
+            .filter(|rest| rest.starts_with(':') || rest.starts_with('[') || rest.starts_with(' '))
+            .map(|rest| (severity, rest.trim_start_matches([':', ' ', '\t'])))
+    })?;
+    let (code, message) = if rest.starts_with('[') {
+        rest.find(']').map_or((None, rest), |end| {
+            (Some(rest[1..end].to_owned()), rest[end + 1..].trim_start_matches([':', ' ', '\t']))
+        })
+    } else if let Some(after_ts) = rest.strip_prefix("TS") {
+        let digits = after_ts.bytes().take_while(u8::is_ascii_digit).count();
+        if digits > 0 {
+            (
+                Some(format!("TS{}", &after_ts[..digits])),
+                after_ts[digits..].trim_start_matches(':').trim(),
+            )
+        } else {
+            (None, rest)
+        }
+    } else {
+        (None, rest)
+    };
+    Some(CheckDiagnostic {
+        severity,
+        code,
+        message: message.trim().to_owned(),
+        path: None,
+        line: None,
+        column: None,
+    })
+}
+
+fn parse_location(value: &str) -> Option<(String, usize, Option<usize>)> {
+    let value = value.trim();
+    if let Some(open) = value.rfind('(')
+        && let Some(body) = value[open + 1..].strip_suffix(')')
+    {
+        let mut parts = body.split(',');
+        let line = parts.next()?.trim().parse().ok()?;
+        let column = parts.next().and_then(|value| value.trim().parse().ok());
+        let path = value[..open].trim();
+        if !path.is_empty() {
+            return Some((path.to_owned(), line, column));
+        }
+    }
+    let mut parts = value.rsplitn(3, ':');
+    let last = parts.next()?;
+    let before_last = parts.next()?;
+    if let (Ok(column), Ok(line)) = (last.trim().parse(), before_last.trim().parse()) {
+        let path = parts.next()?.trim();
+        return (!path.is_empty()).then(|| (path.to_owned(), line, Some(column)));
+    }
+    let (path, line) = value.rsplit_once(':')?;
+    let line = line.trim().parse().ok()?;
+    (!path.trim().is_empty()).then(|| (path.trim().to_owned(), line, None))
+}
+
+fn flush_pending(pending: &mut Option<CheckDiagnostic>, out: &mut Vec<CheckDiagnostic>) {
+    if let Some(diagnostic) = pending.take()
+        && !is_compiler_summary(&diagnostic.message)
+    {
+        push_diagnostic(out, diagnostic);
+    }
+}
+
+fn push_diagnostic(out: &mut Vec<CheckDiagnostic>, diagnostic: CheckDiagnostic) {
+    if !out.contains(&diagnostic) && out.len() < MAX_PARSED_DIAGNOSTICS {
+        out.push(diagnostic);
+    }
+}
+
+fn is_compiler_summary(message: &str) -> bool {
+    message.starts_with("could not compile")
+        || message.starts_with("aborting due to")
+        || message.starts_with("generated ")
+}
+
+fn format_diagnostic(diagnostic: &CheckDiagnostic) -> String {
+    let severity = match diagnostic.severity {
+        DiagnosticSeverity::Error => "error",
+        DiagnosticSeverity::Warning => "warning",
+        DiagnosticSeverity::Note => "note",
+    };
+    let code = diagnostic.code.as_deref().map_or(String::new(), |code| format!("[{code}] "));
+    let location = match (&diagnostic.path, diagnostic.line, diagnostic.column) {
+        (Some(path), Some(line), Some(column)) => format!("{path}:{line}:{column}"),
+        (Some(path), Some(line), None) => format!("{path}:{line}"),
+        (Some(path), None, _) => path.clone(),
+        _ => "unknown location".to_owned(),
+    };
+    format!("{severity} {code}{location} · {}", single_line_detail(&diagnostic.message, 512))
 }
 
 fn status_text(status: Option<neurust_store::ToolStatus>) -> String {
