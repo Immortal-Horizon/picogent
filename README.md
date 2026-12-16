@@ -164,6 +164,7 @@ accepted by every command.
 |---|---|
 | `picogent` | Open the terminal interface. |
 | `picogent tui` | Open the terminal interface explicitly. |
+| `picogent acp` | Serve the Agent Client Protocol over stdio for editor integrations. |
 | `picogent run [PROMPT]` | Run one session headlessly. |
 | `picogent sessions` | List recent sessions for this project. |
 | `picogent search <TEXT>` | Search message text and tool output across this project's sessions. |
@@ -179,6 +180,20 @@ accepted by every command.
 | `picogent agent` | List agents, or show one as JSON. |
 | `picogent config` | Show or update configuration. |
 | `picogent version` | Print the version. |
+
+### `picogent acp`
+
+Configure an ACP-compatible editor to start `picogent acp` as its agent process.
+Picogent creates and runs sessions through the per-user daemon, streams assistant
+text back to the editor, forwards cancellation, and sends daemon permission
+prompts to the editor for a response. The daemon remains the owner of session
+state and tool execution.
+
+The initial ACP adapter accepts the requested workspace root, text and resource
+link prompt blocks, and daemon permission prompts. Additional workspace roots,
+client-provided MCP servers, custom system prompts, image blocks, question
+dialogs, and session loading are not supported yet; configure workspace policy
+and MCP through Picogent before connecting an editor.
 
 ### `picogent run`
 

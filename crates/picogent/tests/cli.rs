@@ -96,6 +96,16 @@ fn version_succeeds() {
     assert!(stdout(&output).contains("picogent"));
 }
 
+#[test]
+fn acp_command_is_exposed_for_editor_integrations() {
+    let output = std::process::Command::new(binary())
+        .args(["acp", "--help"])
+        .output()
+        .expect("run ACP command help");
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(stdout(&output).contains("Agent Client Protocol"));
+}
+
 /// Every subcommand must be reachable. A stubbed dispatcher used to intercept
 /// `agent` before its handler ran; this pins the whole tree.
 #[test]

@@ -156,6 +156,8 @@ pub enum Commands {
     },
     /// Open the terminal interface
     Tui {},
+    /// Serve the Agent Client Protocol over stdio for editor integrations
+    Acp {},
     /// Run the per-user daemon in the foreground
     Serve {},
     /// Run the multi-user system daemon in the foreground (service manager use)

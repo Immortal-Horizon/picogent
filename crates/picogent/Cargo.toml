@@ -28,6 +28,7 @@ picogent-engine.workspace = true
 picogent-client.workspace = true
 picogent-tui.workspace = true
 picogent-browser = { workspace = true, features = ["servo-engine"] }
+picogent-acp.workspace = true
 serde_json.workspace = true
 serde.workspace = true
 tokio.workspace = true
@@ -50,6 +51,9 @@ tempfile = "3"
 toml.workspace = true
 unicode-width = "0.2"
 unicode-segmentation = "1"
+
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { version = "0.61", features = ["Win32_System_Threading"] }
 
 [lints]
 workspace = true
