@@ -19,7 +19,7 @@ use neurust::identity::{Identity, Paths};
 ///
 /// ```
 /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
-/// let identity = picogent::identity::identity();
+/// let identity = picogent_engine::identity::identity();
 ///
 /// assert_eq!(identity.name(), "picogent");
 /// assert_eq!(identity.project_dir(), ".picogent");

@@ -248,8 +248,8 @@ impl Cli {
     /// ```
     /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
     /// use clap::Parser;
-    /// use picogent::cli::Cli;
-    /// use picogent::runtime::FrontEnd;
+    /// use picogent_engine::cli::Cli;
+    /// use picogent_engine::runtime::FrontEnd;
     /// use neurust::permission::Mode;
     ///
     /// assert!(matches!(Cli::parse_from(["picogent"]).front_end(), FrontEnd::Terminal));
