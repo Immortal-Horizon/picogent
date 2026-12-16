@@ -806,6 +806,11 @@ In a permission prompt, `y` allows once, `a` allows always, and `n` or `Esc`
 rejects. In a question from the model, `Tab` moves between options and the
 text field, arrows move, and `Enter` submits.
 
+Attach workspace context by typing `@{path}` in a prompt. Select a bounded
+text range with `@{path#L10-L20}`; ranges are one-based, inclusive, and limited
+to 200 lines. The TUI also accepts image files and clipboard images when the
+selected model supports image input.
+
 ### Slash commands
 
 | Command | What it does |

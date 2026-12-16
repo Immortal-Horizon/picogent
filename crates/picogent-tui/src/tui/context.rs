@@ -8,6 +8,7 @@ pub const MAX_TEXT_FILE_BYTES: u64 = 512 * 1024;
 pub const MAX_IMAGE_BYTES: usize = 12 * 1024 * 1024;
 pub const MAX_ATTACHMENTS: usize = 8;
 pub const MAX_TOTAL_ATTACHMENT_BYTES: usize = 24 * 1024 * 1024;
+type FileReference<'a> = (&'a str, Option<(usize, usize)>);
 
 /// Finds visible workspace files while respecting ignore files.
 pub fn workspace_files(root: &Path) -> Vec<String> {
@@ -26,7 +27,7 @@ pub fn workspace_files(root: &Path) -> Vec<String> {
     files
 }
 
-/// Resolves `@{path}` references into durable engine attachments.
+/// Resolves `@{path}` and `@{path#L10-L20}` references into durable attachments.
 ///
 /// References are explicit and stay visible in the user's transcript. Files are
 /// read only when a message is sent, then stored with the message so a resumed
@@ -58,12 +59,13 @@ pub fn resolve_mentions(
         if token_end == bytes.len() {
             break;
         }
-        let relative = text[token_start..token_end].replace("\\}", "}");
-        let relative = relative.trim();
+        let reference = text[token_start..token_end].replace("\\}", "}");
+        let reference = reference.trim();
         start = token_end + 1;
-        if relative.is_empty() {
+        if reference.is_empty() {
             continue;
         }
+        let (relative, line_range) = parse_line_range(reference)?;
         if attachments.len() >= MAX_ATTACHMENTS {
             return Err(format!("a prompt can include at most {MAX_ATTACHMENTS} attachments"));
         }
@@ -74,45 +76,95 @@ pub fn resolve_mentions(
         })?;
         let canonical_path = path
             .canonicalize()
-            .map_err(|error| format!("could not read `@{{{relative}}}`: {error}"))?;
+            .map_err(|error| format!("could not read `@{{{reference}}}`: {error}"))?;
         if !canonical_path.starts_with(&canonical_root) {
-            return Err(format!("`@{{{relative}}}` points outside the workspace"));
+            return Err(format!("`@{{{reference}}}` points outside the workspace"));
         }
         if !canonical_path.is_file() {
-            return Err(format!("`@{{{relative}}}` is not a file"));
+            return Err(format!("`@{{{reference}}}` is not a file"));
         }
         let bytes = std::fs::read(&canonical_path)
-            .map_err(|error| format!("could not read `@{{{relative}}}`: {error}"))?;
+            .map_err(|error| format!("could not read `@{{{reference}}}`: {error}"))?;
         if let Some(mime) = image_mime(&bytes) {
+            if line_range.is_some() {
+                return Err(format!(
+                    "line ranges are only supported for text file `@{{{reference}}}`"
+                ));
+            }
             if bytes.len() > MAX_IMAGE_BYTES {
-                return Err(format!("image `@{{{relative}}}` exceeds the 12 MiB limit"));
+                return Err(format!("image `@{{{reference}}}` exceeds the 12 MiB limit"));
             }
             attachments.push(Attachment {
                 kind: AttachmentKind::Image,
                 mime: mime.to_string(),
                 data: base64::engine::general_purpose::STANDARD.encode(bytes),
-                name: Some(relative.to_string()),
+                name: Some(reference.to_string()),
             });
         } else {
             if bytes.len() as u64 > MAX_TEXT_FILE_BYTES {
                 return Err(format!("file `@{{{relative}}}` exceeds the 512 KiB limit"));
             }
             let body = String::from_utf8(bytes)
-                .map_err(|_| format!("`@{{{relative}}}` is not a supported text or image file"))?;
+                .map_err(|_| format!("`@{{{reference}}}` is not a supported text or image file"))?;
+            let body = match line_range {
+                Some((first, last)) => select_lines(&body, first, last, reference)?,
+                None => body,
+            };
             attachments.push(Attachment {
                 kind: AttachmentKind::File,
                 mime: "text/plain".to_string(),
                 data: body,
-                name: Some(relative.to_string()),
+                name: Some(reference.to_string()),
             });
         }
-        names.push(relative.to_string());
+        names.push(reference.to_string());
     }
     let total_bytes = attachments.iter().map(|attachment| attachment.data.len()).sum::<usize>();
     if total_bytes > MAX_TOTAL_ATTACHMENT_BYTES {
         return Err("attachments exceed the 24 MiB total size limit".into());
     }
     Ok((attachments, names))
+}
+
+fn parse_line_range(reference: &str) -> Result<FileReference<'_>, String> {
+    let Some(marker) = reference.rfind("#L") else { return Ok((reference, None)) };
+    let path = &reference[..marker];
+    let range = &reference[marker + 2..];
+    let (first, last) = match range.split_once("-L") {
+        Some((first, last)) => (parse_line_number(first), parse_line_number(last)),
+        None => {
+            let first = parse_line_number(range);
+            (first, first)
+        }
+    };
+    let first = first.ok_or_else(|| format!("invalid line range in `@{{{reference}}}`"))?;
+    let last = last.ok_or_else(|| format!("invalid line range in `@{{{reference}}}`"))?;
+    if path.trim().is_empty() || first == 0 || last < first || last - first >= 200 {
+        return Err(format!("line range in `@{{{reference}}}` must span 1 to 200 lines"));
+    }
+    Ok((path, Some((first, last))))
+}
+
+fn parse_line_number(value: &str) -> Option<usize> {
+    (!value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit()))
+        .then(|| value.parse().ok())
+        .flatten()
+}
+
+fn select_lines(body: &str, first: usize, last: usize, reference: &str) -> Result<String, String> {
+    let lines = body.lines().collect::<Vec<_>>();
+    if last > lines.len() {
+        return Err(format!(
+            "line range in `@{{{reference}}}` ends at {last}, but the file has {} lines",
+            lines.len()
+        ));
+    }
+    Ok(lines[first - 1..last]
+        .iter()
+        .enumerate()
+        .map(|(offset, line)| format!("{}: {line}", first + offset))
+        .collect::<Vec<_>>()
+        .join("\n"))
 }
 
 /// Encodes a system clipboard image as PNG for provider APIs.
@@ -169,4 +221,32 @@ fn image_mime(bytes: &[u8]) -> Option<&'static str> {
 pub fn file_reference(path: &str) -> String {
     let escaped = path.replace('}', "\\}");
     format!("@{{{escaped}}}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn file_mentions_can_select_a_bounded_numbered_line_range() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        std::fs::write(workspace.path().join("source.rs"), "one\ntwo\nthree\nfour\n")
+            .expect("write source");
+
+        let (attachments, names) =
+            resolve_mentions("Explain @{source.rs#L2-L3}", workspace.path(), &[])
+                .expect("resolve range");
+
+        assert_eq!(names, vec!["source.rs#L2-L3"]);
+        assert_eq!(attachments[0].name.as_deref(), Some("source.rs#L2-L3"));
+        assert_eq!(attachments[0].data, "2: two\n3: three");
+    }
+
+    #[test]
+    fn file_mentions_reject_out_of_bounds_and_oversized_ranges() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        std::fs::write(workspace.path().join("source.rs"), "one\ntwo\n").expect("write source");
+        assert!(resolve_mentions("@{source.rs#L1-L3}", workspace.path(), &[]).is_err());
+        assert!(resolve_mentions("@{source.rs#L1-L201}", workspace.path(), &[]).is_err());
+    }
 }
