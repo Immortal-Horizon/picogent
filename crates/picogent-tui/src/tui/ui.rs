@@ -252,11 +252,20 @@ fn draw_confirm(
             Style::default().fg(palette.muted).add_modifier(Modifier::ITALIC),
         )),
         Line::from(Span::styled(
-            format!(
-                "{} and {} will be deleted",
-                crate::tui::state::plural(confirm.removed_messages, "message"),
-                crate::tui::state::plural(confirm.removed_parts, "part")
-            ),
+            match &confirm.kind {
+                crate::tui::state::ConfirmKind::RevertFrom { .. } => format!(
+                    "{} and {} will be removed",
+                    crate::tui::state::plural(confirm.removed_messages, "message"),
+                    crate::tui::state::plural(confirm.removed_parts, "part")
+                ),
+                crate::tui::state::ConfirmKind::DeleteSession { .. } => {
+                    "The session and its transcript will be deleted".to_owned()
+                }
+                crate::tui::state::ConfirmKind::RestoreReviewChanges { changes, .. } => {
+                    format!("{} workspace file(s) will be restored", changes.len())
+                }
+                _ => "No transcript messages will be changed".to_owned(),
+            },
             Style::default().fg(palette.muted),
         )),
         Line::from(Span::raw("")),
@@ -1148,7 +1157,9 @@ fn draw_review(frame: &mut Frame, area: Rect, app: &App, palette: &Palette) {
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(Style::default().fg(palette.accent))
-        .title(" latest turn review · tool output and file diffs · ↑↓ file · Enter inspect · Esc close ");
+        .title(
+            " latest turn review · ↑↓ file · Enter inspect · r restore file · R restore turn · Esc close ",
+        );
     let inner = block.inner(area);
     frame.render_widget(Clear, area);
     frame.render_widget(block, area);

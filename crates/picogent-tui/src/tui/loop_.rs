@@ -4,7 +4,9 @@
 //! output appears while the turn is still running.
 
 use crate::runtime::UiRuntime;
-use crate::tui::state::{App, CheckResult, Confirm, ExportResult, MessageMenu, ModeKind, Row};
+use crate::tui::state::{
+    App, CheckResult, Confirm, ExportResult, MessageMenu, ModeKind, ReviewRestoreResult, Row,
+};
 use crate::tui::ui;
 use crossterm::event::{
     self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind,
@@ -67,6 +69,9 @@ fn event_loop(
     app.set_command_expansion_sender(command_expansion_tx);
     let (check_tx, mut check_rx) = tokio::sync::mpsc::unbounded_channel::<CheckResult>();
     app.set_check_sender(check_tx);
+    let (review_restore_tx, mut review_restore_rx) =
+        tokio::sync::mpsc::unbounded_channel::<ReviewRestoreResult>();
+    app.set_review_restore_sender(review_restore_tx);
     let (export_tx, mut export_rx) = tokio::sync::mpsc::unbounded_channel::<ExportResult>();
     app.set_export_sender(export_tx);
     let (follow_tx, mut follow_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -191,6 +196,11 @@ fn event_loop(
 
         while let Ok(result) = check_rx.try_recv() {
             app.finish_check(result);
+            dirty = true;
+        }
+
+        while let Ok(result) = review_restore_rx.try_recv() {
+            app.finish_review_restore(result);
             dirty = true;
         }
 
@@ -425,6 +435,8 @@ fn handle_review_key(app: &mut App, key: KeyEvent) {
         KeyCode::Up | KeyCode::Char('k') => app.move_review(-1),
         KeyCode::Down | KeyCode::Char('j') => app.move_review(1),
         KeyCode::Enter => app.open_review_diff(),
+        KeyCode::Char('r') => app.confirm_review_restore(false),
+        KeyCode::Char('R') => app.confirm_review_restore(true),
         KeyCode::Esc | KeyCode::Tab => app.close_mode(),
         _ => {}
     }

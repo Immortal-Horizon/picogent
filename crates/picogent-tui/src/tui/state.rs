@@ -5,6 +5,7 @@ use crate::runtime::UiRuntime;
 use neurust::bus::{Event, kind};
 use neurust::session::{Attachment, AttachmentKind, PromptInput};
 use neurust_store::{PartKind, Role};
+use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 
@@ -358,7 +359,11 @@ mod usage_format_tests {
 
 #[cfg(test)]
 mod review_tests {
-    use super::{MAX_REVIEW_TOOL_DETAIL_CHARS, Row, bounded_tool_detail, collect_review};
+    use super::{
+        MAX_REVIEW_TOOL_DETAIL_CHARS, ReviewChange, Row, bounded_tool_detail, collect_review,
+        review_restore_input,
+    };
+    use sha2::{Digest, Sha256};
 
     fn changed(path: &str, before: &str, after: &str, failed: bool) -> Row {
         Row::Tool {
@@ -404,6 +409,25 @@ mod review_tests {
         assert!(detail.starts_with("pass[31m\n"));
         assert!(detail.ends_with("… tool output truncated in review"));
         assert!(detail.chars().count() <= MAX_REVIEW_TOOL_DETAIL_CHARS + 40);
+    }
+
+    #[test]
+    fn review_restore_replaces_only_the_recorded_post_turn_contents() {
+        let change = ReviewChange {
+            path: "src/lib.rs".into(),
+            before: "before\n".into(),
+            after: "after\n".into(),
+        };
+        assert_eq!(
+            review_restore_input(&change),
+            Some(serde_json::json!({
+                "path": "src/lib.rs",
+                "oldString": "after\n",
+                "newString": "before\n",
+                "expectedFileSha256": format!("{:x}", Sha256::digest("after\n".as_bytes())),
+            }))
+        );
+        assert!(review_restore_input(&ReviewChange { before: String::new(), ..change }).is_none());
     }
 }
 
@@ -677,6 +701,8 @@ pub struct App {
     ready_command_expansion: Option<(String, String, Option<neurust::command::Expansion>)>,
     check_tx: Option<tokio::sync::mpsc::UnboundedSender<CheckResult>>,
     pending_check: bool,
+    review_restore_tx: Option<tokio::sync::mpsc::UnboundedSender<ReviewRestoreResult>>,
+    pending_review_restore: bool,
     export_tx: Option<tokio::sync::mpsc::UnboundedSender<ExportResult>>,
     /// Whether the activity inspector should share the transcript on wide terminals.
     pub inspector_open: bool,
@@ -795,6 +821,14 @@ pub struct CheckResult {
     pub command: String,
     pub session_id: String,
     pub result: Result<String, String>,
+}
+
+pub struct ReviewRestoreResult {
+    pub session_id: String,
+    pub label: String,
+    pub restored: usize,
+    pub total: usize,
+    pub result: Result<(), String>,
 }
 
 pub struct ExportResult {
@@ -1014,6 +1048,13 @@ pub enum ConfirmKind {
     ApplyCheckpoint {
         checkpoint: crate::checkpoints::Checkpoint,
     },
+    /// Restore selected files from the latest turn, checking their current
+    /// contents against the recorded post-turn versions.
+    RestoreReviewChanges {
+        session: String,
+        changes: Vec<ReviewChange>,
+        whole_turn: bool,
+    },
     /// Explicitly permit a checkpoint write when the workspace contains hard links.
     CheckpointHardlinkCreate {
         name: String,
@@ -1082,6 +1123,16 @@ impl Confirm {
             ConfirmKind::ApplyCheckpoint { checkpoint } => {
                 format!("Apply checkpoint `{}`?", checkpoint.name)
             }
+            ConfirmKind::RestoreReviewChanges { changes, whole_turn, .. } => {
+                if *whole_turn {
+                    format!("Restore all {} files from the latest turn?", changes.len())
+                } else {
+                    changes.first().map_or_else(
+                        || "Restore the selected file from the latest turn?".to_owned(),
+                        |change| format!("Restore `{}` from the latest turn?", change.path),
+                    )
+                }
+            }
             ConfirmKind::CheckpointHardlinkCreate { .. } => {
                 "Save a checkpoint with hard-linked files?".to_owned()
             }
@@ -1123,6 +1174,13 @@ impl Confirm {
             ),
             ConfirmKind::ApplyCheckpoint { .. } => {
                 "Changes will be merged into the worktree. Existing saved files may be overwritten; Git may report conflicts. The checkpoint stays saved.".to_string()
+            }
+            ConfirmKind::RestoreReviewChanges { whole_turn, .. } => {
+                if *whole_turn {
+                    "Each file is checked against its recorded post-turn contents. A conflict or denied permission stops the remaining restores; files already restored stay restored.".to_string()
+                } else {
+                    "The file is restored only if its complete contents still match the version recorded after the turn. Later edits cause the restore to fail.".to_string()
+                }
             }
             ConfirmKind::CheckpointHardlinkCreate { approvals, .. }
             | ConfirmKind::CheckpointHardlinkApply { approvals, .. } => format!(
@@ -1171,6 +1229,9 @@ impl Confirm {
             }
             ConfirmKind::ApplyCheckpoint { .. } => {
                 "Use /checkpoints to apply it again.".to_string()
+            }
+            ConfirmKind::RestoreReviewChanges { .. } => {
+                "Every file restore runs as a normal permission-checked workspace edit.".to_string()
             }
             ConfirmKind::CheckpointHardlinkCreate { .. }
             | ConfirmKind::CheckpointHardlinkApply { .. } => {
@@ -1352,6 +1413,8 @@ impl App {
             ready_command_expansion: None,
             check_tx: None,
             pending_check: false,
+            review_restore_tx: None,
+            pending_review_restore: false,
             export_tx: None,
             inspector_open,
             running: HashSet::new(),
@@ -1470,6 +1533,102 @@ impl App {
                 self.set_status("check failed".to_owned());
             }
         }
+    }
+
+    pub fn set_review_restore_sender(
+        &mut self,
+        sender: tokio::sync::mpsc::UnboundedSender<ReviewRestoreResult>,
+    ) {
+        self.review_restore_tx = Some(sender);
+    }
+
+    pub fn finish_review_restore(&mut self, result: ReviewRestoreResult) {
+        self.pending_review_restore = false;
+        if self.session_id.as_deref() != Some(result.session_id.as_str()) {
+            self.set_status(format!(
+                "review restore finished for session {}",
+                single_line_detail(&result.session_id, 80)
+            ));
+            return;
+        }
+        let total_label = if result.total == 1 { "file" } else { "files" };
+        match result.result {
+            Ok(()) => {
+                self.push_row(Row::Notice {
+                    text: format!(
+                        "restored {} {total_label} to pre-turn contents ({})",
+                        result.total,
+                        single_line_detail(&result.label, 256)
+                    ),
+                });
+                self.set_status("review restore complete".to_owned());
+            }
+            Err(error) => {
+                self.push_row(Row::Notice {
+                    text: format!(
+                        "review restore stopped after {}/{} {total_label}: {}",
+                        result.restored,
+                        result.total,
+                        single_line_detail(&error, 512)
+                    ),
+                });
+                self.set_status("review restore failed".to_owned());
+            }
+        }
+    }
+
+    fn start_review_restore(
+        &mut self,
+        runtime: &UiRuntime,
+        tokio: &tokio::runtime::Handle,
+        session_id: String,
+        changes: Vec<ReviewChange>,
+        whole_turn: bool,
+    ) {
+        if self.pending_review_restore {
+            self.push_row(Row::Notice { text: "a review restore is already running".into() });
+            return;
+        }
+        let Some(sender) = self.review_restore_tx.clone() else {
+            self.push_row(Row::Notice { text: "review restore channel is unavailable".into() });
+            return;
+        };
+        if changes.is_empty() || changes.iter().any(|change| review_restore_input(change).is_none())
+        {
+            self.push_row(Row::Notice {
+                text: "restore is unavailable because this turn contains a file that cannot be restored safely".into(),
+            });
+            return;
+        }
+        let total = changes.len();
+        let label = if whole_turn { "latest turn".to_owned() } else { changes[0].path.clone() };
+        self.pending_review_restore = true;
+        self.set_status(format!("restoring {}…", single_line_detail(&label, 160)));
+        let workspace = runtime.cwd.clone();
+        tokio.spawn(async move {
+            let mut restored = 0;
+            let mut result = Ok(());
+            for change in &changes {
+                let Some(input) = review_restore_input(change) else {
+                    result = Err(format!("`{}` has no restorable text snapshot", change.path));
+                    break;
+                };
+                if let Err(error) = crate::daemon::session_tool_preflight(
+                    &workspace,
+                    "terminal",
+                    &session_id,
+                    "edit",
+                    input,
+                )
+                .await
+                {
+                    result = Err(format!("`{}`: {error}", change.path));
+                    break;
+                }
+                restored += 1;
+            }
+            let _ = sender.send(ReviewRestoreResult { session_id, label, restored, total, result });
+        });
     }
 
     pub fn set_export_sender(&mut self, sender: tokio::sync::mpsc::UnboundedSender<ExportResult>) {
@@ -3467,6 +3626,52 @@ impl App {
         })));
     }
 
+    pub fn confirm_review_restore(&mut self, whole_turn: bool) {
+        let Some(session) = self.session_id.clone() else {
+            self.push_row(Row::Notice {
+                text: "open a session before restoring a review change".into(),
+            });
+            return;
+        };
+        let Some(changes) = self.review().and_then(|review| {
+            if whole_turn {
+                Some(review.changes.clone())
+            } else {
+                review.changes.get(review.selected).cloned().map(|change| vec![change])
+            }
+        }) else {
+            self.push_row(Row::Notice {
+                text: "this review entry cannot be restored with a content-checked edit".into(),
+            });
+            return;
+        };
+        if changes.is_empty() || changes.iter().any(|change| review_restore_input(change).is_none())
+        {
+            self.push_row(Row::Notice {
+                text: "restore is unavailable because the selected scope contains a file without a restorable text snapshot".into(),
+            });
+            return;
+        }
+        let names = changes
+            .iter()
+            .take(3)
+            .map(|change| change.path.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let preview = if changes.len() > 3 {
+            format!("{} files · {names}, …", changes.len())
+        } else {
+            names
+        };
+        self.enter(Mode::Confirm(Box::new(Confirm {
+            kind: ConfirmKind::RestoreReviewChanges { session, changes, whole_turn },
+            preview,
+            removed_messages: 0,
+            removed_parts: 0,
+            choice: 0,
+        })));
+    }
+
     /// The open diff, if any.
     #[must_use]
     pub fn diff(&self) -> Option<&DiffOverlay> {
@@ -4250,6 +4455,7 @@ impl App {
                 ConfirmKind::DeleteSession { .. } => "delete cancelled".to_string(),
                 ConfirmKind::DeleteProviderProfile { .. } => unreachable!(),
                 ConfirmKind::ApplyCheckpoint { .. } => "checkpoint apply cancelled".to_string(),
+                ConfirmKind::RestoreReviewChanges { .. } => "review restore cancelled".to_string(),
                 ConfirmKind::CheckpointHardlinkCreate { .. }
                 | ConfirmKind::CheckpointHardlinkApply { .. }
                 | ConfirmKind::CheckpointExternalGitList { .. }
@@ -4335,6 +4541,15 @@ impl App {
                     runtime,
                     checkpoint,
                     crate::checkpoints::WriteApprovals::default(),
+                );
+            }
+            ConfirmKind::RestoreReviewChanges { session, changes, whole_turn } => {
+                self.start_review_restore(
+                    runtime,
+                    tokio,
+                    session.clone(),
+                    changes.clone(),
+                    *whole_turn,
                 );
             }
             ConfirmKind::CheckpointHardlinkCreate { name, approvals }
@@ -5560,6 +5775,18 @@ fn parse_step_dependencies(body: &str) -> (&str, Vec<usize>) {
         Ok(dependencies) if !dependencies.is_empty() => (text.trim_end(), dependencies),
         _ => (body, Vec::new()),
     }
+}
+
+fn review_restore_input(change: &ReviewChange) -> Option<serde_json::Value> {
+    if change.before.is_empty() || change.after.is_empty() {
+        return None;
+    }
+    Some(serde_json::json!({
+        "path": change.path,
+        "oldString": change.after,
+        "newString": change.before,
+        "expectedFileSha256": format!("{:x}", Sha256::digest(change.after.as_bytes())),
+    }))
 }
 
 fn status_text(status: Option<neurust_store::ToolStatus>) -> String {
