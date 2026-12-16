@@ -86,6 +86,13 @@ pub enum Row {
     },
 }
 
+fn latest_assistant_text(rows: &[Row]) -> Option<&str> {
+    rows.iter().rev().find_map(|row| match row {
+        Row::Assistant { text, .. } if !text.trim().is_empty() => Some(text.as_str()),
+        _ => None,
+    })
+}
+
 impl Row {
     fn set_tool_detail(
         &mut self,
@@ -458,6 +465,33 @@ mod review_tests {
         assert_eq!(parsed[1].path.as_deref(), Some("web/app.ts"));
         assert_eq!(parsed[1].line, Some(4));
         assert_eq!(parsed[1].column, Some(7));
+    }
+}
+
+#[cfg(test)]
+mod copy_response_tests {
+    use super::{Row, latest_assistant_text};
+
+    #[test]
+    fn selects_the_latest_nonempty_assistant_message() {
+        let rows = vec![
+            Row::Assistant { id: "a1".into(), text: "first".into() },
+            Row::Tool {
+                id: "t1".into(),
+                name: "read".into(),
+                status: "done".into(),
+                detail: String::new(),
+                failed: false,
+                diff: None,
+                diff_path: None,
+                diff_before: None,
+                diff_after: None,
+            },
+            Row::Assistant { id: "a2".into(), text: "  ".into() },
+            Row::Assistant { id: "a3".into(), text: "latest".into() },
+        ];
+
+        assert_eq!(latest_assistant_text(&rows), Some("latest"));
     }
 }
 
@@ -3182,6 +3216,7 @@ impl App {
             "/search" => self.search_sessions(runtime, tokio, argument),
             "/check" => self.start_check(runtime, tokio, argument),
             "/export" => self.start_export(runtime, tokio, argument),
+            "/copy" => self.copy_last_assistant(),
             "/shell-egress" | "/session-egress" => {
                 let Some(session_id) = self.session_id.clone() else {
                     self.push_row(Row::Notice { text: "open a session first".into() });
@@ -3436,6 +3471,22 @@ impl App {
                     self.push_row(Row::Notice { text: format!("unknown command `{other}`") });
                 }
             }
+        }
+    }
+
+    /// Copies the most recent assistant message to the system clipboard.
+    fn copy_last_assistant(&mut self) {
+        let Some(text) = latest_assistant_text(&self.rows).map(str::to_owned) else {
+            self.set_status("there is no assistant response to copy");
+            return;
+        };
+
+        match arboard::Clipboard::new() {
+            Ok(mut clipboard) => match clipboard.set_text(text) {
+                Ok(()) => self.set_status("copied the latest assistant response"),
+                Err(_) => self.set_status("could not write to the system clipboard"),
+            },
+            Err(_) => self.set_status("could not open the system clipboard"),
         }
     }
 

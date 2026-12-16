@@ -2064,6 +2064,7 @@ pub fn palette_entries() -> Vec<(&'static str, &'static str)> {
         ("/search", "search message text and tool output across workspace sessions"),
         ("/check", "run a workspace check command through this session's shell policy"),
         ("/export", "write the current session transcript as Markdown or JSON"),
+        ("/copy", "copy the latest assistant response to the system clipboard"),
         ("/shell-egress", "view or set this session's interactive shell host:port allowlist"),
         ("/sandbox-mode", "view or set this session's sandbox mode per capability"),
         ("/browser-network-mode", "set this session's browser network scope"),
