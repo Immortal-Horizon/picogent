@@ -1445,6 +1445,7 @@ async fn provider_registry(
                         Ok(neurust::provider::ProviderCredentials {
                             api_key: provider.key(),
                             headers: provider.headers(),
+                            ..Default::default()
                         })
                     })
                 },
