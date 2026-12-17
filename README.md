@@ -792,10 +792,12 @@ can be fixed without restarting Picogent.
 Servers that advertise MCP resources or prompts also expose `resources_list`,
 `resource_read`, `prompts_list`, and `prompt_get` as separate model-callable
 operations. Each operation uses the normal permission prompt; reads are scoped
-to the requested resource URI or prompt name. Scheduled tasks must grant each
-operation explicitly, for example with tool name `mcp__example__resource_read`,
-resource `mcp:resource:docs://guide/intro`, and—when the server is remote—the
-configured endpoint under that tool's `egress` list.
+to the requested resource URI or prompt name (`mcp:resource:<uri>` and
+`mcp:prompt:<name>`). Listing uses `mcp:resources:list` or `mcp:prompts:list`.
+Scheduled tasks must grant each operation explicitly, for example with tool
+name `mcp__example__resource_read`, resource `mcp:resource:docs://guide/intro`,
+and—when the server is remote—the configured endpoint under that tool's
+`egress` list.
 
 ## Using the terminal interface
 
