@@ -231,6 +231,27 @@ pub enum ScheduleCommands {
 
 #[derive(Subcommand, Debug, Clone)]
 pub enum McpCommands {
+    /// Add a local stdio server in the disabled state
+    AddStdio {
+        /// Config key used to identify the server
+        name: String,
+        /// Executable to run
+        #[arg(long)]
+        command: String,
+        /// Argument passed to the executable; may be repeated
+        #[arg(long = "arg")]
+        args: Vec<String>,
+        /// Change the workspace config instead of user config
+        #[arg(long)]
+        local: bool,
+    },
+    /// Remove a configured server and stop it on reload
+    Remove {
+        server: String,
+        /// Change the workspace config instead of user config
+        #[arg(long)]
+        local: bool,
+    },
     /// Explicitly enable a configured server and reload workspace config
     Enable {
         server: String,
@@ -519,6 +540,36 @@ mod tests {
                 .command,
             Some(Commands::Mcp {
                 command: McpCommands::Disable { server, local: false }
+            }) if server == "docs"
+        ));
+    }
+
+    #[test]
+    fn mcp_stdio_setup_and_removal_commands_parse() {
+        assert!(matches!(
+            Cli::try_parse_from([
+                "picogent",
+                "mcp",
+                "add-stdio",
+                "docs",
+                "--command",
+                "/usr/bin/node",
+                "--arg",
+                "server.js",
+                "--local",
+            ])
+            .unwrap()
+            .command,
+            Some(Commands::Mcp {
+                command: McpCommands::AddStdio { name, command, args, local: true }
+            }) if name == "docs" && command == "/usr/bin/node" && args == ["server.js"]
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["picogent", "mcp", "remove", "docs"])
+                .unwrap()
+                .command,
+            Some(Commands::Mcp {
+                command: McpCommands::Remove { server, local: false }
             }) if server == "docs"
         ));
     }

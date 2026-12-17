@@ -8260,6 +8260,41 @@ pub async fn workspace_mcp_set_enabled(
     }))
 }
 
+/// Adds a local stdio MCP entry in the disabled state. Config remains client-owned;
+/// this validates the current merged config and activates it through the client RPC.
+pub async fn workspace_mcp_add_stdio(
+    workspace: &std::path::Path,
+    server: &str,
+    command: &[String],
+    area: crate::config_model::ConfigArea,
+) -> Result<serde_json::Value, String> {
+    crate::config_model::mcp_server_enabled_updates(server, false)?;
+    let config =
+        crate::config_model::ConfigWalk::load_client(&crate::identity::identity(), workspace)?;
+    if config.structured.mcp.contains_key(server) {
+        return Err(format!("MCP server `{server}` is already configured"));
+    }
+    let value = crate::config_model::mcp_stdio_server_config(command)?;
+    workspace_config_set(workspace, area, &format!("mcp.{server}"), value).await
+}
+
+/// Removes a configured MCP server and activates the new workspace snapshot.
+pub async fn workspace_mcp_remove(
+    workspace: &std::path::Path,
+    server: &str,
+    area: crate::config_model::ConfigArea,
+) -> Result<serde_json::Value, String> {
+    crate::config_model::mcp_server_enabled_updates(server, false)?;
+    let status = workspace_mcp_status(workspace).await?;
+    let configured = status["configured_servers"]
+        .as_array()
+        .ok_or_else(|| "daemon returned invalid configured MCP server status".to_string())?;
+    if !configured.iter().any(|entry| entry["name"].as_str() == Some(server)) {
+        return Err(format!("MCP server `{server}` is not present in the active config"));
+    }
+    workspace_config_remove(workspace, area, &format!("mcp.{server}")).await
+}
+
 async fn activate_client_config(workspace: &std::path::Path) -> Result<serde_json::Value, String> {
     let response = request(
         "workspace.config.activate",

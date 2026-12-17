@@ -21,9 +21,9 @@ pub mod daemon {
         set_session_plan, set_session_sandbox_modes, set_session_shell_egress, set_session_tasks,
         usage_report, workspace_agents, workspace_catalog_refresh, workspace_config_remove,
         workspace_config_restore, workspace_config_set, workspace_config_snapshot,
-        workspace_local_models, workspace_mcp_permission_revoke, workspace_mcp_reconnect,
-        workspace_mcp_set_enabled, workspace_mcp_status, workspace_mcp_status_for_session,
-        workspace_reload,
+        workspace_local_models, workspace_mcp_add_stdio, workspace_mcp_permission_revoke,
+        workspace_mcp_reconnect, workspace_mcp_remove, workspace_mcp_set_enabled,
+        workspace_mcp_status, workspace_mcp_status_for_session, workspace_reload,
     };
 }
 

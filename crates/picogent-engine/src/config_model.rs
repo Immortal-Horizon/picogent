@@ -123,6 +123,31 @@ pub fn mcp_server_enabled_updates(
     ])
 }
 
+/// Creates a default-off config value for a local stdio MCP server.
+///
+/// # Errors
+///
+/// Returns an error when the command is empty, oversized, or contains an empty
+/// argument.
+pub fn mcp_stdio_server_config(command: &[String]) -> Result<Value, String> {
+    let total_bytes = command.iter().fold(0usize, |total, part| total.saturating_add(part.len()));
+    if command.is_empty()
+        || command[0].trim().is_empty()
+        || command.len() > 128
+        || command.iter().any(|part| part.is_empty() || part.len() > 8192)
+        || total_bytes > 64 * 1024
+    {
+        return Err(
+            "MCP command must contain 1–128 non-empty values totaling at most 64 KiB".into()
+        );
+    }
+    Ok(serde_json::json!({
+        "command": command,
+        "enabled": false,
+        "disabled": false,
+    }))
+}
+
 impl std::fmt::Display for ConfigEditError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -2116,6 +2141,19 @@ mod tests {
         );
         assert!(mcp_server_enabled_updates("nested.server", true).is_err());
         assert!(mcp_server_enabled_updates("", true).is_err());
+    }
+
+    #[test]
+    fn stdio_mcp_setup_is_validated_and_default_off() {
+        let command = vec!["/usr/bin/node".to_owned(), "server.js".to_owned()];
+        let value = mcp_stdio_server_config(&command).unwrap();
+        let config: neurust::config::McpServerConfig =
+            serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(config.command.as_deref(), Some(command.as_slice()));
+        assert_eq!(config.enabled, Some(false));
+        assert!(!config.is_enabled());
+        assert!(mcp_stdio_server_config(&[]).is_err());
+        assert!(mcp_stdio_server_config(&["".to_owned()]).is_err());
     }
 
     #[test]

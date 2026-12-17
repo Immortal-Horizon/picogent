@@ -6374,6 +6374,31 @@ impl App {
     /// `/mcp` — server connection, exposed tool, and session permission status.
     async fn mcp(&mut self, runtime: &UiRuntime, argument: &str) {
         let fields = argument.split_whitespace().collect::<Vec<_>>();
+        if fields.first() == Some(&"remove") {
+            let local = fields.get(2).is_some_and(|field| *field == "--local");
+            if fields.len() != 2 + usize::from(local) {
+                self.push_row(Row::Notice { text: "usage: /mcp remove <server> [--local]".into() });
+                return;
+            }
+            let area = if local {
+                crate::config_model::ConfigArea::Project
+            } else {
+                crate::config_model::ConfigArea::Global
+            };
+            let server = fields[1];
+            match crate::daemon::workspace_mcp_remove(&runtime.cwd, server, area).await {
+                Ok(_) => self.push_row(Row::Notice {
+                    text: format!("removed MCP server `{server}` for future turns"),
+                }),
+                Err(error) => self.push_row(Row::Notice {
+                    text: format!(
+                        "could not remove MCP server: {}",
+                        Self::mcp_status_text(&error, 240)
+                    ),
+                }),
+            }
+            return;
+        }
         if fields.first().is_some_and(|action| matches!(*action, "enable" | "disable")) {
             let enabled = fields[0] == "enable";
             let local = fields.get(2).is_some_and(|field| *field == "--local");
@@ -6492,7 +6517,7 @@ impl App {
         }
         if !argument.is_empty() {
             self.push_row(Row::Notice {
-                text: "usage: /mcp [enable <server> [--local]|disable <server> [--local]|reconnect <server>|revoke <exact-tool-action> <exact-resource>]".into(),
+                text: "usage: /mcp [enable <server> [--local]|disable <server> [--local]|remove <server> [--local]|reconnect <server>|revoke <exact-tool-action> <exact-resource>]".into(),
             });
             return;
         }
@@ -6635,7 +6660,11 @@ impl App {
                 text.push_str(
                     "\n/mcp disable <server> [--local] disables a server and stops its process",
                 );
+                text.push_str("\n/mcp remove <server> [--local] removes its config entry");
                 text.push_str("\n/mcp revoke <action> <resource> removes one saved allow rule");
+                text.push_str(
+                    "\nCLI: `picogent mcp add-stdio <name> --command <executable> [--arg <arg>]` adds a disabled local server",
+                );
                 self.push_row(Row::Notice { text });
             }
             Err(error) => {
