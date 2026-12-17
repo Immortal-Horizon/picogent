@@ -5199,6 +5199,13 @@ async fn mutate_session_in_daemon(
             runtime.manager.switch_model(session_id, model).await.map_err(|err| err.to_string())?;
             Ok(serde_json::json!({"changed": true}))
         }
+        "set_pinned" => {
+            let pinned = input
+                .as_bool()
+                .ok_or_else(|| "session.mutate set_pinned requires a boolean".to_string())?;
+            runtime.store.set_session_pinned(session_id, pinned).map_err(|err| err.to_string())?;
+            Ok(serde_json::json!({"pinned": pinned}))
+        }
         "compact" => {
             runtime.manager.compact(session_id).await.map_err(|err| err.to_string())?;
             Ok(serde_json::json!({"compacted": true}))
@@ -6173,6 +6180,7 @@ mod tests {
             model_ref: None,
             permission_mode: neurust::permission::Mode::DenyAll,
             policy_generation: 0,
+            pinned: false,
             created_at: 1,
             updated_at: 1,
             archived_at: None,
@@ -7068,6 +7076,29 @@ mod tests {
         .expect("rename through daemon");
         assert_eq!(renamed["title"], "Review");
 
+        let pinned = mutate_session_in_daemon(
+            &state,
+            &workspace.path().to_string_lossy(),
+            "terminal",
+            &session.id,
+            serde_json::json!({"action": "set_pinned", "value": true}),
+        )
+        .await
+        .expect("pin through daemon");
+        assert_eq!(pinned["pinned"], true);
+        assert!(runtime.store.session(&session.id).expect("read pinned session").unwrap().pinned);
+
+        let unpinned = mutate_session_in_daemon(
+            &state,
+            &workspace.path().to_string_lossy(),
+            "terminal",
+            &session.id,
+            serde_json::json!({"action": "set_pinned", "value": false}),
+        )
+        .await
+        .expect("unpin through daemon");
+        assert_eq!(unpinned["pinned"], false);
+
         let fork = mutate_session_in_daemon(
             &state,
             &workspace.path().to_string_lossy(),
@@ -7631,6 +7662,7 @@ mod tests {
             model_ref: None,
             permission_mode: neurust::permission::Mode::DenyAll,
             policy_generation: 0,
+            pinned: false,
             created_at: 0,
             updated_at: 0,
             archived_at: None,

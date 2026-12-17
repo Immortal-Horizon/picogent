@@ -1447,6 +1447,7 @@ fn draw_sessions(frame: &mut Frame, area: Rect, app: &App, palette: &Palette) {
             } else {
                 String::new()
             };
+            let pin_prefix = if session.pinned { "★ " } else { "" };
             let title_style = Style::default()
                 .fg(if selected { palette.accent } else { palette.text })
                 .add_modifier(if selected { Modifier::BOLD } else { Modifier::empty() });
@@ -1460,7 +1461,7 @@ fn draw_sessions(frame: &mut Frame, area: Rect, app: &App, palette: &Palette) {
                         ),
                         Span::styled(
                             truncate(
-                                &format!("{tree_prefix}{title}"),
+                                &format!("{tree_prefix}{pin_prefix}{title}"),
                                 area.width.saturating_sub(5) as usize,
                             ),
                             title_style,
@@ -1486,7 +1487,7 @@ fn draw_sessions(frame: &mut Frame, area: Rect, app: &App, palette: &Palette) {
                         format!("{}  ", short(&session.id)),
                         Style::default().fg(palette.muted),
                     ),
-                    Span::styled(format!("{tree_prefix}{title}"), title_style),
+                    Span::styled(format!("{tree_prefix}{pin_prefix}{title}"), title_style),
                     Span::styled(
                         format!("  {} in / {} out", session.tokens.input, session.tokens.output),
                         Style::default().fg(palette.muted),
@@ -2080,6 +2081,7 @@ pub fn palette_entries() -> Vec<(&'static str, &'static str)> {
         ("/sandbox-mode", "view or set this session's sandbox mode per capability"),
         ("/browser-network-mode", "set this session's browser network scope"),
         ("/rename", "rename this session"),
+        ("/pin", "pin or unpin this session in the session list"),
         ("/fork", "copy this session and switch to the copy"),
         ("/checkpoint", "save tracked edits and untracked files as a workspace snapshot"),
         ("/checkpoints", "browse or apply a saved workspace snapshot"),

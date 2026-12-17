@@ -4208,6 +4208,7 @@ impl App {
             "/implement" => self.resume_implementation(runtime, tokio),
             "/commands" => self.list_commands(runtime),
             "/rename" => self.rename(runtime, tokio, argument),
+            "/pin" => self.pin_session(runtime, tokio, argument),
             "/fork" => self.fork(runtime, tokio),
             "/checkpoint" => self.create_checkpoint(runtime, argument),
             "/checkpoints" => self.begin_checkpoints(runtime),
@@ -5619,6 +5620,48 @@ impl App {
                 self.load_sessions(runtime, 20);
             }
             Err(err) => self.push_row(Row::Notice { text: format!("rename failed: {err}") }),
+        }
+    }
+
+    fn pin_session(&mut self, runtime: &UiRuntime, tokio: &tokio::runtime::Handle, argument: &str) {
+        if !argument.trim().is_empty() {
+            self.push_row(Row::Notice { text: "usage: /pin".into() });
+            return;
+        }
+        let session_id = match self.current() {
+            Ok(session_id) => session_id,
+            Err(error) => {
+                self.push_row(Row::Notice { text: error });
+                return;
+            }
+        };
+        let Some(session) = self.sessions.iter().find(|session| session.id == session_id) else {
+            self.push_row(Row::Notice {
+                text: "current session is missing from the session list".into(),
+            });
+            return;
+        };
+        let current_pinned = session.pinned;
+        let pinned = !current_pinned;
+        match tokio.block_on(crate::daemon::mutate_session(
+            &runtime.cwd,
+            &session_id,
+            "set_pinned",
+            serde_json::Value::Bool(pinned),
+        )) {
+            Ok(_) => {
+                let limit = if self.session_tree { 1000 } else { self.settings.sessions };
+                self.load_sessions(runtime, limit);
+                self.push_row(Row::Notice {
+                    text: if pinned { "pinned this session" } else { "unpinned this session" }
+                        .into(),
+                });
+            }
+            Err(error) => {
+                self.push_row(Row::Notice {
+                    text: format!("could not change session pin: {error}"),
+                });
+            }
         }
     }
 

@@ -360,6 +360,7 @@ fn the_tab_strip_is_legible_in_both_themes() {
                 model_ref: None,
                 permission_mode: neurust::permission::Mode::Prompt,
                 policy_generation: 0,
+                pinned: false,
                 created_at: index as i64,
                 updated_at: index as i64,
                 archived_at: None,
