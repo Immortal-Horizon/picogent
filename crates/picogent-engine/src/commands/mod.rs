@@ -67,6 +67,7 @@ pub async fn run(runtime: &Runtime, args: Cli) -> Result<(), String> {
         Commands::Tui {} => {
             Err("the terminal interface is the default: run `picogent`".to_string())
         }
+        Commands::Init {} => Err("project initialization requires the Picogent client".into()),
         #[cfg(windows)]
         Commands::WorkerSid { .. } => {
             Err("worker SID lookup must run before workspace startup".into())

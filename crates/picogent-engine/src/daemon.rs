@@ -2438,6 +2438,19 @@ where
                     Err(error) => ("error", serde_json::json!({"error": error})),
                 }
             }
+            "project.init.draft" => {
+                let result = match (request.workspace.as_deref(), request.mode.as_deref()) {
+                    (Some(workspace), Some(mode)) => match state.runtime(workspace, mode).await {
+                        Ok(runtime) => crate::project_init::generate(&runtime).await,
+                        Err(error) => Err(error),
+                    },
+                    _ => Err("project.init.draft requires workspace and mode".to_owned()),
+                };
+                match result {
+                    Ok(draft) => ("ok", serde_json::json!({"draft": draft})),
+                    Err(error) => ("error", serde_json::json!({"error": error})),
+                }
+            }
             "workspace.revoke" => match request.workspace.as_deref() {
                 Some(workspace) => match state.revoke_workspace(workspace).await {
                     Ok(()) => (
@@ -9044,6 +9057,25 @@ pub async fn workspace_open(workspace: &std::path::Path) -> Result<serde_json::V
             .unwrap_or_else(|| format!("daemon rejected workspace.open: {}", response.status)));
     }
     Ok(response.data)
+}
+
+/// Generates a text-only project `AGENTS.md` draft using the daemon's provider configuration.
+pub async fn project_init_draft(workspace: &std::path::Path) -> Result<String, String> {
+    let response = request(
+        "project.init.draft",
+        Some(&workspace.to_string_lossy()),
+        Some("terminal"),
+        None,
+        None,
+        None,
+        serde_json::Value::Null,
+    )
+    .await?;
+    successful_data(response, "project.init.draft")?
+        .get("draft")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned)
+        .ok_or_else(|| "daemon returned an invalid project instruction draft".to_owned())
 }
 
 /// Stop workspace-owned workers and fence future calls until explicit restore.

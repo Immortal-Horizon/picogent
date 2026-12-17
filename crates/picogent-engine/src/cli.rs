@@ -18,6 +18,8 @@ pub struct Cli {
 
 #[derive(Subcommand, Debug, Clone)]
 pub enum Commands {
+    /// Analyze the selected project and create an AGENTS.md after confirmation
+    Init {},
     /// Run a session, headless
     Run {
         /// Prompt text
@@ -470,6 +472,7 @@ impl Cli {
     pub fn front_end(&self) -> FrontEnd {
         match &self.command {
             None | Some(Commands::Tui {}) => FrontEnd::Terminal,
+            Some(Commands::Init {}) => FrontEnd::Terminal,
             Some(Commands::Run { auto, yolo, .. }) => {
                 FrontEnd::Headless(permission_mode(*auto, *yolo))
             }
@@ -543,6 +546,13 @@ pub enum ExportFormat {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn project_init_is_an_interactive_command() {
+        let cli = Cli::try_parse_from(["picogent", "init"]).unwrap();
+        assert!(matches!(cli.command, Some(Commands::Init {})));
+        assert_eq!(cli.front_end(), FrontEnd::Terminal);
+    }
 
     #[test]
     fn credential_backend_and_migration_commands_parse() {

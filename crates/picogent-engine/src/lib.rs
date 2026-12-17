@@ -43,6 +43,7 @@ pub use picogent_sandbox_bsd::freebsd_worker;
 #[cfg(target_os = "openbsd")]
 pub use picogent_sandbox_bsd::openbsd_worker;
 pub mod paths;
+pub mod project_init;
 mod prompt_policy;
 pub mod runtime;
 pub mod scheduled_tasks;

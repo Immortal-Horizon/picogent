@@ -43,6 +43,7 @@ pub fn dispatch(args: Cli) -> Result<(), String> {
             println!("picogent {} (rust, edition 2024)", env!("CARGO_PKG_VERSION"));
             return Ok(());
         }
+        Some(cli::Commands::Init {}) => return run_project_init(&args, &tokio),
         Some(cli::Commands::Serve {}) => return tokio.block_on(daemon::serve()),
         Some(cli::Commands::SystemServe {}) => return tokio.block_on(daemon::serve_system()),
         Some(cli::Commands::CredentialBroker {}) => {
@@ -528,6 +529,46 @@ pub fn dispatch(args: Cli) -> Result<(), String> {
         }
         FrontEnd::Headless(_) => Err("headless command was not routed through the daemon".into()),
     }
+}
+
+fn run_project_init(args: &Cli, tokio: &tokio::runtime::Runtime) -> Result<(), String> {
+    use std::io::{BufRead, Write};
+
+    let workspace = args.cwd()?;
+    let target = workspace.join("AGENTS.md");
+    if target.exists() {
+        return Err(format!(
+            "{} already exists; edit it directly instead of replacing project instructions",
+            target.display()
+        ));
+    }
+    tokio.block_on(daemon::ensure_running())?;
+    let draft = tokio.block_on(daemon::project_init_draft(&workspace))?;
+    println!("Project instruction draft for {}:\n", workspace.display());
+    println!("{draft}");
+    print!("Create AGENTS.md with this content? [y/N] ");
+    std::io::stdout().flush().map_err(|error| format!("cannot display confirmation: {error}"))?;
+    let mut answer = String::new();
+    std::io::stdin()
+        .lock()
+        .read_line(&mut answer)
+        .map_err(|error| format!("cannot read confirmation: {error}"))?;
+    if !matches!(answer.trim(), "y" | "Y" | "yes" | "YES") {
+        println!("No file written.");
+        return Ok(());
+    }
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&target)
+        .map_err(|error| format!("cannot create {}: {error}", target.display()))?;
+    if let Err(error) = file.write_all(draft.as_bytes()) {
+        drop(file);
+        let _ = std::fs::remove_file(&target);
+        return Err(format!("cannot write {}: {error}", target.display()));
+    }
+    println!("Created {}", target.display());
+    Ok(())
 }
 
 fn agent_profile_value(
