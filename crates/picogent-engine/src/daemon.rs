@@ -7914,6 +7914,13 @@ async fn activate_client_config(workspace: &std::path::Path) -> Result<serde_jso
 }
 
 #[cfg(any(unix, windows))]
+pub async fn workspace_config_reload(
+    workspace: &std::path::Path,
+) -> Result<serde_json::Value, String> {
+    activate_client_config(workspace).await
+}
+
+#[cfg(any(unix, windows))]
 pub async fn provider_secrets_set(
     workspace: &std::path::Path,
     area: crate::config_model::ConfigArea,

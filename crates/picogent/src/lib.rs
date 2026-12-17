@@ -108,14 +108,14 @@ pub fn dispatch(args: Cli) -> Result<(), String> {
             command: cli::ExtensionCommands::Enable { id, local },
         }) => {
             extensions::enable_installed(&extension_store(&args.cwd()?, *local)?, id)?;
-            println!("enabled extension {id}; reload the workspace config to activate it");
+            println!("enabled extension {id}; run `picogent config --reload` to activate it");
             return Ok(());
         }
         Some(cli::Commands::Extensions {
             command: cli::ExtensionCommands::Disable { id, local },
         }) => {
             extensions::disable_installed(&extension_store(&args.cwd()?, *local)?, id)?;
-            println!("disabled extension {id}; reload the workspace config to deactivate it");
+            println!("disabled extension {id}; run `picogent config --reload` to deactivate it");
             return Ok(());
         }
         #[cfg(windows)]
@@ -213,7 +213,15 @@ pub fn dispatch(args: Cli) -> Result<(), String> {
         let agents = tokio.block_on(daemon::configured_agents(&cwd))?;
         return commands::print_agents(&agents, id.clone(), *list);
     }
-    if let Some(cli::Commands::Config { agent, model, show }) = &args.command {
+    if let Some(cli::Commands::Config { reload, agent, model, show }) = &args.command {
+        if *reload {
+            let response = tokio.block_on(daemon::workspace_config_reload(&cwd))?;
+            println!(
+                "workspace configuration reloaded ({} tools)",
+                response["tools"].as_array().map_or(0, Vec::len)
+            );
+            return Ok(());
+        }
         let mut updates = Vec::new();
         if let Some(agent) = agent {
             updates.push(("default_agent".to_string(), serde_json::json!(agent)));

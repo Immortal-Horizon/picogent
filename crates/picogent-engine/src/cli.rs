@@ -144,6 +144,9 @@ pub enum Commands {
     },
     /// Inspect / update configuration
     Config {
+        /// Reload the current workspace's client config snapshot into the daemon
+        #[arg(long, conflicts_with_all = ["agent", "model"])]
+        reload: bool,
         /// Set default agent id
         #[arg(long)]
         agent: Option<String>,
@@ -496,6 +499,10 @@ mod tests {
                 .unwrap()
                 .command,
             Some(Commands::Extensions { command: ExtensionCommands::Disable { .. } })
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["picogent", "config", "--reload"]).unwrap().command,
+            Some(Commands::Config { reload: true, .. })
         ));
     }
 }

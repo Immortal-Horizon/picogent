@@ -60,7 +60,7 @@ pub async fn run(runtime: &Runtime, args: Cli) -> Result<(), String> {
         Commands::Stats { days, all, format } => ops::stats(runtime, days, all, format),
         Commands::Tasks { id } => ops::tasks(runtime, &id),
         Commands::Agent { id, list } => agents(runtime, id, list),
-        Commands::Config { agent, model, show } => config(runtime, agent, model, show),
+        Commands::Config { agent, model, show, .. } => config(runtime, agent, model, show),
         Commands::Tui {} => {
             Err("the terminal interface is the default: run `picogent`".to_string())
         }

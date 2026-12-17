@@ -93,6 +93,7 @@ picogent extensions install ./review-kit.tar.gz
 picogent extensions list
 picogent extensions enable review-kit
 picogent extensions disable review-kit
+picogent config --reload
 picogent extensions remove review-kit
 picogent extensions install ./review-kit --local
 picogent extensions list --local
@@ -103,6 +104,7 @@ changes are applied when the workspace configuration is reloaded. User-scoped
 bundles are the default; `--local` selects the current workspace's
 `.picogent/extensions` store. Bundled agents, skills, commands, and command
 tools are prefixed with the bundle ID to avoid collisions.
+Run `picogent config --reload` to activate changes in the current workspace.
 
 The bundle root contains `picogent-extension.toml`. Resource paths are relative
 to that directory and point to Markdown agents, skills, and commands, or TOML
