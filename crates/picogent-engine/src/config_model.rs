@@ -202,7 +202,8 @@ pub fn validate_mcp_cwd(workspace: &Path, cwd: &str) -> Result<String, String> {
 /// # Errors
 ///
 /// Returns an error for an invalid tool name or destination, or a grant that
-/// violates a remote server's endpoint-only policy.
+/// violates a remote server's endpoint-only policy. Clearing a remote grant is
+/// valid: the server remains discoverable while its tools have no call egress.
 pub fn mcp_tool_egress_update(
     server_config: &neurust::config::McpServerConfig,
     current_egress: &std::collections::HashMap<String, Vec<neurust::tool::NetworkDestination>>,
@@ -261,9 +262,6 @@ pub fn mcp_tool_egress_update(
             serde_json::to_value(sorted).map_err(|error| error.to_string())?,
         );
     } else {
-        if server_config.server_url.is_some() {
-            return Err("remote MCP tools must retain their endpoint egress grant".into());
-        }
         egress.insert(tool.to_owned(), serde_json::json!([]));
     }
     Ok((format!("mcp.{server}.tool_egress"), Value::Object(egress)))
@@ -2398,16 +2396,15 @@ mod tests {
             )
             .is_err()
         );
-        assert!(
-            mcp_tool_egress_update(
-                config.mcp.get("remote").unwrap(),
-                &config.mcp["remote"].tool_egress,
-                "remote",
-                "search",
-                None,
-            )
-            .is_err()
-        );
+        let (_, cleared) = mcp_tool_egress_update(
+            config.mcp.get("remote").unwrap(),
+            &config.mcp["remote"].tool_egress,
+            "remote",
+            "search",
+            None,
+        )
+        .expect("remote tool egress can be cleared while discovery stays enabled");
+        assert_eq!(cleared["search"], serde_json::json!([]));
     }
 
     #[test]
