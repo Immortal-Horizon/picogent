@@ -55,6 +55,31 @@ pub fn dispatch(args: Cli) -> Result<(), String> {
         Some(cli::Commands::DaemonStart {}) => return tokio.block_on(daemon::start()),
         Some(cli::Commands::DaemonStop {}) => return tokio.block_on(daemon::stop()),
         Some(cli::Commands::DaemonStatus {}) => return tokio.block_on(daemon::status()),
+        Some(cli::Commands::Doctor { format }) => {
+            let workspace = args.cwd()?;
+            let report = tokio.block_on(daemon::doctor_report(&workspace));
+            match format {
+                cli::DoctorFormat::Json => println!(
+                    "{}",
+                    serde_json::to_string_pretty(&report)
+                        .map_err(|error| format!("cannot encode doctor report: {error}"))?
+                ),
+                cli::DoctorFormat::Table => {
+                    for check in report["checks"].as_array().into_iter().flatten() {
+                        println!(
+                            "[{}] {}: {}",
+                            check["status"].as_str().unwrap_or("unknown"),
+                            check["name"].as_str().unwrap_or("check"),
+                            check["detail"].as_str().unwrap_or("no details")
+                        );
+                    }
+                }
+            }
+            if report["ok"].as_bool() != Some(true) {
+                return Err("doctor found one or more errors".into());
+            }
+            return Ok(());
+        }
         Some(cli::Commands::Extensions { command: cli::ExtensionCommands::Validate { path } }) => {
             let workspace = args.cwd()?;
             let source = if path.is_absolute() { path.clone() } else { workspace.join(path) };

@@ -201,6 +201,12 @@ pub enum Commands {
     },
     /// Show whether the per-user daemon is reachable
     DaemonStatus {},
+    /// Diagnose workspace config, daemon reachability, and sandbox support
+    Doctor {
+        /// Output format: table | json
+        #[arg(long, value_enum, default_value_t = DoctorFormat::Table)]
+        format: DoctorFormat,
+    },
     /// Print this user's AppContainer SID for provisioning the selected workspace ACL
     #[cfg(windows)]
     WorkerSid {
@@ -521,6 +527,13 @@ pub enum Format {
     Silent,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
+pub enum DoctorFormat {
+    #[default]
+    Table,
+    Json,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
 pub enum ExportFormat {
     Json,
@@ -651,6 +664,19 @@ mod tests {
             cli.command,
             Some(Commands::Search { query, limit: 12, format: Format::Json }) if query == "needle"
         ));
+    }
+
+    #[test]
+    fn doctor_command_defaults_to_table_and_accepts_json() {
+        assert!(matches!(
+            Cli::try_parse_from(["picogent", "doctor"]).unwrap().command,
+            Some(Commands::Doctor { format: DoctorFormat::Table })
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["picogent", "doctor", "--format", "json"]).unwrap().command,
+            Some(Commands::Doctor { format: DoctorFormat::Json })
+        ));
+        assert!(Cli::try_parse_from(["picogent", "doctor", "--format", "silent"]).is_err());
     }
 
     #[test]

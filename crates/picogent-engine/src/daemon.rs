@@ -7763,6 +7763,94 @@ pub async fn status() -> Result<(), String> {
     Ok(())
 }
 
+/// Builds a read-only diagnostic report for one workspace.
+pub async fn doctor_report(workspace: &std::path::Path) -> serde_json::Value {
+    let mut checks = Vec::new();
+    let canonical_workspace = match std::fs::canonicalize(workspace) {
+        Ok(path) if path.is_dir() => {
+            checks.push(serde_json::json!({
+                "name": "workspace",
+                "status": "ok",
+                "detail": path.display().to_string(),
+            }));
+            Some(path)
+        }
+        Ok(path) => {
+            checks.push(serde_json::json!({
+                "name": "workspace",
+                "status": "error",
+                "detail": format!("{} is not a directory", path.display()),
+            }));
+            None
+        }
+        Err(error) => {
+            checks.push(serde_json::json!({
+                "name": "workspace",
+                "status": "error",
+                "detail": format!("cannot resolve workspace: {error}"),
+            }));
+            None
+        }
+    };
+
+    if let Some(workspace) = canonical_workspace.as_deref() {
+        match crate::config_model::ConfigWalk::load_client(&crate::identity::identity(), workspace)
+        {
+            Ok(config) => checks.push(serde_json::json!({
+                "name": "config",
+                "status": "ok",
+                "detail": format!(
+                    "{} config layers; credential backend: {:?}",
+                    config.layers.len(), config.credential_backend
+                ),
+            })),
+            Err(error) => checks.push(serde_json::json!({
+                "name": "config",
+                "status": "error",
+                "detail": error,
+            })),
+        }
+    }
+
+    match probe().await {
+        Ok(response) if response.status == "ok" => {
+            checks.push(serde_json::json!({
+                "name": "daemon",
+                "status": "ok",
+                "detail": format!("{} daemon reachable (pid {})", if response.data["system_service"].as_bool() == Some(true) { "system" } else { "per-user" }, response.pid),
+            }));
+            if response.data["worker_sandbox_available"].as_bool() == Some(true) {
+                checks.push(serde_json::json!({
+                    "name": "worker_sandbox",
+                    "status": "ok",
+                    "detail": "verified worker sandbox is available",
+                }));
+            } else {
+                checks.push(serde_json::json!({
+                    "name": "worker_sandbox",
+                    "status": "warning",
+                    "detail": response.data["worker_sandbox_warning"]
+                        .as_str()
+                        .unwrap_or("verified worker sandbox is unavailable"),
+                }));
+            }
+        }
+        Ok(response) => checks.push(serde_json::json!({
+            "name": "daemon",
+            "status": "error",
+            "detail": format!("daemon returned status `{}`", response.status),
+        })),
+        Err(error) => checks.push(serde_json::json!({
+            "name": "daemon",
+            "status": "error",
+            "detail": error,
+        })),
+    }
+
+    let ok = checks.iter().all(|check| check["status"] != "error");
+    serde_json::json!({ "ok": ok, "checks": checks })
+}
+
 #[cfg(unix)]
 pub async fn stop() -> Result<(), String> {
     let response =

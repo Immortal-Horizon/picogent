@@ -81,6 +81,7 @@ pub async fn run(runtime: &Runtime, args: Cli) -> Result<(), String> {
         | Commands::DaemonStart {}
         | Commands::DaemonStop {}
         | Commands::DaemonStatus {}
+        | Commands::Doctor { .. }
         | Commands::Schedule { .. }
         | Commands::Mcp { .. }
         | Commands::Extensions { .. }
