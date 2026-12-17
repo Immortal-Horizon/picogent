@@ -19,6 +19,7 @@ pub mod checkpoint_worker;
 pub mod checkpoints;
 pub mod cli;
 pub mod coding_plan;
+mod command_tools;
 pub mod commands;
 #[cfg(target_os = "linux")]
 mod container_proxy;

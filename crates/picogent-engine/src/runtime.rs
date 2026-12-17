@@ -154,6 +154,8 @@ pub struct Runtime {
     /// Edits land here and sessions hold the same handle, so a reload is seen
     /// without rebuilding anything a running step is holding.
     pub tools: Arc<ToolRegistry>,
+    /// Command-tool names loaded from this workspace's host extension config.
+    command_tool_names: std::sync::Mutex<Vec<&'static str>>,
     /// Mutable allowlist snapshot used to hide tools denied by the administrator
     /// from model discovery. Dispatch independently enforces the same ceiling.
     system_allowed_tools: Arc<std::sync::RwLock<Option<Vec<String>>>>,
@@ -422,6 +424,14 @@ impl Runtime {
         // ignore all five.
         let tools =
             Arc::new(neurust_tools::from_config_with_consent(&config, Some(consent), &identity));
+        let command_tools = crate::command_tools::load(&config)?;
+        let command_tool_names: Vec<&'static str> = command_tools
+            .iter()
+            .map(|tool| {
+                tools.register(ToolEdit::add(tool));
+                tool.name()
+            })
+            .collect();
         #[cfg(any(target_os = "linux", windows))]
         tools.register(ToolEdit::Add(Arc::new(crate::BrowserTool)));
         let system_allowed_tools = Arc::new(std::sync::RwLock::new(
@@ -580,6 +590,7 @@ impl Runtime {
             bus,
             project,
             tools,
+            command_tool_names: std::sync::Mutex::new(command_tool_names),
             system_allowed_tools,
             manager,
             permissions,
@@ -752,6 +763,7 @@ impl Runtime {
                 server.process_count = Some(configured.min(maximum));
             }
         }
+        let replacement_command_tools = crate::command_tools::load(&config)?;
         let broker = self
             .credential_broker
             .read()
@@ -809,6 +821,19 @@ impl Runtime {
         self.tools.register(ToolEdit::Apply(Arc::new(move |set| {
             replace_mcp_tools(set, &replacement_tools);
         })));
+        let old_command_tool_names = std::mem::take(
+            &mut *self.command_tool_names.lock().unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        for name in old_command_tool_names {
+            self.tools.register(ToolEdit::Remove(name));
+        }
+        let mut command_tool_names = Vec::with_capacity(replacement_command_tools.len());
+        for tool in replacement_command_tools {
+            command_tool_names.push(tool.name());
+            self.tools.register(ToolEdit::add(&tool));
+        }
+        *self.command_tool_names.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
+            command_tool_names;
         *self.skills.lock().unwrap_or_else(|err| err.into_inner()) = skills;
         *self.commands.lock().unwrap_or_else(|err| err.into_inner()) =
             discover_commands(&self.cwd, &self.cwd, &self.identity);

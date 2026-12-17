@@ -49,5 +49,30 @@ Use `picogent sessions`, `picogent session <id>`, and `picogent replay <id>` to
 inspect saved work. In the terminal interface, `/skills` opens the discovered
 skill picker. You can also refer to a skill by its `@name` in a prompt.
 
+## Command tools
+
+Picogent can expose fixed executable-backed tools from the host extension
+namespace. Add one `[[extensions.picogent.command_tools]]` table per tool to
+`picogent.toml`:
+
+```toml
+[[extensions.picogent.command_tools]]
+id = "issue_lookup"
+description = "Look up an issue by its identifier"
+executable = "/usr/local/bin/issue-lookup"
+args = ["--json"]
+input_schema = { type = "object", properties = { id = { type = "string" } }, required = ["id"], additionalProperties = false }
+destinations = [{ host = "issues.example.com", port = 443 }]
+```
+
+The tool is named `command_issue_lookup`. Picogent appends the call input as
+one JSON argv value after the fixed `args`; the executable must parse that
+value. The executable path must be absolute and resolve to a file. Calls use
+the structured shell worker, so shell syntax is not involved. Normal tool
+permissions, command grants, workspace boundaries, resource ceilings, and the
+selected sandbox mode still apply. Network destinations are optional and are
+admitted under the active session or task policy. Reload the workspace config
+to add, change, or remove command tools.
+
 The [github workspace README](https://github.com/Immortal-Horizon/picogent/blob/master/README.md)
 has the architecture overview and links to the project documentation.
