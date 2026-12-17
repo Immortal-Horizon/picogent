@@ -2642,6 +2642,20 @@ where
                     Err(error) => ("error", serde_json::json!({"error": error})),
                 }
             }
+            "workspace.local_models" => {
+                let result = match (request.workspace.as_deref(), request.mode.as_deref()) {
+                    (Some(workspace), Some(mode)) => {
+                        let provider =
+                            request.data.get("provider").and_then(serde_json::Value::as_str);
+                        workspace_local_models_in_daemon(&state, workspace, mode, provider).await
+                    }
+                    _ => Err("workspace.local_models requires workspace and mode".to_string()),
+                };
+                match result {
+                    Ok(data) => ("ok", data),
+                    Err(error) => ("error", serde_json::json!({"error": error})),
+                }
+            }
             "workspace.reload" => {
                 let result = match (request.workspace.as_deref(), request.mode.as_deref()) {
                     (Some(workspace), Some(mode)) => state.runtime(workspace, mode).await,
@@ -4578,6 +4592,22 @@ async fn workspace_catalog_refresh_in_daemon(
         "models": models,
         "catalog": catalog,
     }))
+}
+
+async fn workspace_local_models_in_daemon(
+    state: &DaemonState,
+    workspace: &str,
+    mode: &str,
+    provider: Option<&str>,
+) -> Result<serde_json::Value, String> {
+    let runtime = state.runtime(workspace, mode).await?;
+    let config = runtime
+        .config_walk
+        .lock()
+        .map_err(|_| "workspace config is unavailable".to_string())?
+        .structured
+        .clone();
+    crate::local_models::discover(&config, provider).await
 }
 
 async fn workspace_mcp_reconnect_in_daemon(
@@ -9126,6 +9156,25 @@ pub async fn workspace_catalog_refresh(
             }));
     }
     Ok(response.data)
+}
+
+/// Discovers models exposed by configured loopback OpenAI-compatible providers.
+pub async fn workspace_local_models(
+    workspace: &std::path::Path,
+    provider: Option<&str>,
+) -> Result<serde_json::Value, String> {
+    let response = request(
+        "workspace.local_models",
+        Some(&workspace.to_string_lossy()),
+        Some("terminal"),
+        None,
+        None,
+        None,
+        provider
+            .map_or(serde_json::Value::Null, |provider| serde_json::json!({"provider": provider})),
+    )
+    .await?;
+    successful_data(response, "workspace.local_models")
 }
 
 /// Reports MCP connections and permission rules for one workspace session.

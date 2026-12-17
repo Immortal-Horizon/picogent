@@ -37,6 +37,7 @@ pub mod extensions;
 pub mod daemon;
 pub mod egress_broker;
 pub mod identity;
+pub mod local_models;
 #[cfg(target_os = "freebsd")]
 pub use picogent_sandbox_bsd::freebsd_worker;
 #[cfg(target_os = "openbsd")]

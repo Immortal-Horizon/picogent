@@ -2090,7 +2090,7 @@ pub fn palette_entries() -> Vec<(&'static str, &'static str)> {
         ("/context", "show context-window usage or preview @{workspace-path} files"),
         ("/agents", "list agents, or /agents <name> to switch"),
         ("/model", "switch models or manage saved /model profile aliases"),
-        ("/models", "search the cached catalog; /models refresh updates it"),
+        ("/models", "search catalog; refresh it or list configured local models"),
         ("/queue", "what is waiting to be said"),
         ("/stats", "show token categories, cache use, cost by model, and recent daily usage"),
         ("/diff", "read the last file this session changed"),

@@ -6073,6 +6073,54 @@ impl App {
 
     /// `/models [query]` — search the catalog, or refresh it on explicit request.
     fn models(&mut self, runtime: &UiRuntime, tokio: &tokio::runtime::Handle, query: &str) {
+        if let Some(local_query) = query.trim().strip_prefix("local")
+            && (local_query.is_empty() || local_query.starts_with(char::is_whitespace))
+        {
+            let provider = local_query.trim();
+            let provider = (!provider.is_empty()).then_some(provider);
+            match tokio.block_on(crate::daemon::workspace_local_models(&runtime.cwd, provider)) {
+                Ok(result) => {
+                    let mut text = String::new();
+                    if let Some(providers) =
+                        result.get("providers").and_then(serde_json::Value::as_array)
+                    {
+                        for entry in providers.iter().take(32) {
+                            let id = entry
+                                .get("id")
+                                .and_then(serde_json::Value::as_str)
+                                .unwrap_or("unknown provider");
+                            let id = Self::mcp_status_text(id, 64);
+                            if let Some(error) =
+                                entry.get("error").and_then(serde_json::Value::as_str)
+                            {
+                                writeln!(text, "{id}: {}", Self::mcp_status_text(error, 160)).ok();
+                                continue;
+                            }
+                            let models = entry
+                                .get("models")
+                                .and_then(serde_json::Value::as_array)
+                                .map_or(0, Vec::len);
+                            writeln!(text, "{id} · {models} model(s)").ok();
+                            if let Some(models) =
+                                entry.get("models").and_then(serde_json::Value::as_array)
+                            {
+                                for model in models.iter().filter_map(serde_json::Value::as_str) {
+                                    writeln!(text, "  {}", Self::mcp_status_text(model, 256)).ok();
+                                }
+                            }
+                        }
+                    }
+                    if text.is_empty() {
+                        text.push_str("No configured local OpenAI-compatible providers found. Configure Ollama, LM Studio, or another loopback provider first.");
+                    }
+                    self.push_row(Row::Notice { text });
+                }
+                Err(error) => self.push_row(Row::Notice {
+                    text: format!("could not discover local models: {error}"),
+                }),
+            }
+            return;
+        }
         if query.trim().eq_ignore_ascii_case("refresh") {
             match tokio.block_on(crate::daemon::workspace_catalog_refresh(&runtime.cwd)) {
                 Ok(result) => {
