@@ -1542,7 +1542,7 @@ fn draw_composer(
     } else {
         "Enter send · Esc history · Shift+Enter newline · @ files · Ctrl+V image · Alt+Backspace remove · ↑ history"
     };
-    let context = app.context_hint().map(|hint| format!(" · {hint}")).unwrap_or_default();
+    let context = app.context_hint(runtime).map(|hint| format!(" · {hint}")).unwrap_or_default();
     let vision = runtime
         .map(
             |runtime| {
@@ -2090,7 +2090,7 @@ pub fn palette_entries() -> Vec<(&'static str, &'static str)> {
         ("/context", "show context-window usage or preview @{workspace-path} files"),
         ("/agents", "list agents, or /agents <name> to switch"),
         ("/model", "list models, or /model <id> to switch"),
-        ("/models", "search models by provider, id, or capability"),
+        ("/models", "search the cached catalog; /models refresh updates it"),
         ("/queue", "what is waiting to be said"),
         ("/stats", "show token categories, cache use, cost by model, and recent daily usage"),
         ("/diff", "read the last file this session changed"),

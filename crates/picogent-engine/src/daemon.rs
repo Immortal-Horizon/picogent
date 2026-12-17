@@ -2589,6 +2589,18 @@ where
                     Err(error) => ("error", serde_json::json!({"error": error})),
                 }
             }
+            "workspace.catalog_refresh" => {
+                let result = match (request.workspace.as_deref(), request.mode.as_deref()) {
+                    (Some(workspace), Some(mode)) => {
+                        workspace_catalog_refresh_in_daemon(&state, workspace, mode).await
+                    }
+                    _ => Err("workspace.catalog_refresh requires workspace and mode".to_string()),
+                };
+                match result {
+                    Ok(data) => ("ok", data),
+                    Err(error) => ("error", serde_json::json!({"error": error})),
+                }
+            }
             "workspace.reload" => {
                 let result = match (request.workspace.as_deref(), request.mode.as_deref()) {
                     (Some(workspace), Some(mode)) => state.runtime(workspace, mode).await,
@@ -4495,6 +4507,36 @@ async fn session_cursor_in_daemon(
     let runtime = state.runtime(workspace, mode).await?;
     let session = session_in_workspace(&runtime, session_id)?;
     runtime.manager.replay_cursor(&session.id).map_err(|err| err.to_string())
+}
+
+async fn workspace_catalog_refresh_in_daemon(
+    state: &DaemonState,
+    workspace: &str,
+    mode: &str,
+) -> Result<serde_json::Value, String> {
+    let runtime = state.runtime(workspace, mode).await?;
+    let catalog = neurust::catalog::Catalog::fetch(neurust::catalog::DEFAULT_SOURCE)
+        .await
+        .map_err(|error| error.to_string())?;
+    let providers = catalog.providers.len();
+    let models = catalog.all_models().len();
+    let generated = catalog.generated.clone();
+    let catalog_bytes = serde_json::to_vec(&catalog).map_err(|error| error.to_string())?;
+    const MAX_CATALOG_RPC_BYTES: usize = 2 * 1024 * 1024;
+    if catalog_bytes.len() > MAX_CATALOG_RPC_BYTES {
+        return Err(format!(
+            "refreshed model catalog exceeds the {}-byte IPC limit",
+            MAX_CATALOG_RPC_BYTES
+        ));
+    }
+    let cache_dir = runtime.identity.paths().cache_dir.join("models");
+    catalog.write_cache(&cache_dir).map_err(|error| error.to_string())?;
+    Ok(serde_json::json!({
+        "generated": generated,
+        "providers": providers,
+        "models": models,
+        "catalog": catalog,
+    }))
 }
 
 async fn workspace_mcp_status_in_daemon(
@@ -8923,6 +8965,33 @@ pub async fn workspace_mcp_status(
     workspace: &std::path::Path,
 ) -> Result<serde_json::Value, String> {
     workspace_mcp_status_request(workspace, None).await
+}
+
+/// Fetches the current models.dev catalog through the workspace daemon.
+pub async fn workspace_catalog_refresh(
+    workspace: &std::path::Path,
+) -> Result<serde_json::Value, String> {
+    let response = request(
+        "workspace.catalog_refresh",
+        Some(&workspace.to_string_lossy()),
+        Some("terminal"),
+        None,
+        None,
+        None,
+        serde_json::Value::Null,
+    )
+    .await?;
+    if response.protocol != PROTOCOL_VERSION || response.status != "ok" {
+        return Err(response
+            .data
+            .get("error")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                format!("daemon rejected workspace.catalog_refresh: {}", response.status)
+            }));
+    }
+    Ok(response.data)
 }
 
 /// Reports MCP connections and permission rules for one workspace session.

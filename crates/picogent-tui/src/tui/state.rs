@@ -4219,12 +4219,12 @@ impl App {
             "/reload" => self.reload(runtime, tokio),
             "/agents" => self.agents(runtime, tokio, argument),
             "/model" => self.model(runtime, tokio, argument),
-            "/models" => self.models(argument),
+            "/models" => self.models(runtime, tokio, argument),
             "/compact" => self.compact(runtime, tokio),
             "/delete" => self.delete(runtime, argument),
             "/queue" => self.queue(runtime, tokio),
             "/mcp" => tokio.block_on(self.mcp(runtime)),
-            "/context" if argument.is_empty() => self.context(),
+            "/context" if argument.is_empty() => self.context(runtime),
             "/context" if argument == "preview" || argument.starts_with("preview ") => {
                 let references = argument.strip_prefix("preview").unwrap_or_default().trim();
                 self.context_preview(runtime, references);
@@ -5095,14 +5095,12 @@ impl App {
         else {
             return false;
         };
-        neurust::catalog::Catalog::bundled()
-            .model(provider, name)
-            .is_some_and(|entry| entry.attachment)
+        runtime.model_catalog().model(provider, name).is_some_and(|entry| entry.attachment)
     }
 
     #[must_use]
-    pub fn context_hint(&self) -> Option<String> {
-        let limit = self.context_limit()?;
+    pub fn context_hint(&self, runtime: Option<&UiRuntime>) -> Option<String> {
+        let limit = self.context_limit(runtime)?;
         Some(format!("{} tokens · {} limit", self.spent.tokens, limit))
     }
 
@@ -5903,7 +5901,7 @@ impl App {
 
     /// `/model` — lists the models in the catalog, or switches to the named one.
     fn model(&mut self, runtime: &UiRuntime, tokio: &tokio::runtime::Handle, argument: &str) {
-        let catalog = neurust::catalog::Catalog::bundled();
+        let catalog = runtime.model_catalog();
         let all = catalog.all_models();
         if !argument.is_empty() {
             match self.switch_model(runtime, tokio, argument) {
@@ -5924,7 +5922,7 @@ impl App {
             return;
         }
         let current = self.open_session().and_then(|session| session.model_ref.clone());
-        let mut text = format!("{} model(s) in the catalog", all.len());
+        let mut text = format!("{} model(s) in catalog snapshot {}", all.len(), catalog.generated);
         for (provider, model) in all.iter().take(24) {
             let id = format!("{}/{}", provider.id, model.id);
             let marker = if Some(&id) == current.as_ref() { "*" } else { " " };
@@ -5934,12 +5932,46 @@ impl App {
             write!(text, "\n… and {} more", all.len() - 24).ok();
         }
         text.push_str("\n/model <id> to switch");
+        text.push_str("\n/models [query] to search the catalog");
         self.push_row(Row::Notice { text });
     }
 
-    /// `/models [query]` — search the bundled catalog without changing the session.
-    fn models(&mut self, query: &str) {
-        let catalog = neurust::catalog::Catalog::bundled();
+    /// `/models [query]` — search the catalog, or refresh it on explicit request.
+    fn models(&mut self, runtime: &UiRuntime, tokio: &tokio::runtime::Handle, query: &str) {
+        if query.trim().eq_ignore_ascii_case("refresh") {
+            match tokio.block_on(crate::daemon::workspace_catalog_refresh(&runtime.cwd)) {
+                Ok(result) => {
+                    match serde_json::from_value::<neurust::catalog::Catalog>(
+                        result["catalog"].clone(),
+                    ) {
+                        Ok(catalog) => match runtime.install_model_catalog(catalog) {
+                            Ok(()) => {
+                                let generated =
+                                    result["generated"].as_str().unwrap_or("unknown date");
+                                let providers = result["providers"].as_u64().unwrap_or_default();
+                                let models = result["models"].as_u64().unwrap_or_default();
+                                self.push_row(Row::Notice {
+                                    text: format!(
+                                        "model catalog refreshed ({generated}): {providers} providers, {models} models"
+                                    ),
+                                });
+                            }
+                            Err(error) => self.push_row(Row::Notice {
+                                text: format!("could not save refreshed model catalog: {error}"),
+                            }),
+                        },
+                        Err(error) => self.push_row(Row::Notice {
+                            text: format!("daemon returned an invalid model catalog: {error}"),
+                        }),
+                    }
+                }
+                Err(error) => self.push_row(Row::Notice {
+                    text: format!("could not refresh model catalog: {error}"),
+                }),
+            }
+            return;
+        }
+        let catalog = runtime.model_catalog();
         let all = catalog.all_models();
         let matches = all
             .iter()
@@ -5947,9 +5979,14 @@ impl App {
             .collect::<Vec<_>>();
         let current = self.open_session().and_then(|session| session.model_ref.as_deref());
         let mut text = if query.trim().is_empty() {
-            format!("{} model(s) in the catalog", matches.len())
+            format!("{} model(s) in catalog snapshot {}", matches.len(), catalog.generated)
         } else {
-            format!("{} model(s) match `{}`", matches.len(), query.trim())
+            format!(
+                "{} model(s) match `{}` · catalog snapshot {}",
+                matches.len(),
+                query.trim(),
+                catalog.generated
+            )
         };
         for (provider, model) in matches.iter().take(30) {
             let id = format!("{}/{}", provider.id, model.id);
@@ -5979,6 +6016,7 @@ impl App {
             text.push_str("\nTry a provider, model id, or capability word such as tools, images, or reasoning.");
         }
         text.push_str("\n/model <provider/model> to switch");
+        text.push_str("\n/models refresh to fetch the latest public catalog");
         self.push_row(Row::Notice { text });
     }
 
@@ -6301,8 +6339,8 @@ impl App {
     ///
     /// The number the model cannot see and compaction is decided by. `/stats` is
     /// about money over 30 days; this is about the next request.
-    fn context(&mut self) {
-        let Some(limit) = self.context_limit() else {
+    fn context(&mut self, runtime: &UiRuntime) {
+        let Some(limit) = self.context_limit(Some(runtime)) else {
             self.push_row(Row::Notice {
                 text: "the current model's context size is not in the catalog".into(),
             });
@@ -6344,10 +6382,13 @@ impl App {
     }
 
     /// The context window of the model's current session, if the catalog knows it.
-    fn context_limit(&self) -> Option<u64> {
+    fn context_limit(&self, runtime: Option<&UiRuntime>) -> Option<u64> {
         let model = self.open_session()?.model_ref.as_deref()?;
         let (provider, model) = model.split_once('/')?;
-        neurust::catalog::Catalog::bundled().context_limit(provider, model)
+        runtime
+            .map(UiRuntime::model_catalog)
+            .unwrap_or_else(|| std::sync::Arc::new(neurust::catalog::Catalog::bundled().clone()))
+            .context_limit(provider, model)
     }
 
     fn reload(&mut self, runtime: &UiRuntime, tokio: &tokio::runtime::Handle) {
