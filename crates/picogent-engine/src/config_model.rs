@@ -2529,13 +2529,25 @@ mod tests {
         );
         let source = root.path().join("bundle");
         std::fs::create_dir_all(source.join("agents")).unwrap();
+        std::fs::create_dir_all(source.join("skills/reviewer")).unwrap();
+        std::fs::create_dir_all(source.join("commands")).unwrap();
         std::fs::write(
             source.join(crate::extensions::MANIFEST_FILE),
-            "id = 'review-kit'\nversion = '1'\ndescription = 'Review helpers'\nagents = ['agents/reviewer.md']\ncommand_tools = ['command_tools/notify.toml']\n[[hooks]]\nevent = 'turn_completed'\ntool = 'notify'\n",
+            "id = 'review-kit'\nversion = '1'\ndescription = 'Review helpers'\nagents = ['agents/reviewer.md']\nskills = ['skills/reviewer/SKILL.md']\ncommands = ['commands/inspect.md']\ncommand_tools = ['command_tools/notify.toml']\n[[hooks]]\nevent = 'turn_completed'\ntool = 'notify'\n",
         )
         .unwrap();
         std::fs::write(source.join("agents/reviewer.md"), "Review from the enabled bundle.")
             .unwrap();
+        std::fs::write(
+            source.join("skills/reviewer/SKILL.md"),
+            "+++\nname = 'reviewer'\ndescription = 'Review changes'\n+++\n\nUse the bundle review workflow.",
+        )
+        .unwrap();
+        std::fs::write(
+            source.join("commands/inspect.md"),
+            "+++\ndescription = 'Inspect the current changes'\n+++\n\nReview the current diff.",
+        )
+        .unwrap();
         std::fs::create_dir_all(source.join("command_tools")).unwrap();
         std::fs::write(
             source.join("command_tools/notify.toml"),
@@ -2569,6 +2581,18 @@ mod tests {
             std::fs::read_to_string(asset_dir.join("agents/review-kit__reviewer.md")).unwrap(),
             "Review from the enabled bundle."
         );
+        assert!(asset_dir.join("skills/review-kit__reviewer/SKILL.md").is_file());
+        let skills = neurust::session::discover_skills_with_roots(
+            &workspace,
+            &workspace,
+            &identity,
+            &[asset_dir.to_path_buf()],
+        );
+        assert!(skills.iter().any(|skill| skill.name == "review-kit__reviewer"));
+        let commands = neurust::command::load(asset_dir, &identity);
+        assert!(commands.iter().any(|command| command.name == "review-kit/inspect"));
+        let agents = neurust::agent::load(&walk.structured);
+        assert!(agents.iter().any(|agent| agent.id == "review-kit__reviewer"));
         let hook: crate::extensions::HookBinding = toml::from_str(
             &std::fs::read_to_string(asset_dir.join("hooks/review-kit__0.toml")).unwrap(),
         )
