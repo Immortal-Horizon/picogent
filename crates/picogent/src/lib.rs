@@ -217,9 +217,20 @@ pub fn dispatch(args: Cli) -> Result<(), String> {
         if *reload {
             let response = tokio.block_on(daemon::workspace_config_reload(&cwd))?;
             println!(
-                "workspace configuration reloaded ({} tools)",
-                response["tools"].as_array().map_or(0, Vec::len)
+                "workspace configuration reloaded ({} tools; {} MCP servers connected; {} removed)",
+                response["tools"].as_array().map_or(0, Vec::len),
+                response["reconnected"].as_array().map_or(0, Vec::len),
+                response["removed"].as_array().map_or(0, Vec::len),
             );
+            if let Some(failures) = response["failed"].as_array() {
+                for failure in failures {
+                    let server = failure.get(0).and_then(serde_json::Value::as_str);
+                    let reason = failure.get(1).and_then(serde_json::Value::as_str);
+                    if let (Some(server), Some(reason)) = (server, reason) {
+                        eprintln!("MCP server `{server}` failed to connect: {reason}");
+                    }
+                }
+            }
             return Ok(());
         }
         let mut updates = Vec::new();
