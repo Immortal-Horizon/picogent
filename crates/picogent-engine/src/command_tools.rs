@@ -11,6 +11,7 @@ use neurust::tool::{EgressPolicyScope, NetworkAccess, NetworkDestination, Tool, 
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
@@ -47,15 +48,63 @@ struct CommandTool {
 pub(crate) fn load(
     config: &neurust::config::Config,
 ) -> Result<Vec<std::sync::Arc<dyn Tool>>, String> {
-    let Some(extension) = config.extension("picogent") else {
-        return Ok(Vec::new());
-    };
-    let Some(entries) = extension.get("command_tools") else {
-        return Ok(Vec::new());
-    };
-    let entries = entries
-        .as_array()
-        .ok_or_else(|| "extensions.picogent.command_tools must be an array of tables".to_owned())?;
+    let mut entries =
+        match config.extension("picogent").and_then(|extension| extension.get("command_tools")) {
+            Some(entries) => entries
+                .as_array()
+                .ok_or_else(|| {
+                    "extensions.picogent.command_tools must be an array of tables".to_owned()
+                })?
+                .clone(),
+            None => Vec::new(),
+        };
+    for directory in &config.dirs {
+        if !directory.components().any(|component| {
+            matches!(component, std::path::Component::Normal(name) if name == "workspace-config-assets")
+        }) {
+            continue;
+        }
+        let root = directory.join("command_tools");
+        match fs::symlink_metadata(&root) {
+            Ok(metadata) if metadata.file_type().is_dir() => {}
+            Ok(_) => {
+                return Err(format!("unsafe bundled command tool directory: {}", root.display()));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                return Err(format!(
+                    "cannot inspect bundled command tools {}: {error}",
+                    root.display()
+                ));
+            }
+        }
+        let mut files = fs::read_dir(&root)
+            .map_err(|error| {
+                format!("cannot read bundled command tools {}: {error}", root.display())
+            })?
+            .map(|entry| entry.map(|entry| entry.path()))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| format!("cannot read bundled command tool entry: {error}"))?;
+        files.sort();
+        for path in files {
+            if path.extension().and_then(std::ffi::OsStr::to_str) != Some("toml") {
+                continue;
+            }
+            let metadata = fs::symlink_metadata(&path).map_err(|error| {
+                format!("cannot inspect bundled command tool {}: {error}", path.display())
+            })?;
+            if !metadata.file_type().is_file() || metadata.len() > MAX_SCHEMA_BYTES as u64 {
+                return Err(format!("invalid bundled command tool file: {}", path.display()));
+            }
+            let source = fs::read_to_string(&path).map_err(|error| {
+                format!("cannot read bundled command tool {}: {error}", path.display())
+            })?;
+            let parsed: toml::Value = toml::from_str(&source).map_err(|error| {
+                format!("invalid bundled command tool {}: {error}", path.display())
+            })?;
+            entries.push(parsed);
+        }
+    }
     if entries.len() > MAX_TOOLS {
         return Err(format!("at most {MAX_TOOLS} command tools may be configured"));
     }
@@ -356,5 +405,28 @@ mod tests {
         assert_eq!(tools[0].schema()["required"], json!(["value"]));
         assert!(tools[0].worker_input(&json!({"value": "ok"})).is_ok());
         assert!(tools[0].worker_input(&json!({"value": 4})).is_err());
+    }
+
+    #[test]
+    fn loads_bundled_command_tools_from_snapshot_assets() {
+        let root = tempfile::tempdir().unwrap();
+        let bundle_dir = root.path().join("workspace-config-assets/session/command_tools");
+        fs::create_dir_all(&bundle_dir).unwrap();
+        let executable = std::env::current_exe().unwrap();
+        fs::write(
+            bundle_dir.join("review-kit__echo.toml"),
+            format!(
+                "id = 'review-kit-echo'\ndescription = 'Echo structured input'\nexecutable = {:?}\nargs = ['--json']\ninput_schema = {{ type = 'object', properties = {{ value = {{ type = 'string' }} }}, required = ['value'] }}\n",
+                executable
+            ),
+        )
+        .unwrap();
+        let mut config: neurust::config::Config = toml::from_str("").unwrap();
+        config.dirs.push(root.path().join("workspace-config-assets/session"));
+
+        let tools = load(&config).unwrap();
+
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0].name(), "command_review-kit-echo");
     }
 }

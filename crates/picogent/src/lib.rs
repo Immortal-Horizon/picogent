@@ -91,7 +91,8 @@ pub fn dispatch(args: Cli) -> Result<(), String> {
                 println!("no extensions installed");
             } else {
                 for item in installed {
-                    println!("{}\tv{}\t{}", item.id, item.version, item.path.display());
+                    let state = if item.enabled { "enabled" } else { "disabled" };
+                    println!("{}\tv{}\t{state}\t{}", item.id, item.version, item.path.display());
                 }
             }
             return Ok(());
@@ -101,6 +102,20 @@ pub fn dispatch(args: Cli) -> Result<(), String> {
         }) => {
             extensions::remove_installed(&extension_store(&args.cwd()?, *local)?, id)?;
             println!("removed extension {id}");
+            return Ok(());
+        }
+        Some(cli::Commands::Extensions {
+            command: cli::ExtensionCommands::Enable { id, local },
+        }) => {
+            extensions::enable_installed(&extension_store(&args.cwd()?, *local)?, id)?;
+            println!("enabled extension {id}; reload the workspace config to activate it");
+            return Ok(());
+        }
+        Some(cli::Commands::Extensions {
+            command: cli::ExtensionCommands::Disable { id, local },
+        }) => {
+            extensions::disable_installed(&extension_store(&args.cwd()?, *local)?, id)?;
+            println!("disabled extension {id}; reload the workspace config to deactivate it");
             return Ok(());
         }
         #[cfg(windows)]

@@ -243,6 +243,20 @@ pub enum ExtensionCommands {
         #[arg(long)]
         local: bool,
     },
+    /// Enable an installed bundle for the next workspace config reload
+    Enable {
+        id: String,
+        /// Enable this bundle from the selected workspace store
+        #[arg(long)]
+        local: bool,
+    },
+    /// Disable an installed bundle for the next workspace config reload
+    Disable {
+        id: String,
+        /// Disable this bundle from the selected workspace store
+        #[arg(long)]
+        local: bool,
+    },
 }
 
 #[derive(Subcommand, Debug, Clone)]
@@ -470,6 +484,18 @@ mod tests {
                 .unwrap()
                 .command,
             Some(Commands::Extensions { command: ExtensionCommands::Remove { .. } })
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["picogent", "extensions", "enable", "review-kit"])
+                .unwrap()
+                .command,
+            Some(Commands::Extensions { command: ExtensionCommands::Enable { .. } })
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["picogent", "extensions", "disable", "review-kit"])
+                .unwrap()
+                .command,
+            Some(Commands::Extensions { command: ExtensionCommands::Disable { .. } })
         ));
     }
 }

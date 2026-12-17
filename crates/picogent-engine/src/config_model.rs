@@ -296,6 +296,7 @@ impl ConfigWalk {
         snapshot.credential_backend =
             crate::credential_store::backend(&identity.paths().config_dir)?;
         snapshot.assets = collect_client_config_assets(identity, &toml_json_value(&walk.tree))?;
+        snapshot.assets.extend(collect_enabled_extension_assets(identity, cwd)?);
         checked_config_snapshot(snapshot)
     }
 
@@ -1009,6 +1010,169 @@ fn collect_client_config_assets(
     Ok(assets)
 }
 
+fn collect_enabled_extension_assets(
+    identity: &neurust::Identity,
+    workspace: &Path,
+) -> Result<Vec<ConfigSnapshotAsset>, String> {
+    let user_store = identity.paths().data_dir.join("extensions");
+    let workspace_root = workspace
+        .canonicalize()
+        .map_err(|error| format!("cannot resolve workspace {}: {error}", workspace.display()))?;
+    let local_store = workspace_root.join(".picogent").join("extensions");
+    for path in [workspace_root.join(".picogent"), local_store.clone()] {
+        match fs::symlink_metadata(&path) {
+            Ok(metadata) if metadata.file_type().is_dir() => {}
+            Ok(_) => {
+                return Err(format!(
+                    "workspace extension store component must be a real directory: {}",
+                    path.display()
+                ));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(format!(
+                    "cannot inspect workspace extension store {}: {error}",
+                    path.display()
+                ));
+            }
+        }
+    }
+
+    let mut by_id = BTreeMap::<String, Vec<ConfigSnapshotAsset>>::new();
+    for store in [&user_store, &local_store] {
+        for installed in crate::extensions::list_installed(store)? {
+            let mut assets = Vec::new();
+            if installed.enabled {
+                let bundle = crate::extensions::validate_directory(&installed.path)?;
+                for member in &bundle.manifest.agents {
+                    assets.push(bundle_asset(&bundle, member, BundleAssetKind::Agent)?);
+                }
+                for member in &bundle.manifest.skills {
+                    assets.push(bundle_asset(&bundle, member, BundleAssetKind::Skill)?);
+                }
+                for member in &bundle.manifest.commands {
+                    assets.push(bundle_asset(&bundle, member, BundleAssetKind::Command)?);
+                }
+                for member in &bundle.manifest.command_tools {
+                    assets.push(bundle_asset(&bundle, member, BundleAssetKind::CommandTool)?);
+                }
+            }
+            // Workspace-local bundles override same-ID per-user bundles only
+            // in this workspace, including when locally disabled. Bundle
+            // identity stays stable across scopes.
+            by_id.insert(installed.id, assets);
+        }
+    }
+    Ok(by_id.into_values().flatten().collect())
+}
+
+#[derive(Clone, Copy)]
+enum BundleAssetKind {
+    Agent,
+    Skill,
+    Command,
+    CommandTool,
+}
+
+fn bundle_asset(
+    bundle: &crate::extensions::ValidatedBundle,
+    member: &Path,
+    kind: BundleAssetKind,
+) -> Result<ConfigSnapshotAsset, String> {
+    let contents = read_text_bounded(&bundle.root.join(member), MAX_CONFIG_ASSET_BYTES)
+        .map_err(|error| format!("cannot read extension member {}: {error}", member.display()))?;
+    let components = member
+        .components()
+        .filter_map(|component| match component {
+            std::path::Component::Normal(part) => part.to_str(),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    if components.is_empty() {
+        return Err(format!("invalid extension member path: {}", member.display()));
+    }
+    let id = &bundle.manifest.id;
+    let path = match kind {
+        BundleAssetKind::Agent => {
+            let file_name = components.last().expect("member has components");
+            let stem = Path::new(file_name)
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .ok_or_else(|| format!("invalid agent member name: {}", member.display()))?;
+            let extension =
+                Path::new(file_name).extension().and_then(|ext| ext.to_str()).unwrap_or("md");
+            let parent = components
+                .iter()
+                .skip(1)
+                .take(components.len().saturating_sub(2))
+                .copied()
+                .collect::<Vec<_>>()
+                .join("__");
+            let name = if parent.is_empty() {
+                format!("{id}__{stem}.{extension}")
+            } else {
+                format!("{id}__{parent}__{stem}.{extension}")
+            };
+            PathBuf::from("agents").join(name)
+        }
+        BundleAssetKind::Skill => {
+            if components.len() < 3 {
+                return Err(format!(
+                    "skill members must be inside a named skill directory: {}",
+                    member.display()
+                ));
+            }
+            let name = format!("{id}__{}", components[1]);
+            let mut path = PathBuf::from("skills").join(name);
+            for component in components.iter().skip(2) {
+                path.push(component);
+            }
+            path
+        }
+        BundleAssetKind::Command => {
+            if components.len() < 2 {
+                return Err(format!(
+                    "command member must be below a commands directory: {}",
+                    member.display()
+                ));
+            }
+            let mut path = PathBuf::from("commands").join(id);
+            for component in components.iter().skip(1) {
+                path.push(component);
+            }
+            path
+        }
+        BundleAssetKind::CommandTool => {
+            let file_name = components.join("__");
+            let mut tool: toml::Value = toml::from_str(&contents)
+                .map_err(|error| format!("invalid command tool {}: {error}", member.display()))?;
+            let table = tool.as_table_mut().ok_or_else(|| {
+                format!("command tool {} must contain a TOML table", member.display())
+            })?;
+            let tool_id = table
+                .get("id")
+                .and_then(toml::Value::as_str)
+                .ok_or_else(|| format!("command tool {} must declare an id", member.display()))?
+                .to_owned();
+            let namespaced_id = format!("{id}-{tool_id}");
+            if namespaced_id.len() > 48 {
+                return Err(format!(
+                    "namespaced command tool ID `{namespaced_id}` exceeds the 48-character limit"
+                ));
+            }
+            table.insert("id".to_owned(), toml::Value::String(namespaced_id));
+            let contents = toml::to_string(&tool).map_err(|error| {
+                format!("cannot encode command tool {}: {error}", member.display())
+            })?;
+            return Ok(ConfigSnapshotAsset {
+                path: PathBuf::from("command_tools").join(format!("{id}__{file_name}")),
+                contents,
+            });
+        }
+    };
+    Ok(ConfigSnapshotAsset { path, contents })
+}
+
 fn collect_markdown_files(
     directory: &Path,
     depth: usize,
@@ -1208,6 +1372,9 @@ fn validate_client_snapshot_assets(
         let is_agent_asset = asset.path.components().next().is_some_and(|component| {
             matches!(component, std::path::Component::Normal(name) if name.to_str().is_some_and(|name| ["agent", "agents", "mode", "modes"].contains(&name)))
         });
+        let is_extension_resource = asset.path.components().next().is_some_and(|component| {
+            matches!(component, std::path::Component::Normal(name) if name.to_str().is_some_and(|name| ["skills", "commands", "command_tools"].contains(&name)))
+        });
         let is_instruction_asset = instruction_entries.iter().any(|entry| {
             let configured = Path::new(entry);
             let configured = if configured.is_absolute() {
@@ -1222,7 +1389,7 @@ fn validate_client_snapshot_assets(
                 configured == path
             }
         });
-        if !is_agent_asset && !is_instruction_asset {
+        if !is_agent_asset && !is_extension_resource && !is_instruction_asset {
             return Err(format!(
                 "user config asset is not referenced by config: {}",
                 asset.path.display()
@@ -2126,6 +2293,76 @@ mod tests {
             instruction.content == "Follow the absolute guide."
                 && instruction.path.starts_with(user_assets.canonicalize().unwrap())
         }));
+    }
+
+    #[test]
+    fn client_snapshot_includes_enabled_extensions_with_workspace_override() {
+        let root = tempfile::tempdir().unwrap();
+        let config_dir = root.path().join("config");
+        let data_dir = root.path().join("data");
+        let workspace = root.path().join("workspace");
+        std::fs::create_dir_all(&config_dir).unwrap();
+        std::fs::create_dir_all(&workspace).unwrap();
+        let identity = neurust::identity::Identity::new(
+            "picogent",
+            env!("CARGO_PKG_VERSION"),
+            neurust::identity::Paths {
+                home: root.path().to_path_buf(),
+                config_dir,
+                data_dir: data_dir.clone(),
+                state_dir: root.path().join("state"),
+                cache_dir: root.path().join("cache"),
+                database: data_dir.join("picogent.db"),
+            },
+        );
+        let user_source = root.path().join("user-bundle");
+        std::fs::create_dir_all(user_source.join("agents")).unwrap();
+        std::fs::write(
+            user_source.join(crate::extensions::MANIFEST_FILE),
+            "id = 'review-kit'\nversion = '1'\ndescription = 'Review helpers'\nagents = ['agents/reviewer.md']\n",
+        )
+        .unwrap();
+        std::fs::write(user_source.join("agents/reviewer.md"), "User bundle agent.").unwrap();
+        let user_store = data_dir.join("extensions");
+        crate::extensions::install_local(&user_source, &user_store).unwrap();
+        crate::extensions::enable_installed(&user_store, "review-kit").unwrap();
+
+        let local_bundle = workspace.join(".picogent/extensions/review-kit");
+        std::fs::create_dir_all(local_bundle.join("agents")).unwrap();
+        std::fs::write(
+            local_bundle.join(crate::extensions::MANIFEST_FILE),
+            "id = 'review-kit'\nversion = '2'\ndescription = 'Workspace review helpers'\nagents = ['agents/reviewer.md']\n",
+        )
+        .unwrap();
+        std::fs::write(local_bundle.join("agents/reviewer.md"), "Workspace bundle agent.").unwrap();
+
+        let snapshot = ConfigWalk::client_snapshot(&identity, &workspace).unwrap();
+        assert!(
+            !snapshot
+                .assets
+                .iter()
+                .any(|asset| asset.path == Path::new("agents/review-kit__reviewer.md"))
+        );
+
+        crate::extensions::enable_installed(&workspace.join(".picogent/extensions"), "review-kit")
+            .unwrap();
+        let snapshot = ConfigWalk::client_snapshot(&identity, &workspace).unwrap();
+        let agent = snapshot
+            .assets
+            .iter()
+            .find(|asset| asset.path == Path::new("agents/review-kit__reviewer.md"))
+            .expect("workspace extension agent should be active");
+        assert_eq!(agent.contents, "Workspace bundle agent.");
+
+        crate::extensions::disable_installed(&workspace.join(".picogent/extensions"), "review-kit")
+            .unwrap();
+        let snapshot = ConfigWalk::client_snapshot(&identity, &workspace).unwrap();
+        assert!(
+            !snapshot
+                .assets
+                .iter()
+                .any(|asset| asset.path == Path::new("agents/review-kit__reviewer.md"))
+        );
     }
 
     #[test]

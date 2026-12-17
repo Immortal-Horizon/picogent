@@ -49,6 +49,7 @@ pub struct InstalledExtension {
     pub id: String,
     pub version: String,
     pub path: PathBuf,
+    pub enabled: bool,
 }
 
 /// Install a validated local bundle into Picogent's per-user extension store.
@@ -90,7 +91,7 @@ pub fn install_local(source: &Path, store: &Path) -> Result<InstalledExtension, 
     fs::rename(staging.path(), &destination).map_err(|error| {
         format!("cannot publish extension install {}: {error}", destination.display())
     })?;
-    Ok(InstalledExtension { id: bundle.manifest.id, version, path: destination })
+    Ok(InstalledExtension { id: bundle.manifest.id, version, path: destination, enabled: false })
 }
 
 /// List valid bundles from the per-user extension store.
@@ -108,7 +109,7 @@ pub fn list_installed(store: &Path) -> Result<Vec<InstalledExtension>, String> {
         let file_type = entry
             .file_type()
             .map_err(|error| format!("cannot inspect extension store entry: {error}"))?;
-        if !file_type.is_dir() {
+        if !file_type.is_dir() || entry.file_name().to_string_lossy().starts_with('.') {
             continue;
         }
         let bundle = validate_directory(&entry.path()).map_err(|error| {
@@ -121,14 +122,116 @@ pub fn list_installed(store: &Path) -> Result<Vec<InstalledExtension>, String> {
                 bundle.manifest.id
             ));
         }
+        let id = bundle.manifest.id;
+        let enabled = extension_enabled(store, &id)?;
         installed.push(InstalledExtension {
-            id: bundle.manifest.id,
+            id,
             version: bundle.manifest.version,
             path: entry.path(),
+            enabled,
         });
     }
     installed.sort_by(|left, right| left.id.cmp(&right.id));
     Ok(installed)
+}
+
+/// Enable an installed bundle for inclusion in the next workspace config reload.
+pub fn enable_installed(store: &Path, id: &str) -> Result<(), String> {
+    set_installed_enabled(store, id, true)
+}
+
+/// Disable an installed bundle for inclusion in the next workspace config reload.
+pub fn disable_installed(store: &Path, id: &str) -> Result<(), String> {
+    set_installed_enabled(store, id, false)
+}
+
+fn set_installed_enabled(store: &Path, id: &str, enabled: bool) -> Result<(), String> {
+    validate_id(id)?;
+    let target = store.join(id);
+    let target_metadata = fs::symlink_metadata(&target)
+        .map_err(|error| format!("cannot inspect installed extension `{id}`: {error}"))?;
+    if !target_metadata.file_type().is_dir() {
+        return Err(format!("installed extension path is not a directory: {}", target.display()));
+    }
+    let bundle = validate_directory(&target)
+        .map_err(|error| format!("cannot update extension `{id}`: {error}"))?;
+    if bundle.manifest.id != id {
+        return Err(format!("extension directory does not match manifest ID `{id}`"));
+    }
+    let state = store.join(".enabled");
+    let marker = state.join(id);
+    if enabled {
+        match fs::symlink_metadata(&state) {
+            Ok(metadata) if metadata.file_type().is_dir() => {}
+            Ok(_) => return Err(format!("unsafe extension state directory: {}", state.display())),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                fs::create_dir(&state).map_err(|error| {
+                    format!("cannot create extension state directory {}: {error}", state.display())
+                })?;
+            }
+            Err(error) => {
+                return Err(format!(
+                    "cannot inspect extension state directory {}: {error}",
+                    state.display()
+                ));
+            }
+        }
+        match fs::symlink_metadata(&marker) {
+            Ok(metadata) if metadata.file_type().is_file() => Ok(()),
+            Ok(_) => Err(format!("unsafe extension enable marker: {}", marker.display())),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&marker)
+                .map(|_| ())
+                .map_err(|error| format!("cannot enable extension `{id}`: {error}")),
+            Err(error) => {
+                Err(format!("cannot inspect extension marker {}: {error}", marker.display()))
+            }
+        }
+    } else {
+        match fs::symlink_metadata(&state) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(format!(
+                "cannot inspect extension state directory {}: {error}",
+                state.display()
+            )),
+            Ok(metadata) if !metadata.file_type().is_dir() => {
+                Err(format!("unsafe extension state directory: {}", state.display()))
+            }
+            Ok(_) => match fs::symlink_metadata(&marker) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(error) => {
+                    Err(format!("cannot inspect extension marker {}: {error}", marker.display()))
+                }
+                Ok(metadata) if metadata.file_type().is_file() => fs::remove_file(&marker)
+                    .map_err(|error| format!("cannot disable extension `{id}`: {error}")),
+                Ok(_) => Err(format!("unsafe extension enable marker: {}", marker.display())),
+            },
+        }
+    }
+}
+
+fn extension_enabled(store: &Path, id: &str) -> Result<bool, String> {
+    let state = store.join(".enabled");
+    match fs::symlink_metadata(&state) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => {
+            return Err(format!(
+                "cannot inspect extension state directory {}: {error}",
+                state.display()
+            ));
+        }
+        Ok(metadata) if metadata.file_type().is_dir() => {}
+        Ok(_) => return Err(format!("unsafe extension state directory: {}", state.display())),
+    }
+    let marker = state.join(id);
+    match fs::symlink_metadata(&marker) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(format!("cannot inspect extension marker {}: {error}", marker.display())),
+        Ok(metadata) if metadata.file_type().is_file() => Ok(true),
+        Ok(_) => Err(format!("unsafe extension enable marker: {}", marker.display())),
+    }
 }
 
 /// Remove one bundle from the per-user extension store.
@@ -147,6 +250,34 @@ pub fn remove_installed(store: &Path, id: &str) -> Result<(), String> {
             "refusing to remove `{id}`: installed directory contains extension `{}`",
             bundle.manifest.id
         ));
+    }
+    let state = store.join(".enabled");
+    match fs::symlink_metadata(&state) {
+        Ok(metadata) if metadata.file_type().is_dir() => {
+            let marker = state.join(id);
+            match fs::symlink_metadata(&marker) {
+                Ok(metadata) if metadata.file_type().is_file() => fs::remove_file(&marker)
+                    .map_err(|error| format!("cannot clear extension state `{id}`: {error}"))?,
+                Ok(_) => {
+                    return Err(format!("unsafe extension enable marker: {}", marker.display()));
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Err(format!(
+                        "cannot inspect extension marker {}: {error}",
+                        marker.display()
+                    ));
+                }
+            }
+        }
+        Ok(_) => return Err(format!("unsafe extension state directory: {}", state.display())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(format!(
+                "cannot inspect extension state directory {}: {error}",
+                state.display()
+            ));
+        }
     }
     fs::remove_dir_all(&target)
         .map_err(|error| format!("cannot remove installed extension `{id}`: {error}"))
@@ -451,6 +582,23 @@ fn validate_member_path(kind: &str, path: &Path) -> Result<(), String> {
     {
         return Err(format!("invalid {kind} member path: {}", path.display()));
     }
+    let components = path.components().collect::<Vec<_>>();
+    let (root, minimum_depth) = match kind {
+        "agents" => (Some("agents"), 2),
+        "skills" => (Some("skills"), 3),
+        "commands" => (Some("commands"), 2),
+        "command_tools" => (None, 1),
+        _ => return Err(format!("unknown extension resource kind: {kind}")),
+    };
+    let root_matches = root.is_none_or(|root| {
+        matches!(components.first(), Some(Component::Normal(component)) if *component == std::ffi::OsStr::new(root))
+    });
+    if components.len() < minimum_depth || !root_matches {
+        return Err(format!(
+            "{kind} member must use its documented directory layout: {}",
+            path.display()
+        ));
+    }
     Ok(())
 }
 
@@ -550,7 +698,7 @@ mod tests {
 
         bundle(
             root.path(),
-            "id = 'review-kit'\nversion = '1'\ndescription = 'Review helpers'\nagents = ['agents/reviewer.md']\nskills = ['agents/reviewer.md']\n",
+            "id = 'review-kit'\nversion = '1'\ndescription = 'Review helpers'\nagents = ['agents/reviewer.md', 'agents/reviewer.md']\n",
         );
         assert!(validate_directory(root.path()).unwrap_err().contains("listed more than once"));
 
@@ -635,8 +783,16 @@ mod tests {
         assert_eq!(list_installed(&store).unwrap(), vec![installed]);
         assert!(install_local(&source, &store).unwrap_err().contains("already installed"));
 
+        enable_installed(&store, "review-kit").unwrap();
+        assert!(list_installed(&store).unwrap()[0].enabled);
+        disable_installed(&store, "review-kit").unwrap();
+        assert!(!list_installed(&store).unwrap()[0].enabled);
+        enable_installed(&store, "review-kit").unwrap();
+
         remove_installed(&store, "review-kit").unwrap();
         assert!(list_installed(&store).unwrap().is_empty());
+        let reinstalled = install_local(&source, &store).unwrap();
+        assert!(!reinstalled.enabled);
     }
 
     #[cfg(unix)]
