@@ -6200,6 +6200,7 @@ impl App {
         }
         text.push_str("\n/model <provider/model> to switch");
         text.push_str("\n/models refresh to fetch the latest public catalog");
+        text.push_str("\n/models local [provider-id] to query configured local endpoints");
         self.push_row(Row::Notice { text });
     }
 
