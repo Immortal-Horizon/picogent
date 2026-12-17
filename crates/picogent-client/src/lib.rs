@@ -20,7 +20,8 @@ pub mod daemon {
         session_shell_output, session_tasks, session_tool_preflight, session_transcript, sessions,
         set_session_plan, set_session_sandbox_modes, set_session_shell_egress, set_session_tasks,
         usage_report, workspace_agents, workspace_config_remove, workspace_config_restore,
-        workspace_config_set, workspace_config_snapshot, workspace_mcp_status, workspace_reload,
+        workspace_config_set, workspace_config_snapshot, workspace_mcp_status,
+        workspace_mcp_status_for_session, workspace_reload,
     };
 }
 

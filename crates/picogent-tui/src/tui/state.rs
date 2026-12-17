@@ -6149,9 +6149,15 @@ impl App {
         }
     }
 
-    /// `/mcp` — which configured servers are connected and which are not.
+    /// `/mcp` — server connection, exposed tool, and session permission status.
     async fn mcp(&mut self, runtime: &UiRuntime) {
-        match crate::daemon::workspace_mcp_status(&runtime.cwd).await {
+        let session_id = self.open_session().map(|session| session.id.clone());
+        let result = if let Some(session_id) = session_id.as_deref() {
+            crate::daemon::workspace_mcp_status_for_session(&runtime.cwd, session_id).await
+        } else {
+            crate::daemon::workspace_mcp_status(&runtime.cwd).await
+        };
+        match result {
             Ok(status) => {
                 let names = status["servers"].as_array().cloned().unwrap_or_default();
                 let configured =
@@ -6160,11 +6166,19 @@ impl App {
                 let resource_limits =
                     status["resource_limits"].as_array().cloned().unwrap_or_default();
                 let server_tools = status["server_tools"].as_array().cloned().unwrap_or_default();
+                let server_tool_policies =
+                    status["server_tool_policies"].as_array().cloned().unwrap_or_default();
                 let mut text = if configured.is_empty() {
                     "no MCP servers are configured".to_string()
                 } else {
                     format!("{} MCP server(s) configured", configured.len())
                 };
+                if let Some(mode) = status["permission_mode"].as_str() {
+                    write!(text, " · permission mode: {mode}").ok();
+                }
+                text.push_str(
+                    "\nPermission rules below match tool actions; the last matching resource rule wins.",
+                );
                 for server in configured {
                     let name = server["name"].as_str().unwrap_or("unknown server");
                     let state = server["status"].as_str().unwrap_or("unknown state");
@@ -6197,6 +6211,50 @@ impl App {
                             write!(text, "\n    tools: {}", shown.join(", ")).ok();
                             if tools.len() > shown.len() {
                                 write!(text, ", … and {} more", tools.len() - shown.len()).ok();
+                            }
+                        }
+                        if let Some(policies) = server_tool_policies
+                            .iter()
+                            .find(|entry| entry["server"].as_str() == Some(name))
+                            .and_then(|entry| entry["tools"].as_array())
+                        {
+                            for policy in policies.iter().take(12) {
+                                let tool = policy["name"].as_str().unwrap_or("unknown");
+                                let action = policy["action"].as_str().unwrap_or("unknown");
+                                write!(
+                                    text,
+                                    "\n    permission {} ({}): default ask",
+                                    Self::mcp_status_text(tool, 64),
+                                    Self::mcp_status_text(action, 64)
+                                )
+                                .ok();
+                                if let Some(rules) = policy["rules"].as_array() {
+                                    for rule in rules {
+                                        let effect = rule["effect"].as_str().unwrap_or("unknown");
+                                        let resource = rule["resource"].as_str().unwrap_or("*");
+                                        let source = rule["source"].as_str().unwrap_or("config");
+                                        write!(
+                                            text,
+                                            "\n      {} {} · {}",
+                                            Self::mcp_status_text(effect, 16),
+                                            Self::mcp_status_text(resource, 128),
+                                            Self::mcp_status_text(source, 32)
+                                        )
+                                        .ok();
+                                    }
+                                }
+                                let omitted = policy["omitted_rules"].as_u64().unwrap_or_default();
+                                if omitted > 0 {
+                                    write!(text, "\n      … and {omitted} more rules").ok();
+                                }
+                            }
+                            let omitted = server_tool_policies
+                                .iter()
+                                .find(|entry| entry["server"].as_str() == Some(name))
+                                .and_then(|entry| entry["omitted_tools"].as_u64())
+                                .unwrap_or_default();
+                            if omitted > 0 {
+                                write!(text, "\n    … and {omitted} more tool policies").ok();
                             }
                         }
                     }

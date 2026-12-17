@@ -2098,7 +2098,7 @@ pub fn palette_entries() -> Vec<(&'static str, &'static str)> {
             "/review",
             "review changed files, tool statuses, and bounded outputs from the latest turn",
         ),
-        ("/mcp", "which MCP servers are connected"),
+        ("/mcp", "show MCP servers, tools, and session permission rules"),
         ("/reload", "re-read config and reconnect MCP servers"),
         ("/theme", "cycle through the color themes"),
         ("/settings", "edit global or project configuration"),

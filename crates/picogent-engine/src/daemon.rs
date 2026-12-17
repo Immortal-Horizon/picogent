@@ -2578,7 +2578,9 @@ where
             "workspace.mcp_status" => {
                 let result = match (request.workspace.as_deref(), request.mode.as_deref()) {
                     (Some(workspace), Some(mode)) => {
-                        workspace_mcp_status_in_daemon(&state, workspace, mode).await
+                        let session_id =
+                            request.data.get("session_id").and_then(serde_json::Value::as_str);
+                        workspace_mcp_status_in_daemon(&state, workspace, mode, session_id).await
                     }
                     _ => Err("workspace.mcp_status requires workspace and mode".to_string()),
                 };
@@ -4499,8 +4501,19 @@ async fn workspace_mcp_status_in_daemon(
     state: &DaemonState,
     workspace: &str,
     mode: &str,
+    session_id: Option<&str>,
 ) -> Result<serde_json::Value, String> {
     let runtime = state.runtime(workspace, mode).await?;
+    let session = session_id
+        .map(|id| {
+            runtime
+                .store
+                .session(id)
+                .map_err(|error| error.to_string())?
+                .filter(|session| session.project_id == runtime.project)
+                .ok_or_else(|| "MCP status session is not in this workspace".to_owned())
+        })
+        .transpose()?;
     let registry = runtime.mcp.lock().await.clone();
     let server_names = registry.server_names();
     let connected = server_names.iter().cloned().collect::<std::collections::HashSet<_>>();
@@ -4513,6 +4526,45 @@ async fn workspace_mcp_status_in_daemon(
         configured_mcp_server_status(&runtime.config.mcp, &connected, &failures);
     let exposed_tool_names = registry.tools().iter().map(|tool| tool.name()).collect::<Vec<_>>();
     let server_tools = mcp_server_tool_status(&server_names, &exposed_tool_names);
+    let saved_rules = runtime
+        .store
+        .saved_permissions(&runtime.project)
+        .map_err(|error| error.to_string())?
+        .into_iter()
+        .map(|rule| (rule.action, rule.resource, "allow".to_owned(), "saved"))
+        .collect::<Vec<_>>();
+    let mut permission_rules = saved_rules;
+    permission_rules.extend(runtime.config.permissions.rules().iter().map(|rule| {
+        (
+            rule.action.clone(),
+            rule.resource.clone(),
+            rule.effect.as_str().to_owned(),
+            "active config",
+        )
+    }));
+    if let Some(agent_id) = session
+        .as_ref()
+        .and_then(|session| session.agent_id.as_deref())
+        .or(runtime.config.default_agent.as_deref())
+        && let Some(agent) = runtime.config.agent.get(agent_id)
+        && let Some(rules) = &agent.permissions
+    {
+        permission_rules.extend(rules.rules().iter().map(|rule| {
+            (
+                rule.action.clone(),
+                rule.resource.clone(),
+                rule.effect.as_str().to_owned(),
+                "agent config",
+            )
+        }));
+    }
+    let tool_actions = registry
+        .tools()
+        .iter()
+        .map(|tool| (tool.name(), tool.permission_action()))
+        .collect::<Vec<_>>();
+    let server_tool_policies =
+        mcp_server_tool_policy_status(&server_names, &tool_actions, &permission_rules);
     #[cfg(target_os = "linux")]
     let resource_limits = server_names
         .iter()
@@ -4563,6 +4615,8 @@ async fn workspace_mcp_status_in_daemon(
         "servers": server_names,
         "configured_servers": configured_servers,
         "server_tools": server_tools,
+        "server_tool_policies": server_tool_policies,
+        "permission_mode": session.as_ref().map(|session| session.permission_mode.as_str()),
         "resource_limits": resource_limits,
         "failures": registry.failures().iter().map(|failure| {
             serde_json::json!({ "server": failure.server, "reason": failure.reason })
@@ -4585,6 +4639,56 @@ fn mcp_server_tool_status(server_names: &[String], tool_names: &[&str]) -> Vec<s
                 .collect::<Vec<_>>();
             tools.sort();
             serde_json::json!({ "server": server, "tools": tools })
+        })
+        .collect()
+}
+
+fn mcp_server_tool_policy_status(
+    server_names: &[String],
+    tools: &[(&str, &str)],
+    rules: &[(String, String, String, &'static str)],
+) -> Vec<serde_json::Value> {
+    server_names
+        .iter()
+        .map(|server| {
+            let prefix = format!("mcp__{server}__");
+            let mut tools = tools
+                .iter()
+                .filter_map(|(name, action)| {
+                    let short_name = name.strip_prefix(&prefix)?;
+                    if short_name.is_empty() {
+                        return None;
+                    }
+                    let mut matching = rules
+                        .iter()
+                        .filter(|(pattern, _, _, _)| neurust::util::wildcard_match(action, pattern))
+                        .map(|(_, resource, effect, source)| {
+                            serde_json::json!({
+                                "resource": resource,
+                                "effect": effect,
+                                "source": source,
+                            })
+                        })
+                        .collect::<Vec<_>>();
+                    let total = matching.len();
+                    matching.truncate(16);
+                    Some(serde_json::json!({
+                        "name": short_name,
+                        "action": action,
+                        "default": "ask",
+                        "rules": matching,
+                        "omitted_rules": total.saturating_sub(16),
+                    }))
+                })
+                .collect::<Vec<_>>();
+            tools.sort_by(|left, right| left["name"].as_str().cmp(&right["name"].as_str()));
+            let total = tools.len();
+            tools.truncate(12);
+            serde_json::json!({
+                "server": server,
+                "tools": tools,
+                "omitted_tools": total.saturating_sub(12),
+            })
         })
         .collect()
 }
@@ -5321,6 +5425,35 @@ mod tests {
         assert_eq!(status[0]["tools"], serde_json::json!(["resources_list", "search"]));
         assert_eq!(status[1]["server"], "db");
         assert_eq!(status[1]["tools"], serde_json::json!(["lookup"]));
+    }
+
+    #[test]
+    fn mcp_policy_status_keeps_action_matched_rules_and_sources_in_order() {
+        let status = mcp_server_tool_policy_status(
+            &["docs".to_owned(), "db".to_owned()],
+            &[
+                ("mcp__docs__search", "mcp__docs__search"),
+                ("mcp__docs__resources_list", "mcp__docs__resources_list"),
+                ("mcp__db__lookup", "mcp__db__lookup"),
+            ],
+            &[
+                ("*".to_owned(), "*".to_owned(), "ask".to_owned(), "active config"),
+                (
+                    "mcp__docs__search".to_owned(),
+                    "network:docs.example:443".to_owned(),
+                    "allow".to_owned(),
+                    "saved",
+                ),
+            ],
+        );
+
+        let search = &status[0]["tools"][1];
+        assert_eq!(search["name"], "search");
+        assert_eq!(search["rules"][0]["effect"], "ask");
+        assert_eq!(search["rules"][1]["source"], "saved");
+        let lookup = &status[1]["tools"][0];
+        assert_eq!(lookup["name"], "lookup");
+        assert_eq!(lookup["rules"].as_array().map(Vec::len), Some(1));
     }
 
     #[test]
@@ -8789,6 +8922,21 @@ pub async fn configured_agents(
 pub async fn workspace_mcp_status(
     workspace: &std::path::Path,
 ) -> Result<serde_json::Value, String> {
+    workspace_mcp_status_request(workspace, None).await
+}
+
+/// Reports MCP connections and permission rules for one workspace session.
+pub async fn workspace_mcp_status_for_session(
+    workspace: &std::path::Path,
+    session_id: &str,
+) -> Result<serde_json::Value, String> {
+    workspace_mcp_status_request(workspace, Some(session_id)).await
+}
+
+async fn workspace_mcp_status_request(
+    workspace: &std::path::Path,
+    session_id: Option<&str>,
+) -> Result<serde_json::Value, String> {
     let response = request(
         "workspace.mcp_status",
         Some(&workspace.to_string_lossy()),
@@ -8796,7 +8944,10 @@ pub async fn workspace_mcp_status(
         None,
         None,
         None,
-        serde_json::Value::Null,
+        session_id.map_or(
+            serde_json::Value::Null,
+            |session_id| serde_json::json!({"session_id": session_id}),
+        ),
     )
     .await?;
     if response.protocol != PROTOCOL_VERSION || response.status != "ok" {
