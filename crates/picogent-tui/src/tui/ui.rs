@@ -1203,8 +1203,11 @@ fn draw_review(frame: &mut Frame, area: Rect, app: &App, palette: &Palette) {
     } else {
         lines.extend(review.changes.iter().enumerate().map(|(index, change)| {
             let selected = index == review.selected;
-            let additions =
-                change.after.lines().count().saturating_sub(change.before.lines().count());
+            let before = change.before.as_deref().unwrap_or_default();
+            let after = change.after.as_deref().unwrap_or_default();
+            let before_lines = before.lines().count();
+            let after_lines = after.lines().count();
+            let additions = after_lines.saturating_sub(before_lines);
             Line::from(vec![
                 Span::styled(
                     if selected { "› " } else { "  " },
@@ -1217,11 +1220,7 @@ fn draw_review(frame: &mut Frame, area: Rect, app: &App, palette: &Palette) {
                         .add_modifier(if selected { Modifier::BOLD } else { Modifier::empty() }),
                 ),
                 Span::styled(
-                    format!(
-                        "  {} → {} lines",
-                        change.before.lines().count(),
-                        change.after.lines().count()
-                    ),
+                    format!("  {} → {} lines", before_lines, after_lines),
                     Style::default().fg(if additions > 0 { palette.ok } else { palette.muted }),
                 ),
             ])

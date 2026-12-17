@@ -5,7 +5,6 @@ use crate::runtime::UiRuntime;
 use neurust::bus::{Event, kind};
 use neurust::session::{Attachment, AttachmentKind, PromptInput};
 use neurust_store::{PartKind, Role};
-use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 
@@ -67,6 +66,8 @@ pub enum Row {
         /// second code path for a fact the row already holds.
         diff_before: Option<String>,
         diff_after: Option<String>,
+        /// Every file captured in a multi-file tool result.
+        review_changes: Vec<ReviewChange>,
     },
     /// What one model call cost, in tokens, money and time.
     ///
@@ -100,9 +101,10 @@ impl Row {
         status: &str,
         detail: &str,
         failed: bool,
-        diff: Option<String>,
-        diff_path: Option<String>,
+        diff: (Option<String>, Option<String>),
+        review_changes: Vec<ReviewChange>,
     ) -> bool {
+        let (diff, diff_path) = diff;
         match self {
             Row::Tool {
                 id: tool_id,
@@ -111,6 +113,7 @@ impl Row {
                 failed: f,
                 diff: rendered,
                 diff_path: path,
+                review_changes: changes,
                 ..
             } if tool_id == id => {
                 *s = status.to_string();
@@ -122,6 +125,9 @@ impl Row {
                 if let Some(text) = diff {
                     *rendered = Some(text);
                     *path = diff_path;
+                }
+                if !review_changes.is_empty() {
+                    *changes = review_changes;
                 }
                 true
             }
@@ -142,6 +148,59 @@ pub(crate) fn tool_diff_source(metadata: Option<&serde_json::Value>) -> Option<(
     Some((before.to_string(), after.to_string()))
 }
 
+fn tool_review_changes(metadata: Option<&serde_json::Value>) -> Vec<ReviewChange> {
+    let Some(metadata) = metadata else { return Vec::new() };
+    if let Some(files) = metadata.get("files").and_then(serde_json::Value::as_array) {
+        return files.iter().flat_map(review_changes_from_file).collect();
+    }
+    review_changes_from_file(metadata)
+}
+
+fn review_changes_from_file(file: &serde_json::Value) -> Vec<ReviewChange> {
+    let Some(path) = file.get("path").and_then(serde_json::Value::as_str) else {
+        return Vec::new();
+    };
+    let kind = file.get("kind").and_then(serde_json::Value::as_str).unwrap_or_default();
+    let before_exists = if kind == "add" {
+        false
+    } else {
+        file.get("exists").and_then(serde_json::Value::as_bool).unwrap_or(true)
+    };
+    let after_exists = kind != "delete";
+    let before = file
+        .get("before")
+        .and_then(serde_json::Value::as_str)
+        .filter(|_| before_exists)
+        .map(str::to_owned);
+    let after = file
+        .get("after")
+        .and_then(serde_json::Value::as_str)
+        .filter(|_| after_exists)
+        .map(str::to_owned);
+    let before_bom = file.get("beforeBom").and_then(serde_json::Value::as_bool).unwrap_or(false);
+    let after_bom = file
+        .get("afterBom")
+        .or_else(|| file.get("bom"))
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    let mut changes =
+        vec![ReviewChange { path: path.to_owned(), before, after, before_bom, after_bom }];
+    if let Some(move_to) = file.get("moveTo").and_then(serde_json::Value::as_str) {
+        let Some(content) = changes[0].after.clone() else { return changes };
+        let after_bom = changes[0].after_bom;
+        changes[0].after = None;
+        changes[0].after_bom = false;
+        changes.push(ReviewChange {
+            path: move_to.to_owned(),
+            before: None,
+            after: Some(content),
+            before_bom: false,
+            after_bom,
+        });
+    }
+    changes
+}
+
 /// The theme, re-exported so the interface's own modules can name it from
 /// beside the state they draw.
 pub use crate::theme::Theme;
@@ -158,8 +217,10 @@ pub struct DiffOverlay {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReviewChange {
     pub path: String,
-    pub before: String,
-    pub after: String,
+    pub before: Option<String>,
+    pub after: Option<String>,
+    pub before_bom: bool,
+    pub after_bom: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -255,12 +316,10 @@ fn collect_review(rows: &[Row]) -> (Vec<ReviewChange>, Vec<ReviewToolResult>) {
     use std::collections::BTreeMap;
 
     let start = rows.iter().rposition(|row| matches!(row, Row::User { .. })).unwrap_or(0);
-    let mut changes = BTreeMap::<String, (String, String)>::new();
+    let mut changes = BTreeMap::<String, ReviewChange>::new();
     let mut results = Vec::new();
     for row in rows.iter().skip(start) {
-        let Row::Tool { name, status, failed, detail, diff_path, diff_before, diff_after, .. } =
-            row
-        else {
+        let Row::Tool { name, status, failed, detail, review_changes, .. } = row else {
             continue;
         };
         results.push(ReviewToolResult {
@@ -269,17 +328,19 @@ fn collect_review(rows: &[Row]) -> (Vec<ReviewChange>, Vec<ReviewToolResult>) {
             detail: detail.clone(),
             failed: *failed,
         });
-        if let (Some(path), Some(before), Some(after)) = (diff_path, diff_before, diff_after) {
+        for change in review_changes {
             changes
-                .entry(path.clone())
-                .and_modify(|entry| entry.1.clone_from(after))
-                .or_insert_with(|| (before.clone(), after.clone()));
+                .entry(change.path.clone())
+                .and_modify(|entry| {
+                    entry.after.clone_from(&change.after);
+                    entry.after_bom = change.after_bom;
+                })
+                .or_insert_with(|| change.clone());
         }
     }
     let changes = changes
-        .into_iter()
-        .filter(|(_, (before, after))| before != after)
-        .map(|(path, (before, after))| ReviewChange { path, before, after })
+        .into_values()
+        .filter(|change| change.before != change.after || change.before_bom != change.after_bom)
         .collect();
     (changes, results)
 }
@@ -377,9 +438,8 @@ mod review_tests {
     use super::{
         MAX_REVIEW_TOOL_DETAIL_CHARS, ReviewChange, ReviewOverlay, Row, bounded_tool_detail,
         collect_review, parse_check_diagnostics, review_restore_input, review_restore_scope,
+        tool_review_changes,
     };
-    use sha2::{Digest, Sha256};
-
     fn changed(path: &str, before: &str, after: &str, failed: bool) -> Row {
         Row::Tool {
             id: format!("tool:{path}:{after}"),
@@ -391,6 +451,13 @@ mod review_tests {
             diff_path: Some(path.into()),
             diff_before: Some(before.into()),
             diff_after: Some(after.into()),
+            review_changes: vec![ReviewChange {
+                path: path.into(),
+                before: Some(before.into()),
+                after: Some(after.into()),
+                before_bom: false,
+                after_bom: false,
+            }],
         }
     }
 
@@ -408,8 +475,8 @@ mod review_tests {
         let (changes, results) = collect_review(&rows);
         assert_eq!(changes.len(), 2);
         let lib = changes.iter().find(|change| change.path == "src/lib.rs").unwrap();
-        assert_eq!(lib.before, "start");
-        assert_eq!(lib.after, "finish");
+        assert_eq!(lib.before.as_deref(), Some("start"));
+        assert_eq!(lib.after.as_deref(), Some("finish"));
         assert!(!changes.iter().any(|change| change.path == "old.rs"));
         let failed = results.iter().find(|result| result.failed).unwrap();
         assert_eq!(failed.name, "edit");
@@ -427,30 +494,71 @@ mod review_tests {
     }
 
     #[test]
-    fn review_restore_replaces_only_the_recorded_post_turn_contents() {
+    fn review_restore_preserves_absence_empty_files_and_bom_state() {
         let change = ReviewChange {
             path: "src/lib.rs".into(),
-            before: "before\n".into(),
-            after: "after\n".into(),
+            before: Some("before\n".into()),
+            after: Some("after\n".into()),
+            before_bom: true,
+            after_bom: false,
         };
         assert_eq!(
-            review_restore_input(&change),
-            Some(serde_json::json!({
+            review_restore_input(std::slice::from_ref(&change)),
+            Some(serde_json::json!({"reviewRestore": [{
                 "path": "src/lib.rs",
-                "oldString": "after\n",
-                "newString": "before\n",
-                "expectedFileSha256": format!("{:x}", Sha256::digest("after\n".as_bytes())),
-            }))
+                "expected_after_exists": true,
+                "expected_after": "after\n",
+                "expected_after_bom": false,
+                "before_exists": true,
+                "before": "before\n",
+                "before_bom": true,
+            }]}))
         );
-        assert!(review_restore_input(&ReviewChange { before: String::new(), ..change }).is_none());
+        let created = ReviewChange {
+            path: "new.txt".into(),
+            before: None,
+            after: Some(String::new()),
+            before_bom: false,
+            after_bom: false,
+        };
+        assert!(review_restore_input(&[created]).is_some());
+    }
+
+    #[test]
+    fn review_collects_multi_file_patch_additions_deletions_and_moves() {
+        let changes = tool_review_changes(Some(&serde_json::json!({"files": [
+            {"path": "new.txt", "kind": "add", "before": "", "after": "new", "bom": false},
+            {"path": "old.txt", "kind": "delete", "before": "old", "after": "", "bom": false},
+            {"path": "from.txt", "kind": "update", "moveTo": "to.txt", "before": "moved", "after": "moved", "beforeBom": true, "afterBom": true}
+        ]})))
+        .into_iter()
+        .map(|change| (change.path.clone(), change))
+        .collect::<std::collections::HashMap<_, _>>();
+        assert_eq!(changes["new.txt"].before, None);
+        assert_eq!(changes["new.txt"].after.as_deref(), Some("new"));
+        assert_eq!(changes["old.txt"].before.as_deref(), Some("old"));
+        assert_eq!(changes["old.txt"].after, None);
+        assert_eq!(changes["from.txt"].after, None);
+        assert_eq!(changes["to.txt"].before, None);
+        assert_eq!(changes["to.txt"].after.as_deref(), Some("moved"));
     }
 
     #[test]
     fn review_restore_can_target_selected_file_or_every_file_in_the_turn() {
-        let first =
-            ReviewChange { path: "src/one.rs".into(), before: "a".into(), after: "b".into() };
-        let second =
-            ReviewChange { path: "src/two.rs".into(), before: "c".into(), after: "d".into() };
+        let first = ReviewChange {
+            path: "src/one.rs".into(),
+            before: Some("a".into()),
+            after: Some("b".into()),
+            before_bom: false,
+            after_bom: false,
+        };
+        let second = ReviewChange {
+            path: "src/two.rs".into(),
+            before: Some("c".into()),
+            after: Some("d".into()),
+            before_bom: false,
+            after_bom: false,
+        };
         let review = ReviewOverlay {
             changes: vec![first.clone(), second.clone()],
             results: Vec::new(),
@@ -514,6 +622,7 @@ mod copy_response_tests {
                 diff_path: None,
                 diff_before: None,
                 diff_after: None,
+                review_changes: Vec::new(),
             },
             Row::Assistant { id: "a2".into(), text: "  ".into() },
             Row::Assistant { id: "a3".into(), text: "latest".into() },
@@ -1287,9 +1396,9 @@ impl Confirm {
             }
             ConfirmKind::RestoreReviewChanges { whole_turn, .. } => {
                 if *whole_turn {
-                    "Each file is checked against its recorded post-turn contents. A conflict or denied permission stops the remaining restores; files already restored stay restored.".to_string()
+                    "Every file is checked against the recorded post-turn state before any write. One permission prompt covers the set; a write failure triggers rollback of files already restored.".to_string()
                 } else {
-                    "The file is restored only if its complete contents still match the version recorded after the turn. Later edits cause the restore to fail.".to_string()
+                    "The file is restored only if its presence, contents, and UTF-8 marker still match the recorded post-turn state.".to_string()
                 }
             }
             ConfirmKind::CheckpointHardlinkCreate { approvals, .. }
@@ -1780,40 +1889,27 @@ impl App {
             self.push_row(Row::Notice { text: "review restore channel is unavailable".into() });
             return;
         };
-        if changes.is_empty() || changes.iter().any(|change| review_restore_input(change).is_none())
-        {
+        let Some(input) = review_restore_input(&changes) else {
             self.push_row(Row::Notice {
                 text: "restore is unavailable because this turn contains a file that cannot be restored safely".into(),
             });
             return;
-        }
+        };
         let total = changes.len();
         let label = if whole_turn { "latest turn".to_owned() } else { changes[0].path.clone() };
         self.pending_review_restore = true;
         self.set_status(format!("restoring {}…", single_line_detail(&label, 160)));
         let workspace = runtime.cwd.clone();
         tokio.spawn(async move {
-            let mut restored = 0;
-            let mut result = Ok(());
-            for change in &changes {
-                let Some(input) = review_restore_input(change) else {
-                    result = Err(format!("`{}` has no restorable text snapshot", change.path));
-                    break;
-                };
-                if let Err(error) = crate::daemon::session_tool_preflight(
-                    &workspace,
-                    "terminal",
-                    &session_id,
-                    "edit",
-                    input,
-                )
-                .await
-                {
-                    result = Err(format!("`{}`: {error}", change.path));
-                    break;
-                }
-                restored += 1;
-            }
+            let result = crate::daemon::session_tool_preflight(
+                &workspace,
+                "terminal",
+                &session_id,
+                "patch",
+                input,
+            )
+            .await;
+            let restored = if result.is_ok() { total } else { 0 };
             let _ = sender.send(ReviewRestoreResult { session_id, label, restored, total, result });
         });
     }
@@ -2265,6 +2361,7 @@ impl App {
                                 .map(str::to_string),
                             diff_before: source.as_ref().map(|(before, _)| before.clone()),
                             diff_after: source.map(|(_, after)| after),
+                            review_changes: tool_review_changes(part.tool_metadata.as_ref()),
                         });
                     }
                 }
@@ -2747,8 +2844,16 @@ impl App {
             .and_then(|m| m.get("path"))
             .and_then(serde_json::Value::as_str)
             .map(str::to_string);
+        let review_changes = tool_review_changes(metadata);
         for row in self.rows.iter_mut() {
-            if row.set_tool_detail(&key, status, &detail, failed, rendered.clone(), path.clone()) {
+            if row.set_tool_detail(
+                &key,
+                status,
+                &detail,
+                failed,
+                (rendered.clone(), path.clone()),
+                review_changes.clone(),
+            ) {
                 return;
             }
         }
@@ -2762,6 +2867,7 @@ impl App {
             diff_path: path,
             diff_before: source.as_ref().map(|(before, _)| before.clone()),
             diff_after: source.map(|(_, after)| after),
+            review_changes,
         });
         self.scroll_to_end();
     }
@@ -3857,13 +3963,10 @@ impl App {
         else {
             return;
         };
-        let body = self.settings.diff_view.render(&change.before, &change.after, 80);
-        self.enter(Mode::Diff(Box::new(DiffOverlay {
-            path: change.path,
-            body,
-            before: change.before,
-            after: change.after,
-        })));
+        let before = change.before.unwrap_or_default();
+        let after = change.after.unwrap_or_default();
+        let body = self.settings.diff_view.render(&before, &after, 80);
+        self.enter(Mode::Diff(Box::new(DiffOverlay { path: change.path, body, before, after })));
     }
 
     pub fn confirm_review_restore(&mut self, whole_turn: bool) {
@@ -3881,8 +3984,7 @@ impl App {
             });
             return;
         };
-        if changes.is_empty() || changes.iter().any(|change| review_restore_input(change).is_none())
-        {
+        if changes.is_empty() || review_restore_input(&changes).is_none() {
             self.push_row(Row::Notice {
                 text: "restore is unavailable because the selected scope contains a file without a restorable text snapshot".into(),
             });
@@ -6013,16 +6115,27 @@ fn parse_step_dependencies(body: &str) -> (&str, Vec<usize>) {
     }
 }
 
-fn review_restore_input(change: &ReviewChange) -> Option<serde_json::Value> {
-    if change.before.is_empty() || change.after.is_empty() {
+fn review_restore_input(changes: &[ReviewChange]) -> Option<serde_json::Value> {
+    if changes.is_empty() {
         return None;
     }
-    Some(serde_json::json!({
-        "path": change.path,
-        "oldString": change.after,
-        "newString": change.before,
-        "expectedFileSha256": format!("{:x}", Sha256::digest(change.after.as_bytes())),
-    }))
+    let entries = changes
+        .iter()
+        .map(|change| {
+            let before = change.before.as_deref().unwrap_or_default();
+            let after = change.after.as_deref().unwrap_or_default();
+            serde_json::json!({
+                "path": change.path,
+                "expected_after_exists": change.after.is_some(),
+                "expected_after": after,
+                "expected_after_bom": change.after_bom,
+                "before_exists": change.before.is_some(),
+                "before": before,
+                "before_bom": change.before_bom,
+            })
+        })
+        .collect::<Vec<_>>();
+    Some(serde_json::json!({"reviewRestore": entries}))
 }
 
 const MAX_PARSED_DIAGNOSTICS: usize = 200;
