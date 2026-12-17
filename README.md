@@ -865,6 +865,8 @@ when the selected model supports image input.
 | `/tasks run <id>` | Send the selected task to the current agent and link its transcript messages to the task. |
 | `/tasks done <id>` / `/tasks reopen <id>` | Change a task's completion state while respecting prerequisites. |
 | `/tasks remove <id>` | Remove a task that no other task depends on. |
+| `/delegations` | List subagent sessions started by this session. |
+| `/delegations <session-id>` | Inspect the selected child session's latest assistant result. |
 | `/agents` | List agents, or switch with `/agents <name>`. |
 | `/model` | List models, or switch with `/model <id>`. |
 | `/queue` | Show what is waiting to be said. |
@@ -886,6 +888,11 @@ submits one task as a normal turn and links the resulting user and assistant
 message IDs; it leaves completion for the user to confirm with `/tasks done`.
 If the TUI disconnects, reconnecting reconciles an ended run against the
 transcript and marks it for review.
+
+`/delegations` makes subagent work inspectable from the parent session. It lists
+the child session IDs, agent names, task titles, token use and cost; passing a
+listed ID shows that child's latest assistant result. IDs are checked against
+the current session's direct children before the transcript is loaded.
 
 The palette filters on both command names and descriptions, and the command it
 highlights is the command it runs. Those two lists used to be different, which

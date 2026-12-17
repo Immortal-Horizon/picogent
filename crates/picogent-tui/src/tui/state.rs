@@ -1615,7 +1615,7 @@ mod session_search_result_tests {
 
 #[cfg(test)]
 mod task_run_link_tests {
-    use super::{coding_task_prompt, task_run_message_ids};
+    use super::{coding_task_prompt, last_assistant_text, task_run_message_ids};
 
     #[test]
     fn reconnect_links_a_completed_task_run_to_its_transcript_messages() {
@@ -1639,6 +1639,24 @@ mod task_run_link_tests {
             task_run_message_ids(&transcript, &prompt),
             Some(("task_user".into(), vec!["assistant_one".into(), "assistant_two".into()]))
         );
+    }
+
+    #[test]
+    fn delegation_review_uses_only_the_latest_assistant_text() {
+        let transcript = serde_json::json!({"messages": [
+            {"message": {"id": "assistant_old", "role": "assistant"}, "parts": [
+                {"kind": "text", "text": "older result"}
+            ]},
+            {"message": {"id": "user", "role": "user"}, "parts": [
+                {"kind": "text", "text": "follow-up"}
+            ]},
+            {"message": {"id": "assistant_new", "role": "assistant"}, "parts": [
+                {"kind": "reasoning", "text": "private reasoning"},
+                {"kind": "text", "text": "latest result"}
+            ]}
+        ]});
+
+        assert_eq!(last_assistant_text(&transcript).as_deref(), Some("latest result"));
     }
 }
 
@@ -3095,6 +3113,81 @@ impl App {
         }
     }
 
+    fn delegations(&mut self, runtime: &UiRuntime, tokio: &tokio::runtime::Handle, child_id: &str) {
+        let Some(session_id) = self.session_id.clone() else {
+            self.push_row(Row::Notice {
+                text: "open a session before reviewing delegations".into(),
+            });
+            return;
+        };
+        let children =
+            match tokio.block_on(crate::daemon::session_children(&runtime.cwd, &session_id)) {
+                Ok(children) => children,
+                Err(error) => {
+                    self.push_row(Row::Notice {
+                        text: format!(
+                            "could not load delegated sessions: {}",
+                            single_line_detail(&error, 512)
+                        ),
+                    });
+                    return;
+                }
+            };
+        if child_id.is_empty() {
+            if children.is_empty() {
+                self.push_row(Row::Notice {
+                    text: "this session has not delegated to any subagents".into(),
+                });
+                return;
+            }
+            let mut lines = vec![format!("{} delegated session(s)", children.len())];
+            lines.extend(children.iter().map(|child| {
+                format!(
+                    "{} · {} · {} · {} in / {} out · ${:.4}",
+                    single_line_detail(&child.id, 80),
+                    single_line_detail(child.agent_id.as_deref().unwrap_or("unknown agent"), 48),
+                    single_line_detail(child.title.as_deref().unwrap_or("(untitled)"), 120),
+                    child.tokens.input,
+                    child.tokens.output,
+                    child.cost,
+                )
+            }));
+            lines.push(
+                "Pass a listed child session ID to inspect its latest assistant result.".into(),
+            );
+            self.push_row(Row::Notice { text: lines.join("\n") });
+            return;
+        }
+        if !children.iter().any(|child| child.id == child_id) {
+            self.push_row(Row::Notice {
+                text: format!(
+                    "session `{}` is not a delegation of this session",
+                    single_line_detail(child_id, 80)
+                ),
+            });
+            return;
+        }
+        match tokio.block_on(crate::daemon::session_transcript(&runtime.cwd, child_id, 100)) {
+            Ok(transcript) => {
+                let result = last_assistant_text(&transcript)
+                    .map(|text| single_line_detail(&text, 3000))
+                    .unwrap_or_else(|| "no assistant result is available yet".into());
+                self.push_row(Row::Notice {
+                    text: format!(
+                        "latest result from {}:\n{result}",
+                        single_line_detail(child_id, 80)
+                    ),
+                });
+            }
+            Err(error) => self.push_row(Row::Notice {
+                text: format!(
+                    "could not read delegated result: {}",
+                    single_line_detail(&error, 512)
+                ),
+            }),
+        }
+    }
+
     fn record_task_run_message(&mut self, runtime: &UiRuntime, message_id: &str, assistant: bool) {
         let (Some(session_id), Some(submission_id)) =
             (self.session_id.clone(), self.active_task_submission_id.clone())
@@ -3888,6 +3981,7 @@ impl App {
             "/tree" => self.show_session_tree(runtime),
             "/search" => self.search_sessions(runtime, tokio, argument),
             "/tasks" => self.coding_tasks(runtime, tokio, argument),
+            "/delegations" => self.delegations(runtime, tokio, argument),
             "/check" => self.start_check(runtime, tokio, argument),
             "/export" => self.start_export(runtime, tokio, argument),
             "/copy" => self.copy_last_assistant(),
@@ -6570,6 +6664,22 @@ fn task_run_message_ids(
         .filter_map(|entry| entry["message"]["id"].as_str().map(str::to_owned))
         .collect();
     Some((user_id, assistant_ids))
+}
+
+fn last_assistant_text(transcript: &serde_json::Value) -> Option<String> {
+    let messages = transcript.get("messages")?.as_array()?;
+    let entry = messages
+        .iter()
+        .rev()
+        .find(|entry| entry["message"]["role"].as_str() == Some("assistant"))?;
+    let parts = entry.get("parts")?.as_array()?;
+    let text = parts
+        .iter()
+        .filter(|part| part["kind"].as_str() == Some("text"))
+        .filter_map(|part| part["text"].as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    (!text.trim().is_empty()).then_some(text)
 }
 
 fn parse_step_dependencies(body: &str) -> (&str, Vec<usize>) {

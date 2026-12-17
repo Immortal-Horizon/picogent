@@ -14,13 +14,13 @@ pub mod daemon {
         CheckOutput, CreateSessionRequest, InteractionAnswer, SessionSearchHit, ShellChunk,
         answer_interaction, checkpoint_apply, checkpoint_create, checkpoint_list, create_session,
         expand_command, follow, interrupt_session, mutate_session, prompt_session,
-        provider_secrets_set, reply_permission, run_check, search_sessions, session_cursor,
-        session_export, session_inbox, session_plan, session_revert_state, session_sandbox_modes,
-        session_shell_egress, session_shell_jobs, session_shell_kill, session_shell_output,
-        session_tasks, session_tool_preflight, session_transcript, sessions, set_session_plan,
-        set_session_sandbox_modes, set_session_shell_egress, set_session_tasks, usage_report,
-        workspace_agents, workspace_config_remove, workspace_config_restore, workspace_config_set,
-        workspace_config_snapshot, workspace_mcp_status, workspace_reload,
+        provider_secrets_set, reply_permission, run_check, search_sessions, session_children,
+        session_cursor, session_export, session_inbox, session_plan, session_revert_state,
+        session_sandbox_modes, session_shell_egress, session_shell_jobs, session_shell_kill,
+        session_shell_output, session_tasks, session_tool_preflight, session_transcript, sessions,
+        set_session_plan, set_session_sandbox_modes, set_session_shell_egress, set_session_tasks,
+        usage_report, workspace_agents, workspace_config_remove, workspace_config_restore,
+        workspace_config_set, workspace_config_snapshot, workspace_mcp_status, workspace_reload,
     };
 }
 
