@@ -182,6 +182,46 @@ pub fn dispatch(args: Cli) -> Result<(), String> {
     let cwd = args.cwd()?;
     if let Some(cli::Commands::Mcp { command }) = &args.command {
         match command {
+            cli::McpCommands::Status { format } => {
+                let status = tokio.block_on(daemon::workspace_mcp_status(&cwd))?;
+                match format {
+                    cli::DoctorFormat::Json => println!(
+                        "{}",
+                        serde_json::to_string_pretty(&status)
+                            .map_err(|error| format!("cannot encode MCP status: {error}"))?
+                    ),
+                    _ => print_mcp_status(&status),
+                }
+            }
+            cli::McpCommands::Reconnect { server, format } => {
+                let result = tokio.block_on(daemon::workspace_mcp_reconnect(&cwd, server))?;
+                match format {
+                    cli::DoctorFormat::Json => println!(
+                        "{}",
+                        serde_json::to_string_pretty(&result).map_err(|error| format!(
+                            "cannot encode MCP reconnect result: {error}"
+                        ))?
+                    ),
+                    _ => {
+                        let name = mcp_text(result["server"].as_str().unwrap_or(server), 96);
+                        let state = result["status"].as_str().unwrap_or("unknown");
+                        let tools = result["tools"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(serde_json::Value::as_str)
+                            .map(|tool| mcp_text(tool, 96))
+                            .collect::<Vec<_>>();
+                        println!("{name}: {state}");
+                        if !tools.is_empty() {
+                            println!("  tools: {}", tools.join(", "));
+                        }
+                        if let Some(failure) = result["failure"].as_str() {
+                            println!("  error: {}", mcp_text(failure, 240));
+                        }
+                    }
+                }
+            }
             cli::McpCommands::AddStdio { name, command, cwd: working_directory, args, local } => {
                 let area = if *local {
                     config_model::ConfigArea::Project
@@ -605,6 +645,63 @@ fn run_project_init(args: &Cli, tokio: &tokio::runtime::Runtime) -> Result<(), S
     Ok(())
 }
 
+fn print_mcp_status(status: &serde_json::Value) {
+    println!("{}", mcp_status_text(status));
+}
+
+fn mcp_status_text(status: &serde_json::Value) -> String {
+    let servers = status["configured_servers"].as_array();
+    let Some(servers) = servers.filter(|servers| !servers.is_empty()) else {
+        return "no MCP servers are configured".into();
+    };
+
+    let tools = status["server_tools"].as_array();
+    let mut lines = vec![format!("{} MCP server(s) configured", servers.len())];
+    for server in servers {
+        let name = server["name"].as_str().unwrap_or("unknown server");
+        let state = server["status"].as_str().unwrap_or("unknown");
+        lines.push(format!("{}: {}", mcp_text(name, 96), mcp_text(state, 32)));
+        if let Some(failure) = server["failure"].as_str() {
+            lines.push(format!("  error: {}", mcp_text(failure, 240)));
+        }
+        if state == "connected"
+            && let Some(server_tools) =
+                tools.into_iter().flatten().find(|entry| entry["server"].as_str() == Some(name))
+        {
+            let all_tools = server_tools["tools"].as_array().cloned().unwrap_or_default();
+            let names = all_tools
+                .iter()
+                .take(24)
+                .filter_map(serde_json::Value::as_str)
+                .map(|tool| mcp_text(tool, 96))
+                .collect::<Vec<_>>();
+            if names.is_empty() {
+                lines.push("  no tools exposed".into());
+            } else {
+                lines.push(format!("  tools: {}", names.join(", ")));
+                let omitted = all_tools.len().saturating_sub(names.len());
+                if omitted > 0 {
+                    lines.push(format!("  … and {omitted} more"));
+                }
+            }
+        }
+    }
+    for warning in status["warnings"].as_array().into_iter().flatten() {
+        let server = mcp_text(warning["server"].as_str().unwrap_or("unknown server"), 96);
+        let reason = mcp_text(warning["reason"].as_str().unwrap_or("workspace risk"), 240);
+        lines.push(format!("warning: {server} — {reason}"));
+    }
+    lines.join("\n")
+}
+
+fn mcp_text(value: &str, limit: usize) -> String {
+    value
+        .chars()
+        .map(|character| if character.is_control() { ' ' } else { character })
+        .take(limit)
+        .collect()
+}
+
 fn agent_profile_value(
     id: &str,
     system_prompt: &str,
@@ -794,7 +891,9 @@ fn extension_store(workspace: &std::path::Path, local: bool) -> Result<std::path
 
 #[cfg(test)]
 mod agent_profile_tests {
-    use super::{agent_profile_updates, agent_profile_value, require_configured_agent};
+    use super::{
+        agent_profile_updates, agent_profile_value, mcp_status_text, require_configured_agent,
+    };
     use crate::cli::AgentProfileMode;
     use serde_json::json;
 
@@ -829,6 +928,25 @@ mod agent_profile_tests {
             agent_profile_value("reviewer", "prompt", None, None, false, &["bad tool".into()])
                 .is_err()
         );
+    }
+
+    #[test]
+    fn mcp_status_output_reports_health_tools_and_sanitizes_server_errors() {
+        let status = json!({
+            "configured_servers": [
+                { "name": "docs", "status": "connected" },
+                { "name": "broken", "status": "failed", "failure": "closed\nsecret" }
+            ],
+            "server_tools": [{ "server": "docs", "tools": ["fetch", "search"] }],
+            "warnings": [{ "server": "docs", "reason": "hard link risk" }]
+        });
+        let output = mcp_status_text(&status);
+        assert!(output.contains("docs: connected"));
+        assert!(output.contains("tools: fetch, search"));
+        assert!(output.contains("broken: failed"));
+        assert!(output.contains("closed secret"));
+        assert!(!output.contains("closed\nsecret"));
+        assert!(output.contains("warning: docs — hard link risk"));
     }
 
     #[test]

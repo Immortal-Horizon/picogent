@@ -239,6 +239,19 @@ pub enum ScheduleCommands {
 
 #[derive(Subcommand, Debug, Clone)]
 pub enum McpCommands {
+    /// Show configured MCP server health and exposed tools
+    Status {
+        /// Output format: table | json
+        #[arg(long, value_enum, default_value_t = DoctorFormat::Table)]
+        format: DoctorFormat,
+    },
+    /// Reconnect one enabled server
+    Reconnect {
+        server: String,
+        /// Output format: table | json
+        #[arg(long, value_enum, default_value_t = DoctorFormat::Table)]
+        format: DoctorFormat,
+    },
     /// Add a local stdio server in the disabled state
     AddStdio {
         /// Config key used to identify the server
@@ -617,6 +630,29 @@ mod tests {
                 .command,
             Some(Commands::Mcp {
                 command: McpCommands::Disable { server, local: false }
+            }) if server == "docs"
+        ));
+    }
+
+    #[test]
+    fn mcp_status_and_reconnect_commands_parse_with_output_format() {
+        assert!(matches!(
+            Cli::try_parse_from(["picogent", "mcp", "status", "--format", "json"]).unwrap().command,
+            Some(Commands::Mcp { command: McpCommands::Status { format: DoctorFormat::Json } })
+        ));
+        assert!(matches!(
+            Cli::try_parse_from([
+                "picogent",
+                "mcp",
+                "reconnect",
+                "docs",
+                "--format",
+                "table"
+            ])
+            .unwrap()
+            .command,
+            Some(Commands::Mcp {
+                command: McpCommands::Reconnect { server, format: DoctorFormat::Table }
             }) if server == "docs"
         ));
     }
