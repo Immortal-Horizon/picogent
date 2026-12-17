@@ -156,7 +156,7 @@ pub fn dispatch(args: Cli) -> Result<(), String> {
     let cwd = args.cwd()?;
     if let Some(cli::Commands::Mcp { command }) = &args.command {
         match command {
-            cli::McpCommands::AddStdio { name, command, args, local } => {
+            cli::McpCommands::AddStdio { name, command, cwd: working_directory, args, local } => {
                 let area = if *local {
                     config_model::ConfigArea::Project
                 } else {
@@ -165,7 +165,13 @@ pub fn dispatch(args: Cli) -> Result<(), String> {
                 let mut argv = Vec::with_capacity(args.len() + 1);
                 argv.push(command.clone());
                 argv.extend(args.iter().cloned());
-                tokio.block_on(daemon::workspace_mcp_add_stdio(&cwd, name, &argv, area))?;
+                tokio.block_on(daemon::workspace_mcp_add_stdio(
+                    &cwd,
+                    name,
+                    &argv,
+                    working_directory.as_deref(),
+                    area,
+                ))?;
                 println!(
                     "added MCP server `{name}` as disabled; run `picogent mcp enable {name}` to review and start it"
                 );

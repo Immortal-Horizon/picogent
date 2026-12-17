@@ -6763,7 +6763,7 @@ impl App {
                 );
                 text.push_str("\n/mcp revoke <action> <resource> removes one saved allow rule");
                 text.push_str(
-                    "\nCLI: `picogent mcp add-stdio <name> --command <executable> [--arg <arg>]` adds a disabled local server",
+                    "\nCLI: `picogent mcp add-stdio <name> --command <executable> [--cwd <path>] [--arg <arg>]` adds a disabled local server",
                 );
                 self.push_row(Row::Notice { text });
             }

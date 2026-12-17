@@ -8289,6 +8289,7 @@ pub async fn workspace_mcp_add_stdio(
     workspace: &std::path::Path,
     server: &str,
     command: &[String],
+    cwd: Option<&str>,
     area: crate::config_model::ConfigArea,
 ) -> Result<serde_json::Value, String> {
     crate::config_model::mcp_server_enabled_updates(server, false)?;
@@ -8297,7 +8298,8 @@ pub async fn workspace_mcp_add_stdio(
     if config.structured.mcp.contains_key(server) {
         return Err(format!("MCP server `{server}` is already configured"));
     }
-    let value = crate::config_model::mcp_stdio_server_config(command)?;
+    let cwd = cwd.map(|cwd| crate::config_model::validate_mcp_cwd(workspace, cwd)).transpose()?;
+    let value = crate::config_model::mcp_stdio_server_config(command, cwd.as_deref())?;
     workspace_config_set(workspace, area, &format!("mcp.{server}"), value).await
 }
 

@@ -238,6 +238,9 @@ pub enum McpCommands {
         /// Executable to run
         #[arg(long)]
         command: String,
+        /// Working directory relative to the selected workspace
+        #[arg(long)]
+        cwd: Option<String>,
         /// Argument passed to the executable; may be repeated
         #[arg(long = "arg")]
         args: Vec<String>,
@@ -582,6 +585,8 @@ mod tests {
                 "docs",
                 "--command",
                 "/usr/bin/node",
+                "--cwd",
+                "tools/docs",
                 "--arg",
                 "server.js",
                 "--local",
@@ -589,8 +594,8 @@ mod tests {
             .unwrap()
             .command,
             Some(Commands::Mcp {
-                command: McpCommands::AddStdio { name, command, args, local: true }
-            }) if name == "docs" && command == "/usr/bin/node" && args == ["server.js"]
+                command: McpCommands::AddStdio { name, command, cwd, args, local: true }
+            }) if name == "docs" && command == "/usr/bin/node" && cwd.as_deref() == Some("tools/docs") && args == ["server.js"]
         ));
         assert!(matches!(
             Cli::try_parse_from(["picogent", "mcp", "remove", "docs"])

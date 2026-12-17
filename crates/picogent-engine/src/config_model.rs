@@ -129,7 +129,7 @@ pub fn mcp_server_enabled_updates(
 ///
 /// Returns an error when the command is empty, oversized, or contains an empty
 /// argument.
-pub fn mcp_stdio_server_config(command: &[String]) -> Result<Value, String> {
+pub fn mcp_stdio_server_config(command: &[String], cwd: Option<&str>) -> Result<Value, String> {
     let total_bytes = command.iter().fold(0usize, |total, part| total.saturating_add(part.len()));
     if command.is_empty()
         || command[0].trim().is_empty()
@@ -141,11 +141,57 @@ pub fn mcp_stdio_server_config(command: &[String]) -> Result<Value, String> {
             "MCP command must contain 1–128 non-empty values totaling at most 64 KiB".into()
         );
     }
-    Ok(serde_json::json!({
+    let mut config = serde_json::json!({
         "command": command,
         "enabled": false,
         "disabled": false,
-    }))
+    });
+    if let Some(cwd) = cwd {
+        if cwd.is_empty() || cwd.len() > 4096 || cwd.chars().any(char::is_control) {
+            return Err("MCP cwd must be a workspace-relative directory path".into());
+        }
+        config["cwd"] = Value::String(cwd.into());
+    }
+    Ok(config)
+}
+
+/// Resolves an MCP working directory and returns its canonical workspace-relative path.
+///
+/// # Errors
+///
+/// Returns an error when the path is absolute, missing, not a directory, or
+/// resolves outside the workspace.
+pub fn validate_mcp_cwd(workspace: &Path, cwd: &str) -> Result<String, String> {
+    use std::path::Component;
+
+    let path = Path::new(cwd);
+    if cwd.is_empty()
+        || path.is_absolute()
+        || path.components().any(|part| matches!(part, Component::ParentDir | Component::Prefix(_)))
+    {
+        return Err("MCP cwd must be a relative directory inside the workspace".into());
+    }
+    let workspace = workspace
+        .canonicalize()
+        .map_err(|error| format!("cannot resolve MCP workspace: {error}"))?;
+    let resolved = workspace
+        .join(path)
+        .canonicalize()
+        .map_err(|error| format!("cannot resolve MCP cwd: {error}"))?;
+    if !resolved.starts_with(&workspace) {
+        return Err("MCP cwd resolves outside its workspace".into());
+    }
+    if !resolved.is_dir() {
+        return Err("MCP cwd is not a workspace directory".into());
+    }
+    let relative = resolved
+        .strip_prefix(&workspace)
+        .map_err(|_| "MCP cwd resolves outside its workspace".to_string())?;
+    Ok(if relative.as_os_str().is_empty() {
+        ".".to_owned()
+    } else {
+        relative.to_string_lossy().into_owned()
+    })
 }
 
 /// Builds a config replacement for one config layer's per-tool egress map.
@@ -2275,14 +2321,25 @@ mod tests {
     #[test]
     fn stdio_mcp_setup_is_validated_and_default_off() {
         let command = vec!["/usr/bin/node".to_owned(), "server.js".to_owned()];
-        let value = mcp_stdio_server_config(&command).unwrap();
+        let value = mcp_stdio_server_config(&command, Some("tools/docs")).unwrap();
         let config: neurust::config::McpServerConfig =
             serde_json::from_value(value.clone()).unwrap();
         assert_eq!(config.command.as_deref(), Some(command.as_slice()));
+        assert_eq!(config.cwd.as_deref(), Some("tools/docs"));
         assert_eq!(config.enabled, Some(false));
         assert!(!config.is_enabled());
-        assert!(mcp_stdio_server_config(&[]).is_err());
-        assert!(mcp_stdio_server_config(&["".to_owned()]).is_err());
+        assert!(mcp_stdio_server_config(&[], None).is_err());
+        assert!(mcp_stdio_server_config(&["".to_owned()], None).is_err());
+    }
+
+    #[test]
+    fn mcp_cwd_must_resolve_inside_the_workspace() {
+        let workspace = tempfile::tempdir().unwrap();
+        std::fs::create_dir(workspace.path().join("tools")).unwrap();
+        assert_eq!(validate_mcp_cwd(workspace.path(), "tools").unwrap(), "tools");
+        assert_eq!(validate_mcp_cwd(workspace.path(), ".").unwrap(), ".");
+        assert!(validate_mcp_cwd(workspace.path(), "../outside").is_err());
+        assert!(validate_mcp_cwd(workspace.path(), "missing").is_err());
     }
 
     #[test]
