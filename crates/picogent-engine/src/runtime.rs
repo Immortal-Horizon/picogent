@@ -35,7 +35,9 @@ use neurust::error::Error;
 use neurust::mcp::McpRegistry;
 use neurust::permission::{Mode, Permissions};
 use neurust::registry::{ReloadReport, ToolEdit};
-use neurust::session::{Recovery, SessionManager, discover_commands, discover_skills};
+use neurust::session::{
+    Recovery, SessionManager, discover_commands_with_roots, discover_skills_with_roots,
+};
 use neurust::skill::Skill;
 use neurust::tool::ToolRegistry;
 #[cfg(all(
@@ -391,6 +393,7 @@ impl Runtime {
         credential_broker_required: bool,
     ) -> Result<Self, String> {
         crate::agent_profiles::install_defaults(&mut config, &identity);
+        let discovery_roots = config.dirs.clone();
         for server in config.mcp.values_mut() {
             if let Some(maximum) = config_walk.effective_security_policy.max_memory_bytes {
                 let configured =
@@ -489,8 +492,18 @@ impl Runtime {
             McpRegistry::new()
         };
         let mcp = Arc::new(Mutex::new(Arc::new(mcp_registry)));
-        let skills = Arc::new(std::sync::Mutex::new(discover_skills(&cwd, &cwd, &identity)));
-        let commands = Arc::new(std::sync::Mutex::new(discover_commands(&cwd, &cwd, &identity)));
+        let skills = Arc::new(std::sync::Mutex::new(discover_skills_with_roots(
+            &cwd,
+            &cwd,
+            &identity,
+            &discovery_roots,
+        )));
+        let commands = Arc::new(std::sync::Mutex::new(discover_commands_with_roots(
+            &cwd,
+            &cwd,
+            &identity,
+            &discovery_roots,
+        )));
         {
             let registry = mcp.lock().await.clone();
             let skills = skills.lock().unwrap_or_else(|err| err.into_inner()).clone();
@@ -694,7 +707,11 @@ impl Runtime {
             &crate::paths::system_config_dir(),
         )
         .map_err(|err| err.to_string())?;
-        self.apply_reload(&config, discover_skills(&self.cwd, &self.cwd, &self.identity)).await
+        self.apply_reload(
+            &config,
+            discover_skills_with_roots(&self.cwd, &self.cwd, &self.identity, &config.dirs),
+        )
+        .await
     }
 
     /// Activates a client-provided effective config snapshot for future turns.
@@ -715,7 +732,7 @@ impl Runtime {
         let config = config_walk.structured.clone();
         self.apply_reload_with_walk(
             &config,
-            discover_skills(&self.cwd, &self.cwd, &self.identity),
+            discover_skills_with_roots(&self.cwd, &self.cwd, &self.identity, &config.dirs),
             config_walk,
         )
         .await
@@ -836,7 +853,7 @@ impl Runtime {
             command_tool_names;
         *self.skills.lock().unwrap_or_else(|err| err.into_inner()) = skills;
         *self.commands.lock().unwrap_or_else(|err| err.into_inner()) =
-            discover_commands(&self.cwd, &self.cwd, &self.identity);
+            discover_commands_with_roots(&self.cwd, &self.cwd, &self.identity, &config.dirs);
         let skills = self.skills.lock().unwrap_or_else(|err| err.into_inner()).clone();
         register_skill_tool(&self.tools, &skills);
 
