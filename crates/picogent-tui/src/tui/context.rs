@@ -10,6 +10,8 @@ pub const MAX_ATTACHMENTS: usize = 8;
 pub const MAX_TOTAL_ATTACHMENT_BYTES: usize = 24 * 1024 * 1024;
 pub const MAX_DIRECTORY_FILES: usize = 500;
 pub const MAX_DIRECTORY_LISTING_BYTES: usize = 64 * 1024;
+const MAX_PREVIEW_CHARS: usize = 8 * 1024;
+const MAX_PREVIEW_CHARS_PER_ATTACHMENT: usize = 2 * 1024;
 type FileReference<'a> = (&'a str, Option<(usize, usize)>);
 
 /// Finds visible workspace files while respecting ignore files.
@@ -142,6 +144,78 @@ pub fn resolve_mentions(
         return Err("attachments exceed the 24 MiB total size limit".into());
     }
     Ok((attachments, names))
+}
+
+/// Renders bounded, text-first details for attachments before they are sent.
+/// Image payload bytes are never copied into the preview.
+#[must_use]
+pub fn render_preview(attachments: &[Attachment]) -> String {
+    if attachments.is_empty() {
+        return "No file context to preview. Add an `@{path}` reference or attach a file first."
+            .to_owned();
+    }
+
+    let mut preview = String::new();
+    for attachment in attachments {
+        if preview.chars().count() >= MAX_PREVIEW_CHARS {
+            break;
+        }
+        let remaining = MAX_PREVIEW_CHARS.saturating_sub(preview.chars().count());
+        let kind = if attachment.kind == AttachmentKind::Image { "image" } else { "text" };
+        let name = attachment
+            .name
+            .as_deref()
+            .unwrap_or("attachment")
+            .chars()
+            .map(|character| if character.is_control() { ' ' } else { character })
+            .collect::<String>();
+        let header = format!("--- {name} · {kind} · {} bytes ---\n", attachment.data.len());
+        preview.extend(header.chars().take(remaining));
+        if attachment.kind == AttachmentKind::Image {
+            let remaining = MAX_PREVIEW_CHARS.saturating_sub(preview.chars().count());
+            preview.extend(
+                format!("[image payload omitted; MIME type {}]\n", attachment.mime)
+                    .chars()
+                    .take(remaining),
+            );
+            continue;
+        }
+
+        let remaining = MAX_PREVIEW_CHARS.saturating_sub(preview.chars().count());
+        let text_limit = MAX_PREVIEW_CHARS_PER_ATTACHMENT.min(remaining);
+        let mut safe_text = attachment
+            .data
+            .chars()
+            .filter(|character| !character.is_control() || matches!(*character, '\n' | '\t'))
+            .map(|character| if character == '\t' { ' ' } else { character });
+        let text = safe_text.by_ref().take(text_limit).collect::<String>();
+        let truncated = safe_text.next().is_some();
+        preview.push_str(&text);
+        if truncated {
+            let remaining = MAX_PREVIEW_CHARS.saturating_sub(preview.chars().count());
+            preview.extend("\n[… preview truncated …]\n".chars().take(remaining));
+        } else if !preview.ends_with('\n') {
+            preview.push('\n');
+        }
+    }
+    if preview.chars().count() >= MAX_PREVIEW_CHARS {
+        preview.truncate(
+            preview.char_indices().nth(MAX_PREVIEW_CHARS).map_or(preview.len(), |(i, _)| i),
+        );
+        preview.push_str("\n[… preview output limit reached …]");
+    }
+    preview
+}
+
+/// Resolves explicit workspace references and renders them without admitting a
+/// prompt or evaluating shell interpolation.
+pub fn preview_mentions(
+    references: &str,
+    root: &Path,
+    existing: &[Attachment],
+) -> Result<String, String> {
+    let (attachments, _) = resolve_mentions(references, root, existing)?;
+    Ok(render_preview(&attachments))
 }
 
 fn directory_listing(root: &Path, directory: &Path) -> Result<String, String> {
@@ -327,5 +401,75 @@ mod tests {
                 .unwrap_err()
                 .contains("narrower directory")
         );
+    }
+
+    #[test]
+    fn preview_shows_text_and_image_metadata_without_image_payload() {
+        let attachments = vec![
+            Attachment {
+                kind: AttachmentKind::File,
+                mime: "text/plain".to_owned(),
+                data: "useful context".to_owned(),
+                name: Some("notes.md".to_owned()),
+            },
+            Attachment {
+                kind: AttachmentKind::Image,
+                mime: "image/png".to_owned(),
+                data: "encoded-image-payload".to_owned(),
+                name: Some("diagram.png".to_owned()),
+            },
+        ];
+
+        let preview = render_preview(&attachments);
+
+        assert!(preview.contains("notes.md"));
+        assert!(preview.contains("useful context"));
+        assert!(preview.contains("diagram.png"));
+        assert!(preview.contains("image/png"));
+        assert!(!preview.contains("encoded-image-payload"));
+    }
+
+    #[test]
+    fn preview_removes_terminal_control_characters_from_text() {
+        let attachments = vec![Attachment {
+            kind: AttachmentKind::File,
+            mime: "text/plain".to_owned(),
+            data: "before\u{1b}[31mafter\u{7}".to_owned(),
+            name: Some("notes.txt".to_owned()),
+        }];
+
+        let preview = render_preview(&attachments);
+
+        assert!(preview.contains("before[31mafter"));
+        assert!(!preview.contains('\u{1b}'));
+        assert!(!preview.contains('\u{7}'));
+    }
+
+    #[test]
+    fn preview_is_bounded_for_large_text_attachments() {
+        let attachments = vec![Attachment {
+            kind: AttachmentKind::File,
+            mime: "text/plain".to_owned(),
+            data: "x".repeat(MAX_PREVIEW_CHARS * 2),
+            name: Some("large.txt".to_owned()),
+        }];
+
+        let preview = render_preview(&attachments);
+
+        assert!(preview.chars().count() <= MAX_PREVIEW_CHARS + 40);
+        assert!(preview.contains("preview truncated") || preview.contains("output limit reached"));
+    }
+
+    #[test]
+    fn preview_resolves_workspace_references_without_admitting_them() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        std::fs::write(workspace.path().join("notes.md"), "review these notes")
+            .expect("write context file");
+
+        let preview =
+            preview_mentions("@{notes.md}", workspace.path(), &[]).expect("preview workspace file");
+
+        assert!(preview.contains("notes.md"));
+        assert!(preview.contains("review these notes"));
     }
 }

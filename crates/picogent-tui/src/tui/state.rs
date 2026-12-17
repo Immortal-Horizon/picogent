@@ -4223,7 +4223,14 @@ impl App {
             "/delete" => self.delete(runtime, argument),
             "/queue" => self.queue(runtime, tokio),
             "/mcp" => tokio.block_on(self.mcp(runtime)),
-            "/context" => self.context(),
+            "/context" if argument.is_empty() => self.context(),
+            "/context" if argument == "preview" || argument.starts_with("preview ") => {
+                let references = argument.strip_prefix("preview").unwrap_or_default().trim();
+                self.context_preview(runtime, references);
+            }
+            "/context" => self.push_row(Row::Notice {
+                text: "usage: /context [preview [@{workspace-path} ...]]".into(),
+            }),
             "/theme" => {
                 self.theme = self.theme.next();
                 self.settings.theme = self.theme;
@@ -6173,6 +6180,23 @@ impl App {
             text.push_str("\n/compact to summarise the transcript");
         }
         self.push_row(Row::Notice { text });
+    }
+
+    /// Previews the files referenced by `@{...}` without admitting a prompt.
+    /// Shell interpolation is intentionally not part of this read-only path.
+    fn context_preview(&mut self, runtime: &UiRuntime, references: &str) {
+        let preview = match crate::tui::context::preview_mentions(
+            references,
+            &runtime.cwd,
+            &self.attachments,
+        ) {
+            Ok(preview) => preview,
+            Err(error) => {
+                self.push_row(Row::Notice { text: error });
+                return;
+            }
+        };
+        self.push_row(Row::Notice { text: preview });
     }
 
     /// The context window of the model's current session, if the catalog knows it.
