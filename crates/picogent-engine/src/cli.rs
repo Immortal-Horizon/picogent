@@ -249,6 +249,44 @@ pub enum AgentCommands {
         #[arg(long = "disable-tool")]
         disabled_tools: Vec<String>,
     },
+    /// Update selected fields of a user-configured agent
+    Update {
+        id: String,
+        /// Replace the agent's system instructions
+        #[arg(long)]
+        system_prompt: Option<String>,
+        /// Replace the short purpose shown in the agent list
+        #[arg(long)]
+        description: Option<String>,
+        /// Replace the model reference (`provider/model`)
+        #[arg(long)]
+        model: Option<String>,
+        /// Replace the primary/subagent role
+        #[arg(long, value_enum)]
+        mode: Option<AgentProfileMode>,
+        /// Disable a named tool for this agent; may be repeated
+        #[arg(long = "disable-tool")]
+        disabled_tools: Vec<String>,
+        /// Enable a named tool for this agent; may be repeated
+        #[arg(long = "enable-tool")]
+        enabled_tools: Vec<String>,
+        /// Update the workspace profile instead of the user profile
+        #[arg(long)]
+        local: bool,
+    },
+    /// Remove a user-configured agent profile
+    Delete {
+        id: String,
+        /// Delete the workspace profile instead of the user profile
+        #[arg(long)]
+        local: bool,
+    },
+}
+
+#[derive(clap::ValueEnum, Debug, Clone, Copy)]
+pub enum AgentProfileMode {
+    Primary,
+    Subagent,
 }
 
 #[derive(Subcommand, Debug, Clone)]
@@ -568,6 +606,33 @@ mod tests {
         assert!(matches!(
             Cli::try_parse_from(["picogent", "agent", "--list"]).unwrap().command,
             Some(Commands::Agent { command: None, id: None, list: true })
+        ));
+        assert!(matches!(
+            Cli::try_parse_from([
+                "picogent",
+                "agent",
+                "update",
+                "reviewer",
+                "--mode",
+                "primary",
+                "--enable-tool",
+                "read",
+            ])
+            .unwrap()
+            .command,
+            Some(Commands::Agent {
+                command: Some(AgentCommands::Update { id, mode: Some(AgentProfileMode::Primary), .. }),
+                ..
+            }) if id == "reviewer"
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["picogent", "agent", "delete", "reviewer", "--local"])
+                .unwrap()
+                .command,
+            Some(Commands::Agent {
+                command: Some(AgentCommands::Delete { id, local: true }),
+                ..
+            }) if id == "reviewer"
         ));
     }
 }

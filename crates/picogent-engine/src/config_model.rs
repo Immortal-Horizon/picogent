@@ -2077,6 +2077,24 @@ mod tests {
     }
 
     #[test]
+    fn agent_profile_update_and_removal_preserve_other_config_entries() {
+        let source = "[agent.reviewer]\nsystem = 'Inspect changes'\ndescription = 'Reviewer'\n\n[agent.writer]\nsystem = 'Write code'\n";
+        let updated = patch_toml(source, "agent.reviewer.tools.read", &json!(true)).unwrap();
+        let updated = patch_toml(&updated, "agent.reviewer.model", &json!("local/coder")).unwrap();
+        let updated: toml::Value = toml::from_str(&updated).unwrap();
+        assert_eq!(updated["agent"]["reviewer"]["description"].as_str(), Some("Reviewer"));
+        assert!(updated["agent"]["reviewer"]["tools"]["read"].as_bool().unwrap());
+        assert_eq!(updated["agent"]["writer"]["system"].as_str(), Some("Write code"));
+
+        let updated =
+            patch_toml_remove(&toml::to_string_pretty(&updated).unwrap(), "agent.reviewer")
+                .unwrap();
+        let updated: toml::Value = toml::from_str(&updated).unwrap();
+        assert!(updated["agent"].get("reviewer").is_none());
+        assert_eq!(updated["agent"]["writer"]["system"].as_str(), Some("Write code"));
+    }
+
+    #[test]
     fn repository_configuration_loads_through_the_strict_schema() {
         let temporary = tempfile::tempdir().unwrap();
         let identity = neurust::identity::Identity::under(

@@ -240,11 +240,7 @@ pub fn dispatch(args: Cli) -> Result<(), String> {
         }
         tokio.block_on(daemon::workspace_config_set_many(
             &cwd,
-            if *local {
-                config_model::ConfigArea::Project
-            } else {
-                config_model::ConfigArea::Global
-            },
+            agent_config_area(*local),
             vec![(format!("agent.{id}"), agent)],
         ))?;
         match tokio.block_on(daemon::workspace_config_reload(&cwd)) {
@@ -258,6 +254,61 @@ pub fn dispatch(args: Cli) -> Result<(), String> {
                 ));
             }
         }
+        return Ok(());
+    }
+    if let Some(cli::Commands::Agent {
+        command:
+            Some(cli::AgentCommands::Update {
+                id,
+                system_prompt,
+                description,
+                model,
+                mode,
+                disabled_tools,
+                enabled_tools,
+                local,
+            }),
+        ..
+    }) = &args.command
+    {
+        validate_agent_profile_id(id)?;
+        let existing = tokio.block_on(daemon::configured_agents(&cwd))?;
+        require_configured_agent(&existing, id)?;
+        let updates = agent_profile_updates(
+            id,
+            system_prompt.as_deref(),
+            description.as_deref(),
+            model.as_deref(),
+            *mode,
+            disabled_tools,
+            enabled_tools,
+        )?;
+        let area = agent_config_area(*local);
+        tokio.block_on(daemon::workspace_config_set_many(&cwd, area, updates))?;
+        match tokio.block_on(daemon::workspace_config_reload(&cwd)) {
+            Ok(_) => println!("updated agent `{id}` and activated it for future turns"),
+            Err(error) => {
+                return Err(format!(
+                    "agent `{id}` was updated, but config activation failed: {error}"
+                ));
+            }
+        }
+        return Ok(());
+    }
+    if let Some(cli::Commands::Agent {
+        command: Some(cli::AgentCommands::Delete { id, local }),
+        ..
+    }) = &args.command
+    {
+        validate_agent_profile_id(id)?;
+        let existing = tokio.block_on(daemon::configured_agents(&cwd))?;
+        require_configured_agent(&existing, id)?;
+        let area = agent_config_area(*local);
+        tokio.block_on(daemon::workspace_config_remove(&cwd, area, &format!("agent.{id}")))?;
+        println!(
+            "removed agent profile `{id}` from {} config",
+            if *local { "workspace" } else { "user" }
+        );
         return Ok(());
     }
     if let Some(cli::Commands::Agent { command: None, id, list }) = &args.command {
@@ -364,14 +415,7 @@ fn agent_profile_value(
     subagent: bool,
     disabled_tools: &[String],
 ) -> Result<serde_json::Value, String> {
-    if id.is_empty()
-        || id.len() > 64
-        || !id
-            .bytes()
-            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || b"-_".contains(&byte))
-    {
-        return Err("agent id must be 1–64 lowercase ASCII letters, numbers, `-`, or `_`".into());
-    }
+    validate_agent_profile_id(id)?;
     if system_prompt.trim().is_empty()
         || system_prompt.len() > 64 * 1024
         || system_prompt.contains('\0')
@@ -400,12 +444,7 @@ fn agent_profile_value(
     }
     let mut tools = serde_json::Map::new();
     for tool in disabled_tools {
-        if tool.is_empty()
-            || tool.len() > 128
-            || !tool.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"_-.:".contains(&byte))
-        {
-            return Err(format!("invalid tool id `{tool}`"));
-        }
+        validate_agent_tool_id(tool)?;
         if tools.insert(tool.clone(), serde_json::Value::Bool(false)).is_some() {
             return Err(format!("tool `{tool}` was listed more than once"));
         }
@@ -414,6 +453,116 @@ fn agent_profile_value(
         value.insert("tools".into(), serde_json::Value::Object(tools));
     }
     Ok(serde_json::Value::Object(value))
+}
+
+fn validate_agent_profile_id(id: &str) -> Result<(), String> {
+    if id.is_empty()
+        || id.len() > 64
+        || !id
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || b"-_".contains(&byte))
+    {
+        return Err("agent id must be 1–64 lowercase ASCII letters, numbers, `-`, or `_`".into());
+    }
+    Ok(())
+}
+
+fn validate_agent_tool_id(tool: &str) -> Result<(), String> {
+    if tool.is_empty()
+        || tool.len() > 128
+        || !tool.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"_-:".contains(&byte))
+    {
+        return Err(format!("invalid tool id `{tool}`"));
+    }
+    Ok(())
+}
+
+fn agent_config_area(local: bool) -> config_model::ConfigArea {
+    if local { config_model::ConfigArea::Project } else { config_model::ConfigArea::Global }
+}
+
+fn require_configured_agent(agents: &[serde_json::Value], id: &str) -> Result<(), String> {
+    let agent = agents
+        .iter()
+        .find(|agent| agent.get("id").and_then(serde_json::Value::as_str) == Some(id))
+        .ok_or_else(|| format!("agent `{id}` is not configured"))?;
+    if agent.get("builtin").and_then(serde_json::Value::as_bool).unwrap_or(false) {
+        return Err(format!(
+            "`{id}` is a built-in profile and cannot be changed with this command"
+        ));
+    }
+    if agent.get("source").is_some_and(|source| !source.is_null()) {
+        return Err(format!(
+            "`{id}` comes from an agent file or extension; edit that source instead"
+        ));
+    }
+    Ok(())
+}
+
+fn agent_profile_updates(
+    id: &str,
+    system_prompt: Option<&str>,
+    description: Option<&str>,
+    model: Option<&str>,
+    mode: Option<cli::AgentProfileMode>,
+    disabled_tools: &[String],
+    enabled_tools: &[String],
+) -> Result<Vec<(String, serde_json::Value)>, String> {
+    validate_agent_profile_id(id)?;
+    let mut updates = Vec::new();
+    if let Some(prompt) = system_prompt {
+        if prompt.trim().is_empty() || prompt.len() > 64 * 1024 || prompt.contains('\0') {
+            return Err(
+                "system prompt must be non-empty, contain no NUL, and fit within 64 KiB".into()
+            );
+        }
+        updates.push((format!("agent.{id}.system"), serde_json::Value::String(prompt.into())));
+    }
+    if let Some(description) = description {
+        if description.trim().is_empty() || description.len() > 1024 || description.contains('\0') {
+            return Err(
+                "description must be non-empty, contain no NUL, and fit within 1 KiB".into()
+            );
+        }
+        updates.push((
+            format!("agent.{id}.description"),
+            serde_json::Value::String(description.trim().into()),
+        ));
+    }
+    if let Some(model) = model {
+        if model.trim().is_empty()
+            || model.len() > 256
+            || !model.contains('/')
+            || model.contains('\0')
+        {
+            return Err("model must be a provider/model reference of at most 256 bytes".into());
+        }
+        updates.push((format!("agent.{id}.model"), serde_json::Value::String(model.trim().into())));
+    }
+    if let Some(mode) = mode {
+        let mode = match mode {
+            cli::AgentProfileMode::Primary => "primary",
+            cli::AgentProfileMode::Subagent => "subagent",
+        };
+        updates.push((format!("agent.{id}.mode"), serde_json::Value::String(mode.into())));
+    }
+
+    let mut seen = std::collections::HashSet::new();
+    for (tools, enabled) in [(disabled_tools, false), (enabled_tools, true)] {
+        for tool in tools {
+            validate_agent_tool_id(tool)?;
+            if !seen.insert(tool.as_str()) {
+                return Err(format!(
+                    "tool `{tool}` was listed more than once or both enabled and disabled"
+                ));
+            }
+            updates.push((format!("agent.{id}.tools.{tool}"), serde_json::Value::Bool(enabled)));
+        }
+    }
+    if updates.is_empty() {
+        return Err("provide at least one profile field or tool change".into());
+    }
+    Ok(updates)
 }
 
 fn extension_store(workspace: &std::path::Path, local: bool) -> Result<std::path::PathBuf, String> {
@@ -447,7 +596,9 @@ fn extension_store(workspace: &std::path::Path, local: bool) -> Result<std::path
 
 #[cfg(test)]
 mod agent_profile_tests {
-    use super::agent_profile_value;
+    use super::{agent_profile_updates, agent_profile_value, require_configured_agent};
+    use crate::cli::AgentProfileMode;
+    use serde_json::json;
 
     #[test]
     fn custom_agent_profiles_include_only_requested_overrides() {
@@ -479,6 +630,56 @@ mod agent_profile_tests {
         assert!(
             agent_profile_value("reviewer", "prompt", None, None, false, &["bad tool".into()])
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn profile_updates_write_only_selected_fields_and_tool_flags() {
+        let updates = agent_profile_updates(
+            "reviewer",
+            Some("Inspect changes carefully."),
+            None,
+            None,
+            Some(AgentProfileMode::Primary),
+            &["shell".into()],
+            &["read".into()],
+        )
+        .expect("updates");
+        assert_eq!(updates.len(), 4);
+        assert!(
+            updates
+                .contains(&("agent.reviewer.system".into(), json!("Inspect changes carefully.")))
+        );
+        assert!(updates.contains(&("agent.reviewer.mode".into(), json!("primary"))));
+        assert!(updates.contains(&("agent.reviewer.tools.shell".into(), json!(false))));
+        assert!(updates.contains(&("agent.reviewer.tools.read".into(), json!(true))));
+    }
+
+    #[test]
+    fn profile_updates_reject_empty_changes_conflicts_and_asset_agents() {
+        assert!(agent_profile_updates("reviewer", None, None, None, None, &[], &[]).is_err());
+        assert!(
+            agent_profile_updates(
+                "reviewer",
+                None,
+                None,
+                None,
+                None,
+                &["read".into()],
+                &["read".into()]
+            )
+            .is_err()
+        );
+        assert!(
+            require_configured_agent(&[json!({"id": "builtin", "builtin": true})], "builtin")
+                .is_err()
+        );
+        assert!(
+            require_configured_agent(
+                &[json!({"id": "extension", "builtin": false, "source": "asset.md"})],
+                "extension"
+            )
+            .is_err()
         );
     }
 }
