@@ -5901,6 +5901,11 @@ impl App {
 
     /// `/model` — lists the models in the catalog, or switches to the named one.
     fn model(&mut self, runtime: &UiRuntime, tokio: &tokio::runtime::Handle, argument: &str) {
+        if argument == "profile" || argument.starts_with("profile ") {
+            let profile_command = argument.strip_prefix("profile").unwrap_or_default();
+            self.model_profile(runtime, tokio, profile_command.trim());
+            return;
+        }
         let catalog = runtime.model_catalog();
         let all = catalog.all_models();
         if !argument.is_empty() {
@@ -5932,8 +5937,138 @@ impl App {
             write!(text, "\n… and {} more", all.len() - 24).ok();
         }
         text.push_str("\n/model <id> to switch");
+        text.push_str("\n/model profile [list|save|use|delete] manages user-wide model aliases");
         text.push_str("\n/models [query] to search the catalog");
         self.push_row(Row::Notice { text });
+    }
+
+    /// `/model profile list|save|use|delete` manages user-wide model aliases.
+    fn model_profile(
+        &mut self,
+        runtime: &UiRuntime,
+        tokio: &tokio::runtime::Handle,
+        argument: &str,
+    ) {
+        let mut parts = argument.split_whitespace();
+        let action = parts.next().unwrap_or("list");
+        let name = parts.next();
+        if parts.next().is_some() {
+            self.push_row(Row::Notice {
+                text: "usage: /model profile [list|save <name>|use <name>|delete <name>]".into(),
+            });
+            return;
+        }
+
+        if action == "list" && name.is_none() {
+            match configured_model_profiles(runtime) {
+                Ok(profiles) if profiles.is_empty() => self.push_row(Row::Notice {
+                    text: "no saved model profiles\n/model profile save <name> saves the current model".into(),
+                }),
+                Ok(profiles) => {
+                    let current = self.open_session().and_then(|session| session.model_ref.as_deref());
+                    let mut text = String::from("saved model profiles:");
+                    for (name, model) in profiles {
+                        let marker = if Some(model.as_str()) == current { "*" } else { " " };
+                        write!(text, "\n{marker} {name} → {model}").ok();
+                    }
+                    text.push_str("\n/model profile use <name> switches this session");
+                    self.push_row(Row::Notice { text });
+                }
+                Err(error) => self.push_row(Row::Notice {
+                    text: format!("could not read model profiles: {error}"),
+                }),
+            }
+            return;
+        }
+
+        let Some(name) = name else {
+            self.push_row(Row::Notice {
+                text: "usage: /model profile [list|save <name>|use <name>|delete <name>]".into(),
+            });
+            return;
+        };
+        if !valid_model_profile_name(name) {
+            self.push_row(Row::Notice {
+                text: "profile names may contain only ASCII letters, digits, `_`, and `-`".into(),
+            });
+            return;
+        }
+
+        let key = format!("extensions.picogent.model_profiles.{name}");
+        match action {
+            "save" => {
+                let Some(model) = self.open_session().and_then(|session| session.model_ref.clone())
+                else {
+                    self.push_row(Row::Notice {
+                        text: "the open session has no model selected".into(),
+                    });
+                    return;
+                };
+                let result = tokio.block_on(crate::daemon::workspace_config_set(
+                    &runtime.cwd,
+                    crate::config_model::ConfigArea::Global,
+                    &key,
+                    serde_json::json!({"model": model}),
+                ));
+                match result.and_then(|_| refresh_model_profile_config(runtime)) {
+                    Ok(()) => self.push_row(Row::Notice {
+                        text: format!("saved model profile `{name}` → `{model}`"),
+                    }),
+                    Err(error) => self.push_row(Row::Notice {
+                        text: format!("could not save model profile `{name}`: {error}"),
+                    }),
+                }
+            }
+            "use" => match configured_model_profiles(runtime) {
+                Ok(profiles) => match profiles.get(name) {
+                    Some(model) => match self.switch_model(runtime, tokio, model) {
+                        Ok(()) => self.push_row(Row::Notice {
+                            text: format!("switched to model profile `{name}` ({model})"),
+                        }),
+                        Err(error) => self.push_row(Row::Notice {
+                            text: format!("could not use model profile `{name}`: {error}"),
+                        }),
+                    },
+                    None => self.push_row(Row::Notice {
+                        text: format!("model profile `{name}` does not exist"),
+                    }),
+                },
+                Err(error) => self.push_row(Row::Notice {
+                    text: format!("could not read model profiles: {error}"),
+                }),
+            },
+            "delete" => {
+                let exists =
+                    configured_model_profiles(runtime).map(|profiles| profiles.contains_key(name));
+                match exists {
+                    Ok(false) => self.push_row(Row::Notice {
+                        text: format!("model profile `{name}` does not exist"),
+                    }),
+                    Err(error) => self.push_row(Row::Notice {
+                        text: format!("could not read model profiles: {error}"),
+                    }),
+                    Ok(true) => {
+                        let result = tokio.block_on(crate::daemon::workspace_config_restore(
+                            &runtime.cwd,
+                            crate::config_model::ConfigArea::Global,
+                            &key,
+                            None,
+                        ));
+                        match result.and_then(|_| refresh_model_profile_config(runtime)) {
+                            Ok(()) => self.push_row(Row::Notice {
+                                text: format!("deleted model profile `{name}`"),
+                            }),
+                            Err(error) => self.push_row(Row::Notice {
+                                text: format!("could not delete model profile `{name}`: {error}"),
+                            }),
+                        }
+                    }
+                }
+            }
+            _ => self.push_row(Row::Notice {
+                text: "usage: /model profile [list|save <name>|use <name>|delete <name>]".into(),
+            }),
+        }
     }
 
     /// `/models [query]` — search the catalog, or refresh it on explicit request.
@@ -7121,6 +7256,50 @@ fn model_catalog_matches(
     query.split_whitespace().all(|term| searchable.contains(&term.to_lowercase()))
 }
 
+fn valid_model_profile_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
+}
+
+fn configured_model_profiles(
+    runtime: &UiRuntime,
+) -> Result<std::collections::BTreeMap<String, String>, String> {
+    let walk = runtime.config_walk.lock().map_err(|_| "config lock is unavailable")?;
+    let Some(profiles) = walk
+        .tree
+        .get("extensions")
+        .and_then(|value| value.get("picogent"))
+        .and_then(|value| value.get("model_profiles"))
+    else {
+        return Ok(std::collections::BTreeMap::new());
+    };
+    parse_model_profiles(profiles)
+}
+
+fn parse_model_profiles(
+    profiles: &toml::Value,
+) -> Result<std::collections::BTreeMap<String, String>, String> {
+    let table = profiles.as_table().ok_or("extensions.picogent.model_profiles must be a table")?;
+    table
+        .iter()
+        .map(|(name, profile)| {
+            let model = profile
+                .get("model")
+                .and_then(toml::Value::as_str)
+                .ok_or_else(|| format!("model profile `{name}` has no string `model` value"))?;
+            Ok((name.clone(), model.to_owned()))
+        })
+        .collect()
+}
+
+fn refresh_model_profile_config(runtime: &UiRuntime) -> Result<(), String> {
+    let mut walk = crate::config_model::ConfigWalk::load_client(&runtime.identity, &runtime.cwd)?;
+    walk.redact_for_presentation()?;
+    *runtime.config_walk.lock().map_err(|_| "config lock is unavailable")? = walk;
+    Ok(())
+}
+
 fn status_text(status: Option<neurust_store::ToolStatus>) -> String {
     match status {
         Some(neurust_store::ToolStatus::Pending) => "pending",
@@ -7130,6 +7309,37 @@ fn status_text(status: Option<neurust_store::ToolStatus>) -> String {
         None => "unknown",
     }
     .to_string()
+}
+
+#[cfg(test)]
+mod model_profile_tests {
+    use super::{parse_model_profiles, valid_model_profile_name};
+
+    #[test]
+    fn accepts_only_bounded_simple_profile_names() {
+        assert!(valid_model_profile_name("work-model_2"));
+        assert!(!valid_model_profile_name(""));
+        assert!(!valid_model_profile_name("../outside"));
+        assert!(!valid_model_profile_name("profile name"));
+        assert!(!valid_model_profile_name(&"a".repeat(65)));
+    }
+
+    #[test]
+    fn reads_model_references_from_profile_tables() {
+        let profiles: toml::Value = toml::from_str(
+            "fast = { model = 'provider/quick' }\ncareful = { model = 'provider/deep' }",
+        )
+        .unwrap();
+        let parsed = parse_model_profiles(&profiles).unwrap();
+        assert_eq!(parsed.get("fast").map(String::as_str), Some("provider/quick"));
+        assert_eq!(parsed.get("careful").map(String::as_str), Some("provider/deep"));
+    }
+
+    #[test]
+    fn rejects_profiles_without_a_model_reference() {
+        let profiles: toml::Value = toml::from_str("broken = { agent = 'build' }").unwrap();
+        assert!(parse_model_profiles(&profiles).unwrap_err().contains("no string `model`"));
+    }
 }
 
 #[cfg(test)]
