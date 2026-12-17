@@ -4,7 +4,7 @@
 //! and tool loaders. This module validates the filesystem boundary before an
 //! installer or runtime is allowed to read bundle members.
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
@@ -13,6 +13,8 @@ use std::path::{Component, Path, PathBuf};
 pub const MANIFEST_FILE: &str = "picogent-extension.toml";
 const MAX_MANIFEST_BYTES: u64 = 64 * 1024;
 const MAX_MEMBERS: usize = 256;
+const MAX_HOOKS: usize = 32;
+const MAX_HOOK_BINDING_BYTES: usize = 4096;
 const MAX_MEMBER_BYTES: u64 = 512 * 1024;
 const MAX_TOTAL_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_ARCHIVE_ENTRIES: usize = 1024;
@@ -33,6 +35,112 @@ pub struct ExtensionManifest {
     pub commands: Vec<PathBuf>,
     #[serde(default)]
     pub command_tools: Vec<PathBuf>,
+    /// Event bindings that invoke one of this bundle's command tools.
+    #[serde(default)]
+    pub hooks: Vec<ExtensionHook>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HookEvent {
+    SessionStarted,
+    PromptSubmitted,
+    ToolCompleted,
+    TurnCompleted,
+}
+
+impl HookEvent {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::SessionStarted => "session_started",
+            Self::PromptSubmitted => "prompt_submitted",
+            Self::ToolCompleted => "tool_completed",
+            Self::TurnCompleted => "turn_completed",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExtensionHook {
+    pub event: HookEvent,
+    /// Unnamespaced command-tool ID from this bundle's `command_tools` files.
+    pub tool: String,
+}
+
+/// Validated, runtime-ready binding stored in a materialized config asset.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct HookBinding {
+    pub event: HookEvent,
+    /// Fully qualified Neurust tool name, including `command_`.
+    pub tool: String,
+}
+
+/// Loads lifecycle bindings from Picogent's private, materialized config asset
+/// roots. Project config directories are deliberately not treated as hook
+/// sources; a bundle must first be installed and enabled by the user.
+pub fn load_hook_bindings(
+    config_dirs: &[PathBuf],
+    data_dir: &Path,
+) -> Result<Vec<HookBinding>, String> {
+    let asset_root = data_dir
+        .join("workspace-config-assets")
+        .canonicalize()
+        .unwrap_or_else(|_| data_dir.join("workspace-config-assets"));
+    let mut bindings = Vec::new();
+    for config_dir in config_dirs {
+        let config_dir = config_dir.canonicalize().unwrap_or_else(|_| config_dir.clone());
+        if !config_dir.starts_with(&asset_root) {
+            continue;
+        }
+        let hooks_dir = config_dir.join("hooks");
+        match fs::symlink_metadata(&hooks_dir) {
+            Ok(metadata) if metadata.file_type().is_dir() => {}
+            Ok(_) => {
+                return Err(format!("invalid extension hook directory: {}", hooks_dir.display()));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                return Err(format!(
+                    "cannot inspect extension hook directory {}: {error}",
+                    hooks_dir.display()
+                ));
+            }
+        }
+        let entries = match fs::read_dir(&hooks_dir) {
+            Ok(entries) => entries,
+            Err(error) => {
+                return Err(format!(
+                    "cannot list extension hooks {}: {error}",
+                    hooks_dir.display()
+                ));
+            }
+        };
+        for entry in entries {
+            let entry = entry.map_err(|error| {
+                format!("cannot read extension hook entry in {}: {error}", hooks_dir.display())
+            })?;
+            let path = entry.path();
+            let metadata = fs::symlink_metadata(&path).map_err(|error| {
+                format!("cannot inspect extension hook {}: {error}", path.display())
+            })?;
+            if !metadata.file_type().is_file()
+                || path.extension().is_none_or(|extension| extension != "toml")
+            {
+                return Err(format!("invalid extension hook file: {}", path.display()));
+            }
+            let contents = read_bounded_text(&path, MAX_HOOK_BINDING_BYTES)?;
+            let binding: HookBinding = toml::from_str(&contents)
+                .map_err(|error| format!("invalid extension hook {}: {error}", path.display()))?;
+            validate_id(&binding.tool)?;
+            if bindings.len() == MAX_HOOKS {
+                return Err(format!("enabled extensions contain more than {MAX_HOOKS} hooks"));
+            }
+            bindings.push(binding);
+        }
+    }
+    Ok(bindings)
 }
 
 #[derive(Debug)]
@@ -321,6 +429,12 @@ pub fn validate_directory(path: &Path) -> Result<ValidatedBundle, String> {
     if manifest.description.trim().is_empty() || manifest.description.len() > 2048 {
         return Err("extension description must contain 1–2048 bytes".to_owned());
     }
+    if manifest.hooks.len() > MAX_HOOKS {
+        return Err(format!("extension contains more than {MAX_HOOKS} hooks"));
+    }
+    for hook in &manifest.hooks {
+        validate_id(&hook.tool)?;
+    }
 
     let mut members = HashSet::new();
     let mut resolved_members = HashSet::new();
@@ -393,11 +507,55 @@ pub fn validate_directory(path: &Path) -> Result<ValidatedBundle, String> {
             }
         }
     }
+    validate_hook_tools(&root, &manifest)?;
     if member_count == 0 {
         return Err("extension manifest must declare at least one member".to_owned());
     }
 
     Ok(ValidatedBundle { root, manifest, member_count, total_bytes, _staging: None })
+}
+
+fn validate_hook_tools(root: &Path, manifest: &ExtensionManifest) -> Result<(), String> {
+    if manifest.hooks.is_empty() {
+        return Ok(());
+    }
+    let mut available = HashSet::new();
+    for path in &manifest.command_tools {
+        let source = read_bounded_text(&root.join(path), MAX_MEMBER_BYTES as usize)?;
+        let value: toml::Value = toml::from_str(&source)
+            .map_err(|error| format!("invalid command tool {}: {error}", path.display()))?;
+        let id = value
+            .get("id")
+            .and_then(toml::Value::as_str)
+            .ok_or_else(|| format!("command tool {} must declare an id", path.display()))?;
+        validate_id(id)
+            .map_err(|_| format!("command tool {} has an invalid id `{id}`", path.display()))?;
+        if !available.insert(id.to_owned()) {
+            return Err(format!("extension has duplicate command tool ID `{id}`"));
+        }
+    }
+    for hook in &manifest.hooks {
+        if !available.contains(&hook.tool) {
+            return Err(format!(
+                "hook for `{}` references missing command tool `{}`",
+                hook.event.as_str(),
+                hook.tool
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn read_bounded_text(path: &Path, limit: usize) -> Result<String, String> {
+    let mut contents = Vec::new();
+    fs::File::open(path)
+        .and_then(|file| file.take(limit.saturating_add(1) as u64).read_to_end(&mut contents))
+        .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
+    if contents.len() > limit {
+        return Err(format!("{} exceeds the {limit} byte limit", path.display()));
+    }
+    String::from_utf8(contents)
+        .map_err(|error| format!("{} is not valid UTF-8: {error}", path.display()))
 }
 
 /// Validate a local directory bundle or a `.tar.gz`/`.tgz` archive.
@@ -683,6 +841,54 @@ mod tests {
         assert_eq!(result.manifest.id, "review-kit");
         assert_eq!(result.member_count, 1);
         assert!(result.total_bytes > 0);
+    }
+
+    #[test]
+    fn loads_only_materialized_hook_bindings() {
+        let root = tempfile::tempdir().unwrap();
+        let asset_dir = root.path().join("workspace-config-assets/workspace/version");
+        let hooks = asset_dir.join("hooks");
+        fs::create_dir_all(&hooks).unwrap();
+        fs::write(
+            hooks.join("review-kit__0.toml"),
+            "event = 'turn_completed'\ntool = 'command_review-kit-notify'\n",
+        )
+        .unwrap();
+        let project_dir = root.path().join("workspace/.picogent/hooks");
+        fs::create_dir_all(&project_dir).unwrap();
+        fs::write(
+            project_dir.join("untrusted.toml"),
+            "event = 'turn_completed'\ntool = 'command_untrusted'\n",
+        )
+        .unwrap();
+
+        let bindings =
+            load_hook_bindings(&[asset_dir, root.path().join("workspace/.picogent")], root.path())
+                .unwrap();
+
+        assert_eq!(bindings.len(), 1);
+        assert_eq!(bindings[0].event, HookEvent::TurnCompleted);
+        assert_eq!(bindings[0].tool, "command_review-kit-notify");
+    }
+
+    #[test]
+    fn hooks_must_reference_a_declared_command_tool() {
+        let root = tempfile::tempdir().unwrap();
+        fs::create_dir_all(root.path().join("agents")).unwrap();
+        fs::create_dir_all(root.path().join("command_tools")).unwrap();
+        fs::write(
+            root.path().join(MANIFEST_FILE),
+            "id = 'review-kit'\nversion = '1'\ndescription = 'Review helpers'\nagents = ['agents/reviewer.md']\ncommand_tools = ['command_tools/notify.toml']\n[[hooks]]\nevent = 'turn_completed'\ntool = 'missing'\n",
+        )
+        .unwrap();
+        fs::write(root.path().join("agents/reviewer.md"), "Review changes.").unwrap();
+        fs::write(root.path().join("command_tools/notify.toml"), "id = 'notify'\n").unwrap();
+
+        assert!(
+            validate_directory(root.path())
+                .unwrap_err()
+                .contains("references missing command tool")
+        );
     }
 
     #[test]

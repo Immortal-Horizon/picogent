@@ -22,6 +22,7 @@ use crate::worker_sandbox::{ToolExecutionRoute, execution_route};
 ))]
 use futures_util::future::BoxFuture;
 use neurust::bus::Bus;
+use neurust::bus::Event as BusEvent;
 use neurust::catalog::Catalog;
 use neurust::command::Command;
 use neurust::config::Config;
@@ -59,6 +60,7 @@ use neurust_tools::search::consent::ConsentGate;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::Mutex;
 
 /// Stable workspace identity across Windows' normal and verbatim path forms.
@@ -158,6 +160,9 @@ pub struct Runtime {
     pub tools: Arc<ToolRegistry>,
     /// Command-tool names loaded from this workspace's host extension config.
     command_tool_names: std::sync::Mutex<Vec<&'static str>>,
+    /// Enabled extension hooks. These receive only sanitized event metadata.
+    lifecycle_hooks: std::sync::RwLock<Vec<crate::extensions::HookBinding>>,
+    lifecycle_hook_listener_started: AtomicBool,
     /// Mutable allowlist snapshot used to hide tools denied by the administrator
     /// from model discovery. Dispatch independently enforces the same ceiling.
     system_allowed_tools: Arc<std::sync::RwLock<Option<Vec<String>>>>,
@@ -360,7 +365,8 @@ impl Runtime {
         tool_access: Option<neurust::permission::ToolAccessPolicy>,
         connect_mcp: bool,
     ) -> Result<Self, String> {
-        let config_walk = ConfigWalk::from_config(&config, &identity, &cwd)?;
+        let config_walk = ConfigWalk::from_config_with_extensions(&config, &identity, &cwd)?;
+        let config = config_walk.structured.clone();
         Self::with_config_and_walk(
             cwd,
             config,
@@ -435,6 +441,9 @@ impl Runtime {
                 tool.name()
             })
             .collect();
+        let lifecycle_hooks =
+            crate::extensions::load_hook_bindings(&config.dirs, &identity.paths().data_dir)?;
+        validate_hook_bindings(&lifecycle_hooks, &command_tool_names)?;
         #[cfg(any(target_os = "linux", windows))]
         tools.register(ToolEdit::Add(Arc::new(crate::BrowserTool)));
         let system_allowed_tools = Arc::new(std::sync::RwLock::new(
@@ -604,6 +613,8 @@ impl Runtime {
             project,
             tools,
             command_tool_names: std::sync::Mutex::new(command_tool_names),
+            lifecycle_hooks: std::sync::RwLock::new(lifecycle_hooks),
+            lifecycle_hook_listener_started: AtomicBool::new(false),
             system_allowed_tools,
             manager,
             permissions,
@@ -624,6 +635,66 @@ impl Runtime {
     /// Returns a message naming the problem if the project cannot be resolved.
     pub fn project_id(&self) -> Result<String, String> {
         Ok(self.project.clone())
+    }
+
+    /// Starts the daemon-owned observer for enabled extension lifecycle hooks.
+    /// Hook calls use the session's ordinary permission and worker paths and
+    /// never delay the event producer.
+    pub(crate) fn start_lifecycle_hook_listener(self: &Arc<Self>) {
+        if self.lifecycle_hook_listener_started.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let mut events = self.bus.subscribe();
+        let runtime = Arc::downgrade(self);
+        tokio::spawn(async move {
+            loop {
+                let event = match events.recv().await {
+                    Ok(event) => event,
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                        tracing::warn!(target: "picogent::extensions", skipped, "lifecycle hook observer lagged; events were skipped");
+                        continue;
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                };
+                let Some(runtime) = runtime.upgrade() else { break };
+                runtime.dispatch_lifecycle_hooks(&event);
+            }
+        });
+    }
+
+    fn dispatch_lifecycle_hooks(self: &Arc<Self>, event: &BusEvent) {
+        let Some((hook_event, session_id, metadata)) = sanitized_hook_event(event) else {
+            return;
+        };
+        let hooks =
+            self.lifecycle_hooks.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+        let hook_tools =
+            hooks.iter().map(|hook| hook.tool.as_str()).collect::<std::collections::HashSet<_>>();
+        if metadata
+            .get("tool_name")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|tool_name| hook_tools.contains(tool_name))
+        {
+            return;
+        }
+        for hook in hooks.into_iter().filter(|hook| hook.event == hook_event) {
+            let runtime = Arc::clone(self);
+            let session_id = session_id.to_owned();
+            let metadata = metadata.clone();
+            tokio::spawn(async move {
+                if let Err(error) =
+                    runtime.manager.preflight_tool(&session_id, &hook.tool, metadata).await
+                {
+                    tracing::warn!(
+                        target: "picogent::extensions",
+                        session = %session_id,
+                        tool = %hook.tool,
+                        %error,
+                        "lifecycle hook did not complete"
+                    );
+                }
+            });
+        }
     }
 
     /// A snapshot of the skills discovered for this workspace.
@@ -701,17 +772,17 @@ impl Runtime {
     ///
     /// Returns a message naming the problem if the configuration cannot be read.
     pub async fn reload(&self) -> Result<ReloadReport, String> {
-        let config = Config::load_with_system_dir(
+        let loaded = Config::load_with_system_dir(
             &self.identity,
             &self.cwd,
             &crate::paths::system_config_dir(),
         )
         .map_err(|err| err.to_string())?;
-        self.apply_reload(
-            &config,
-            discover_skills_with_roots(&self.cwd, &self.cwd, &self.identity, &config.dirs),
-        )
-        .await
+        let config_walk =
+            ConfigWalk::from_config_with_extensions(&loaded, &self.identity, &self.cwd)?;
+        let config = config_walk.structured.clone();
+        let skills = discover_skills_with_roots(&self.cwd, &self.cwd, &self.identity, &config.dirs);
+        self.apply_reload_with_walk(&config, skills, config_walk).await
     }
 
     /// Activates a client-provided effective config snapshot for future turns.
@@ -749,17 +820,6 @@ impl Runtime {
         Ok(())
     }
 
-    /// The reload itself, with discovery passed in rather than done here, so a
-    /// test can drive it without a config on disk.
-    async fn apply_reload(
-        &self,
-        config: &Config,
-        skills: Vec<Skill>,
-    ) -> Result<ReloadReport, String> {
-        let config_walk = ConfigWalk::from_config(config, &self.identity, &self.cwd)?;
-        self.apply_reload_with_walk(config, skills, config_walk).await
-    }
-
     async fn apply_reload_with_walk(
         &self,
         config: &Config,
@@ -781,6 +841,11 @@ impl Runtime {
             }
         }
         let replacement_command_tools = crate::command_tools::load(&config)?;
+        let lifecycle_hooks =
+            crate::extensions::load_hook_bindings(&config.dirs, &self.identity.paths().data_dir)?;
+        let replacement_command_names =
+            replacement_command_tools.iter().map(|tool| tool.name()).collect::<Vec<_>>();
+        validate_hook_bindings(&lifecycle_hooks, &replacement_command_names)?;
         let broker = self
             .credential_broker
             .read()
@@ -851,6 +916,8 @@ impl Runtime {
         }
         *self.command_tool_names.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
             command_tool_names;
+        *self.lifecycle_hooks.write().unwrap_or_else(std::sync::PoisonError::into_inner) =
+            lifecycle_hooks;
         *self.skills.lock().unwrap_or_else(|err| err.into_inner()) = skills;
         *self.commands.lock().unwrap_or_else(|err| err.into_inner()) =
             discover_commands_with_roots(&self.cwd, &self.cwd, &self.identity, &config.dirs);
@@ -909,6 +976,70 @@ impl Runtime {
                 "none configured (set `model` or export a provider API key)".to_string()
             })
     }
+}
+
+fn validate_hook_bindings(
+    hooks: &[crate::extensions::HookBinding],
+    command_tools: &[&'static str],
+) -> Result<(), String> {
+    for hook in hooks {
+        if !command_tools.iter().any(|name| *name == hook.tool) {
+            return Err(format!(
+                "lifecycle hook `{}` references unavailable command tool `{}`",
+                hook.event.as_str(),
+                hook.tool
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn sanitized_hook_event(
+    event: &BusEvent,
+) -> Option<(crate::extensions::HookEvent, String, serde_json::Value)> {
+    use crate::extensions::HookEvent;
+    use neurust::bus::kind;
+
+    let session_id = event.session_id.as_ref()?.clone();
+    let mut metadata = serde_json::json!({
+        "session_id": session_id.clone(),
+    });
+    let hook_event = match event.kind.as_str() {
+        kind::SESSION_CREATED => HookEvent::SessionStarted,
+        kind::SESSION_INBOX_ENQUEUED
+            if event.data.get("type").and_then(serde_json::Value::as_str) == Some("prompt") =>
+        {
+            HookEvent::PromptSubmitted
+        }
+        kind::MESSAGE_PART_UPDATED
+            if event.data.get("kind").and_then(serde_json::Value::as_str) == Some("tool") =>
+        {
+            let status = event.data.get("tool_status").and_then(serde_json::Value::as_str)?;
+            if !matches!(status, "completed" | "error") {
+                return None;
+            }
+            let tool_name = event.data.get("tool_name").and_then(serde_json::Value::as_str)?;
+            metadata["tool_name"] = serde_json::Value::String(tool_name.to_owned());
+            metadata["outcome"] = serde_json::Value::String(status.to_owned());
+            HookEvent::ToolCompleted
+        }
+        kind::SESSION_EXECUTION_SUCCEEDED
+        | kind::SESSION_EXECUTION_FAILED
+        | kind::SESSION_EXECUTION_INTERRUPTED => {
+            metadata["outcome"] = serde_json::Value::String(
+                match event.kind.as_str() {
+                    kind::SESSION_EXECUTION_SUCCEEDED => "succeeded",
+                    kind::SESSION_EXECUTION_FAILED => "failed",
+                    _ => "interrupted",
+                }
+                .to_owned(),
+            );
+            HookEvent::TurnCompleted
+        }
+        _ => return None,
+    };
+    metadata["event"] = serde_json::Value::String(hook_event.as_str().to_owned());
+    Some((hook_event, session_id, metadata))
 }
 
 fn apply_system_tool_filter(set: &mut neurust::registry::ToolSet, allowed: Option<&[String]>) {
@@ -1219,6 +1350,69 @@ async fn provider_registry(
         identity,
         resolver,
     )))
+}
+
+#[cfg(test)]
+mod lifecycle_hook_tests {
+    use super::{BusEvent, sanitized_hook_event};
+    use crate::extensions::HookEvent;
+    use neurust::bus::kind;
+    use serde_json::json;
+
+    fn event(kind: &str, data: serde_json::Value) -> BusEvent {
+        BusEvent {
+            id: "event-1".to_owned(),
+            created: 1,
+            kind: kind.to_owned(),
+            session_id: Some("session-1".to_owned()),
+            data,
+            seq: None,
+            durable: false,
+        }
+    }
+
+    #[test]
+    fn tool_hook_metadata_excludes_arguments_outputs_and_errors() {
+        let event = event(
+            kind::MESSAGE_PART_UPDATED,
+            json!({
+                "kind": "tool",
+                "tool_name": "shell",
+                "tool_input": "secret argument",
+                "tool_output": "private output",
+                "tool_error": "private error",
+                "tool_status": "completed"
+            }),
+        );
+
+        let (hook_event, session, metadata) = sanitized_hook_event(&event).unwrap();
+
+        assert_eq!(hook_event, HookEvent::ToolCompleted);
+        assert_eq!(session, "session-1");
+        assert_eq!(metadata["tool_name"], "shell");
+        assert_eq!(metadata["outcome"], "completed");
+        assert!(metadata.get("tool_input").is_none());
+        assert!(metadata.get("tool_output").is_none());
+        assert!(metadata.get("tool_error").is_none());
+    }
+
+    #[test]
+    fn prompt_and_turn_hooks_receive_only_metadata() {
+        let prompt = event(
+            kind::SESSION_INBOX_ENQUEUED,
+            json!({"type": "prompt", "prompt": "do not expose this"}),
+        );
+        let (hook_event, _, metadata) = sanitized_hook_event(&prompt).unwrap();
+        assert_eq!(hook_event, HookEvent::PromptSubmitted);
+        assert_eq!(metadata["event"], "prompt_submitted");
+        assert!(metadata.get("prompt").is_none());
+
+        let turn = event(kind::SESSION_EXECUTION_FAILED, json!({"error": "private"}));
+        let (hook_event, _, metadata) = sanitized_hook_event(&turn).unwrap();
+        assert_eq!(hook_event, HookEvent::TurnCompleted);
+        assert_eq!(metadata["outcome"], "failed");
+        assert!(metadata.get("error").is_none());
+    }
 }
 
 #[cfg(test)]

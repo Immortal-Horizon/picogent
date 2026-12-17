@@ -280,6 +280,36 @@ impl ConfigWalk {
         Self::from_config_with_system_dir(config, identity, cwd, &crate::paths::system_config_dir())
     }
 
+    /// Builds the daemon's normal config view and adds explicitly enabled
+    /// extension resources to its bounded, materialized search roots.
+    pub fn from_config_with_extensions(
+        config: &neurust::config::Config,
+        identity: &neurust::Identity,
+        cwd: &Path,
+    ) -> Result<Self, String> {
+        Self::from_config_with_extensions_and_system_dir(
+            config,
+            identity,
+            cwd,
+            &crate::paths::system_config_dir(),
+        )
+    }
+
+    fn from_config_with_extensions_and_system_dir(
+        config: &neurust::config::Config,
+        identity: &neurust::Identity,
+        cwd: &Path,
+        system_dir: &Path,
+    ) -> Result<Self, String> {
+        let mut walk = Self::from_config_with_system_dir(config, identity, cwd, system_dir)?;
+        let assets = collect_enabled_extension_assets(identity, cwd)?;
+        if !assets.is_empty() {
+            let asset_dir = materialize_client_config_assets(identity, cwd, &assets)?;
+            walk.structured.dirs = runtime_config_dirs(identity, cwd, &asset_dir);
+        }
+        Ok(walk)
+    }
+
     /// Loads the per-user and workspace/project layers in the client process,
     /// then sends only the bounded, redacted effective snapshot to the daemon.
     /// Administrator policy is deliberately excluded and must be loaded by
@@ -1056,6 +1086,20 @@ fn collect_enabled_extension_assets(
                 for member in &bundle.manifest.command_tools {
                     assets.push(bundle_asset(&bundle, member, BundleAssetKind::CommandTool)?);
                 }
+                for (index, hook) in bundle.manifest.hooks.iter().enumerate() {
+                    let binding = crate::extensions::HookBinding {
+                        event: hook.event,
+                        tool: format!("command_{}-{}", installed.id, hook.tool),
+                    };
+                    let contents = toml::to_string(&binding).map_err(|error| {
+                        format!("cannot encode extension hook for `{}`: {error}", installed.id)
+                    })?;
+                    assets.push(ConfigSnapshotAsset {
+                        path: PathBuf::from("hooks")
+                            .join(format!("{}__{index}.toml", installed.id)),
+                        contents,
+                    });
+                }
             }
             // Workspace-local bundles override same-ID per-user bundles only
             // in this workspace, including when locally disabled. Bundle
@@ -1143,7 +1187,12 @@ fn bundle_asset(
             path
         }
         BundleAssetKind::CommandTool => {
-            let file_name = components.join("__");
+            use sha2::Digest;
+
+            let member_key = components.join("/");
+            let digest = sha2::Sha256::digest(member_key.as_bytes());
+            let file_name =
+                digest[..16].iter().map(|byte| format!("{byte:02x}")).collect::<String>();
             let mut tool: toml::Value = toml::from_str(&contents)
                 .map_err(|error| format!("invalid command tool {}: {error}", member.display()))?;
             let table = tool.as_table_mut().ok_or_else(|| {
@@ -1165,7 +1214,7 @@ fn bundle_asset(
                 format!("cannot encode command tool {}: {error}", member.display())
             })?;
             return Ok(ConfigSnapshotAsset {
-                path: PathBuf::from("command_tools").join(format!("{id}__{file_name}")),
+                path: PathBuf::from("command_tools").join(format!("{id}__{file_name}.toml")),
                 contents,
             });
         }
@@ -1225,7 +1274,7 @@ fn collect_markdown_files(
 
 fn validate_config_asset_path(path: &Path) -> Result<(), String> {
     if path.is_absolute()
-        || path.extension().is_none_or(|extension| extension != "md")
+        || path.extension().is_none_or(|extension| extension != "md" && extension != "toml")
         || path.components().any(|component| !matches!(component, std::path::Component::Normal(_)))
     {
         return Err(format!("invalid user config asset path: {}", path.display()));
@@ -1248,9 +1297,11 @@ fn materialize_client_config_assets(
         hasher.update(asset.contents.as_bytes());
         hasher.update([0]);
     }
-    let version = hasher.finalize().iter().map(|byte| format!("{byte:02x}")).collect::<String>();
+    let version =
+        hasher.finalize().iter().take(16).map(|byte| format!("{byte:02x}")).collect::<String>();
     let workspace_hash = sha2::Sha256::digest(workspace.to_string_lossy().as_bytes())
         .iter()
+        .take(16)
         .map(|byte| format!("{byte:02x}"))
         .collect::<String>();
     let root = identity
@@ -1373,8 +1424,18 @@ fn validate_client_snapshot_assets(
             matches!(component, std::path::Component::Normal(name) if name.to_str().is_some_and(|name| ["agent", "agents", "mode", "modes"].contains(&name)))
         });
         let is_extension_resource = asset.path.components().next().is_some_and(|component| {
-            matches!(component, std::path::Component::Normal(name) if name.to_str().is_some_and(|name| ["skills", "commands", "command_tools"].contains(&name)))
+            matches!(component, std::path::Component::Normal(name) if name.to_str().is_some_and(|name| ["skills", "commands", "command_tools", "hooks"].contains(&name)))
         });
+        let is_toml_resource = asset.path.components().next().is_some_and(|component| {
+            matches!(component, std::path::Component::Normal(name) if name.to_str().is_some_and(|name| ["command_tools", "hooks"].contains(&name)))
+        });
+        let expected_extension = if is_toml_resource { "toml" } else { "md" };
+        if asset.path.extension().is_none_or(|extension| extension != expected_extension) {
+            return Err(format!(
+                "user config asset has an invalid extension for its resource type: {}",
+                asset.path.display()
+            ));
+        }
         let is_instruction_asset = instruction_entries.iter().any(|entry| {
             let configured = Path::new(entry);
             let configured = if configured.is_absolute() {
@@ -2362,6 +2423,92 @@ mod tests {
                 .assets
                 .iter()
                 .any(|asset| asset.path == Path::new("agents/review-kit__reviewer.md"))
+        );
+    }
+
+    #[test]
+    fn direct_daemon_config_materializes_enabled_user_extensions() {
+        let root = tempfile::tempdir().unwrap();
+        let config_dir = root.path().join("config");
+        let data_dir = root.path().join("data");
+        let workspace = root.path().join("workspace");
+        let system_dir = root.path().join("system");
+        std::fs::create_dir_all(&config_dir).unwrap();
+        std::fs::create_dir_all(&workspace).unwrap();
+        let identity = neurust::identity::Identity::new(
+            "picogent",
+            env!("CARGO_PKG_VERSION"),
+            neurust::identity::Paths {
+                home: root.path().to_path_buf(),
+                config_dir,
+                data_dir: data_dir.clone(),
+                state_dir: root.path().join("state"),
+                cache_dir: root.path().join("cache"),
+                database: data_dir.join("picogent.db"),
+            },
+        );
+        let source = root.path().join("bundle");
+        std::fs::create_dir_all(source.join("agents")).unwrap();
+        std::fs::write(
+            source.join(crate::extensions::MANIFEST_FILE),
+            "id = 'review-kit'\nversion = '1'\ndescription = 'Review helpers'\nagents = ['agents/reviewer.md']\ncommand_tools = ['command_tools/notify.toml']\n[[hooks]]\nevent = 'turn_completed'\ntool = 'notify'\n",
+        )
+        .unwrap();
+        std::fs::write(source.join("agents/reviewer.md"), "Review from the enabled bundle.")
+            .unwrap();
+        std::fs::create_dir_all(source.join("command_tools")).unwrap();
+        std::fs::write(
+            source.join("command_tools/notify.toml"),
+            "id = 'notify'\ndescription = 'Notify about a completed turn'\nexecutable = '/bin/true'\ninput_schema = { type = 'object' }\n",
+        )
+        .unwrap();
+        let store = data_dir.join("extensions");
+        crate::extensions::install_local(&source, &store).unwrap();
+        crate::extensions::enable_installed(&store, "review-kit").unwrap();
+        let config: neurust::config::Config = toml::from_str("").unwrap();
+
+        let walk = ConfigWalk::from_config_with_extensions_and_system_dir(
+            &config,
+            &identity,
+            &workspace,
+            &system_dir,
+        )
+        .unwrap();
+
+        let asset_dir = walk
+            .structured
+            .dirs
+            .iter()
+            .find(|directory| {
+                directory.components().any(|component| {
+                    matches!(component, std::path::Component::Normal(name) if name == "workspace-config-assets")
+                })
+            })
+            .expect("enabled extension assets should be a runtime config root");
+        assert_eq!(
+            std::fs::read_to_string(asset_dir.join("agents/review-kit__reviewer.md")).unwrap(),
+            "Review from the enabled bundle."
+        );
+        let hook: crate::extensions::HookBinding = toml::from_str(
+            &std::fs::read_to_string(asset_dir.join("hooks/review-kit__0.toml")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(hook.tool, "command_review-kit-notify");
+        assert_eq!(
+            crate::extensions::load_hook_bindings(
+                &walk.structured.dirs,
+                &identity.paths().data_dir,
+            )
+            .unwrap(),
+            vec![hook]
+        );
+        let command_tools = std::fs::read_dir(asset_dir.join("command_tools"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect::<Vec<_>>();
+        assert_eq!(command_tools.len(), 1);
+        assert!(
+            command_tools[0].file_name().unwrap().to_string_lossy().starts_with("review-kit__")
         );
     }
 

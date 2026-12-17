@@ -1433,6 +1433,7 @@ impl DaemonState {
         if self.owner_uid.is_some() {
             runtime.set_credential_broker(credential_broker)?;
         }
+        runtime.start_lifecycle_hook_listener();
         Ok(Arc::clone(runtime))
     }
 
