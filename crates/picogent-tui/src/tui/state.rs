@@ -4219,6 +4219,7 @@ impl App {
             "/reload" => self.reload(runtime, tokio),
             "/agents" => self.agents(runtime, tokio, argument),
             "/model" => self.model(runtime, tokio, argument),
+            "/models" => self.models(argument),
             "/compact" => self.compact(runtime, tokio),
             "/delete" => self.delete(runtime, argument),
             "/queue" => self.queue(runtime, tokio),
@@ -5936,6 +5937,51 @@ impl App {
         self.push_row(Row::Notice { text });
     }
 
+    /// `/models [query]` — search the bundled catalog without changing the session.
+    fn models(&mut self, query: &str) {
+        let catalog = neurust::catalog::Catalog::bundled();
+        let all = catalog.all_models();
+        let matches = all
+            .iter()
+            .filter(|(provider, model)| model_catalog_matches(provider, model, query))
+            .collect::<Vec<_>>();
+        let current = self.open_session().and_then(|session| session.model_ref.as_deref());
+        let mut text = if query.trim().is_empty() {
+            format!("{} model(s) in the catalog", matches.len())
+        } else {
+            format!("{} model(s) match `{}`", matches.len(), query.trim())
+        };
+        for (provider, model) in matches.iter().take(30) {
+            let id = format!("{}/{}", provider.id, model.id);
+            let marker = if Some(id.as_str()) == current { "*" } else { " " };
+            write!(text, "\n{marker} {id}").ok();
+            let mut features = Vec::new();
+            if model.tools {
+                features.push("tools");
+            }
+            if model.attachment {
+                features.push("images");
+            }
+            if model.reasoning {
+                features.push("reasoning");
+            }
+            if let Some(context) = model.limit.and_then(|limit| limit.ctx) {
+                write!(text, " · {}K context", context / 1024).ok();
+            }
+            if !features.is_empty() {
+                write!(text, " · {}", features.join(", ")).ok();
+            }
+        }
+        if matches.len() > 30 {
+            write!(text, "\n… and {} more; refine the query", matches.len() - 30).ok();
+        }
+        if matches.is_empty() {
+            text.push_str("\nTry a provider, model id, or capability word such as tools, images, or reasoning.");
+        }
+        text.push_str("\n/model <provider/model> to switch");
+        self.push_row(Row::Notice { text });
+    }
+
     fn switch_agent(
         &mut self,
         runtime: &UiRuntime,
@@ -6955,6 +7001,27 @@ fn format_diagnostic(diagnostic: &CheckDiagnostic) -> String {
     format!("{severity} {code}{location} · {}", single_line_detail(&diagnostic.message, 512))
 }
 
+fn model_catalog_matches(
+    provider: &neurust::catalog::ProviderEntry,
+    model: &neurust::catalog::ModelEntry,
+    query: &str,
+) -> bool {
+    let mut searchable = format!(
+        "{} {} {} {} {} {}",
+        provider.id,
+        provider.name,
+        model.id,
+        model.name,
+        if model.tools { "tools" } else { "" },
+        if model.attachment { "images attachments" } else { "" },
+    )
+    .to_lowercase();
+    if model.reasoning {
+        searchable.push_str(" reasoning");
+    }
+    query.split_whitespace().all(|term| searchable.contains(&term.to_lowercase()))
+}
+
 fn status_text(status: Option<neurust_store::ToolStatus>) -> String {
     match status {
         Some(neurust_store::ToolStatus::Pending) => "pending",
@@ -7142,5 +7209,33 @@ mod mcp_status_tests {
     #[test]
     fn status_text_strips_controls_and_bounds_untrusted_names() {
         assert_eq!(App::mcp_status_text("docs\u{1b}[31msearch", 9), "docs[31ms");
+    }
+}
+
+#[cfg(test)]
+mod model_catalog_tests {
+    use super::model_catalog_matches;
+
+    #[test]
+    fn catalog_search_matches_provider_model_and_capabilities_case_insensitively() {
+        let provider = neurust::catalog::ProviderEntry {
+            id: "example-cloud".into(),
+            name: "Example Cloud".into(),
+            api: "openai-compatible".into(),
+            env: Vec::new(),
+            models: Vec::new(),
+        };
+        let model = neurust::catalog::ModelEntry {
+            id: "vision-reasoner".into(),
+            name: "Vision Reasoner".into(),
+            tools: true,
+            reasoning: true,
+            attachment: true,
+            ..Default::default()
+        };
+
+        assert!(model_catalog_matches(&provider, &model, "EXAMPLE vision"));
+        assert!(model_catalog_matches(&provider, &model, "tools images reasoning"));
+        assert!(!model_catalog_matches(&provider, &model, "audio"));
     }
 }
