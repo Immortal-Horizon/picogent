@@ -30,6 +30,7 @@ ignore.workspace = true
 jsonschema.workspace = true
 keyring.workspace = true
 serde.workspace = true
+serde-saphyr.workspace = true
 serde_json.workspace = true
 reqwest.workspace = true
 sha2.workspace = true

@@ -1171,7 +1171,8 @@ fn bundle_asset(
             for component in components.iter().skip(2) {
                 path.push(component);
             }
-            path
+            let contents = namespace_skill_name(&contents, id)?;
+            return Ok(ConfigSnapshotAsset { path, contents });
         }
         BundleAssetKind::Command => {
             if components.len() < 2 {
@@ -1220,6 +1221,56 @@ fn bundle_asset(
         }
     };
     Ok(ConfigSnapshotAsset { path, contents })
+}
+
+fn namespace_skill_name(contents: &str, bundle_id: &str) -> Result<String, String> {
+    let parsed = neurust::config::markdown::parse_skill(contents);
+    let name = format!("{bundle_id}__");
+    match parsed.data {
+        neurust::config::markdown::FrontmatterData::Toml(mut metadata) => {
+            let Some(table) = metadata.as_table_mut() else {
+                return Err("extension skill frontmatter must be a TOML table".into());
+            };
+            let Some(value) = table.get_mut("name") else {
+                return Ok(contents.to_owned());
+            };
+            let Some(skill_name) = value.as_str() else {
+                return Err("extension skill frontmatter name must be a string".into());
+            };
+            if !skill_name.starts_with(&name) {
+                *value = toml::Value::String(format!("{name}{skill_name}"));
+            }
+            let metadata = toml::to_string(&metadata).map_err(|error| {
+                format!("cannot encode namespaced extension skill metadata: {error}")
+            })?;
+            Ok(format!("+++\n{metadata}+++\n{}", parsed.body))
+        }
+        neurust::config::markdown::FrontmatterData::Yaml(metadata) => {
+            let mut metadata: serde_json::Value =
+                neurust::config::markdown::FrontmatterData::Yaml(metadata)
+                    .deserialize()
+                    .map_err(|error| format!("invalid extension skill metadata: {error}"))?;
+            let Some(table) = metadata.as_object_mut() else {
+                return Err("extension skill frontmatter must be a YAML mapping".into());
+            };
+            let Some(value) = table.get_mut("name") else {
+                return Ok(contents.to_owned());
+            };
+            let Some(skill_name) = value.as_str() else {
+                return Err("extension skill frontmatter name must be a string".into());
+            };
+            if !skill_name.starts_with(&name) {
+                *value = serde_json::Value::String(format!("{name}{skill_name}"));
+            }
+            let metadata = serde_saphyr::to_string(&metadata).map_err(|error| {
+                format!("cannot encode namespaced extension skill metadata: {error}")
+            })?;
+            Ok(format!("---\n{metadata}---\n{}", parsed.body))
+        }
+        neurust::config::markdown::FrontmatterData::Invalid(error) => {
+            Err(format!("cannot namespace extension skill with invalid frontmatter: {error}"))
+        }
+    }
 }
 
 fn collect_markdown_files(
@@ -2424,6 +2475,35 @@ mod tests {
                 .iter()
                 .any(|asset| asset.path == Path::new("agents/review-kit__reviewer.md"))
         );
+    }
+
+    #[test]
+    fn extension_skill_metadata_names_keep_the_bundle_prefix_in_toml_and_yaml() {
+        let cases = [
+            (
+                "+++\nname = 'reviewer'\ndescription = 'Review code'\n+++\n\nUse the review process.",
+                "review-kit__reviewer",
+                "Use the review process.",
+            ),
+            (
+                "---\nname: reviewer\ndescription: Review code\nlicense: MIT\n---\n\nUse the review process.",
+                "review-kit__reviewer",
+                "Use the review process.",
+            ),
+        ];
+
+        for (source, expected_name, expected_body) in cases {
+            let namespaced = namespace_skill_name(source, "review-kit").unwrap();
+            let parsed = neurust::config::markdown::parse_skill(&namespaced);
+            let metadata: neurust::skill::SkillMeta = parsed.data.deserialize().unwrap();
+            assert_eq!(metadata.name.as_deref(), Some(expected_name));
+            assert_eq!(parsed.body.trim(), expected_body);
+            assert_eq!(namespace_skill_name(&namespaced, "review-kit").unwrap(), namespaced);
+            if namespaced.starts_with("---") {
+                let values: serde_json::Value = parsed.data.deserialize().unwrap();
+                assert_eq!(values["license"], "MIT");
+            }
+        }
     }
 
     #[test]
