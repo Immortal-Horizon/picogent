@@ -2726,6 +2726,31 @@ where
                     Err(error) => ("error", serde_json::json!({"error": error})),
                 }
             }
+            "session.tasks.get" | "session.tasks.set" => {
+                let result = match (
+                    request.workspace.as_deref(),
+                    request.mode.as_deref(),
+                    request.session.as_deref(),
+                ) {
+                    (Some(workspace), Some(mode), Some(session_id)) => {
+                        session_tasks_in_daemon(
+                            &state,
+                            workspace,
+                            mode,
+                            session_id,
+                            (request.operation == "session.tasks.set").then_some(request.data),
+                        )
+                        .await
+                    }
+                    _ => {
+                        Err(format!("{} requires workspace, mode, and session", request.operation))
+                    }
+                };
+                match result {
+                    Ok(data) => ("ok", data),
+                    Err(error) => ("error", serde_json::json!({"error": error})),
+                }
+            }
             "session.shell_egress.get" => {
                 let result = match (
                     request.workspace.as_deref(),
@@ -4082,6 +4107,43 @@ async fn session_plan_in_daemon(
             serde_json::to_value(plan).map_err(|error| error.to_string())
         }
         None => Ok(serde_json::Value::Null),
+    }
+}
+
+async fn session_tasks_in_daemon(
+    state: &DaemonState,
+    workspace: &str,
+    mode: &str,
+    session_id: &str,
+    update: Option<serde_json::Value>,
+) -> Result<serde_json::Value, String> {
+    let runtime = state.runtime(workspace, mode).await?;
+    let session = session_in_workspace(&runtime, session_id)?;
+    let key = crate::coding_tasks::key(&runtime.project, &session.id);
+    if let Some(data) = update {
+        let tasks: crate::coding_tasks::TaskList = serde_json::from_value(data)
+            .map_err(|error| format!("invalid session tasks: {error}"))?;
+        tasks.validate()?;
+        let value = serde_json::to_string(&tasks).map_err(|error| error.to_string())?;
+        runtime
+            .store
+            .set_kv(&key, &value)
+            .map_err(|error| format!("could not save session tasks: {error}"))?;
+        return serde_json::to_value(tasks).map_err(|error| error.to_string());
+    }
+    let value = runtime
+        .store
+        .get_kv(&key)
+        .map_err(|error| format!("could not load session tasks: {error}"))?;
+    match value {
+        Some(value) => {
+            let tasks: crate::coding_tasks::TaskList = serde_json::from_str(&value)
+                .map_err(|error| format!("stored session tasks are invalid: {error}"))?;
+            tasks.validate()?;
+            serde_json::to_value(tasks).map_err(|error| error.to_string())
+        }
+        None => serde_json::to_value(crate::coding_tasks::TaskList::default())
+            .map_err(|error| error.to_string()),
     }
 }
 
@@ -6479,6 +6541,24 @@ mod tests {
                 .await
                 .expect("load plan"),
             serde_json::to_value(&plan).unwrap()
+        );
+        let mut tasks = crate::coding_tasks::TaskList::default();
+        let first = tasks.add("inspect the change", Vec::new()).expect("add task");
+        tasks.add("implement it", vec![first]).expect("add dependent task");
+        session_tasks_in_daemon(
+            &state,
+            &workspace_path,
+            "terminal",
+            &session.id,
+            Some(serde_json::to_value(&tasks).unwrap()),
+        )
+        .await
+        .expect("save tasks");
+        assert_eq!(
+            session_tasks_in_daemon(&state, &workspace_path, "terminal", &session.id, None)
+                .await
+                .expect("load tasks"),
+            serde_json::to_value(&tasks).unwrap()
         );
         assert!(
             session_plan_in_daemon(
@@ -8910,6 +8990,51 @@ pub async fn set_session_plan(
     )
     .await?;
     successful_data(response, "session.plan.set").map(|_| ())
+}
+
+/// Read durable coding tasks attached to a session.
+pub async fn session_tasks(
+    workspace: &std::path::Path,
+    mode: &str,
+    session_id: &str,
+) -> Result<crate::coding_tasks::TaskList, String> {
+    let response = request(
+        "session.tasks.get",
+        Some(&workspace.to_string_lossy()),
+        Some(mode),
+        None,
+        Some(session_id),
+        None,
+        serde_json::Value::Null,
+    )
+    .await?;
+    let value = successful_data(response, "session.tasks.get")?;
+    let tasks: crate::coding_tasks::TaskList = serde_json::from_value(value)
+        .map_err(|error| format!("invalid session tasks response: {error}"))?;
+    tasks.validate()?;
+    Ok(tasks)
+}
+
+/// Save a session's durable coding tasks.
+pub async fn set_session_tasks(
+    workspace: &std::path::Path,
+    mode: &str,
+    session_id: &str,
+    tasks: &crate::coding_tasks::TaskList,
+) -> Result<(), String> {
+    tasks.validate()?;
+    let data = serde_json::to_value(tasks).map_err(|error| error.to_string())?;
+    let response = request(
+        "session.tasks.set",
+        Some(&workspace.to_string_lossy()),
+        Some(mode),
+        None,
+        Some(session_id),
+        None,
+        data,
+    )
+    .await?;
+    successful_data(response, "session.tasks.set").map(|_| ())
 }
 
 /// Read the session's interactive shell destination list.

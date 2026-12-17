@@ -2063,6 +2063,7 @@ pub fn palette_entries() -> Vec<(&'static str, &'static str)> {
         ("/jobs", "watch a background command's output"),
         ("/skills", "name a skill to use it on the next message"),
         ("/plan", "ask the read-only planning agent, then track checklist progress"),
+        ("/tasks", "manage persistent coding tasks for this session"),
         (
             "/implement",
             "approve the saved plan and send its remaining steps to the implementation agent",

@@ -2745,6 +2745,136 @@ impl App {
         }
     }
 
+    fn coding_tasks(
+        &mut self,
+        runtime: &UiRuntime,
+        tokio: &tokio::runtime::Handle,
+        argument: &str,
+    ) {
+        let Some(session_id) = self.session_id.clone() else {
+            self.push_row(Row::Notice { text: "open a session before managing tasks".into() });
+            return;
+        };
+        let mut words = argument.splitn(2, char::is_whitespace);
+        let action = words.next().unwrap_or_default();
+        let detail = words.next().unwrap_or_default().trim();
+        let mut tasks = match tokio.block_on(crate::daemon::session_tasks(
+            &runtime.cwd,
+            "terminal",
+            &session_id,
+        )) {
+            Ok(tasks) => tasks,
+            Err(error) => {
+                self.push_row(Row::Notice {
+                    text: format!("could not load session tasks: {error}"),
+                });
+                return;
+            }
+        };
+        let result = match action {
+            "" | "list" => Ok(None),
+            "add" => {
+                let (text, dependencies) = if let Some((text, dependency_list)) =
+                    detail.split_once(" --depends ")
+                {
+                    let parsed = dependency_list
+                        .split(',')
+                        .map(str::trim)
+                        .map(str::parse::<u64>)
+                        .collect::<Result<Vec<_>, _>>();
+                    match parsed {
+                        Ok(dependencies) => (text.trim(), dependencies),
+                        Err(_) => {
+                            self.push_row(Row::Notice {
+                                text: "task dependencies must be comma-separated task IDs".into(),
+                            });
+                            return;
+                        }
+                    }
+                } else {
+                    (detail, Vec::new())
+                };
+                if text.is_empty() {
+                    self.push_row(Row::Notice {
+                        text: "usage: /tasks add <text> [--depends ID,ID]".into(),
+                    });
+                    return;
+                }
+                tasks.add(text, dependencies).map(Some)
+            }
+            "done" | "reopen" => match detail.parse::<u64>() {
+                Ok(id) => tasks.set_complete(id, action == "done").map(|()| Some(id)),
+                Err(_) => {
+                    self.push_row(Row::Notice { text: format!("usage: /tasks {action} <id>") });
+                    return;
+                }
+            },
+            "remove" => match detail.parse::<u64>() {
+                Ok(id) => tasks.remove(id).map(|()| Some(id)),
+                Err(_) => {
+                    self.push_row(Row::Notice { text: "usage: /tasks remove <id>".into() });
+                    return;
+                }
+            },
+            _ => {
+                self.push_row(Row::Notice {
+                    text: "usage: /tasks [list|add|done|reopen|remove]".into(),
+                });
+                return;
+            }
+        };
+        match result {
+            Ok(Some(id)) => match tokio.block_on(crate::daemon::set_session_tasks(
+                &runtime.cwd,
+                "terminal",
+                &session_id,
+                &tasks,
+            )) {
+                Ok(()) => self.push_row(Row::Notice {
+                    text: format!("task {id} updated · /tasks to review"),
+                }),
+                Err(error) => self.push_row(Row::Notice {
+                    text: format!("could not save session tasks: {error}"),
+                }),
+            },
+            Ok(None) => {
+                if tasks.tasks.is_empty() {
+                    self.push_row(Row::Notice {
+                        text: "no session tasks · use /tasks add <text>".into(),
+                    });
+                } else {
+                    let lines = tasks
+                        .tasks
+                        .iter()
+                        .map(|task| {
+                            let marker = if task.complete { "x" } else { " " };
+                            let dependencies = if task.depends_on.is_empty() {
+                                String::new()
+                            } else {
+                                format!(
+                                    " · depends on {}",
+                                    task.depends_on
+                                        .iter()
+                                        .map(u64::to_string)
+                                        .collect::<Vec<_>>()
+                                        .join(", ")
+                                )
+                            };
+                            format!("  [{}] #{} {}{}", marker, task.id, task.text, dependencies)
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    self.push_row(Row::Notice {
+                        text: format!("session tasks · {} item(s)\n{lines}", tasks.tasks.len()),
+                    });
+                }
+            }
+            Err(error) => {
+                self.push_row(Row::Notice { text: format!("task update failed: {error}") })
+            }
+        }
+    }
+
     /// Closes the session panel.
     pub fn hide_sessions(&mut self) {
         if self.mode.is(ModeKind::Sessions) {
@@ -3446,6 +3576,7 @@ impl App {
             "/sessions" => self.show_sessions(runtime),
             "/tree" => self.show_session_tree(runtime),
             "/search" => self.search_sessions(runtime, tokio, argument),
+            "/tasks" => self.coding_tasks(runtime, tokio, argument),
             "/check" => self.start_check(runtime, tokio, argument),
             "/export" => self.start_export(runtime, tokio, argument),
             "/copy" => self.copy_last_assistant(),
@@ -5564,6 +5695,7 @@ impl App {
     async fn mcp(&mut self, runtime: &UiRuntime) {
         match crate::daemon::workspace_mcp_status(&runtime.cwd).await {
             Ok(status) => {
+                let names = status["servers"].as_array().cloned().unwrap_or_default();
                 let configured =
                     status["configured_servers"].as_array().cloned().unwrap_or_default();
                 let warnings = status["warnings"].as_array().cloned().unwrap_or_default();

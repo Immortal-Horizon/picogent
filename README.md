@@ -860,6 +860,10 @@ when the selected model supports image input.
 | `/context` | Show how much of the context window is used. |
 | `/plan <task>` | Ask the read-only planning agent for a checklist and save it with this session. |
 | `/implement` | Approve the saved plan and send its incomplete steps to the implementation agent. |
+| `/tasks` | List this session's persistent coding tasks. |
+| `/tasks add <text>` | Add a task; use `--depends ID,ID` to record prerequisites. |
+| `/tasks done <id>` / `/tasks reopen <id>` | Change a task's completion state while respecting prerequisites. |
+| `/tasks remove <id>` | Remove a task that no other task depends on. |
 | `/agents` | List agents, or switch with `/agents <name>`. |
 | `/model` | List models, or switch with `/model <id>`. |
 | `/queue` | Show what is waiting to be said. |
@@ -874,6 +878,9 @@ when the selected model supports image input.
 Planning steps may mark prerequisites with `(depends on: 1, 2)`. The plan panel
 shows these links and blocks completion until the referenced steps are marked
 complete.
+
+`/tasks` keeps a separate durable checklist for the current session. Those
+coding tasks are distinct from the daemon's timed scheduled tasks.
 
 The palette filters on both command names and descriptions, and the command it
 highlights is the command it runs. Those two lists used to be different, which
