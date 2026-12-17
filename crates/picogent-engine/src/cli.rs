@@ -224,11 +224,25 @@ pub enum ExtensionCommands {
     /// Validate a local extension bundle without activating it
     Validate { path: PathBuf },
     /// Install a local bundle into the per-user extension store
-    Install { path: PathBuf },
+    Install {
+        path: PathBuf,
+        /// Store this extension in the selected workspace
+        #[arg(long)]
+        local: bool,
+    },
     /// List valid bundles in the per-user extension store
-    List {},
+    List {
+        /// Show extensions installed in the selected workspace
+        #[arg(long)]
+        local: bool,
+    },
     /// Remove a bundle from the per-user extension store
-    Remove { id: String },
+    Remove {
+        id: String,
+        /// Remove this extension from the selected workspace store
+        #[arg(long)]
+        local: bool,
+    },
 }
 
 #[derive(Subcommand, Debug, Clone)]
@@ -442,8 +456,14 @@ mod tests {
             Some(Commands::Extensions { command: ExtensionCommands::Install { .. } })
         ));
         assert!(matches!(
+            Cli::try_parse_from(["picogent", "extensions", "install", "./review-kit", "--local"])
+                .unwrap()
+                .command,
+            Some(Commands::Extensions { command: ExtensionCommands::Install { local: true, .. } })
+        ));
+        assert!(matches!(
             Cli::try_parse_from(["picogent", "extensions", "list"]).unwrap().command,
-            Some(Commands::Extensions { command: ExtensionCommands::List {} })
+            Some(Commands::Extensions { command: ExtensionCommands::List { .. } })
         ));
         assert!(matches!(
             Cli::try_parse_from(["picogent", "extensions", "remove", "review-kit"])

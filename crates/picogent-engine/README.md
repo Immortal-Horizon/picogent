@@ -83,14 +83,17 @@ has the architecture overview and links to the project documentation.
 
 Local extension bundle directories and `.tar.gz`/`.tgz` archives can be checked
 before installation. `install`, `list`, and `remove` manage the per-user bundle
-store under Picogent's data directory. Installation copies validated files but
-does not activate tools or runtime resources:
+store under Picogent's data directory by default. Pass `--local` to use the
+selected workspace's `.picogent/extensions` store. Installation copies
+validated files but does not activate tools or runtime resources:
 
 ```sh
 picogent extensions validate ./review-kit
 picogent extensions install ./review-kit.tar.gz
 picogent extensions list
 picogent extensions remove review-kit
+picogent extensions install ./review-kit --local
+picogent extensions list --local
 ```
 
 The bundle root contains `picogent-extension.toml`. Resource paths are relative

@@ -70,11 +70,13 @@ pub fn dispatch(args: Cli) -> Result<(), String> {
             );
             return Ok(());
         }
-        Some(cli::Commands::Extensions { command: cli::ExtensionCommands::Install { path } }) => {
+        Some(cli::Commands::Extensions {
+            command: cli::ExtensionCommands::Install { path, local },
+        }) => {
             let workspace = args.cwd()?;
             let source = if path.is_absolute() { path.clone() } else { workspace.join(path) };
             let installed =
-                extensions::install_local(&source, &paths::data_dir().join("extensions"))?;
+                extensions::install_local(&source, &extension_store(&workspace, *local)?)?;
             println!(
                 "installed extension {} v{} at {} (not activated)",
                 installed.id,
@@ -83,8 +85,8 @@ pub fn dispatch(args: Cli) -> Result<(), String> {
             );
             return Ok(());
         }
-        Some(cli::Commands::Extensions { command: cli::ExtensionCommands::List {} }) => {
-            let installed = extensions::list_installed(&paths::data_dir().join("extensions"))?;
+        Some(cli::Commands::Extensions { command: cli::ExtensionCommands::List { local } }) => {
+            let installed = extensions::list_installed(&extension_store(&args.cwd()?, *local)?)?;
             if installed.is_empty() {
                 println!("no extensions installed");
             } else {
@@ -94,8 +96,10 @@ pub fn dispatch(args: Cli) -> Result<(), String> {
             }
             return Ok(());
         }
-        Some(cli::Commands::Extensions { command: cli::ExtensionCommands::Remove { id } }) => {
-            extensions::remove_installed(&paths::data_dir().join("extensions"), id)?;
+        Some(cli::Commands::Extensions {
+            command: cli::ExtensionCommands::Remove { id, local },
+        }) => {
+            extensions::remove_installed(&extension_store(&args.cwd()?, *local)?, id)?;
             println!("removed extension {id}");
             return Ok(());
         }
@@ -265,4 +269,33 @@ pub fn dispatch(args: Cli) -> Result<(), String> {
         }
         FrontEnd::Headless(_) => Err("headless command was not routed through the daemon".into()),
     }
+}
+
+fn extension_store(workspace: &std::path::Path, local: bool) -> Result<std::path::PathBuf, String> {
+    if !local {
+        return Ok(paths::data_dir().join("extensions"));
+    }
+    let root = workspace
+        .canonicalize()
+        .map_err(|error| format!("cannot resolve workspace {}: {error}", workspace.display()))?;
+    let store = root.join(".picogent").join("extensions");
+    for path in [root.join(".picogent"), store.clone()] {
+        match std::fs::symlink_metadata(&path) {
+            Ok(metadata) if metadata.file_type().is_dir() => {}
+            Ok(_) => {
+                return Err(format!(
+                    "workspace extension store component must be a real directory: {}",
+                    path.display()
+                ));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(format!(
+                    "cannot inspect workspace extension store {}: {error}",
+                    path.display()
+                ));
+            }
+        }
+    }
+    Ok(store)
 }
