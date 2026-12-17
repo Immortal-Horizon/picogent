@@ -1,15 +1,22 @@
-//! Workspace files and images attached to a prompt.
+//! Workspace files, images, and bounded PDF text attached to a prompt.
 
 use base64::Engine;
 use neurust::session::{Attachment, AttachmentKind};
+use std::io::Read;
 use std::path::Path;
 
 pub const MAX_TEXT_FILE_BYTES: u64 = 512 * 1024;
 pub const MAX_IMAGE_BYTES: usize = 12 * 1024 * 1024;
+pub const MAX_PDF_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_ATTACHMENTS: usize = 8;
 pub const MAX_TOTAL_ATTACHMENT_BYTES: usize = 24 * 1024 * 1024;
 pub const MAX_DIRECTORY_FILES: usize = 500;
 pub const MAX_DIRECTORY_LISTING_BYTES: usize = 64 * 1024;
+const MAX_PDF_PAGES: usize = 200;
+const MAX_PDF_PAGE_DECOMPRESSED_BYTES: usize = 1024 * 1024;
+const MAX_PDF_DOCUMENT_DECOMPRESSED_BYTES: usize = 8 * 1024 * 1024;
+const MAX_PDF_TEXT_BYTES: usize = 512 * 1024;
+const MAX_RAW_ATTACHMENT_BYTES: usize = MAX_IMAGE_BYTES;
 const MAX_PREVIEW_CHARS: usize = 8 * 1024;
 const MAX_PREVIEW_CHARS_PER_ATTACHMENT: usize = 2 * 1024;
 type FileReference<'a> = (&'a str, Option<(usize, usize)>);
@@ -103,8 +110,7 @@ pub fn resolve_mentions(
         if !canonical_path.is_file() {
             return Err(format!("`@{{{reference}}}` is not a file or directory"));
         }
-        let bytes = std::fs::read(&canonical_path)
-            .map_err(|error| format!("could not read `@{{{reference}}}`: {error}"))?;
+        let bytes = read_bounded(&canonical_path, MAX_RAW_ATTACHMENT_BYTES, reference)?;
         if let Some(mime) = image_mime(&bytes) {
             if line_range.is_some() {
                 return Err(format!(
@@ -118,6 +124,18 @@ pub fn resolve_mentions(
                 kind: AttachmentKind::Image,
                 mime: mime.to_string(),
                 data: base64::engine::general_purpose::STANDARD.encode(bytes),
+                name: Some(reference.to_string()),
+            });
+        } else if is_pdf(&bytes) {
+            if line_range.is_some() {
+                return Err(format!("line ranges are not supported for PDF `@{{{reference}}}`"));
+            }
+            let body = extract_pdf_text(&bytes)
+                .map_err(|error| format!("could not extract `@{{{reference}}}`: {error}"))?;
+            attachments.push(Attachment {
+                kind: AttachmentKind::File,
+                mime: "text/plain".to_string(),
+                data: body,
                 name: Some(reference.to_string()),
             });
         } else {
@@ -144,6 +162,66 @@ pub fn resolve_mentions(
         return Err("attachments exceed the 24 MiB total size limit".into());
     }
     Ok((attachments, names))
+}
+
+fn read_bounded(path: &Path, max_bytes: usize, reference: &str) -> Result<Vec<u8>, String> {
+    let file = std::fs::File::open(path)
+        .map_err(|error| format!("could not read `@{{{reference}}}`: {error}"))?;
+    let mut bytes = Vec::new();
+    file.take(max_bytes.saturating_add(1) as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("could not read `@{{{reference}}}`: {error}"))?;
+    if bytes.len() > max_bytes {
+        return Err(format!("`@{{{reference}}}` exceeds the {max_bytes}-byte attachment limit"));
+    }
+    Ok(bytes)
+}
+
+fn is_pdf(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"%PDF-")
+}
+
+fn extract_pdf_text(bytes: &[u8]) -> Result<String, String> {
+    if bytes.len() > MAX_PDF_BYTES {
+        return Err(format!("PDF exceeds the {} MiB input limit", MAX_PDF_BYTES / (1024 * 1024)));
+    }
+    let document = lopdf::Document::load_mem_with_options(
+        bytes,
+        lopdf::LoadOptions::with_max_decompressed_size(MAX_PDF_DOCUMENT_DECOMPRESSED_BYTES),
+    )
+    .map_err(|_| "PDF is malformed, encrypted, or exceeds the decompression limit".to_owned())?;
+    let pages = document.get_pages();
+    if pages.is_empty() {
+        return Err("PDF contains no pages".to_owned());
+    }
+    if pages.len() > MAX_PDF_PAGES {
+        return Err(format!("PDF contains more than {MAX_PDF_PAGES} pages"));
+    }
+
+    let mut output = String::new();
+    for page in pages.keys() {
+        let text = document
+            .extract_text_with_limit(&[*page], MAX_PDF_PAGE_DECOMPRESSED_BYTES)
+            .map_err(|_| format!("page {page} is malformed or exceeds its extraction limit"))?;
+        if text.trim().is_empty() {
+            continue;
+        }
+        let page_header = format!("\n\n[PDF page {page}]\n");
+        if output.len().saturating_add(page_header.len()).saturating_add(text.len())
+            > MAX_PDF_TEXT_BYTES
+        {
+            return Err(format!(
+                "extracted PDF text exceeds the {} KiB limit",
+                MAX_PDF_TEXT_BYTES / 1024
+            ));
+        }
+        output.push_str(&page_header);
+        output.push_str(&text);
+    }
+    if output.trim().is_empty() {
+        return Err("PDF contains no extractable text; image-only PDFs need OCR".to_owned());
+    }
+    Ok(output.trim().to_owned())
 }
 
 /// Renders bounded, text-first details for attachments before they are sent.
@@ -345,6 +423,62 @@ pub fn file_reference(path: &str) -> String {
 mod tests {
     use super::*;
 
+    fn pdf_with_pages(texts: &[&str]) -> Vec<u8> {
+        use lopdf::content::{Content, Operation};
+        use lopdf::{Document, Object, Stream, dictionary};
+
+        let mut document = Document::with_version("1.5");
+        let pages_id = document.new_object_id();
+        let font_id = document.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type1",
+            "BaseFont" => "Courier",
+        });
+        let resources_id = document.add_object(dictionary! {
+            "Font" => dictionary! { "F1" => font_id },
+        });
+        let page_ids = texts
+            .iter()
+            .map(|text| {
+                let content = Content {
+                    operations: vec![
+                        Operation::new("BT", vec![]),
+                        Operation::new("Tf", vec!["F1".into(), 12.into()]),
+                        Operation::new("Tj", vec![Object::string_literal(*text)]),
+                        Operation::new("ET", vec![]),
+                    ],
+                };
+                let content_id =
+                    document.add_object(Stream::new(dictionary! {}, content.encode().unwrap()));
+                document
+                    .add_object(dictionary! {
+                        "Type" => "Page",
+                        "Parent" => pages_id,
+                        "Contents" => content_id,
+                    })
+                    .into()
+            })
+            .collect::<Vec<Object>>();
+        document.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => page_ids,
+                "Count" => texts.len() as i64,
+                "Resources" => resources_id,
+                "MediaBox" => vec![0.into(), 0.into(), 595.into(), 842.into()],
+            }),
+        );
+        let catalog_id = document.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        document.trailer.set("Root", catalog_id);
+        let mut bytes = Vec::new();
+        document.save_to(&mut bytes).unwrap();
+        bytes
+    }
+
     #[test]
     fn file_mentions_can_select_a_bounded_numbered_line_range() {
         let workspace = tempfile::tempdir().expect("workspace");
@@ -366,6 +500,67 @@ mod tests {
         std::fs::write(workspace.path().join("source.rs"), "one\ntwo\n").expect("write source");
         assert!(resolve_mentions("@{source.rs#L1-L3}", workspace.path(), &[]).is_err());
         assert!(resolve_mentions("@{source.rs#L1-L201}", workspace.path(), &[]).is_err());
+    }
+
+    #[test]
+    fn pdf_mentions_extract_bounded_page_numbered_text() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        std::fs::write(
+            workspace.path().join("spec.pdf"),
+            pdf_with_pages(&["first page", "second page"]),
+        )
+        .expect("write PDF");
+
+        let (attachments, names) =
+            resolve_mentions("Summarize @{spec.pdf}", workspace.path(), &[]).expect("PDF text");
+
+        assert_eq!(names, ["spec.pdf"]);
+        assert_eq!(attachments[0].kind, AttachmentKind::File);
+        assert_eq!(attachments[0].mime, "text/plain");
+        assert!(attachments[0].data.contains("[PDF page 1]"));
+        assert!(attachments[0].data.contains("first page"));
+        assert!(attachments[0].data.contains("[PDF page 2]"));
+        assert!(attachments[0].data.contains("second page"));
+    }
+
+    #[test]
+    fn pdf_mentions_reject_line_ranges_page_overflow_and_scanned_documents() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        std::fs::write(workspace.path().join("one.pdf"), pdf_with_pages(&["one page"]))
+            .expect("write PDF");
+        assert!(
+            resolve_mentions("@{one.pdf#L1-L2}", workspace.path(), &[])
+                .unwrap_err()
+                .contains("line ranges")
+        );
+
+        std::fs::write(
+            workspace.path().join("many.pdf"),
+            pdf_with_pages(&vec!["page"; MAX_PDF_PAGES + 1]),
+        )
+        .expect("write large page count PDF");
+        assert!(
+            resolve_mentions("@{many.pdf}", workspace.path(), &[])
+                .unwrap_err()
+                .contains("more than 200 pages")
+        );
+
+        std::fs::write(workspace.path().join("scan.pdf"), pdf_with_pages(&[""]))
+            .expect("write empty page PDF");
+        assert!(
+            resolve_mentions("@{scan.pdf}", workspace.path(), &[])
+                .unwrap_err()
+                .contains("image-only PDFs need OCR")
+        );
+
+        let long_page = "x".repeat(MAX_PDF_TEXT_BYTES + 1);
+        std::fs::write(workspace.path().join("long.pdf"), pdf_with_pages(&[long_page.as_str()]))
+            .expect("write long-text PDF");
+        assert!(
+            resolve_mentions("@{long.pdf}", workspace.path(), &[])
+                .unwrap_err()
+                .contains("extracted PDF text")
+        );
     }
 
     #[test]

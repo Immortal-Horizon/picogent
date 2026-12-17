@@ -12,6 +12,7 @@ arboard.workspace = true
 base64.workspace = true
 crossterm = "0.27"
 ignore.workspace = true
+lopdf.workspace = true
 neurust.workspace = true
 neurust-store.workspace = true
 picogent-client.workspace = true
