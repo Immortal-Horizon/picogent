@@ -4223,7 +4223,7 @@ impl App {
             "/compact" => self.compact(runtime, tokio),
             "/delete" => self.delete(runtime, argument),
             "/queue" => self.queue(runtime, tokio),
-            "/mcp" => tokio.block_on(self.mcp(runtime)),
+            "/mcp" => tokio.block_on(self.mcp(runtime, argument)),
             "/context" if argument.is_empty() => self.context(runtime),
             "/context" if argument == "preview" || argument.starts_with("preview ") => {
                 let references = argument.strip_prefix("preview").unwrap_or_default().trim();
@@ -6323,7 +6323,46 @@ impl App {
     }
 
     /// `/mcp` — server connection, exposed tool, and session permission status.
-    async fn mcp(&mut self, runtime: &UiRuntime) {
+    async fn mcp(&mut self, runtime: &UiRuntime, argument: &str) {
+        if let Some(server) = argument.strip_prefix("reconnect ") {
+            let server = server.trim();
+            if server.is_empty() || server.split_whitespace().count() != 1 {
+                self.push_row(Row::Notice { text: "usage: /mcp reconnect <server>".into() });
+                return;
+            }
+            match crate::daemon::workspace_mcp_reconnect(&runtime.cwd, server).await {
+                Ok(result) => {
+                    let name =
+                        Self::mcp_status_text(result["server"].as_str().unwrap_or(server), 64);
+                    let status = result["status"].as_str().unwrap_or("unknown");
+                    if status == "connected" {
+                        let count = result["tools"].as_array().map_or(0, Vec::len);
+                        self.push_row(Row::Notice {
+                            text: format!("reconnected MCP server `{name}` with {count} tools"),
+                        });
+                    } else {
+                        let reason = result["failure"].as_str().unwrap_or("connection failed");
+                        self.push_row(Row::Notice {
+                            text: format!(
+                                "MCP server `{name}` remains unavailable: {}",
+                                Self::mcp_status_text(reason, 200)
+                            ),
+                        });
+                    }
+                }
+                Err(error) => self.push_row(Row::Notice {
+                    text: format!(
+                        "could not reconnect MCP server: {}",
+                        Self::mcp_status_text(&error, 240)
+                    ),
+                }),
+            }
+            return;
+        }
+        if !argument.is_empty() {
+            self.push_row(Row::Notice { text: "usage: /mcp [reconnect <server>]".into() });
+            return;
+        }
         let session_id = self.open_session().map(|session| session.id.clone());
         let result = if let Some(session_id) = session_id.as_deref() {
             crate::daemon::workspace_mcp_status_for_session(&runtime.cwd, session_id).await
@@ -6458,6 +6497,7 @@ impl App {
                     let count = status["tool_count"].as_u64().unwrap_or_default();
                     write!(text, "\n{count} tool(s) offered").ok();
                 }
+                text.push_str("\n/mcp reconnect <server> retries one enabled server");
                 self.push_row(Row::Notice { text });
             }
             Err(error) => {

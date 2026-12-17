@@ -947,6 +947,97 @@ impl Runtime {
         Ok(report)
     }
 
+    /// Reconnects one already-enabled MCP server from the active config snapshot.
+    pub async fn reconnect_mcp_server(
+        &self,
+        server_name: &str,
+    ) -> Result<serde_json::Value, String> {
+        let config_walk = self
+            .config_walk
+            .lock()
+            .map_err(|_| "workspace config is unavailable".to_string())?
+            .clone();
+        let config = config_walk.structured.clone();
+        let Some(mut server_config) = config.mcp.get(server_name).cloned() else {
+            return Err(format!("MCP server `{server_name}` is not configured"));
+        };
+        if !server_config.is_enabled() {
+            return Err(format!("MCP server `{server_name}` is disabled"));
+        }
+        if let Some(maximum) = config_walk.effective_security_policy.max_memory_bytes {
+            let configured =
+                server_config.memory_bytes.unwrap_or(neurust::config::DEFAULT_MCP_MEMORY_BYTES);
+            server_config.memory_bytes = Some(configured.min(maximum));
+        }
+        if let Some(maximum) = config_walk.effective_security_policy.max_process_count {
+            let configured =
+                server_config.process_count.unwrap_or(neurust::config::DEFAULT_MCP_PROCESS_COUNT);
+            server_config.process_count = Some(configured.min(maximum));
+        }
+        let server_configs =
+            std::collections::HashMap::from([(server_name.to_owned(), server_config)]);
+
+        #[cfg(target_os = "linux")]
+        let replacement = {
+            let executor = Arc::clone(&self.mcp_executor);
+            let workspace = self.cwd.clone();
+            let system_ceiling = config_walk.effective_security_policy.clone();
+            McpRegistry::connect_all_with_transport_factory(
+                &server_configs,
+                &self.identity,
+                move |config, timeout| {
+                    mcp_transport_factory(
+                        config,
+                        timeout,
+                        Arc::clone(&executor),
+                        workspace.clone(),
+                        true,
+                        system_ceiling.clone(),
+                    )
+                },
+            )
+            .await
+        };
+        #[cfg(not(target_os = "linux"))]
+        let replacement = McpRegistry::connect_all_with_transport_factory(
+            &server_configs,
+            &self.identity,
+            unavailable_mcp_transport_factory,
+        )
+        .await;
+
+        let failure = replacement.failures().first().map(|failure| failure.reason.clone());
+        let connected = replacement.server_names().iter().any(|name| name == server_name);
+        let prefix = format!("mcp__{server_name}__");
+        let replacement_tools = replacement
+            .tools()
+            .iter()
+            .filter(|tool| tool.name().starts_with(&prefix))
+            .cloned()
+            .collect::<Vec<_>>();
+        let tool_names = replacement_tools.iter().map(|tool| tool.name()).collect::<Vec<_>>();
+
+        let mut slot = self.mcp.lock().await;
+        let mut updated = (**slot).clone();
+        let stale = updated.replace_server(server_name, replacement);
+        *slot = Arc::new(updated);
+        drop(slot);
+
+        let server_name = server_name.to_owned();
+        let tool_server_name = server_name.clone();
+        self.tools.register(ToolEdit::Apply(Arc::new(move |set| {
+            replace_mcp_server_tools(set, &tool_server_name, &replacement_tools);
+        })));
+        stale.shutdown().await;
+
+        Ok(serde_json::json!({
+            "server": server_name,
+            "status": if connected { "connected" } else { "failed" },
+            "tools": tool_names,
+            "failure": failure,
+        }))
+    }
+
     /// Servers that could not be reached, as one line each.
     #[must_use]
     pub async fn mcp_failures(&self) -> Vec<String> {
@@ -1056,6 +1147,22 @@ fn replace_mcp_tools(
     replacement: &[Arc<dyn neurust::tool::Tool>],
 ) {
     set.remove_mcp();
+    for tool in replacement {
+        set.add(Arc::clone(tool));
+    }
+}
+
+fn replace_mcp_server_tools(
+    set: &mut neurust::registry::ToolSet,
+    server: &str,
+    replacement: &[Arc<dyn neurust::tool::Tool>],
+) {
+    let prefix = format!("mcp__{server}__");
+    for name in set.names() {
+        if name.starts_with(&prefix) {
+            set.remove(name);
+        }
+    }
     for tool in replacement {
         set.add(Arc::clone(tool));
     }
@@ -1417,7 +1524,7 @@ mod lifecycle_hook_tests {
 
 #[cfg(test)]
 mod system_tool_filter_tests {
-    use super::{apply_system_tool_filter, replace_mcp_tools};
+    use super::{apply_system_tool_filter, replace_mcp_server_tools, replace_mcp_tools};
     use futures_util::future::BoxFuture;
     use neurust::tool::{Tool, ToolContext, ToolOutput};
     use serde_json::{Value, json};
@@ -1460,6 +1567,23 @@ mod system_tool_filter_tests {
         assert!(names.contains(&"read"));
         assert!(!names.contains(&"mcp__old__search"));
         assert!(names.contains(&"mcp__new__search"));
+    }
+
+    #[test]
+    fn one_server_reconnect_keeps_other_mcp_tools_and_builtins() {
+        let registry = neurust_tools::toolbox::builtin();
+        let mut set = registry.scope();
+        set.add(Arc::new(NamedTool("mcp__alpha__old")));
+        set.add(Arc::new(NamedTool("mcp__beta__keep")));
+        let replacement: Vec<Arc<dyn Tool>> = vec![Arc::new(NamedTool("mcp__alpha__new"))];
+
+        replace_mcp_server_tools(&mut set, "alpha", &replacement);
+
+        let names = set.names();
+        assert!(names.contains(&"read"));
+        assert!(!names.contains(&"mcp__alpha__old"));
+        assert!(names.contains(&"mcp__alpha__new"));
+        assert!(names.contains(&"mcp__beta__keep"));
     }
 
     #[test]

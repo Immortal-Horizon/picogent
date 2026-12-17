@@ -2589,6 +2589,24 @@ where
                     Err(error) => ("error", serde_json::json!({"error": error})),
                 }
             }
+            "workspace.mcp_reconnect" => {
+                let result =
+                    match (
+                        request.workspace.as_deref(),
+                        request.mode.as_deref(),
+                        request.data.get("server").and_then(serde_json::Value::as_str),
+                    ) {
+                        (Some(workspace), Some(mode), Some(server)) if !server.is_empty() => {
+                            workspace_mcp_reconnect_in_daemon(&state, workspace, mode, server).await
+                        }
+                        _ => Err("workspace.mcp_reconnect requires workspace, mode, and server"
+                            .to_string()),
+                    };
+                match result {
+                    Ok(data) => ("ok", data),
+                    Err(error) => ("error", serde_json::json!({"error": error})),
+                }
+            }
             "workspace.catalog_refresh" => {
                 let result = match (request.workspace.as_deref(), request.mode.as_deref()) {
                     (Some(workspace), Some(mode)) => {
@@ -4539,6 +4557,15 @@ async fn workspace_catalog_refresh_in_daemon(
     }))
 }
 
+async fn workspace_mcp_reconnect_in_daemon(
+    state: &DaemonState,
+    workspace: &str,
+    mode: &str,
+    server: &str,
+) -> Result<serde_json::Value, String> {
+    state.runtime(workspace, mode).await?.reconnect_mcp_server(server).await
+}
+
 async fn workspace_mcp_status_in_daemon(
     state: &DaemonState,
     workspace: &str,
@@ -4546,6 +4573,12 @@ async fn workspace_mcp_status_in_daemon(
     session_id: Option<&str>,
 ) -> Result<serde_json::Value, String> {
     let runtime = state.runtime(workspace, mode).await?;
+    let config = runtime
+        .config_walk
+        .lock()
+        .map_err(|_| "workspace config is unavailable".to_string())?
+        .structured
+        .clone();
     let session = session_id
         .map(|id| {
             runtime
@@ -4564,8 +4597,7 @@ async fn workspace_mcp_status_in_daemon(
         .iter()
         .map(|failure| (failure.server.clone(), failure.reason.clone()))
         .collect::<std::collections::HashMap<_, _>>();
-    let configured_servers =
-        configured_mcp_server_status(&runtime.config.mcp, &connected, &failures);
+    let configured_servers = configured_mcp_server_status(&config.mcp, &connected, &failures);
     let exposed_tool_names = registry.tools().iter().map(|tool| tool.name()).collect::<Vec<_>>();
     let server_tools = mcp_server_tool_status(&server_names, &exposed_tool_names);
     let saved_rules = runtime
@@ -4576,7 +4608,7 @@ async fn workspace_mcp_status_in_daemon(
         .map(|rule| (rule.action, rule.resource, "allow".to_owned(), "saved"))
         .collect::<Vec<_>>();
     let mut permission_rules = saved_rules;
-    permission_rules.extend(runtime.config.permissions.rules().iter().map(|rule| {
+    permission_rules.extend(config.permissions.rules().iter().map(|rule| {
         (
             rule.action.clone(),
             rule.resource.clone(),
@@ -4587,8 +4619,8 @@ async fn workspace_mcp_status_in_daemon(
     if let Some(agent_id) = session
         .as_ref()
         .and_then(|session| session.agent_id.as_deref())
-        .or(runtime.config.default_agent.as_deref())
-        && let Some(agent) = runtime.config.agent.get(agent_id)
+        .or(config.default_agent.as_deref())
+        && let Some(agent) = config.agent.get(agent_id)
         && let Some(rules) = &agent.permissions
     {
         permission_rules.extend(rules.rules().iter().map(|rule| {
@@ -4611,7 +4643,7 @@ async fn workspace_mcp_status_in_daemon(
     let resource_limits = server_names
         .iter()
         .filter_map(|name| {
-            let config = runtime.config.mcp.get(name)?;
+            let config = config.mcp.get(name)?;
             config.command.as_ref()?;
             Some(serde_json::json!({
                 "server": name,
@@ -4629,8 +4661,7 @@ async fn workspace_mcp_status_in_daemon(
     #[cfg(target_os = "linux")]
     let hardlink_status = crate::worker_sandbox::first_workspace_hardlink(&runtime.cwd);
     #[cfg(target_os = "linux")]
-    let warnings = runtime
-        .config
+    let warnings = config
         .mcp
         .iter()
         .filter(|(_, server)| server.is_enabled() && server.allow_hardlink_writes)
@@ -8965,6 +8996,24 @@ pub async fn workspace_mcp_status(
     workspace: &std::path::Path,
 ) -> Result<serde_json::Value, String> {
     workspace_mcp_status_request(workspace, None).await
+}
+
+/// Reconnects one enabled server from the daemon's active workspace config.
+pub async fn workspace_mcp_reconnect(
+    workspace: &std::path::Path,
+    server: &str,
+) -> Result<serde_json::Value, String> {
+    let response = request(
+        "workspace.mcp_reconnect",
+        Some(&workspace.to_string_lossy()),
+        Some("terminal"),
+        None,
+        None,
+        None,
+        serde_json::json!({"server": server}),
+    )
+    .await?;
+    successful_data(response, "workspace.mcp_reconnect")
 }
 
 /// Fetches the current models.dev catalog through the workspace daemon.
