@@ -384,6 +384,18 @@ impl ConfigWalk {
             == Some("chatgpt")
     }
 
+    /// Refuses ChatGPT Plan credentials in a centrally managed multi-user
+    /// daemon. That daemon is not a runtime controlled by the individual
+    /// account whose credentials and requests it would handle.
+    pub(crate) fn validate_daemon_provider_auth(&self, system_daemon: bool) -> Result<(), String> {
+        if system_daemon && self.uses_chatgpt_plan_auth("openai") {
+            return Err(
+                "ChatGPT Plan sign-in and requests are disabled in multi-user system-daemon mode; use a per-user daemon".to_owned(),
+            );
+        }
+        Ok(())
+    }
+
     /// Produces a presentation snapshot with provider credentials removed.
     /// The snapshot intentionally omits source text so client processes do not
     /// receive comments or secret-bearing config bytes.
@@ -2589,6 +2601,12 @@ mod tests {
         };
         assert!(walk.allows_chatgpt_plan_background_usage());
         assert!(walk.uses_chatgpt_plan_auth("openai"));
+        assert!(walk.validate_daemon_provider_auth(false).is_ok());
+        assert!(
+            walk.validate_daemon_provider_auth(true)
+                .unwrap_err()
+                .contains("disabled in multi-user system-daemon mode")
+        );
 
         let mut denied = walk.clone();
         denied.effective_security_policy.deny_chatgpt_plan_background_usage = true;

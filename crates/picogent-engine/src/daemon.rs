@@ -1140,6 +1140,12 @@ impl DaemonState {
         if let Some(owner_uid) = self.owner_uid {
             verify_workspace_owner(&workspace, owner_uid)?;
         }
+        let config = crate::config_model::ConfigWalk::from_client_snapshot(
+            snapshot.clone(),
+            &self.identity,
+            &workspace,
+        )?;
+        config.validate_daemon_provider_auth(self.owner_uid.is_some())?;
         let mut snapshots = self.workspace_configs.lock().await;
         if let Some(current) = snapshots.get(&workspace)
             && serde_json::to_vec(current).map_err(|error| error.to_string())?
@@ -1147,11 +1153,6 @@ impl DaemonState {
         {
             return Ok(workspace);
         }
-        crate::config_model::ConfigWalk::from_client_snapshot(
-            snapshot.clone(),
-            &self.identity,
-            &workspace,
-        )?;
         self.write_workspace_config_snapshot(&workspace, &snapshot)?;
         snapshots.insert(workspace.clone(), snapshot);
         Ok(workspace)
@@ -1198,11 +1199,12 @@ impl DaemonState {
         if stored.version != 1 || stored.workspace != workspace {
             return Err("workspace config snapshot identity or version does not match".into());
         }
-        crate::config_model::ConfigWalk::from_client_snapshot(
+        let config = crate::config_model::ConfigWalk::from_client_snapshot(
             stored.snapshot.clone(),
             &self.identity,
             workspace,
         )?;
+        config.validate_daemon_provider_auth(self.owner_uid.is_some())?;
         snapshots.insert(workspace.to_path_buf(), stored.snapshot.clone());
         Ok(Some(stored.snapshot))
     }
@@ -6149,6 +6151,56 @@ mod tests {
             std::fs::read_to_string(user_assets.join("notes.md")).unwrap(),
             "User-level instructions."
         );
+    }
+
+    #[tokio::test]
+    async fn system_daemon_rejects_chatgpt_auth_snapshots_and_legacy_cache() {
+        let home = tempfile::tempdir().expect("user home");
+        let data = tempfile::tempdir().expect("daemon state");
+        let workspace = tempfile::tempdir().expect("workspace");
+        let config_dir = home.path().join(".config/picogent");
+        std::fs::create_dir_all(&config_dir).expect("user config directory");
+        std::fs::write(
+            config_dir.join("picogent.toml"),
+            "[extensions.picogent.auth]\nopenai = 'chatgpt'\n",
+        )
+        .expect("user ChatGPT auth config");
+        let identity = Arc::new(crate::identity::system_user_identity_at(
+            home.path().to_path_buf(),
+            data.path().to_path_buf(),
+        ));
+        let snapshot =
+            crate::config_model::ConfigWalk::client_snapshot(&identity, workspace.path())
+                .expect("client snapshot");
+        let workspace_path = workspace.path().to_string_lossy().into_owned();
+
+        let per_user =
+            DaemonState::new_with_identity(Arc::clone(&identity)).expect("per-user daemon state");
+        per_user
+            .cache_workspace_config_snapshot(&workspace_path, snapshot.clone())
+            .await
+            .expect("legacy per-user mode snapshot");
+
+        #[cfg(unix)]
+        let owner_uid = {
+            // SAFETY: geteuid has no pointer arguments and returns the test process UID.
+            unsafe { libc::geteuid() }
+        };
+        #[cfg(not(unix))]
+        let owner_uid = 7;
+        let system = DaemonState::new_with_principal(Arc::clone(&identity), Some(owner_uid))
+            .expect("system daemon user state");
+        let error = system
+            .cache_workspace_config_snapshot(&workspace_path, snapshot)
+            .await
+            .expect_err("system daemon must reject newly submitted ChatGPT Plan auth");
+        assert!(error.contains("disabled in multi-user system-daemon mode"));
+
+        let error = system
+            .client_config_snapshot(workspace.path())
+            .await
+            .expect_err("system daemon must reject legacy persisted ChatGPT Plan auth");
+        assert!(error.contains("disabled in multi-user system-daemon mode"));
     }
 
     #[cfg(unix)]
