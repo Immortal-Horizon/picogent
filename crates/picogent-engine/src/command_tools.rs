@@ -17,6 +17,8 @@ use std::sync::{Mutex, OnceLock};
 const MAX_TOOLS: usize = 64;
 const MAX_ARGS: usize = 128;
 const MAX_ARG_BYTES: usize = 4096;
+const MAX_SCHEMA_BYTES: usize = 64 * 1024;
+const MAX_VALIDATION_ERROR_CHARS: usize = 512;
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -37,6 +39,7 @@ struct CommandTool {
     executable: PathBuf,
     args: Vec<String>,
     input_schema: Value,
+    input_validator: jsonschema::Validator,
     destinations: Vec<NetworkDestination>,
 }
 
@@ -77,7 +80,7 @@ pub(crate) fn load(
         {
             return Err(format!("command tool `{}` has invalid fixed arguments", configured.id));
         }
-        validate_schema(&configured.id, &configured.input_schema)?;
+        let input_validator = compile_schema(&configured.id, &configured.input_schema)?;
         validate_destinations(&configured.id, &configured.destinations)?;
         let executable = canonical_executable(&configured.id, &configured.executable)?;
         let name = intern(format!("command_{}", configured.id));
@@ -88,6 +91,7 @@ pub(crate) fn load(
             executable,
             args: configured.args,
             input_schema: configured.input_schema,
+            input_validator,
             destinations: configured.destinations,
         }));
     }
@@ -108,11 +112,19 @@ fn validate_id(id: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn validate_schema(id: &str, schema: &Value) -> Result<(), String> {
+fn compile_schema(id: &str, schema: &Value) -> Result<jsonschema::Validator, String> {
     if !schema.is_object() || schema.get("type").and_then(Value::as_str) != Some("object") {
         return Err(format!("command tool `{id}` input_schema must be a JSON Schema object"));
     }
-    Ok(())
+    let encoded = serde_json::to_vec(schema)
+        .map_err(|error| format!("command tool `{id}` input_schema cannot be encoded: {error}"))?;
+    if encoded.len() > MAX_SCHEMA_BYTES {
+        return Err(format!("command tool `{id}` input_schema exceeds {MAX_SCHEMA_BYTES} bytes"));
+    }
+    jsonschema::options()
+        .with_pattern_options(jsonschema::PatternOptions::fancy_regex().backtrack_limit(20_000))
+        .build(schema)
+        .map_err(|error| format!("command tool `{id}` has an invalid input_schema: {error}"))
 }
 
 fn validate_destinations(id: &str, destinations: &[NetworkDestination]) -> Result<(), String> {
@@ -154,10 +166,19 @@ fn intern(value: String) -> &'static str {
 }
 
 impl CommandTool {
-    fn invocation(&self, input: &Value) -> Result<CommandInvocation, String> {
+    fn validate_input(&self, input: &Value) -> Result<(), String> {
         if !input.is_object() {
             return Err("command tool input must be a JSON object".to_owned());
         }
+        self.input_validator.validate(input).map_err(|error| {
+            let message = error.to_string();
+            let bounded = message.chars().take(MAX_VALIDATION_ERROR_CHARS).collect::<String>();
+            format!("command tool input does not match input_schema: {bounded}")
+        })
+    }
+
+    fn invocation(&self, input: &Value) -> Result<CommandInvocation, String> {
+        self.validate_input(input)?;
         let encoded = serde_json::to_string(input)
             .map_err(|error| format!("cannot encode command tool input: {error}"))?;
         let mut args = self.args.clone();
@@ -260,6 +281,7 @@ mod tests {
             executable: PathBuf::from("/usr/bin/tool"),
             args: vec!["--json".into()],
             input_schema: json!({"type": "object"}),
+            input_validator: compile_schema("example", &json!({"type": "object"})).unwrap(),
             destinations: Vec::new(),
         };
         let call = tool.invocation(&json!({"value": "$(touch nope)"})).unwrap();
@@ -274,7 +296,49 @@ mod tests {
     #[test]
     fn rejects_relative_executables_and_non_object_schemas() {
         assert!(canonical_executable("test", Path::new("tool")).is_err());
-        assert!(validate_schema("test", &json!({"type": "string"})).is_err());
+        assert!(compile_schema("test", &json!({"type": "string"})).is_err());
+    }
+
+    #[test]
+    fn command_inputs_must_satisfy_the_configured_schema() {
+        let schema = json!({
+            "type": "object",
+            "properties": {"count": {"type": "integer", "minimum": 1}},
+            "required": ["count"],
+            "additionalProperties": false
+        });
+        let tool = CommandTool {
+            name: "command_example",
+            description: "example command",
+            executable: PathBuf::from("/usr/bin/tool"),
+            args: Vec::new(),
+            input_schema: schema.clone(),
+            input_validator: compile_schema("example", &schema).unwrap(),
+            destinations: Vec::new(),
+        };
+
+        assert!(tool.invocation(&json!({"count": 2})).is_ok());
+        assert!(tool.invocation(&json!({"count": 0})).unwrap_err().contains("input_schema"));
+        assert!(tool.invocation(&json!({"count": 2, "extra": true})).is_err());
+        assert!(tool.invocation(&json!({})).is_err());
+    }
+
+    #[test]
+    fn schema_validation_accepts_inline_defs_and_rejects_external_references() {
+        let inline = json!({
+            "type": "object",
+            "$defs": {"name": {"type": "string", "minLength": 2}},
+            "properties": {"name": {"$ref": "#/$defs/name"}}
+        });
+        let validator = compile_schema("inline", &inline).unwrap();
+        assert!(validator.is_valid(&json!({"name": "Ada"})));
+        assert!(!validator.is_valid(&json!({"name": "A"})));
+
+        let external = json!({
+            "type": "object",
+            "properties": {"value": {"$ref": "https://example.invalid/schema.json"}}
+        });
+        assert!(compile_schema("external", &external).is_err());
     }
 
     #[test]
@@ -290,5 +354,7 @@ mod tests {
         assert_eq!(tools[0].name(), "command_echo_json");
         assert_eq!(tools[0].worker_spec().unwrap().id, neurust_tools::worker::SHELL);
         assert_eq!(tools[0].schema()["required"], json!(["value"]));
+        assert!(tools[0].worker_input(&json!({"value": "ok"})).is_ok());
+        assert!(tools[0].worker_input(&json!({"value": 4})).is_err());
     }
 }

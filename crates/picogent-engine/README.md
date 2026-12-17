@@ -67,7 +67,9 @@ destinations = [{ host = "issues.example.com", port = 443 }]
 
 The tool is named `command_issue_lookup`. Picogent appends the call input as
 one JSON argv value after the fixed `args`; the executable must parse that
-value. The executable path must be absolute and resolve to a file. Calls use
+value. Calls are validated against `input_schema` before dispatch; inline
+`$defs` are supported, while external `$ref` retrieval is disabled. The
+executable path must be absolute and resolve to a file. Calls use
 the structured shell worker, so shell syntax is not involved. Normal tool
 permissions, command grants, workspace boundaries, resource ceilings, and the
 selected sandbox mode still apply. Network destinations are optional and are
