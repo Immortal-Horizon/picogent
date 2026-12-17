@@ -1344,13 +1344,16 @@ impl SandboxedMcpTransport {
         if id == 0 {
             return Err("MCP request id must be nonzero".into());
         }
-        match (method, context) {
-            ("tools/call", None) => {
-                return Err("MCP tool calls require admitted call context".into());
-            }
-            ("tools/call", Some(_)) => {}
-            (_, Some(_)) => return Err("only MCP tools/call may receive egress authority".into()),
-            _ => {}
+        let call_scoped = matches!(
+            method,
+            "tools/call" | "resources/list" | "resources/read" | "prompts/list" | "prompts/get"
+        );
+        if call_scoped != context.is_some() {
+            return Err(if call_scoped {
+                "MCP operation requires admitted call context".into()
+            } else {
+                "MCP bootstrap methods cannot receive call authority".into()
+            });
         }
         let mut broker_egress = Vec::new();
         if let Some(context) = context {
