@@ -1,13 +1,15 @@
-//! Workspace files, images, and bounded PDF text attached to a prompt.
+//! Workspace files, images, and bounded document text attached to a prompt.
 
 use base64::Engine;
 use neurust::session::{Attachment, AttachmentKind};
+use std::io::Cursor;
 use std::io::Read;
 use std::path::Path;
 
 pub const MAX_TEXT_FILE_BYTES: u64 = 512 * 1024;
 pub const MAX_IMAGE_BYTES: usize = 12 * 1024 * 1024;
 pub const MAX_PDF_BYTES: usize = 8 * 1024 * 1024;
+pub const MAX_DOCX_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_ATTACHMENTS: usize = 8;
 pub const MAX_TOTAL_ATTACHMENT_BYTES: usize = 24 * 1024 * 1024;
 pub const MAX_DIRECTORY_FILES: usize = 500;
@@ -16,6 +18,11 @@ const MAX_PDF_PAGES: usize = 200;
 const MAX_PDF_PAGE_DECOMPRESSED_BYTES: usize = 1024 * 1024;
 const MAX_PDF_DOCUMENT_DECOMPRESSED_BYTES: usize = 8 * 1024 * 1024;
 const MAX_PDF_TEXT_BYTES: usize = 512 * 1024;
+const MAX_DOCX_XML_BYTES: usize = 16 * 1024 * 1024;
+const MAX_DOCX_ZIP_ENTRIES: usize = 4096;
+const MAX_DOCX_XML_EVENTS: usize = 500_000;
+const MAX_DOCX_XML_DEPTH: usize = 128;
+const MAX_DOCX_TEXT_BYTES: usize = 512 * 1024;
 const MAX_RAW_ATTACHMENT_BYTES: usize = MAX_IMAGE_BYTES;
 const MAX_PREVIEW_CHARS: usize = 8 * 1024;
 const MAX_PREVIEW_CHARS_PER_ATTACHMENT: usize = 2 * 1024;
@@ -110,7 +117,14 @@ pub fn resolve_mentions(
         if !canonical_path.is_file() {
             return Err(format!("`@{{{reference}}}` is not a file or directory"));
         }
-        let bytes = read_bounded(&canonical_path, MAX_RAW_ATTACHMENT_BYTES, reference)?;
+        let is_docx = canonical_path
+            .extension()
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("docx"));
+        let bytes = read_bounded(
+            &canonical_path,
+            if is_docx { MAX_DOCX_BYTES } else { MAX_RAW_ATTACHMENT_BYTES },
+            reference,
+        )?;
         if let Some(mime) = image_mime(&bytes) {
             if line_range.is_some() {
                 return Err(format!(
@@ -131,6 +145,18 @@ pub fn resolve_mentions(
                 return Err(format!("line ranges are not supported for PDF `@{{{reference}}}`"));
             }
             let body = extract_pdf_text(&bytes)
+                .map_err(|error| format!("could not extract `@{{{reference}}}`: {error}"))?;
+            attachments.push(Attachment {
+                kind: AttachmentKind::File,
+                mime: "text/plain".to_string(),
+                data: body,
+                name: Some(reference.to_string()),
+            });
+        } else if is_docx {
+            if line_range.is_some() {
+                return Err(format!("line ranges are not supported for DOCX `@{{{reference}}}`"));
+            }
+            let body = extract_docx_text(&bytes)
                 .map_err(|error| format!("could not extract `@{{{reference}}}`: {error}"))?;
             attachments.push(Attachment {
                 kind: AttachmentKind::File,
@@ -162,6 +188,155 @@ pub fn resolve_mentions(
         return Err("attachments exceed the 24 MiB total size limit".into());
     }
     Ok((attachments, names))
+}
+
+fn extract_docx_text(bytes: &[u8]) -> Result<String, String> {
+    if bytes.len() > MAX_DOCX_BYTES {
+        return Err("DOCX exceeds the 8 MiB input limit".to_owned());
+    }
+    let mut archive = zip::ZipArchive::new(Cursor::new(bytes))
+        .map_err(|_| "DOCX is not a valid ZIP archive".to_owned())?;
+    if archive.len() > MAX_DOCX_ZIP_ENTRIES {
+        return Err(format!("DOCX contains more than {MAX_DOCX_ZIP_ENTRIES} ZIP entries"));
+    }
+    let mut document_index = None;
+    for index in 0..archive.len() {
+        let entry_name = archive
+            .by_index(index)
+            .map_err(|_| "DOCX contains an invalid ZIP entry".to_owned())?
+            .name()
+            .map_err(|_| "DOCX contains an invalid ZIP entry name".to_owned())?
+            .into_owned();
+        if entry_name != "word/document.xml" {
+            continue;
+        }
+        if document_index.is_some() {
+            return Err("DOCX contains duplicate document XML entries".to_owned());
+        }
+        document_index = Some(index);
+    }
+    let index = document_index.ok_or_else(|| "DOCX is missing word/document.xml".to_owned())?;
+    let entry =
+        archive.by_index(index).map_err(|_| "DOCX document XML entry is invalid".to_owned())?;
+    if entry.encrypted() {
+        return Err("encrypted DOCX files are not supported".to_owned());
+    }
+    if entry.size() > MAX_DOCX_XML_BYTES as u64 {
+        return Err("DOCX document XML exceeds the 16 MiB decompression limit".to_owned());
+    }
+    let mut xml = Vec::with_capacity(entry.size() as usize);
+    entry
+        .take(MAX_DOCX_XML_BYTES as u64 + 1)
+        .read_to_end(&mut xml)
+        .map_err(|_| "DOCX document XML could not be decompressed".to_owned())?;
+    if xml.len() > MAX_DOCX_XML_BYTES {
+        return Err("DOCX document XML exceeds the 16 MiB decompression limit".to_owned());
+    }
+    parse_docx_document(&xml)
+}
+
+fn parse_docx_document(xml: &[u8]) -> Result<String, String> {
+    use quick_xml::events::Event;
+
+    let mut reader = quick_xml::Reader::from_reader(xml);
+    reader.config_mut().trim_text(false);
+    let mut output = String::new();
+    let mut stack = Vec::<(String, bool)>::new();
+    let mut events = 0usize;
+    loop {
+        events += 1;
+        if events > MAX_DOCX_XML_EVENTS {
+            return Err("DOCX document XML exceeds the event limit".to_owned());
+        }
+        match reader.read_event() {
+            Ok(Event::Start(start)) => {
+                if stack.len() >= MAX_DOCX_XML_DEPTH {
+                    return Err("DOCX document XML is nested too deeply".to_owned());
+                }
+                let name = start.local_name().as_ref().to_owned();
+                let in_text = name == "t" || stack.last().is_some_and(|(_, in_text)| *in_text);
+                if name == "tab" && stack.iter().any(|(name, _)| name == "p") {
+                    append_docx_text(&mut output, "\t")?;
+                } else if name == "br" || name == "cr" {
+                    append_docx_text(&mut output, "\n")?;
+                }
+                stack.push((name, in_text));
+            }
+            Ok(Event::Empty(element)) => {
+                let name = element.local_name();
+                match name.as_ref() {
+                    "tab" => append_docx_text(&mut output, "\t")?,
+                    "br" | "cr" => append_docx_text(&mut output, "\n")?,
+                    _ => {}
+                }
+            }
+            Ok(Event::End(end)) => {
+                let name = end.local_name().as_ref().to_owned();
+                let Some((opened, _)) = stack.pop() else {
+                    return Err("DOCX document XML has mismatched elements".to_owned());
+                };
+                if opened != name {
+                    return Err("DOCX document XML has mismatched elements".to_owned());
+                }
+                if name == "p" && !stack.iter().any(|(parent, _)| parent == "tc") {
+                    append_docx_text(&mut output, "\n")?;
+                } else if name == "tc" {
+                    append_docx_text(&mut output, "\t")?;
+                } else if name == "tr" {
+                    append_docx_text(&mut output, "\n")?;
+                }
+            }
+            Ok(Event::Text(text)) if stack.last().is_some_and(|(_, in_text)| *in_text) => {
+                let decoded = text.xml_content(quick_xml::XmlVersion::Implicit1_0);
+                append_docx_text(&mut output, &decoded)?;
+            }
+            Ok(Event::CData(text)) if stack.last().is_some_and(|(_, in_text)| *in_text) => {
+                let decoded = text.xml_content(quick_xml::XmlVersion::Implicit1_0);
+                append_docx_text(&mut output, &decoded)?;
+            }
+            Ok(Event::GeneralRef(reference))
+                if stack.last().is_some_and(|(_, in_text)| *in_text) =>
+            {
+                let value = if let Some(character) = reference.resolve_char_ref().map_err(|_| {
+                    "DOCX document XML contains an invalid character reference".to_owned()
+                })? {
+                    character.to_string()
+                } else {
+                    match reference.as_ref() {
+                        "amp" => "&".to_owned(),
+                        "lt" => "<".to_owned(),
+                        "gt" => ">".to_owned(),
+                        "quot" => "\"".to_owned(),
+                        "apos" => "'".to_owned(),
+                        _ => return Err("DOCX contains an unsupported XML entity".to_owned()),
+                    }
+                };
+                append_docx_text(&mut output, &value)?;
+            }
+            Ok(Event::DocType(_)) => {
+                return Err("DOCX document XML may not define entities".to_owned());
+            }
+            Ok(Event::Eof) => break,
+            Ok(_) => {}
+            Err(_) => return Err("DOCX document XML is malformed".to_owned()),
+        }
+    }
+    if !stack.is_empty() {
+        return Err("DOCX document XML has unclosed elements".to_owned());
+    }
+    let text = output.trim().to_owned();
+    if text.is_empty() {
+        return Err("DOCX contains no extractable document text".to_owned());
+    }
+    Ok(text)
+}
+
+fn append_docx_text(output: &mut String, text: &str) -> Result<(), String> {
+    if output.len().saturating_add(text.len()) > MAX_DOCX_TEXT_BYTES {
+        return Err("extracted DOCX text exceeds the 512 KiB limit".to_owned());
+    }
+    output.push_str(text);
+    Ok(())
 }
 
 fn read_bounded(path: &Path, max_bytes: usize, reference: &str) -> Result<Vec<u8>, String> {
@@ -423,6 +598,18 @@ pub fn file_reference(path: &str) -> String {
 mod tests {
     use super::*;
 
+    fn docx_with_document(xml: &str) -> Vec<u8> {
+        use std::io::Write;
+        use zip::write::SimpleFileOptions;
+
+        let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        writer
+            .start_file("word/document.xml", SimpleFileOptions::default())
+            .expect("start document XML");
+        writer.write_all(xml.as_bytes()).expect("write document XML");
+        writer.finish().expect("finish DOCX archive").into_inner()
+    }
+
     fn pdf_with_pages(texts: &[&str]) -> Vec<u8> {
         use lopdf::content::{Content, Operation};
         use lopdf::{Document, Object, Stream, dictionary};
@@ -521,6 +708,64 @@ mod tests {
         assert!(attachments[0].data.contains("first page"));
         assert!(attachments[0].data.contains("[PDF page 2]"));
         assert!(attachments[0].data.contains("second page"));
+    }
+
+    #[test]
+    fn docx_mentions_extract_paragraphs_tables_and_entities() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+            <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+              <w:body>
+                <w:p><w:r><w:t>First &amp; second</w:t></w:r></w:p>
+                <w:tbl><w:tr><w:tc><w:p><w:r><w:t>cell one</w:t></w:r></w:p></w:tc>
+                  <w:tc><w:p><w:r><w:t>cell &#x32;</w:t></w:r></w:p></w:tc></w:tr></w:tbl>
+                <w:p><w:r><w:t>Last</w:t></w:r></w:p>
+              </w:body>
+            </w:document>"#;
+        std::fs::write(workspace.path().join("spec.DOCX"), docx_with_document(xml))
+            .expect("write DOCX");
+
+        let (attachments, names) =
+            resolve_mentions("Summarize @{spec.DOCX}", workspace.path(), &[]).expect("DOCX text");
+
+        assert_eq!(names, vec!["spec.DOCX"]);
+        assert_eq!(attachments[0].mime, "text/plain");
+        assert_eq!(attachments[0].data, "First & second\ncell one\tcell 2\t\nLast");
+    }
+
+    #[test]
+    fn docx_rejects_malformed_archives_entities_and_line_ranges() {
+        assert!(extract_docx_text(b"not a zip file").is_err());
+        assert!(parse_docx_document(
+            br#"<!DOCTYPE x [<!ENTITY leak "expanded">]><w:document><w:p><w:t>&leak;</w:t></w:p></w:document>"#
+        )
+        .is_err());
+
+        let workspace = tempfile::tempdir().expect("workspace");
+        std::fs::write(
+            workspace.path().join("spec.docx"),
+            docx_with_document("<w:document><w:p><w:t>text</w:t></w:p></w:document>"),
+        )
+        .expect("write DOCX");
+        assert!(resolve_mentions("@{spec.docx#L1}", workspace.path(), &[]).is_err());
+    }
+
+    #[test]
+    fn docx_extraction_enforces_decompressed_and_text_limits() {
+        assert!(
+            extract_docx_text(&docx_with_document(&format!(
+                "<document><p><t>{}</t></p></document>",
+                "x".repeat(MAX_DOCX_TEXT_BYTES + 1)
+            )))
+            .is_err()
+        );
+        assert!(
+            extract_docx_text(&docx_with_document(&format!(
+                "<document><p><t>{}</t></p></document>",
+                "x".repeat(MAX_DOCX_XML_BYTES + 1)
+            )))
+            .is_err()
+        );
     }
 
     #[test]

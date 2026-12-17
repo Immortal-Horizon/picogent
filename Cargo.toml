@@ -54,6 +54,8 @@ url = "2"
 reqwest = { version = "0.12.28", default-features = false, features = ["rustls-tls", "stream"] }
 serde-saphyr = { version = "2.2", default-features = false, features = ["deserialize", "serialize"] }
 lopdf = { version = "0.48", default-features = false }
+quick-xml = { version = "0.42", default-features = false }
+zip = { version = "9.9", default-features = false, features = ["deflate"] }
 agent-client-protocol = { version = "5.9", features = ["stdio"] }
 
 [workspace.lints.rust]
