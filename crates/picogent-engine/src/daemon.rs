@@ -2607,6 +2607,29 @@ where
                     Err(error) => ("error", serde_json::json!({"error": error})),
                 }
             }
+            "workspace.mcp_permission_revoke" => {
+                let result = match (
+                    request.workspace.as_deref(),
+                    request.mode.as_deref(),
+                    request.data.get("action").and_then(serde_json::Value::as_str),
+                    request.data.get("resource").and_then(serde_json::Value::as_str),
+                ) {
+                    (Some(workspace), Some(mode), Some(action), Some(resource)) => {
+                        workspace_mcp_permission_revoke_in_daemon(
+                            &state, workspace, mode, action, resource,
+                        )
+                        .await
+                    }
+                    _ => Err(
+                        "workspace.mcp_permission_revoke requires workspace, mode, action, and resource"
+                            .to_string(),
+                    ),
+                };
+                match result {
+                    Ok(data) => ("ok", data),
+                    Err(error) => ("error", serde_json::json!({"error": error})),
+                }
+            }
             "workspace.catalog_refresh" => {
                 let result = match (request.workspace.as_deref(), request.mode.as_deref()) {
                     (Some(workspace), Some(mode)) => {
@@ -4566,6 +4589,38 @@ async fn workspace_mcp_reconnect_in_daemon(
     state.runtime(workspace, mode).await?.reconnect_mcp_server(server).await
 }
 
+async fn workspace_mcp_permission_revoke_in_daemon(
+    state: &DaemonState,
+    workspace: &str,
+    mode: &str,
+    action: &str,
+    resource: &str,
+) -> Result<serde_json::Value, String> {
+    if !is_exact_mcp_permission_action(action) {
+        return Err("MCP grant revocation requires one exact MCP tool action".into());
+    }
+    if !is_exact_mcp_permission_resource(resource) {
+        return Err("MCP grant revocation requires one exact, bounded resource".into());
+    }
+    let runtime = state.runtime(workspace, mode).await?;
+    let revoked = runtime
+        .permissions
+        .revoke_saved_permission(action, resource)
+        .map_err(|error| error.to_string())?;
+    Ok(serde_json::json!({"revoked": revoked, "action": action, "resource": resource}))
+}
+
+fn is_exact_mcp_permission_action(action: &str) -> bool {
+    action.starts_with("mcp__")
+        && action.len() > "mcp__".len()
+        && action.len() <= 512
+        && !action.chars().any(|character| character.is_control() || matches!(character, '*' | '?'))
+}
+
+fn is_exact_mcp_permission_resource(resource: &str) -> bool {
+    !resource.is_empty() && resource.len() <= 2048 && !resource.chars().any(char::is_control)
+}
+
 async fn workspace_mcp_status_in_daemon(
     state: &DaemonState,
     workspace: &str,
@@ -5527,6 +5582,17 @@ mod tests {
         let lookup = &status[1]["tools"][0];
         assert_eq!(lookup["name"], "lookup");
         assert_eq!(lookup["rules"].as_array().map(Vec::len), Some(1));
+    }
+
+    #[test]
+    fn mcp_grant_revoke_accepts_only_exact_bounded_targets() {
+        assert!(is_exact_mcp_permission_action("mcp__docs__search"));
+        assert!(!is_exact_mcp_permission_action("shell"));
+        assert!(!is_exact_mcp_permission_action("mcp__docs__*"));
+        assert!(is_exact_mcp_permission_resource("network:docs.example:443"));
+        assert!(is_exact_mcp_permission_resource("*"));
+        assert!(!is_exact_mcp_permission_resource(""));
+        assert!(!is_exact_mcp_permission_resource("bad\nresource"));
     }
 
     #[test]
@@ -9014,6 +9080,25 @@ pub async fn workspace_mcp_reconnect(
     )
     .await?;
     successful_data(response, "workspace.mcp_reconnect")
+}
+
+/// Revokes one exact saved MCP action/resource permission for this workspace.
+pub async fn workspace_mcp_permission_revoke(
+    workspace: &std::path::Path,
+    action: &str,
+    resource: &str,
+) -> Result<serde_json::Value, String> {
+    let response = request(
+        "workspace.mcp_permission_revoke",
+        Some(&workspace.to_string_lossy()),
+        Some("terminal"),
+        None,
+        None,
+        None,
+        serde_json::json!({"action": action, "resource": resource}),
+    )
+    .await?;
+    successful_data(response, "workspace.mcp_permission_revoke")
 }
 
 /// Fetches the current models.dev catalog through the workspace daemon.

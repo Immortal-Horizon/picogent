@@ -6324,6 +6324,38 @@ impl App {
 
     /// `/mcp` — server connection, exposed tool, and session permission status.
     async fn mcp(&mut self, runtime: &UiRuntime, argument: &str) {
+        if let Some(grant) = argument.strip_prefix("revoke ") {
+            let fields = grant.split_whitespace().collect::<Vec<_>>();
+            if fields.len() != 2 {
+                self.push_row(Row::Notice {
+                    text: "usage: /mcp revoke <exact-tool-action> <exact-resource>".into(),
+                });
+                return;
+            }
+            match crate::daemon::workspace_mcp_permission_revoke(&runtime.cwd, fields[0], fields[1])
+                .await
+            {
+                Ok(result) if result["revoked"].as_bool() == Some(true) => {
+                    self.push_row(Row::Notice {
+                        text: format!(
+                            "revoked saved MCP grant for {} · {}; configured or administrator rules may still apply",
+                            Self::mcp_status_text(fields[0], 120),
+                            Self::mcp_status_text(fields[1], 160)
+                        ),
+                    });
+                }
+                Ok(_) => self.push_row(Row::Notice {
+                    text: "no saved MCP grant matched that exact tool action and resource".into(),
+                }),
+                Err(error) => self.push_row(Row::Notice {
+                    text: format!(
+                        "could not revoke saved MCP grant: {}",
+                        Self::mcp_status_text(&error, 240)
+                    ),
+                }),
+            }
+            return;
+        }
         if let Some(server) = argument.strip_prefix("reconnect ") {
             let server = server.trim();
             if server.is_empty() || server.split_whitespace().count() != 1 {
@@ -6360,7 +6392,11 @@ impl App {
             return;
         }
         if !argument.is_empty() {
-            self.push_row(Row::Notice { text: "usage: /mcp [reconnect <server>]".into() });
+            self.push_row(Row::Notice {
+                text:
+                    "usage: /mcp [reconnect <server>|revoke <exact-tool-action> <exact-resource>]"
+                        .into(),
+            });
             return;
         }
         let session_id = self.open_session().map(|session| session.id.clone());
@@ -6498,6 +6534,7 @@ impl App {
                     write!(text, "\n{count} tool(s) offered").ok();
                 }
                 text.push_str("\n/mcp reconnect <server> retries one enabled server");
+                text.push_str("\n/mcp revoke <action> <resource> removes one saved allow rule");
                 self.push_row(Row::Notice { text });
             }
             Err(error) => {
