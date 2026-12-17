@@ -154,6 +154,33 @@ pub fn dispatch(args: Cli) -> Result<(), String> {
 
     let front_end = args.front_end();
     let cwd = args.cwd()?;
+    if let Some(cli::Commands::Mcp { command }) = &args.command {
+        let (server, enabled, local) = match command {
+            cli::McpCommands::Enable { server, local } => (server, true, *local),
+            cli::McpCommands::Disable { server, local } => (server, false, *local),
+        };
+        let area = if local {
+            config_model::ConfigArea::Project
+        } else {
+            config_model::ConfigArea::Global
+        };
+        let result =
+            tokio.block_on(daemon::workspace_mcp_set_enabled(&cwd, server, area, enabled))?;
+        let failed = result["activation"]["failed"].as_array();
+        if enabled {
+            if let Some(reason) = failed
+                .and_then(|entries| entries.iter().find(|entry| entry[0].as_str() == Some(server)))
+                .and_then(|entry| entry[1].as_str())
+            {
+                println!("enabled MCP server `{server}`, but it failed to connect: {reason}");
+            } else {
+                println!("enabled MCP server `{server}` and reloaded workspace config");
+            }
+        } else {
+            println!("disabled MCP server `{server}` and stopped it on config reload");
+        }
+        return Ok(());
+    }
     if let Some(cli::Commands::Workspace { command }) = &args.command {
         let response = match command {
             cli::WorkspaceCommands::Revoke {} => tokio.block_on(daemon::workspace_revoke(&cwd))?,

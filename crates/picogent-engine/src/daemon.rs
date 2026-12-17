@@ -8235,6 +8235,31 @@ pub async fn workspace_config_set_many(
     activate_client_config(workspace).await
 }
 
+/// Explicitly enables or disables a server already present in the active MCP config.
+/// The client applies both the `enabled` and legacy `disabled` flags, then asks
+/// the daemon to activate the resulting workspace snapshot.
+pub async fn workspace_mcp_set_enabled(
+    workspace: &std::path::Path,
+    server: &str,
+    area: crate::config_model::ConfigArea,
+    enabled: bool,
+) -> Result<serde_json::Value, String> {
+    let status = workspace_mcp_status(workspace).await?;
+    let configured = status["configured_servers"]
+        .as_array()
+        .ok_or_else(|| "daemon returned invalid configured MCP server status".to_string())?;
+    if !configured.iter().any(|entry| entry["name"].as_str() == Some(server)) {
+        return Err(format!("MCP server `{server}` is not present in the active config"));
+    }
+    let updates = crate::config_model::mcp_server_enabled_updates(server, enabled)?;
+    let activation = workspace_config_set_many(workspace, area, updates).await?;
+    Ok(serde_json::json!({
+        "server": server,
+        "enabled": enabled,
+        "activation": activation,
+    }))
+}
+
 async fn activate_client_config(workspace: &std::path::Path) -> Result<serde_json::Value, String> {
     let response = request(
         "workspace.config.activate",

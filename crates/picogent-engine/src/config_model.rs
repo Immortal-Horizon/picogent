@@ -101,6 +101,28 @@ fn ensure_writable_area(area: ConfigArea) -> Result<(), ConfigEditError> {
     }
 }
 
+/// Builds the two config edits needed to explicitly enable or disable an MCP server.
+///
+/// # Errors
+///
+/// Returns an error when the server name cannot be represented as one TOML
+/// config-path component.
+pub fn mcp_server_enabled_updates(
+    server: &str,
+    enabled: bool,
+) -> Result<Vec<(String, Value)>, String> {
+    let valid_name = !server.is_empty()
+        && server.len() <= 64
+        && server.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'));
+    if !valid_name {
+        return Err("MCP server name must contain 1–64 ASCII letters, digits, '-' or '_'".into());
+    }
+    Ok(vec![
+        (format!("mcp.{server}.enabled"), Value::Bool(enabled)),
+        (format!("mcp.{server}.disabled"), Value::Bool(!enabled)),
+    ])
+}
+
 impl std::fmt::Display for ConfigEditError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -2074,6 +2096,26 @@ mod tests {
         std::fs::write(&path, "x = '12345'").unwrap();
         let error = read_text_bounded(&path, 10).unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn mcp_enable_edits_set_both_compatibility_flags_and_reject_path_syntax() {
+        assert_eq!(
+            mcp_server_enabled_updates("review_server-1", true).unwrap(),
+            vec![
+                ("mcp.review_server-1.enabled".into(), Value::Bool(true)),
+                ("mcp.review_server-1.disabled".into(), Value::Bool(false)),
+            ]
+        );
+        assert_eq!(
+            mcp_server_enabled_updates("review_server-1", false).unwrap(),
+            vec![
+                ("mcp.review_server-1.enabled".into(), Value::Bool(false)),
+                ("mcp.review_server-1.disabled".into(), Value::Bool(true)),
+            ]
+        );
+        assert!(mcp_server_enabled_updates("nested.server", true).is_err());
+        assert!(mcp_server_enabled_updates("", true).is_err());
     }
 
     #[test]

@@ -6373,6 +6373,56 @@ impl App {
 
     /// `/mcp` — server connection, exposed tool, and session permission status.
     async fn mcp(&mut self, runtime: &UiRuntime, argument: &str) {
+        let fields = argument.split_whitespace().collect::<Vec<_>>();
+        if fields.first().is_some_and(|action| matches!(*action, "enable" | "disable")) {
+            let enabled = fields[0] == "enable";
+            let local = fields.get(2).is_some_and(|field| *field == "--local");
+            if fields.len() != 2 + usize::from(local) {
+                self.push_row(Row::Notice {
+                    text: format!(
+                        "usage: /mcp {} <server> [--local]",
+                        if enabled { "enable" } else { "disable" }
+                    ),
+                });
+                return;
+            }
+            let area = if local {
+                crate::config_model::ConfigArea::Project
+            } else {
+                crate::config_model::ConfigArea::Global
+            };
+            let server = fields[1];
+            match crate::daemon::workspace_mcp_set_enabled(&runtime.cwd, server, area, enabled)
+                .await
+            {
+                Ok(result) => {
+                    let failure = result["activation"]["failed"]
+                        .as_array()
+                        .and_then(|entries| {
+                            entries.iter().find(|entry| entry[0].as_str() == Some(server))
+                        })
+                        .and_then(|entry| entry[1].as_str());
+                    let text = match (enabled, failure) {
+                        (true, Some(reason)) => format!(
+                            "enabled MCP server `{server}`, but it failed to connect: {}",
+                            Self::mcp_status_text(reason, 200)
+                        ),
+                        (true, None) => {
+                            format!("enabled MCP server `{server}` for future turns")
+                        }
+                        (false, _) => format!("disabled MCP server `{server}` for future turns"),
+                    };
+                    self.push_row(Row::Notice { text });
+                }
+                Err(error) => self.push_row(Row::Notice {
+                    text: format!(
+                        "could not update MCP server: {}",
+                        Self::mcp_status_text(&error, 240)
+                    ),
+                }),
+            }
+            return;
+        }
         if let Some(grant) = argument.strip_prefix("revoke ") {
             let fields = grant.split_whitespace().collect::<Vec<_>>();
             if fields.len() != 2 {
@@ -6442,9 +6492,7 @@ impl App {
         }
         if !argument.is_empty() {
             self.push_row(Row::Notice {
-                text:
-                    "usage: /mcp [reconnect <server>|revoke <exact-tool-action> <exact-resource>]"
-                        .into(),
+                text: "usage: /mcp [enable <server> [--local]|disable <server> [--local]|reconnect <server>|revoke <exact-tool-action> <exact-resource>]".into(),
             });
             return;
         }
@@ -6583,6 +6631,10 @@ impl App {
                     write!(text, "\n{count} tool(s) offered").ok();
                 }
                 text.push_str("\n/mcp reconnect <server> retries one enabled server");
+                text.push_str("\n/mcp enable <server> [--local] explicitly enables a configured server and reloads");
+                text.push_str(
+                    "\n/mcp disable <server> [--local] disables a server and stops its process",
+                );
                 text.push_str("\n/mcp revoke <action> <resource> removes one saved allow rule");
                 self.push_row(Row::Notice { text });
             }

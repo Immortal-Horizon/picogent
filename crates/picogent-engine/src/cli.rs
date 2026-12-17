@@ -179,6 +179,11 @@ pub enum Commands {
         #[command(subcommand)]
         command: ScheduleCommands,
     },
+    /// Enable or disable configured MCP servers
+    Mcp {
+        #[command(subcommand)]
+        command: McpCommands,
+    },
     /// Inspect and manage local extension bundles
     Extensions {
         #[command(subcommand)]
@@ -222,6 +227,24 @@ pub enum ScheduleCommands {
     Reload {},
     /// Show the active task configuration generation
     Status {},
+}
+
+#[derive(Subcommand, Debug, Clone)]
+pub enum McpCommands {
+    /// Explicitly enable a configured server and reload workspace config
+    Enable {
+        server: String,
+        /// Change the workspace config instead of user config
+        #[arg(long)]
+        local: bool,
+    },
+    /// Disable a configured server and stop its daemon-owned process
+    Disable {
+        server: String,
+        /// Change the workspace config instead of user config
+        #[arg(long)]
+        local: bool,
+    },
 }
 
 #[derive(Subcommand, Debug, Clone)]
@@ -478,6 +501,26 @@ mod tests {
     fn system_daemon_command_is_explicit() {
         let cli = Cli::try_parse_from(["picogent", "system-serve"]).unwrap();
         assert!(matches!(cli.command, Some(Commands::SystemServe {})));
+    }
+
+    #[test]
+    fn mcp_server_enable_and_disable_commands_parse_with_scope() {
+        assert!(matches!(
+            Cli::try_parse_from(["picogent", "mcp", "enable", "docs", "--local"])
+                .unwrap()
+                .command,
+            Some(Commands::Mcp {
+                command: McpCommands::Enable { server, local: true }
+            }) if server == "docs"
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["picogent", "mcp", "disable", "docs"])
+                .unwrap()
+                .command,
+            Some(Commands::Mcp {
+                command: McpCommands::Disable { server, local: false }
+            }) if server == "docs"
+        ));
     }
 
     #[test]
