@@ -137,7 +137,7 @@ async fn connect_pinned(addresses: &[SocketAddr]) -> Result<tokio::net::TcpStrea
     Err(())
 }
 
-fn validate_destination(destination: &NetworkDestination) -> Result<(), String> {
+pub(crate) fn validate_destination(destination: &NetworkDestination) -> Result<(), String> {
     let host = destination.host.as_str();
     if host.is_empty()
         || host.len() > 253

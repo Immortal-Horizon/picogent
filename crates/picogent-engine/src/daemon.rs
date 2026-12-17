@@ -4685,6 +4685,7 @@ async fn workspace_mcp_status_in_daemon(
     let configured_servers = configured_mcp_server_status(&config.mcp, &connected, &failures);
     let exposed_tool_names = registry.tools().iter().map(|tool| tool.name()).collect::<Vec<_>>();
     let server_tools = mcp_server_tool_status(&server_names, &exposed_tool_names);
+    let server_egress = mcp_server_egress_status(&config.mcp);
     let saved_rules = runtime
         .store
         .saved_permissions(&runtime.project)
@@ -4773,6 +4774,7 @@ async fn workspace_mcp_status_in_daemon(
         "servers": server_names,
         "configured_servers": configured_servers,
         "server_tools": server_tools,
+        "server_egress": server_egress,
         "server_tool_policies": server_tool_policies,
         "permission_mode": session.as_ref().map(|session| session.permission_mode.as_str()),
         "resource_limits": resource_limits,
@@ -4846,6 +4848,27 @@ fn mcp_server_tool_policy_status(
                 "server": server,
                 "tools": tools,
                 "omitted_tools": total.saturating_sub(12),
+            })
+        })
+        .collect()
+}
+
+fn mcp_server_egress_status(
+    config: &std::collections::HashMap<String, neurust::config::McpServerConfig>,
+) -> Vec<serde_json::Value> {
+    let mut servers = config.keys().collect::<Vec<_>>();
+    servers.sort();
+    servers
+        .into_iter()
+        .map(|server| {
+            let mut tools = config[server].tool_egress.iter().collect::<Vec<_>>();
+            tools.sort_by(|left, right| left.0.cmp(right.0));
+            serde_json::json!({
+                "server": server,
+                "tools": tools.into_iter().map(|(tool, destinations)| serde_json::json!({
+                    "name": tool,
+                    "destinations": destinations,
+                })).collect::<Vec<_>>(),
             })
         })
         .collect()
@@ -8293,6 +8316,45 @@ pub async fn workspace_mcp_remove(
         return Err(format!("MCP server `{server}` is not present in the active config"));
     }
     workspace_config_remove(workspace, area, &format!("mcp.{server}")).await
+}
+
+/// Replaces or clears a configured MCP tool's daemon-brokered destinations.
+pub async fn workspace_mcp_tool_egress_set(
+    workspace: &std::path::Path,
+    server: &str,
+    tool: &str,
+    destinations: Option<&[neurust::tool::NetworkDestination]>,
+    area: crate::config_model::ConfigArea,
+) -> Result<serde_json::Value, String> {
+    let config =
+        crate::config_model::ConfigWalk::load_client(&crate::identity::identity(), workspace)?;
+    let server_config = config
+        .structured
+        .mcp
+        .get(server)
+        .ok_or_else(|| format!("MCP server `{server}` is not configured"))?;
+    let target = config.target_for(area);
+    let current_egress: std::collections::HashMap<String, Vec<neurust::tool::NetworkDestination>> =
+        config
+            .layers
+            .iter()
+            .find(|layer| layer.path == target)
+            .and_then(|layer| layer.values.get("mcp"))
+            .and_then(|servers| servers.get(server))
+            .and_then(|server| server.get("tool_egress"))
+            .cloned()
+            .map(toml::Value::try_into)
+            .transpose()
+            .map_err(|error| format!("invalid MCP egress config: {error}"))?
+            .unwrap_or_default();
+    let (key, value) = crate::config_model::mcp_tool_egress_update(
+        server_config,
+        &current_egress,
+        server,
+        tool,
+        destinations,
+    )?;
+    workspace_config_set(workspace, area, &key, value).await
 }
 
 async fn activate_client_config(workspace: &std::path::Path) -> Result<serde_json::Value, String> {

@@ -179,6 +179,42 @@ pub fn dispatch(args: Cli) -> Result<(), String> {
                 tokio.block_on(daemon::workspace_mcp_remove(&cwd, server, area))?;
                 println!("removed MCP server `{server}` and reloaded workspace config");
             }
+            cli::McpCommands::Egress { command } => match command {
+                cli::McpEgressCommands::Set { server, tool, destinations, local } => {
+                    let destinations = destinations
+                        .iter()
+                        .map(|destination| config_model::parse_mcp_destination(destination))
+                        .collect::<Result<Vec<_>, _>>()?;
+                    let area = if *local {
+                        config_model::ConfigArea::Project
+                    } else {
+                        config_model::ConfigArea::Global
+                    };
+                    tokio.block_on(daemon::workspace_mcp_tool_egress_set(
+                        &cwd,
+                        server,
+                        tool,
+                        Some(&destinations),
+                        area,
+                    ))?;
+                    println!(
+                        "updated egress destinations for MCP tool `{server}/{tool}`; each call still requires permission"
+                    );
+                }
+                cli::McpEgressCommands::Clear { server, tool, local } => {
+                    let area = if *local {
+                        config_model::ConfigArea::Project
+                    } else {
+                        config_model::ConfigArea::Global
+                    };
+                    tokio.block_on(daemon::workspace_mcp_tool_egress_set(
+                        &cwd, server, tool, None, area,
+                    ))?;
+                    println!(
+                        "cleared egress destinations for MCP tool `{server}/{tool}` and reloaded config"
+                    );
+                }
+            },
             cli::McpCommands::Enable { server, local }
             | cli::McpCommands::Disable { server, local } => {
                 let enabled = matches!(command, cli::McpCommands::Enable { .. });

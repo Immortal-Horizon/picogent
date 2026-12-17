@@ -6374,6 +6374,70 @@ impl App {
     /// `/mcp` — server connection, exposed tool, and session permission status.
     async fn mcp(&mut self, runtime: &UiRuntime, argument: &str) {
         let fields = argument.split_whitespace().collect::<Vec<_>>();
+        if fields.first() == Some(&"egress") {
+            let Some(action) = fields.get(1).copied() else {
+                self.push_row(Row::Notice {
+                    text: "usage: /mcp egress [set <server> <tool> <host:port>...|clear <server> <tool>] [--local]".into(),
+                });
+                return;
+            };
+            let local = fields.last() == Some(&"--local");
+            let end = fields.len().saturating_sub(usize::from(local));
+            let area = if local {
+                crate::config_model::ConfigArea::Project
+            } else {
+                crate::config_model::ConfigArea::Global
+            };
+            let result = match action {
+                "set" if end >= 5 => {
+                    let parsed = fields[4..end]
+                        .iter()
+                        .map(|destination| crate::config_model::parse_mcp_destination(destination))
+                        .collect::<Result<Vec<_>, _>>();
+                    match parsed {
+                        Ok(destinations) => {
+                            crate::daemon::workspace_mcp_tool_egress_set(
+                                &runtime.cwd,
+                                fields[2],
+                                fields[3],
+                                Some(&destinations),
+                                area,
+                            )
+                            .await
+                        }
+                        Err(error) => Err(error),
+                    }
+                }
+                "clear" if end == 4 => {
+                    crate::daemon::workspace_mcp_tool_egress_set(
+                        &runtime.cwd,
+                        fields[2],
+                        fields[3],
+                        None,
+                        area,
+                    )
+                    .await
+                }
+                _ => {
+                    self.push_row(Row::Notice {
+                        text: "usage: /mcp egress set <server> <tool> <host:port>... [--local] | /mcp egress clear <server> <tool> [--local]".into(),
+                    });
+                    return;
+                }
+            };
+            match result {
+                Ok(_) => self.push_row(Row::Notice {
+                    text: format!("updated egress config for MCP tool {}/{}", fields[2], fields[3]),
+                }),
+                Err(error) => self.push_row(Row::Notice {
+                    text: format!(
+                        "could not update MCP egress config: {}",
+                        Self::mcp_status_text(&error, 240)
+                    ),
+                }),
+            }
+            return;
+        }
         if fields.first() == Some(&"remove") {
             let local = fields.get(2).is_some_and(|field| *field == "--local");
             if fields.len() != 2 + usize::from(local) {
@@ -6517,7 +6581,7 @@ impl App {
         }
         if !argument.is_empty() {
             self.push_row(Row::Notice {
-                text: "usage: /mcp [enable <server> [--local]|disable <server> [--local]|remove <server> [--local]|reconnect <server>|revoke <exact-tool-action> <exact-resource>]".into(),
+                text: "usage: /mcp [enable <server> [--local]|disable <server> [--local]|remove <server> [--local]|egress set|clear ...|reconnect <server>|revoke <exact-tool-action> <exact-resource>]".into(),
             });
             return;
         }
@@ -6538,6 +6602,7 @@ impl App {
                 let server_tools = status["server_tools"].as_array().cloned().unwrap_or_default();
                 let server_tool_policies =
                     status["server_tool_policies"].as_array().cloned().unwrap_or_default();
+                let server_egress = status["server_egress"].as_array().cloned().unwrap_or_default();
                 let mut text = if configured.is_empty() {
                     "no MCP servers are configured".to_string()
                 } else {
@@ -6629,6 +6694,37 @@ impl App {
                         }
                     }
                 }
+                for server in server_egress {
+                    let name = server["server"].as_str().unwrap_or("unknown server");
+                    let Some(tools) = server["tools"].as_array() else {
+                        continue;
+                    };
+                    for tool in tools.iter().take(12) {
+                        let tool_name = tool["name"].as_str().unwrap_or("unknown tool");
+                        let destinations = tool["destinations"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(|destination| {
+                                let host = destination["host"].as_str()?;
+                                let port = destination["port"].as_u64()?;
+                                Some(format!("{}:{port}", Self::mcp_status_text(host, 100)))
+                            })
+                            .collect::<Vec<_>>();
+                        write!(
+                            text,
+                            "\n  egress {}/{}: {}",
+                            Self::mcp_status_text(name, 64),
+                            Self::mcp_status_text(tool_name, 96),
+                            if destinations.is_empty() {
+                                "none".to_owned()
+                            } else {
+                                destinations.join(", ")
+                            }
+                        )
+                        .ok();
+                    }
+                }
                 for warning in warnings {
                     let server = warning["server"].as_str().unwrap_or("unknown server");
                     let reason = warning["reason"].as_str().unwrap_or("workspace risk");
@@ -6661,6 +6757,10 @@ impl App {
                     "\n/mcp disable <server> [--local] disables a server and stops its process",
                 );
                 text.push_str("\n/mcp remove <server> [--local] removes its config entry");
+                text.push_str("\n/mcp egress set <server> <tool> <host:port>... [--local] sets tool destinations");
+                text.push_str(
+                    "\n/mcp egress clear <server> <tool> [--local] clears tool destinations",
+                );
                 text.push_str("\n/mcp revoke <action> <resource> removes one saved allow rule");
                 text.push_str(
                     "\nCLI: `picogent mcp add-stdio <name> --command <executable> [--arg <arg>]` adds a disabled local server",

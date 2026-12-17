@@ -148,6 +148,135 @@ pub fn mcp_stdio_server_config(command: &[String]) -> Result<Value, String> {
     }))
 }
 
+/// Builds a config replacement for one config layer's per-tool egress map.
+///
+/// `Some(destinations)` replaces that tool's list; `None` overrides it with an
+/// empty list, preserving config scope and other tool grants.
+///
+/// # Errors
+///
+/// Returns an error for an invalid tool name or destination, or a grant that
+/// violates a remote server's endpoint-only policy.
+pub fn mcp_tool_egress_update(
+    server_config: &neurust::config::McpServerConfig,
+    current_egress: &std::collections::HashMap<String, Vec<neurust::tool::NetworkDestination>>,
+    server: &str,
+    tool: &str,
+    destinations: Option<&[neurust::tool::NetworkDestination]>,
+) -> Result<(String, Value), String> {
+    mcp_server_enabled_updates(server, false)?;
+    if tool.is_empty() || tool.len() > 256 || tool.chars().any(char::is_control) {
+        return Err("MCP tool name must contain 1–256 non-control characters".into());
+    }
+    let mut egress = serde_json::to_value(current_egress)
+        .map_err(|error| format!("cannot encode MCP egress config: {error}"))?
+        .as_object()
+        .cloned()
+        .ok_or_else(|| "MCP egress config is not an object".to_string())?;
+    if let Some(destinations) = destinations {
+        if destinations.is_empty() || destinations.len() > 64 {
+            return Err("MCP egress grants require 1–64 destinations".into());
+        }
+        for destination in destinations {
+            crate::egress_broker::validate_destination(destination)?;
+            if !valid_mcp_egress_host(&destination.host) {
+                return Err(format!("invalid MCP egress host {:?}", destination.host));
+            }
+        }
+        if let Some(endpoint) = &server_config.server_url {
+            let endpoint = url::Url::parse(endpoint)
+                .map_err(|_| "remote MCP endpoint URL is invalid".to_string())?;
+            let host =
+                endpoint.host_str().ok_or_else(|| "remote MCP endpoint has no host".to_string())?;
+            let port = endpoint
+                .port_or_known_default()
+                .ok_or_else(|| "remote MCP endpoint has no TCP port".to_string())?;
+            if destinations.iter().any(|destination| {
+                !destination.host.trim_matches(['[', ']']).eq_ignore_ascii_case(host)
+                    || destination.port != port
+            }) {
+                return Err(format!(
+                    "remote MCP tool grants must contain only the configured endpoint {host}:{port}"
+                ));
+            }
+        }
+        let mut sorted = destinations.to_vec();
+        sorted.sort_by(|left, right| {
+            left.host
+                .to_ascii_lowercase()
+                .cmp(&right.host.to_ascii_lowercase())
+                .then(left.port.cmp(&right.port))
+        });
+        sorted.dedup_by(|left, right| {
+            left.port == right.port && left.host.eq_ignore_ascii_case(&right.host)
+        });
+        egress.insert(
+            tool.to_owned(),
+            serde_json::to_value(sorted).map_err(|error| error.to_string())?,
+        );
+    } else {
+        if server_config.server_url.is_some() {
+            return Err("remote MCP tools must retain their endpoint egress grant".into());
+        }
+        egress.insert(tool.to_owned(), serde_json::json!([]));
+    }
+    Ok((format!("mcp.{server}.tool_egress"), Value::Object(egress)))
+}
+
+/// Parses a `host:port` or `[IPv6]:port` MCP destination.
+///
+/// # Errors
+///
+/// Returns an error when the authority is malformed or uses port zero.
+pub fn parse_mcp_destination(value: &str) -> Result<neurust::tool::NetworkDestination, String> {
+    let (host, port) = if let Some(bracketed) = value.strip_prefix('[') {
+        let (host, suffix) = bracketed
+            .split_once(']')
+            .ok_or_else(|| "IPv6 MCP destinations must use [address]:port".to_string())?;
+        let port = suffix
+            .strip_prefix(':')
+            .ok_or_else(|| "MCP destination must include a port".to_string())?;
+        (format!("[{host}]"), port)
+    } else {
+        let (host, port) = value
+            .rsplit_once(':')
+            .ok_or_else(|| "MCP destination must use host:port".to_string())?;
+        if host.contains(':') {
+            return Err("IPv6 MCP destinations must use [address]:port".into());
+        }
+        (host.to_owned(), port)
+    };
+    let destination = neurust::tool::NetworkDestination {
+        host,
+        port: port.parse().map_err(|_| "MCP destination port is invalid".to_string())?,
+    };
+    crate::egress_broker::validate_destination(&destination)?;
+    if !valid_mcp_egress_host(&destination.host) {
+        return Err(format!("invalid MCP egress host {:?}", destination.host));
+    }
+    Ok(destination)
+}
+
+fn valid_mcp_egress_host(host: &str) -> bool {
+    let host = host
+        .strip_prefix('[')
+        .and_then(|host| host.strip_suffix(']'))
+        .unwrap_or(host)
+        .trim_end_matches('.');
+    if host.parse::<std::net::IpAddr>().is_ok() {
+        return true;
+    }
+    !host.is_empty()
+        && host.len() <= 253
+        && host.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+        })
+}
+
 impl std::fmt::Display for ConfigEditError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -2154,6 +2283,83 @@ mod tests {
         assert!(!config.is_enabled());
         assert!(mcp_stdio_server_config(&[]).is_err());
         assert!(mcp_stdio_server_config(&["".to_owned()]).is_err());
+    }
+
+    #[test]
+    fn mcp_egress_updates_preserve_other_tools_and_bound_remote_grants() {
+        let mut config = neurust::config::Config::default();
+        config.mcp.insert(
+            "local".into(),
+            neurust::config::McpServerConfig {
+                tool_egress: std::collections::HashMap::from([(
+                    "existing".into(),
+                    vec![neurust::tool::NetworkDestination {
+                        host: "keep.example".into(),
+                        port: 443,
+                    }],
+                )]),
+                ..Default::default()
+            },
+        );
+        let destination = parse_mcp_destination("api.example:8443").unwrap();
+        let (key, value) = mcp_tool_egress_update(
+            config.mcp.get("local").unwrap(),
+            &config.mcp["local"].tool_egress,
+            "local",
+            "fetch",
+            Some(&[destination]),
+        )
+        .unwrap();
+        assert_eq!(key, "mcp.local.tool_egress");
+        assert_eq!(value["existing"][0]["host"], "keep.example");
+        assert_eq!(value["fetch"][0]["port"], 8443);
+        let (_, cleared) = mcp_tool_egress_update(
+            config.mcp.get("local").unwrap(),
+            &config.mcp["local"].tool_egress,
+            "local",
+            "existing",
+            None,
+        )
+        .unwrap();
+        assert_eq!(cleared["existing"], serde_json::json!([]));
+
+        config.mcp.insert(
+            "remote".into(),
+            neurust::config::McpServerConfig {
+                server_url: Some("https://mcp.example:443/rpc".into()),
+                ..Default::default()
+            },
+        );
+        let wrong = parse_mcp_destination("other.example:443").unwrap();
+        assert!(
+            mcp_tool_egress_update(
+                config.mcp.get("remote").unwrap(),
+                &config.mcp["remote"].tool_egress,
+                "remote",
+                "search",
+                Some(&[wrong])
+            )
+            .is_err()
+        );
+        assert!(
+            mcp_tool_egress_update(
+                config.mcp.get("remote").unwrap(),
+                &config.mcp["remote"].tool_egress,
+                "remote",
+                "search",
+                None,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn mcp_destination_parser_requires_a_host_and_nonzero_port() {
+        assert_eq!(parse_mcp_destination("api.example:443").unwrap().port, 443);
+        assert_eq!(parse_mcp_destination("[2001:db8::1]:443").unwrap().host, "[2001:db8::1]");
+        assert!(parse_mcp_destination("api.example:0").is_err());
+        assert!(parse_mcp_destination("2001:db8::1:443").is_err());
+        assert!(parse_mcp_destination("bad!.example:443").is_err());
     }
 
     #[test]

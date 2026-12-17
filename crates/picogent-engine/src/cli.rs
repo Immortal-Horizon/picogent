@@ -252,6 +252,11 @@ pub enum McpCommands {
         #[arg(long)]
         local: bool,
     },
+    /// Set or clear one MCP tool's per-call destination allowlist
+    Egress {
+        #[command(subcommand)]
+        command: McpEgressCommands,
+    },
     /// Explicitly enable a configured server and reload workspace config
     Enable {
         server: String,
@@ -262,6 +267,29 @@ pub enum McpCommands {
     /// Disable a configured server and stop its daemon-owned process
     Disable {
         server: String,
+        /// Change the workspace config instead of user config
+        #[arg(long)]
+        local: bool,
+    },
+}
+
+#[derive(Subcommand, Debug, Clone)]
+pub enum McpEgressCommands {
+    /// Replace the destinations a tool may request for interactive approval
+    Set {
+        server: String,
+        tool: String,
+        /// Exact host:port; repeat for each destination
+        #[arg(long = "destination", required = true)]
+        destinations: Vec<String>,
+        /// Change the workspace config instead of user config
+        #[arg(long)]
+        local: bool,
+    },
+    /// Remove one tool's destination allowlist
+    Clear {
+        server: String,
+        tool: String,
         /// Change the workspace config instead of user config
         #[arg(long)]
         local: bool,
@@ -571,6 +599,40 @@ mod tests {
             Some(Commands::Mcp {
                 command: McpCommands::Remove { server, local: false }
             }) if server == "docs"
+        ));
+    }
+
+    #[test]
+    fn mcp_egress_commands_parse_repeated_destinations() {
+        assert!(matches!(
+            Cli::try_parse_from([
+                "picogent",
+                "mcp",
+                "egress",
+                "set",
+                "docs",
+                "fetch",
+                "--destination",
+                "docs.example:443",
+                "--destination",
+                "cdn.example:8443",
+                "--local",
+            ])
+            .unwrap()
+            .command,
+            Some(Commands::Mcp {
+                command: McpCommands::Egress {
+                    command: McpEgressCommands::Set { server, tool, destinations, local: true }
+                }
+            }) if server == "docs" && tool == "fetch" && destinations.len() == 2
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["picogent", "mcp", "egress", "clear", "docs", "fetch"])
+                .unwrap()
+                .command,
+            Some(Commands::Mcp {
+                command: McpCommands::Egress { command: McpEgressCommands::Clear { .. } }
+            })
         ));
     }
 
