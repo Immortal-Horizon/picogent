@@ -987,6 +987,9 @@ pub struct App {
     pub checkpoint_index: usize,
     plan_active: bool,
     previous_agent: Option<String>,
+    pending_task_run: Option<u64>,
+    pending_task_run_prompt: Option<String>,
+    active_task_submission_id: Option<String>,
     /// How far the open diff is scrolled, in lines.
     ///
     /// Kept beside the mode rather than inside it for the reason above, but this
@@ -1611,6 +1614,35 @@ mod session_search_result_tests {
 }
 
 #[cfg(test)]
+mod task_run_link_tests {
+    use super::{coding_task_prompt, task_run_message_ids};
+
+    #[test]
+    fn reconnect_links_a_completed_task_run_to_its_transcript_messages() {
+        let prompt = coding_task_prompt(7, "fix the parser");
+        let transcript = serde_json::json!({"messages": [
+            {"message": {"id": "old_user", "role": "user"}, "parts": [
+                {"kind": "text", "text": "earlier prompt"}
+            ]},
+            {"message": {"id": "task_user", "role": "user"}, "parts": [
+                {"kind": "text", "text": prompt}
+            ]},
+            {"message": {"id": "assistant_one", "role": "assistant"}, "parts": []},
+            {"message": {"id": "assistant_two", "role": "assistant"}, "parts": []},
+            {"message": {"id": "next_user", "role": "user"}, "parts": [
+                {"kind": "text", "text": "another prompt"}
+            ]},
+            {"message": {"id": "later_assistant", "role": "assistant"}, "parts": []},
+        ]});
+
+        assert_eq!(
+            task_run_message_ids(&transcript, &prompt),
+            Some(("task_user".into(), vec!["assistant_one".into(), "assistant_two".into()]))
+        );
+    }
+}
+
+#[cfg(test)]
 mod session_export_target_tests {
     use super::session_export_target;
     use std::path::Path;
@@ -1680,6 +1712,9 @@ impl App {
             checkpoint_index: 0,
             plan_active: false,
             previous_agent: None,
+            pending_task_run: None,
+            pending_task_run_prompt: None,
+            active_task_submission_id: None,
             rows: Vec::new(),
             arrived: Vec::new(),
             composer: String::new(),
@@ -2039,6 +2074,76 @@ impl App {
         }
     }
 
+    pub fn reconcile_task_run_on_attach(&mut self, runtime: &UiRuntime, running: bool) {
+        let Some(submission_id) = self.active_task_submission_id.clone() else { return };
+        if running {
+            self.set_task_run_outcome(
+                runtime,
+                picogent_client::coding_tasks::TaskRunOutcome::Running,
+            );
+            return;
+        }
+        let Some(session_id) = self.session_id.clone() else { return };
+        let pending = self
+            .tokio
+            .block_on(crate::daemon::session_inbox(&runtime.cwd, &session_id))
+            .ok()
+            .and_then(|items| items.as_array().cloned())
+            .is_some_and(|items| {
+                items.iter().any(|item| {
+                    item.get("id").and_then(serde_json::Value::as_str)
+                        == Some(submission_id.as_str())
+                })
+            });
+        if pending {
+            return;
+        }
+        let Ok(mut tasks) = self.tokio.block_on(crate::daemon::session_tasks(
+            &runtime.cwd,
+            "terminal",
+            &session_id,
+        )) else {
+            return;
+        };
+        let Some(task) = tasks.tasks.iter().find(|task| {
+            task.last_run.as_ref().is_some_and(|run| run.submission_id == submission_id)
+        }) else {
+            self.active_task_submission_id = None;
+            return;
+        };
+        let id = task.id;
+        let prompt = coding_task_prompt(id, &task.text);
+        if let Ok(transcript) = self.tokio.block_on(crate::daemon::session_transcript(
+            &runtime.cwd,
+            &session_id,
+            TRANSCRIPT_LIMIT,
+        )) && let Some((user_id, assistant_ids)) = task_run_message_ids(&transcript, &prompt)
+        {
+            let _ = tasks.record_run_message(&submission_id, &user_id, false);
+            for message_id in assistant_ids {
+                let _ = tasks.record_run_message(&submission_id, &message_id, true);
+            }
+        }
+        if tasks
+            .set_run_outcome(
+                &submission_id,
+                picogent_client::coding_tasks::TaskRunOutcome::NeedsReview,
+            )
+            .is_ok()
+            && let Err(error) = self.tokio.block_on(crate::daemon::set_session_tasks(
+                &runtime.cwd,
+                "terminal",
+                &session_id,
+                &tasks,
+            ))
+        {
+            self.push_row(Row::Notice {
+                text: format!("could not save the recovered coding task result: {error}"),
+            });
+        }
+        self.active_task_submission_id = None;
+    }
+
     fn load_sessions(&mut self, runtime: &UiRuntime, limit: usize) {
         match self.tokio.block_on(crate::daemon::sessions(&runtime.cwd, limit)) {
             Ok(sessions) => self.sessions = sessions,
@@ -2195,6 +2300,7 @@ impl App {
         self.clear_rows();
         self.streaming.clear();
         self.streaming_id = None;
+        self.active_task_submission_id = None;
         // Reset with the rows. Leaving the previous session's totals on screen
         // under a new transcript is a number attached to the wrong thing.
         self.spent = Spent::default();
@@ -2233,6 +2339,20 @@ impl App {
             Err(error) => self.push_row(Row::Notice {
                 text: format!("could not load the session plan: {error}"),
             }),
+        }
+        if let Ok(tasks) =
+            self.tokio.block_on(crate::daemon::session_tasks(&runtime.cwd, "terminal", &session_id))
+        {
+            self.active_task_submission_id = tasks.tasks.iter().find_map(|task| {
+                task.last_run.as_ref().and_then(|run| {
+                    matches!(
+                        run.outcome,
+                        picogent_client::coding_tasks::TaskRunOutcome::Queued
+                            | picogent_client::coding_tasks::TaskRunOutcome::Running
+                    )
+                    .then(|| run.submission_id.clone())
+                })
+            });
         }
         self.can_undo = self
             .tokio
@@ -2421,7 +2541,22 @@ impl App {
         }
 
         match event.kind.as_str() {
+            kind::SESSION_INBOX_DELIVERED => {
+                if event.data.get("inbox_id").and_then(serde_json::Value::as_str)
+                    == self.active_task_submission_id.as_deref()
+                {
+                    self.set_task_run_outcome(
+                        runtime,
+                        picogent_client::coding_tasks::TaskRunOutcome::Running,
+                    );
+                }
+            }
             kind::STEP_STARTED => {
+                if let Some(message_id) =
+                    event.data.get("assistantMessageID").and_then(serde_json::Value::as_str)
+                {
+                    self.record_task_run_message(runtime, message_id, true);
+                }
                 self.begin_step(&event.data);
             }
             kind::STEP_ENDED => self.end_step(&event.data),
@@ -2457,6 +2592,15 @@ impl App {
             }
             kind::MESSAGE_UPDATED => {
                 self.can_undo = false;
+                if let Some(info) = event.data.get("info")
+                    && let (Some(message_id), Some(role)) = (
+                        info.get("id").and_then(serde_json::Value::as_str),
+                        info.get("role").and_then(serde_json::Value::as_str),
+                    )
+                    && role == "user"
+                {
+                    self.record_task_run_message(runtime, message_id, false);
+                }
                 self.adopt_message(&event.data);
             }
             kind::MESSAGE_PART_UPDATED => self.on_part(&event.data),
@@ -2473,9 +2617,19 @@ impl App {
             kind::SESSION_EXECUTION_STARTED => {
                 // Already recorded by 	rack_execution, for whichever session it
                 // belongs to rather than only the open one.
+                self.set_task_run_outcome(
+                    runtime,
+                    picogent_client::coding_tasks::TaskRunOutcome::Running,
+                );
                 self.set_status("working".to_string());
             }
-            kind::SESSION_EXECUTION_SUCCEEDED => self.finish(runtime, "done", true),
+            kind::SESSION_EXECUTION_SUCCEEDED => {
+                self.set_task_run_outcome(
+                    runtime,
+                    picogent_client::coding_tasks::TaskRunOutcome::Succeeded,
+                );
+                self.finish(runtime, "done", true);
+            }
             kind::SESSION_EXECUTION_FAILED => {
                 let error = event
                     .data
@@ -2483,9 +2637,19 @@ impl App {
                     .and_then(|value| value.as_str())
                     .unwrap_or("failed")
                     .to_string();
+                self.set_task_run_outcome(
+                    runtime,
+                    picogent_client::coding_tasks::TaskRunOutcome::Failed,
+                );
                 self.finish(runtime, &error, false);
             }
-            kind::SESSION_EXECUTION_INTERRUPTED => self.finish(runtime, "interrupted", false),
+            kind::SESSION_EXECUTION_INTERRUPTED => {
+                self.set_task_run_outcome(
+                    runtime,
+                    picogent_client::coding_tasks::TaskRunOutcome::Interrupted,
+                );
+                self.finish(runtime, "interrupted", false);
+            }
             _ => {}
         }
         // Refresh the session list so titles and costs stay current.
@@ -2771,6 +2935,57 @@ impl App {
                 return;
             }
         };
+        if action == "run" {
+            if self.running() {
+                self.push_row(Row::Notice {
+                    text: "wait for the current turn before running a coding task".into(),
+                });
+                return;
+            }
+            let Ok(id) = detail.parse::<u64>() else {
+                self.push_row(Row::Notice { text: "usage: /tasks run <id>".into() });
+                return;
+            };
+            let Some(task) = tasks.tasks.iter().find(|task| task.id == id) else {
+                self.push_row(Row::Notice { text: format!("task {id} does not exist") });
+                return;
+            };
+            if task.complete {
+                self.push_row(Row::Notice { text: format!("task {id} is already complete") });
+                return;
+            }
+            if task.depends_on.iter().any(|dependency| {
+                tasks
+                    .tasks
+                    .iter()
+                    .find(|task| task.id == *dependency)
+                    .is_none_or(|task| !task.complete)
+            }) {
+                self.push_row(Row::Notice {
+                    text: format!("complete task {id}'s dependencies first"),
+                });
+                return;
+            }
+            if tasks.tasks.iter().filter_map(|task| task.last_run.as_ref()).any(|run| {
+                matches!(
+                    run.outcome,
+                    picogent_client::coding_tasks::TaskRunOutcome::Queued
+                        | picogent_client::coding_tasks::TaskRunOutcome::Running
+                )
+            }) {
+                self.push_row(Row::Notice {
+                    text: "another coding task is queued or running; reconnect and inspect /tasks after the turn".into(),
+                });
+                return;
+            }
+            let task_text = task.text.clone();
+            self.pending_task_run = Some(id);
+            self.composer = coding_task_prompt(id, &task_text);
+            self.pending_task_run_prompt = Some(self.composer.clone());
+            self.composer_cursor = self.composer.len();
+            self.submit(runtime, tokio);
+            return;
+        }
         let result = match action {
             "" | "list" => Ok(None),
             "add" => {
@@ -2818,7 +3033,7 @@ impl App {
             },
             _ => {
                 self.push_row(Row::Notice {
-                    text: "usage: /tasks [list|add|done|reopen|remove]".into(),
+                    text: "usage: /tasks [list|add|run|done|reopen|remove]".into(),
                 });
                 return;
             }
@@ -2860,7 +3075,12 @@ impl App {
                                         .join(", ")
                                 )
                             };
-                            format!("  [{}] #{} {}{}", marker, task.id, task.text, dependencies)
+                            let last_run = task.last_run.as_ref().map_or_else(String::new, |run| {
+                                let messages = run.assistant_message_ids.join(", ");
+                                let user_message = run.user_message_id.as_deref().unwrap_or("pending");
+                                format!(" · last run: {:?} · user: {user_message} · result messages: {messages}", run.outcome)
+                            });
+                            format!("  [{}] #{} {}{}{}", marker, task.id, task.text, dependencies, last_run)
                         })
                         .collect::<Vec<_>>()
                         .join("\n");
@@ -2872,6 +3092,58 @@ impl App {
             Err(error) => {
                 self.push_row(Row::Notice { text: format!("task update failed: {error}") })
             }
+        }
+    }
+
+    fn record_task_run_message(&mut self, runtime: &UiRuntime, message_id: &str, assistant: bool) {
+        let (Some(session_id), Some(submission_id)) =
+            (self.session_id.clone(), self.active_task_submission_id.clone())
+        else {
+            return;
+        };
+        let result = self.tokio.block_on(async {
+            let mut tasks =
+                crate::daemon::session_tasks(&runtime.cwd, "terminal", &session_id).await?;
+            tasks.record_run_message(&submission_id, message_id, assistant)?;
+            crate::daemon::set_session_tasks(&runtime.cwd, "terminal", &session_id, &tasks).await
+        });
+        if let Err(error) = result {
+            self.push_row(Row::Notice {
+                text: format!("could not link task result message: {error}"),
+            });
+        }
+    }
+
+    fn set_task_run_outcome(
+        &mut self,
+        runtime: &UiRuntime,
+        outcome: picogent_client::coding_tasks::TaskRunOutcome,
+    ) {
+        let (Some(session_id), Some(submission_id)) =
+            (self.session_id.clone(), self.active_task_submission_id.clone())
+        else {
+            return;
+        };
+        let result = self.tokio.block_on(async {
+            let mut tasks =
+                crate::daemon::session_tasks(&runtime.cwd, "terminal", &session_id).await?;
+            tasks.set_run_outcome(&submission_id, outcome)?;
+            crate::daemon::set_session_tasks(&runtime.cwd, "terminal", &session_id, &tasks).await
+        });
+        match result {
+            Ok(())
+                if !matches!(
+                    outcome,
+                    picogent_client::coding_tasks::TaskRunOutcome::Queued
+                        | picogent_client::coding_tasks::TaskRunOutcome::Running
+                ) =>
+            {
+                self.active_task_submission_id = None
+            }
+            Ok(()) => {}
+            Err(error) => self.push_row(Row::Notice {
+                text: format!("could not update coding task run: {error}"),
+            }),
         }
     }
 
@@ -3239,6 +3511,14 @@ impl App {
         if typed.is_empty() && self.attachments.is_empty() {
             return;
         }
+        if self.pending_task_run.is_some()
+            && self.pending_task_run_prompt.as_deref() != Some(typed.as_str())
+        {
+            self.push_row(Row::Notice {
+                text: "the coding task submission is uncertain; retry its unchanged prompt to safely deduplicate it".into(),
+            });
+            return;
+        }
         if self.session_id.is_none() {
             match tokio.block_on(crate::daemon::create_session(
                 &runtime.cwd,
@@ -3409,7 +3689,34 @@ impl App {
                 }
             }
         };
-        input.id = Some(inbox_id);
+        input.id = Some(inbox_id.clone());
+        if let Some(task_id) = self.pending_task_run {
+            let mut tasks = match tokio.block_on(crate::daemon::session_tasks(
+                &runtime.cwd,
+                "terminal",
+                &session_id,
+            )) {
+                Ok(tasks) => tasks,
+                Err(error) => {
+                    self.set_status(format!("could not prepare coding task run: {error}"));
+                    return;
+                }
+            };
+            if let Err(error) = tasks.start_run(task_id, inbox_id.clone()) {
+                self.push_row(Row::Notice { text: format!("could not run coding task: {error}") });
+                self.pending_task_run = None;
+                return;
+            }
+            if let Err(error) = tokio.block_on(crate::daemon::set_session_tasks(
+                &runtime.cwd,
+                "terminal",
+                &session_id,
+                &tasks,
+            )) {
+                self.set_status(format!("could not save coding task run: {error}"));
+                return;
+            }
+        }
         let queued = self.running();
         let mode =
             self.open_session().map_or("terminal", |session| match session.permission_mode {
@@ -3430,6 +3737,10 @@ impl App {
                 "prompt acceptance was not confirmed; retrying unchanged text is safe: {err}"
             ));
             return;
+        }
+        if self.pending_task_run.take().is_some() {
+            self.pending_task_run_prompt = None;
+            self.active_task_submission_id = Some(inbox_id);
         }
         self.pending_prompt_ids.remove(&pending_key);
         let marker_error = super::pending_prompts::clear(&pending_key.0, &pending_key.1).err();
@@ -6229,6 +6540,36 @@ fn parse_plan_steps(text: &str) -> Vec<PlanStep> {
             (!body.is_empty()).then(|| PlanStep { text: body.to_string(), complete, depends_on })
         })
         .collect()
+}
+
+fn coding_task_prompt(id: u64, text: &str) -> String {
+    format!(
+        "Work on coding task #{id}: {text}\n\nUse the session context and project instructions. Report what changed and what you verified."
+    )
+}
+
+fn task_run_message_ids(
+    transcript: &serde_json::Value,
+    prompt: &str,
+) -> Option<(String, Vec<String>)> {
+    let messages = transcript.get("messages")?.as_array()?;
+    let user_index = messages.iter().rposition(|entry| {
+        entry["message"]["role"].as_str() == Some("user")
+            && entry["parts"].as_array().is_some_and(|parts| {
+                parts.iter().any(|part| {
+                    part["kind"].as_str() == Some("text") && part["text"].as_str() == Some(prompt)
+                })
+            })
+    })?;
+    let user_id = messages[user_index]["message"]["id"].as_str()?.to_owned();
+    let assistant_ids = messages
+        .iter()
+        .skip(user_index + 1)
+        .take_while(|entry| entry["message"]["role"].as_str() != Some("user"))
+        .filter(|entry| entry["message"]["role"].as_str() == Some("assistant"))
+        .filter_map(|entry| entry["message"]["id"].as_str().map(str::to_owned))
+        .collect();
+    Some((user_id, assistant_ids))
 }
 
 fn parse_step_dependencies(body: &str) -> (&str, Vec<usize>) {

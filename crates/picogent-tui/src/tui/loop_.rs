@@ -152,6 +152,10 @@ fn event_loop(
                             session_id,
                             data["running"].as_bool().unwrap_or(false),
                         );
+                        app.reconcile_task_run_on_attach(
+                            runtime,
+                            data["running"].as_bool().unwrap_or(false),
+                        );
                     }
                     for permission in data["permissions"].as_array().into_iter().flatten() {
                         let event = followed_prompt_event(

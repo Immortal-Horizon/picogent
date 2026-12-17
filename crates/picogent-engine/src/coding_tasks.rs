@@ -28,6 +28,30 @@ pub struct Task {
     pub complete: bool,
     #[serde(default)]
     pub depends_on: Vec<u64>,
+    #[serde(default)]
+    pub last_run: Option<TaskRun>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskRun {
+    pub submission_id: String,
+    pub outcome: TaskRunOutcome,
+    #[serde(default)]
+    pub user_message_id: Option<String>,
+    #[serde(default)]
+    pub assistant_message_ids: Vec<String>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskRunOutcome {
+    Queued,
+    Running,
+    Succeeded,
+    Failed,
+    Interrupted,
+    NeedsReview,
 }
 
 impl TaskList {
@@ -54,6 +78,8 @@ impl TaskList {
             .iter()
             .map(|task| (task.id, task))
             .collect::<std::collections::HashMap<_, _>>();
+        let mut run_ids = std::collections::HashSet::new();
+        let mut active_runs = 0usize;
         for task in &self.tasks {
             let mut seen = std::collections::HashSet::new();
             for dependency in &task.depends_on {
@@ -73,9 +99,30 @@ impl TaskList {
         }
         let mut marks = std::collections::HashMap::new();
         for task in &self.tasks {
+            if let Some(run) = &task.last_run
+                && (run.submission_id.trim().is_empty()
+                    || run.submission_id.len() > 256
+                    || !run_ids.insert(&run.submission_id)
+                    || run.user_message_id.as_ref().is_some_and(|id| id.len() > 256)
+                    || run.assistant_message_ids.len() > 64
+                    || run
+                        .assistant_message_ids
+                        .iter()
+                        .any(|id| id.trim().is_empty() || id.len() > 256))
+            {
+                return Err(format!("task {} has invalid run metadata", task.id));
+            }
+            if task.last_run.as_ref().is_some_and(|run| {
+                matches!(run.outcome, TaskRunOutcome::Queued | TaskRunOutcome::Running)
+            }) {
+                active_runs += 1;
+            }
             if task_has_cycle(task.id, &by_id, &mut marks) {
                 return Err("task dependencies contain a cycle".into());
             }
+        }
+        if active_runs > 1 {
+            return Err("only one coding task run may be queued or running per session".into());
         }
         let encoded = serde_json::to_vec(self).map_err(|error| error.to_string())?;
         if encoded.len() > MAX_TASKS_BYTES {
@@ -94,6 +141,7 @@ impl TaskList {
             text: text.trim().to_owned(),
             complete: false,
             depends_on,
+            last_run: None,
         });
         candidate.validate()?;
         *self = candidate;
@@ -142,6 +190,94 @@ impl TaskList {
         *self = candidate;
         Ok(())
     }
+
+    pub fn start_run(&mut self, id: u64, submission_id: String) -> Result<(), String> {
+        let index = self
+            .tasks
+            .iter()
+            .position(|task| task.id == id)
+            .ok_or_else(|| format!("task {id} does not exist"))?;
+        if self.tasks[index].complete {
+            return Err(format!("task {id} is already complete"));
+        }
+        if self.tasks[index].last_run.as_ref().is_some_and(|run| {
+            run.submission_id == submission_id
+                && matches!(run.outcome, TaskRunOutcome::Queued | TaskRunOutcome::Running)
+        }) {
+            return Ok(());
+        }
+        if self.tasks.iter().any(|task| {
+            task.last_run.as_ref().is_some_and(|run| {
+                matches!(run.outcome, TaskRunOutcome::Queued | TaskRunOutcome::Running)
+            })
+        }) {
+            return Err("another coding task is already queued or running in this session".into());
+        }
+        if self.tasks[index].depends_on.iter().any(|dependency| {
+            self.tasks.iter().find(|task| task.id == *dependency).is_none_or(|task| !task.complete)
+        }) {
+            return Err(format!("complete task {id}'s dependencies first"));
+        }
+        let mut candidate = self.clone();
+        candidate.tasks[index].last_run = Some(TaskRun {
+            submission_id,
+            outcome: TaskRunOutcome::Queued,
+            user_message_id: None,
+            assistant_message_ids: Vec::new(),
+        });
+        candidate.validate()?;
+        *self = candidate;
+        Ok(())
+    }
+
+    pub fn record_run_message(
+        &mut self,
+        submission_id: &str,
+        message_id: &str,
+        assistant: bool,
+    ) -> Result<(), String> {
+        if message_id.trim().is_empty() || message_id.len() > 256 {
+            return Err("task run message ID is invalid".into());
+        }
+        let mut candidate = self.clone();
+        let run = candidate.find_run_mut(submission_id)?;
+        if assistant {
+            if !run.assistant_message_ids.iter().any(|id| id == message_id) {
+                if run.assistant_message_ids.len() >= 64 {
+                    return Err("task run has too many assistant messages to link".into());
+                }
+                run.assistant_message_ids.push(message_id.to_owned());
+            }
+        } else if run.user_message_id.as_deref().is_none_or(|id| id == message_id) {
+            run.user_message_id = Some(message_id.to_owned());
+        } else {
+            return Err("task run is already linked to another user message".into());
+        }
+        candidate.validate()?;
+        *self = candidate;
+        Ok(())
+    }
+
+    pub fn set_run_outcome(
+        &mut self,
+        submission_id: &str,
+        outcome: TaskRunOutcome,
+    ) -> Result<(), String> {
+        let mut candidate = self.clone();
+        candidate.find_run_mut(submission_id)?.outcome = outcome;
+        candidate.validate()?;
+        *self = candidate;
+        Ok(())
+    }
+
+    fn find_run_mut(&mut self, submission_id: &str) -> Result<&mut TaskRun, String> {
+        self.tasks
+            .iter_mut()
+            .find_map(|task| {
+                task.last_run.as_mut().filter(|run| run.submission_id == submission_id)
+            })
+            .ok_or_else(|| "task run does not exist".to_owned())
+    }
 }
 
 fn task_has_cycle(
@@ -189,9 +325,15 @@ mod tests {
 
     #[test]
     fn task_list_rejects_missing_dependencies_and_oversized_text() {
-        let list = TaskList {
+        let mut list = TaskList {
             next_id: 2,
-            tasks: vec![Task { id: 1, text: "valid".into(), complete: false, depends_on: vec![9] }],
+            tasks: vec![Task {
+                id: 1,
+                text: "valid".into(),
+                complete: false,
+                depends_on: vec![9],
+                last_run: None,
+            }],
         };
         assert!(list.validate().is_err());
         list.tasks[0].depends_on.clear();
@@ -204,13 +346,45 @@ mod tests {
         let list = TaskList {
             next_id: 3,
             tasks: vec![
-                Task { id: 1, text: "first".into(), complete: false, depends_on: vec![2] },
-                Task { id: 2, text: "second".into(), complete: false, depends_on: vec![1] },
+                Task {
+                    id: 1,
+                    text: "first".into(),
+                    complete: false,
+                    depends_on: vec![2],
+                    last_run: None,
+                },
+                Task {
+                    id: 2,
+                    text: "second".into(),
+                    complete: false,
+                    depends_on: vec![1],
+                    last_run: None,
+                },
             ],
         };
         assert!(list.validate().is_err());
         let mut empty = TaskList::default();
         assert!(empty.add("", Vec::new()).is_err());
         assert_eq!(empty, TaskList::default());
+    }
+
+    #[test]
+    fn task_run_links_transcript_messages_and_records_outcome() {
+        let mut tasks = TaskList::default();
+        let id = tasks.add("fix the bug", Vec::new()).unwrap();
+        let second = tasks.add("add regression test", vec![id]).unwrap();
+        tasks.start_run(id, "inbox_123".into()).unwrap();
+        assert!(tasks.start_run(second, "inbox_456".into()).is_err());
+        let before_invalid_link = tasks.clone();
+        assert!(tasks.record_run_message("inbox_123", "", false).is_err());
+        assert_eq!(tasks, before_invalid_link);
+        tasks.record_run_message("inbox_123", "msg_user", false).unwrap();
+        tasks.record_run_message("inbox_123", "msg_assistant", true).unwrap();
+        tasks.set_run_outcome("inbox_123", TaskRunOutcome::Succeeded).unwrap();
+        let run = tasks.tasks[0].last_run.as_ref().unwrap();
+        assert_eq!(run.user_message_id.as_deref(), Some("msg_user"));
+        assert_eq!(run.assistant_message_ids, ["msg_assistant"]);
+        assert_eq!(run.outcome, TaskRunOutcome::Succeeded);
+        assert!(tasks.validate().is_ok());
     }
 }

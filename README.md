@@ -862,6 +862,7 @@ when the selected model supports image input.
 | `/implement` | Approve the saved plan and send its incomplete steps to the implementation agent. |
 | `/tasks` | List this session's persistent coding tasks. |
 | `/tasks add <text>` | Add a task; use `--depends ID,ID` to record prerequisites. |
+| `/tasks run <id>` | Send the selected task to the current agent and link its transcript messages to the task. |
 | `/tasks done <id>` / `/tasks reopen <id>` | Change a task's completion state while respecting prerequisites. |
 | `/tasks remove <id>` | Remove a task that no other task depends on. |
 | `/agents` | List agents, or switch with `/agents <name>`. |
@@ -880,7 +881,11 @@ shows these links and blocks completion until the referenced steps are marked
 complete.
 
 `/tasks` keeps a separate durable checklist for the current session. Those
-coding tasks are distinct from the daemon's timed scheduled tasks.
+coding tasks are distinct from the daemon's timed scheduled tasks. `/tasks run`
+submits one task as a normal turn and links the resulting user and assistant
+message IDs; it leaves completion for the user to confirm with `/tasks done`.
+If the TUI disconnects, reconnecting reconciles an ended run against the
+transcript and marks it for review.
 
 The palette filters on both command names and descriptions, and the command it
 highlights is the command it runs. Those two lists used to be different, which
