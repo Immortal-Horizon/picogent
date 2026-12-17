@@ -5564,23 +5564,23 @@ impl App {
     async fn mcp(&mut self, runtime: &UiRuntime) {
         match crate::daemon::workspace_mcp_status(&runtime.cwd).await {
             Ok(status) => {
-                let names = status["servers"].as_array().cloned().unwrap_or_default();
-                let failures = status["failures"].as_array().cloned().unwrap_or_default();
+                let configured =
+                    status["configured_servers"].as_array().cloned().unwrap_or_default();
                 let warnings = status["warnings"].as_array().cloned().unwrap_or_default();
                 let resource_limits =
                     status["resource_limits"].as_array().cloned().unwrap_or_default();
-                let mut text = if names.is_empty() {
-                    "no MCP servers are connected".to_string()
+                let mut text = if configured.is_empty() {
+                    "no MCP servers are configured".to_string()
                 } else {
-                    format!("{} MCP server(s) connected", names.len())
+                    format!("{} MCP server(s) configured", configured.len())
                 };
-                for name in names.iter().filter_map(serde_json::Value::as_str) {
-                    write!(text, "\n  {name}").ok();
-                }
-                for failure in failures {
-                    let server = failure["server"].as_str().unwrap_or("unknown server");
-                    let reason = failure["reason"].as_str().unwrap_or("connection failed");
-                    write!(text, "\n  {server} — {reason}").ok();
+                for server in configured {
+                    let name = server["name"].as_str().unwrap_or("unknown server");
+                    let state = server["status"].as_str().unwrap_or("unknown state");
+                    write!(text, "\n  {name}: {state}").ok();
+                    if let Some(reason) = server["failure"].as_str() {
+                        write!(text, " — {reason}").ok();
+                    }
                 }
                 for warning in warnings {
                     let server = warning["server"].as_str().unwrap_or("unknown server");

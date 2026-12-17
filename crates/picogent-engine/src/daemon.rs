@@ -4440,6 +4440,14 @@ async fn workspace_mcp_status_in_daemon(
     let runtime = state.runtime(workspace, mode).await?;
     let registry = runtime.mcp.lock().await.clone();
     let server_names = registry.server_names();
+    let connected = server_names.iter().cloned().collect::<std::collections::HashSet<_>>();
+    let failures = registry
+        .failures()
+        .iter()
+        .map(|failure| (failure.server.clone(), failure.reason.clone()))
+        .collect::<std::collections::HashMap<_, _>>();
+    let configured_servers =
+        configured_mcp_server_status(&runtime.config.mcp, &connected, &failures);
     #[cfg(target_os = "linux")]
     let resource_limits = server_names
         .iter()
@@ -4488,6 +4496,7 @@ async fn workspace_mcp_status_in_daemon(
     let warnings: Vec<serde_json::Value> = Vec::new();
     Ok(serde_json::json!({
         "servers": server_names,
+        "configured_servers": configured_servers,
         "resource_limits": resource_limits,
         "failures": registry.failures().iter().map(|failure| {
             serde_json::json!({ "server": failure.server, "reason": failure.reason })
@@ -4495,6 +4504,36 @@ async fn workspace_mcp_status_in_daemon(
         "warnings": warnings,
         "tool_count": registry.tools().len(),
     }))
+}
+
+fn configured_mcp_server_status(
+    config: &std::collections::HashMap<String, neurust::config::McpServerConfig>,
+    connected: &std::collections::HashSet<String>,
+    failures: &std::collections::HashMap<String, String>,
+) -> Vec<serde_json::Value> {
+    let mut names = config.keys().collect::<Vec<_>>();
+    names.sort();
+    names
+        .into_iter()
+        .map(|name| {
+            let enabled = config[name].is_enabled();
+            let status = if !enabled {
+                "disabled"
+            } else if connected.contains(name) {
+                "connected"
+            } else if failures.contains_key(name) {
+                "failed"
+            } else {
+                "unavailable"
+            };
+            serde_json::json!({
+                "name": name,
+                "enabled": enabled,
+                "status": status,
+                "failure": failures.get(name),
+            })
+        })
+        .collect()
 }
 
 async fn workspace_agents_in_daemon(
@@ -5164,6 +5203,29 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mcp_status_distinguishes_disabled_connected_failed_and_unavailable_servers() {
+        let config = toml::from_str::<neurust::config::Config>(
+            "[mcp.disabled]\nenabled = false\n\n[mcp.connected]\nenabled = true\n\n[mcp.failed]\nenabled = true\n\n[mcp.unavailable]\nenabled = true\n",
+        )
+        .expect("MCP fixture config")
+        .mcp;
+        let status = configured_mcp_server_status(
+            &config,
+            &std::collections::HashSet::from(["connected".to_owned()]),
+            &std::collections::HashMap::from([("failed".to_owned(), "refused".to_owned())]),
+        );
+        let by_name = status
+            .iter()
+            .map(|entry| (entry["name"].as_str().unwrap(), entry))
+            .collect::<std::collections::HashMap<_, _>>();
+        assert_eq!(by_name["disabled"]["status"], "disabled");
+        assert_eq!(by_name["connected"]["status"], "connected");
+        assert_eq!(by_name["failed"]["status"], "failed");
+        assert_eq!(by_name["failed"]["failure"], "refused");
+        assert_eq!(by_name["unavailable"]["status"], "unavailable");
+    }
 
     #[test]
     fn check_output_preserves_exit_status_streams_and_limits() {

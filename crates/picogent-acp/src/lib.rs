@@ -60,7 +60,7 @@ pub async fn serve() -> Result<(), String> {
                         || request.system_prompt.is_some()
                     {
                         return responder.respond_with_error(Error::invalid_params().data(
-                            "Picogent ACP currently accepts only the workspace root; configure MCP and instructions in Picogent first",
+                            "Picogent ACP accepts only the workspace root and uses workspace-configured MCP servers and instructions; configure them in Picogent first",
                         ));
                     }
                     let workspace = match canonical_workspace(&request.cwd) {
@@ -98,7 +98,7 @@ pub async fn serve() -> Result<(), String> {
                         || request.system_prompt.is_some()
                     {
                         return responder.respond_with_error(Error::invalid_params().data(
-                            "Picogent ACP currently loads only the workspace root and daemon-owned session configuration",
+                            "Picogent ACP loads only the workspace root and daemon-owned session configuration, including workspace-configured MCP servers",
                         ));
                     }
                     let workspace = match canonical_workspace(&request.cwd) {
