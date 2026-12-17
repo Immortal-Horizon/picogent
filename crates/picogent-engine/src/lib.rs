@@ -31,6 +31,7 @@ pub mod credential_broker;
 #[allow(unsafe_code)]
 pub mod config_model;
 pub mod credential_store;
+pub mod extensions;
 // Native IPC/process setup is audited here; tests also follow the daemon wire layout.
 #[allow(unsafe_code, clippy::items_after_test_module)]
 pub mod daemon;

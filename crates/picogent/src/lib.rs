@@ -55,6 +55,21 @@ pub fn dispatch(args: Cli) -> Result<(), String> {
         Some(cli::Commands::DaemonStart {}) => return tokio.block_on(daemon::start()),
         Some(cli::Commands::DaemonStop {}) => return tokio.block_on(daemon::stop()),
         Some(cli::Commands::DaemonStatus {}) => return tokio.block_on(daemon::status()),
+        Some(cli::Commands::Extensions { command: cli::ExtensionCommands::Validate { path } }) => {
+            let workspace = args.cwd()?;
+            let source = if path.is_absolute() { path.clone() } else { workspace.join(path) };
+            let bundle = extensions::validate_directory(&source)?;
+            let member_label =
+                if bundle.member_count == 1 { "member file" } else { "member files" };
+            println!(
+                "valid extension {} v{} ({} {member_label}, {} bytes including manifest)",
+                bundle.manifest.id,
+                bundle.manifest.version,
+                bundle.member_count,
+                bundle.total_bytes
+            );
+            return Ok(());
+        }
         #[cfg(windows)]
         Some(cli::Commands::WorkerSid { verify_launch }) => {
             let workspace = args.cwd()?;

@@ -78,3 +78,33 @@ to add, change, or remove command tools.
 
 The [github workspace README](https://github.com/Immortal-Horizon/picogent/blob/master/README.md)
 has the architecture overview and links to the project documentation.
+
+## Extension bundles
+
+Local extension bundle manifests can be checked before they are installed or
+activated:
+
+```sh
+picogent extensions validate ./review-kit
+```
+
+The bundle root contains `picogent-extension.toml`. Resource paths are relative
+to that directory and point to Markdown agents, skills, and commands, or TOML
+command-tool declarations:
+
+```toml
+id = "review-kit"
+version = "1.0.0"
+description = "Code review helpers"
+agents = ["agents/reviewer.md"]
+skills = ["skills/review/SKILL.md"]
+commands = ["commands/review.md"]
+command_tools = ["tools/issue_lookup.toml"]
+```
+
+Validation rejects unknown manifest keys, paths that escape the bundle,
+symlinked members, repeated member paths, unsupported file types, and bundles
+over the current size limits. Validation does not install the bundle or make
+its resources active. It checks command-tool TOML syntax and member types; the
+runtime still applies its normal tool schema and executable checks when those
+tools are activated.

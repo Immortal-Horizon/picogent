@@ -174,6 +174,11 @@ pub enum Commands {
         #[command(subcommand)]
         command: ScheduleCommands,
     },
+    /// Inspect and manage local extension bundles
+    Extensions {
+        #[command(subcommand)]
+        command: ExtensionCommands,
+    },
     /// Stop all workspace workers before revoking the daemon service ACL
     Workspace {
         #[command(subcommand)]
@@ -212,6 +217,12 @@ pub enum ScheduleCommands {
     Reload {},
     /// Show the active task configuration generation
     Status {},
+}
+
+#[derive(Subcommand, Debug, Clone)]
+pub enum ExtensionCommands {
+    /// Validate a local extension bundle without activating it
+    Validate { path: PathBuf },
 }
 
 #[derive(Subcommand, Debug, Clone)]
@@ -401,6 +412,18 @@ mod tests {
             file.command,
             Some(Commands::Export { output: Some(path), .. })
                 if path.as_path() == std::path::Path::new("session.json")
+        ));
+    }
+
+    #[test]
+    fn extension_bundle_validation_command_parses() {
+        let cli =
+            Cli::try_parse_from(["picogent", "extensions", "validate", "./review-kit"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Commands::Extensions {
+                command: ExtensionCommands::Validate { path }
+            }) if path == std::path::Path::new("./review-kit")
         ));
     }
 }
