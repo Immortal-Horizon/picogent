@@ -428,6 +428,17 @@ pub enum CredentialCommands {
     Backend { backend: CredentialBackend },
     /// Move provider secrets from config files into the selected keyring
     Migrate {},
+    /// Allow or deny scheduled use of a ChatGPT plan connection
+    ChatgptBackgroundUsage {
+        #[arg(value_enum)]
+        action: ChatgptBackgroundUsageAction,
+    },
+}
+
+#[derive(clap::ValueEnum, Debug, Clone, Copy)]
+pub enum ChatgptBackgroundUsageAction {
+    Allow,
+    Deny,
 }
 
 #[derive(clap::ValueEnum, Debug, Clone, Copy)]
@@ -569,6 +580,18 @@ mod tests {
         assert!(matches!(
             migration.command,
             Some(Commands::Credentials { command: CredentialCommands::Migrate {} })
+        ));
+
+        let allow =
+            Cli::try_parse_from(["picogent", "credentials", "chatgpt-background-usage", "allow"])
+                .unwrap();
+        assert!(matches!(
+            allow.command,
+            Some(Commands::Credentials {
+                command: CredentialCommands::ChatgptBackgroundUsage {
+                    action: ChatgptBackgroundUsageAction::Allow
+                }
+            })
         ));
     }
 

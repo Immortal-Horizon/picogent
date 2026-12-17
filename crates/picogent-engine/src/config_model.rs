@@ -351,6 +351,39 @@ pub struct ConfigWalk {
 }
 
 impl ConfigWalk {
+    /// Whether the user has explicitly allowed scheduled work to use a
+    /// ChatGPT plan connection, subject to the administrator's prohibition.
+    #[must_use]
+    pub fn allows_chatgpt_plan_background_usage(&self) -> bool {
+        if self.effective_security_policy.deny_chatgpt_plan_background_usage {
+            return false;
+        }
+        self.layers.iter().any(|layer| {
+            layer.area == ConfigArea::Global
+                && layer
+                    .values
+                    .get("extensions")
+                    .and_then(|value| value.get("picogent"))
+                    .and_then(|value| value.get("security"))
+                    .and_then(|value| value.get("allow_chatgpt_plan_background_usage"))
+                    .and_then(TomlValue::as_bool)
+                    == Some(true)
+        })
+    }
+
+    /// Whether a provider is configured to use the ChatGPT plan connection.
+    /// This marker is host-owned and is not part of Neurust's provider schema.
+    #[must_use]
+    pub fn uses_chatgpt_plan_auth(&self, provider: &str) -> bool {
+        self.tree
+            .get("extensions")
+            .and_then(|value| value.get("picogent"))
+            .and_then(|value| value.get("auth"))
+            .and_then(|value| value.get(provider))
+            .and_then(TomlValue::as_str)
+            == Some("chatgpt")
+    }
+
     /// Produces a presentation snapshot with provider credentials removed.
     /// The snapshot intentionally omits source text so client processes do not
     /// receive comments or secret-bearing config bytes.
@@ -2520,6 +2553,59 @@ mod tests {
         assert!(!text.contains("top-key"));
         assert!(!text.contains("auth-value"));
         assert!(!text.contains("_picogentSecretPresence"));
+    }
+
+    #[test]
+    fn chatgpt_background_consent_is_global_and_admin_can_forbid_it() {
+        let system: TomlValue =
+            toml::from_str("[security]\ndeny_chatgpt_plan_background_usage = false\n").unwrap();
+        let global: TomlValue = toml::from_str(
+            "[extensions.picogent.security]\nallow_chatgpt_plan_background_usage = true\n[extensions.picogent.auth]\nopenai = 'chatgpt'\n",
+        )
+        .unwrap();
+        let layers = vec![
+            ConfigLayer {
+                area: ConfigArea::System,
+                path: PathBuf::from("/usr/local/etc/picogent.toml"),
+                values: system,
+                contents: String::new(),
+            },
+            ConfigLayer {
+                area: ConfigArea::Global,
+                path: PathBuf::from("/user/config/picogent.toml"),
+                values: global.clone(),
+                contents: String::new(),
+            },
+        ];
+        let walk = ConfigWalk {
+            effective_security_policy: effective_security_policy(&layers).unwrap(),
+            layers,
+            tree: global,
+            values: BTreeMap::new(),
+            structured: neurust::config::Config::default(),
+            credential_backend: crate::credential_store::Backend::Config,
+            global_dir: PathBuf::new(),
+            project_dir: PathBuf::new(),
+        };
+        assert!(walk.allows_chatgpt_plan_background_usage());
+        assert!(walk.uses_chatgpt_plan_auth("openai"));
+
+        let mut denied = walk.clone();
+        denied.effective_security_policy.deny_chatgpt_plan_background_usage = true;
+        assert!(!denied.allows_chatgpt_plan_background_usage());
+
+        let mut project_only = walk;
+        project_only.layers.retain(|layer| layer.area == ConfigArea::System);
+        project_only.layers.push(ConfigLayer {
+            area: ConfigArea::Project,
+            path: PathBuf::from("/workspace/picogent.toml"),
+            values: toml::from_str(
+                "[extensions.picogent.security]\nallow_chatgpt_plan_background_usage = true\n",
+            )
+            .unwrap(),
+            contents: String::new(),
+        });
+        assert!(!project_only.allows_chatgpt_plan_background_usage());
     }
 
     #[test]

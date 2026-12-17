@@ -494,6 +494,24 @@ pub fn dispatch(args: Cli) -> Result<(), String> {
                 tokio.block_on(daemon::credential_backend_set(backend))
             }
             cli::CredentialCommands::Migrate {} => tokio.block_on(daemon::credential_migrate(&cwd)),
+            cli::CredentialCommands::ChatgptBackgroundUsage { action } => {
+                let allow = matches!(action, cli::ChatgptBackgroundUsageAction::Allow);
+                if allow && !confirm_chatgpt_background_usage()? {
+                    println!("scheduled ChatGPT plan use remains disabled");
+                    return Ok(());
+                }
+                let key = "extensions.picogent.security.allow_chatgpt_plan_background_usage";
+                tokio.block_on(daemon::workspace_config_set_many(
+                    &cwd,
+                    config_model::ConfigArea::Global,
+                    vec![(key.to_owned(), serde_json::json!(allow))],
+                ))?;
+                println!(
+                    "scheduled ChatGPT plan use {}",
+                    if allow { "allowed by user policy" } else { "disabled" }
+                );
+                Ok(())
+            }
         };
     }
     if let Some(cli::Commands::Run { message, session, r#continue, model, agent, format, .. }) =
@@ -529,6 +547,22 @@ pub fn dispatch(args: Cli) -> Result<(), String> {
         }
         FrontEnd::Headless(_) => Err("headless command was not routed through the daemon".into()),
     }
+}
+
+fn confirm_chatgpt_background_usage() -> Result<bool, String> {
+    use std::io::{BufRead, Write};
+
+    println!(
+        "This setting lets enabled scheduled tasks use your ChatGPT plan connection in the background. OpenAI requires your express consent for background use."
+    );
+    print!("Allow scheduled ChatGPT plan use? [y/N] ");
+    std::io::stdout().flush().map_err(|error| format!("cannot display consent prompt: {error}"))?;
+    let mut answer = String::new();
+    std::io::stdin()
+        .lock()
+        .read_line(&mut answer)
+        .map_err(|error| format!("cannot read consent: {error}"))?;
+    Ok(matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes"))
 }
 
 fn run_project_init(args: &Cli, tokio: &tokio::runtime::Runtime) -> Result<(), String> {

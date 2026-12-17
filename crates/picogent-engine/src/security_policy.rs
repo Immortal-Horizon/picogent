@@ -141,6 +141,10 @@ pub struct SystemSecurityPolicy {
     pub max_process_count: Option<u32>,
     #[serde(default)]
     pub minimum_sandbox: MinimumSandbox,
+    /// Forbid scheduled use of a user's ChatGPT plan connection. User consent
+    /// remains required even when the administrator does not forbid it.
+    #[serde(default)]
+    pub deny_chatgpt_plan_background_usage: bool,
     /// Maximum mode permitted for each capability. An omitted capability has
     /// no additional ceiling; `secure` forbids a weaker session/task choice.
     #[serde(default)]
@@ -171,7 +175,14 @@ impl SystemSecurityPolicy {
         else {
             return Ok(Self::default());
         };
-        Self::from_value(value, "user")
+        // User consent is read separately from the global layer. It is not a
+        // security ceiling and must not be able to weaken an administrator's
+        // policy when config layers are intersected.
+        let mut policy = value.clone();
+        if let Some(table) = policy.as_table_mut() {
+            table.remove("allow_chatgpt_plan_background_usage");
+        }
+        Self::from_value(&policy, "user")
     }
 
     fn from_value(value: &toml::Value, scope: &str) -> Result<Self, String> {
@@ -237,6 +248,8 @@ impl SystemSecurityPolicy {
             } else {
                 MinimumSandbox::None
             },
+            deny_chatgpt_plan_background_usage: self.deny_chatgpt_plan_background_usage
+                || other.deny_chatgpt_plan_background_usage,
             sandbox_mode_max: intersect_mode_ceilings(
                 &self.sandbox_mode_max,
                 &other.sandbox_mode_max,

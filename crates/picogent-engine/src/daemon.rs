@@ -851,6 +851,23 @@ async fn execute_claimed_task(
         },
         Err(error) => return fail(format!("cannot inspect task session: {error}")),
     };
+    let selected_model = session
+        .model_ref
+        .as_deref()
+        .map(str::to_owned)
+        .unwrap_or_else(|| runtime.describe_model(task.model.as_deref()));
+    let (uses_chatgpt_auth, background_usage_allowed) = match runtime.config_walk.lock() {
+        Ok(config) => {
+            (config.uses_chatgpt_plan_auth("openai"), config.allows_chatgpt_plan_background_usage())
+        }
+        Err(_) => return fail("workspace config is unavailable".to_owned()),
+    };
+    if selected_model.starts_with("openai/") && uses_chatgpt_auth && !background_usage_allowed {
+        return fail(
+            "scheduled ChatGPT plan use is disabled; explicitly allow `allow_chatgpt_plan_background_usage` in your user security settings"
+                .to_owned(),
+        );
+    }
     if let Err(error) =
         runtime.manager.set_session_tool_access_policy(&session.id, Some(policy.clone())).await
     {
