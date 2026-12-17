@@ -4,10 +4,11 @@ use agent_client_protocol::v1::schema::{
     AgentCapabilities, CancelNotification, ContentBlock, ContentChunk, CreateElicitationRequest,
     ElicitationAction, ElicitationFormMode, ElicitationSchema, ElicitationSessionScope,
     InitializeRequest, InitializeResponse, LoadSessionRequest, LoadSessionResponse,
-    NewSessionRequest, NewSessionResponse, PermissionOption, PermissionOptionKind, PromptRequest,
-    PromptResponse, RequestPermissionOutcome, RequestPermissionRequest, SelectedPermissionOutcome,
-    SessionNotification, SessionUpdate, StopReason, TextContent, ToolCall, ToolCallContent,
-    ToolCallId, ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields, ToolKind,
+    NewSessionRequest, NewSessionResponse, PermissionOption, PermissionOptionKind,
+    PromptCapabilities, PromptRequest, PromptResponse, RequestPermissionOutcome,
+    RequestPermissionRequest, SelectedPermissionOutcome, SessionNotification, SessionUpdate,
+    StopReason, TextContent, ToolCall, ToolCallContent, ToolCallId, ToolCallStatus, ToolCallUpdate,
+    ToolCallUpdateFields, ToolKind,
 };
 use agent_client_protocol::{Agent, Error, Stdio};
 use base64::Engine as _;
@@ -45,8 +46,10 @@ pub async fn serve() -> Result<(), String> {
                             .is_some_and(|elicitation| elicitation.supports_form()),
                         Ordering::Release,
                     );
-                responder.respond(InitializeResponse::new(request.protocol_version)
-                    .agent_capabilities(AgentCapabilities::new()))
+                responder.respond(
+                    InitializeResponse::new(request.protocol_version)
+                        .agent_capabilities(agent_capabilities()),
+                )
                 }
             },
             agent_client_protocol::on_receive_request!(),
@@ -204,6 +207,12 @@ pub async fn serve() -> Result<(), String> {
         .connect_to(Stdio::new())
         .await
         .map_err(|error| error.to_string())
+}
+
+fn agent_capabilities() -> AgentCapabilities {
+    AgentCapabilities::new()
+        .load_session(true)
+        .prompt_capabilities(PromptCapabilities::new().image(true))
 }
 
 fn canonical_workspace(path: &Path) -> Result<PathBuf, String> {
@@ -749,13 +758,26 @@ fn is_terminal_event(event: &Value) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        bounded_acp_text, daemon_permission_choice, is_terminal_event, loaded_session_updates,
-        prompt_input, question_form_request, tool_call_result_update, tool_call_started_update,
+        agent_capabilities, bounded_acp_text, daemon_permission_choice, is_terminal_event,
+        loaded_session_updates, prompt_input, question_form_request, tool_call_result_update,
+        tool_call_started_update,
     };
     use agent_client_protocol::v1::schema::{
         ContentBlock, ImageContent, ResourceLink, TextContent,
     };
     use serde_json::json;
+
+    #[test]
+    fn initialization_advertises_supported_session_and_image_features_only() {
+        let capabilities = serde_json::to_value(agent_capabilities()).expect("capabilities");
+        assert_eq!(capabilities["loadSession"], true);
+        assert_eq!(capabilities["promptCapabilities"]["image"], true);
+        assert_eq!(capabilities["promptCapabilities"]["audio"], false);
+        assert_eq!(capabilities["promptCapabilities"]["embeddedContext"], false);
+        assert_eq!(capabilities["mcpCapabilities"]["http"], false);
+        assert_eq!(capabilities["mcpCapabilities"]["sse"], false);
+        assert!(capabilities["mcpCapabilities"].get("stdio").is_none());
+    }
 
     #[test]
     fn prompt_input_preserves_text_and_formats_resource_links() {
