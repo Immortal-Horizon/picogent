@@ -44,6 +44,114 @@ pub struct ValidatedBundle {
     _staging: Option<tempfile::TempDir>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InstalledExtension {
+    pub id: String,
+    pub version: String,
+    pub path: PathBuf,
+}
+
+/// Install a validated local bundle into Picogent's per-user extension store.
+/// Existing IDs are left untouched; upgrades must be an explicit future action.
+pub fn install_local(source: &Path, store: &Path) -> Result<InstalledExtension, String> {
+    let bundle = validate_local_source(source)?;
+    fs::create_dir_all(store)
+        .map_err(|error| format!("cannot create extension store {}: {error}", store.display()))?;
+    let destination = store.join(&bundle.manifest.id);
+    if fs::symlink_metadata(&destination).is_ok() {
+        return Err(format!(
+            "extension `{}` is already installed; remove it before installing another version",
+            bundle.manifest.id
+        ));
+    }
+
+    let staging = tempfile::Builder::new()
+        .prefix(".picogent-extension-install-")
+        .tempdir_in(store)
+        .map_err(|error| format!("cannot create extension install staging directory: {error}"))?;
+    let mut members = vec![PathBuf::from(MANIFEST_FILE)];
+    members.extend(bundle.manifest.agents.iter().cloned());
+    members.extend(bundle.manifest.skills.iter().cloned());
+    members.extend(bundle.manifest.commands.iter().cloned());
+    members.extend(bundle.manifest.command_tools.iter().cloned());
+    for member in members {
+        let source_path = bundle.root.join(&member);
+        let target_path = staging.path().join(&member);
+        let parent = target_path.parent().expect("validated bundle member has parent");
+        fs::create_dir_all(parent).map_err(|error| {
+            format!("cannot create extension install directory {}: {error}", parent.display())
+        })?;
+        fs::copy(&source_path, &target_path).map_err(|error| {
+            format!("cannot copy extension member {}: {error}", member.display())
+        })?;
+    }
+    validate_directory(staging.path())?;
+    let version = bundle.manifest.version;
+    fs::rename(staging.path(), &destination).map_err(|error| {
+        format!("cannot publish extension install {}: {error}", destination.display())
+    })?;
+    Ok(InstalledExtension { id: bundle.manifest.id, version, path: destination })
+}
+
+/// List valid bundles from the per-user extension store.
+pub fn list_installed(store: &Path) -> Result<Vec<InstalledExtension>, String> {
+    let entries = match fs::read_dir(store) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => {
+            return Err(format!("cannot read extension store {}: {error}", store.display()));
+        }
+    };
+    let mut installed = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|error| format!("cannot read extension store entry: {error}"))?;
+        let file_type = entry
+            .file_type()
+            .map_err(|error| format!("cannot inspect extension store entry: {error}"))?;
+        if !file_type.is_dir() {
+            continue;
+        }
+        let bundle = validate_directory(&entry.path()).map_err(|error| {
+            format!("installed extension at {} is invalid: {error}", entry.path().display())
+        })?;
+        if entry.file_name().to_string_lossy() != bundle.manifest.id {
+            return Err(format!(
+                "installed extension directory {} does not match manifest ID `{}`",
+                entry.path().display(),
+                bundle.manifest.id
+            ));
+        }
+        installed.push(InstalledExtension {
+            id: bundle.manifest.id,
+            version: bundle.manifest.version,
+            path: entry.path(),
+        });
+    }
+    installed.sort_by(|left, right| left.id.cmp(&right.id));
+    Ok(installed)
+}
+
+/// Remove one bundle from the per-user extension store.
+pub fn remove_installed(store: &Path, id: &str) -> Result<(), String> {
+    validate_id(id)?;
+    let target = store.join(id);
+    let metadata = fs::symlink_metadata(&target)
+        .map_err(|error| format!("cannot find installed extension `{id}`: {error}"))?;
+    if !metadata.file_type().is_dir() {
+        return Err(format!("installed extension path is not a directory: {}", target.display()));
+    }
+    let bundle = validate_directory(&target)
+        .map_err(|error| format!("refusing to remove invalid extension `{id}`: {error}"))?;
+    if bundle.manifest.id != id {
+        return Err(format!(
+            "refusing to remove `{id}`: installed directory contains extension `{}`",
+            bundle.manifest.id
+        ));
+    }
+    fs::remove_dir_all(&target)
+        .map_err(|error| format!("cannot remove installed extension `{id}`: {error}"))
+}
+
 /// Read and validate a local extension directory without activating it.
 ///
 /// # Errors
@@ -505,6 +613,30 @@ mod tests {
 
         assert!(normalize_archive_path(Path::new("../outside.txt")).is_err());
         assert!(normalize_archive_path(Path::new("/outside.txt")).is_err());
+    }
+
+    #[test]
+    fn installs_lists_and_removes_a_bundle_without_overwriting() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("source");
+        bundle(
+            &source,
+            "id = 'review-kit'\nversion = '1.0.0'\ndescription = 'Review helpers'\nagents = ['agents/reviewer.md']\n",
+        );
+        let store = root.path().join("data/extensions");
+
+        let installed = install_local(&source, &store).unwrap();
+        assert_eq!(installed.id, "review-kit");
+        assert_eq!(installed.version, "1.0.0");
+        assert_eq!(
+            fs::read_to_string(installed.path.join("agents/reviewer.md")).unwrap(),
+            "Review changes carefully."
+        );
+        assert_eq!(list_installed(&store).unwrap(), vec![installed]);
+        assert!(install_local(&source, &store).unwrap_err().contains("already installed"));
+
+        remove_installed(&store, "review-kit").unwrap();
+        assert!(list_installed(&store).unwrap().is_empty());
     }
 
     #[cfg(unix)]

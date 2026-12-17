@@ -70,6 +70,35 @@ pub fn dispatch(args: Cli) -> Result<(), String> {
             );
             return Ok(());
         }
+        Some(cli::Commands::Extensions { command: cli::ExtensionCommands::Install { path } }) => {
+            let workspace = args.cwd()?;
+            let source = if path.is_absolute() { path.clone() } else { workspace.join(path) };
+            let installed =
+                extensions::install_local(&source, &paths::data_dir().join("extensions"))?;
+            println!(
+                "installed extension {} v{} at {} (not activated)",
+                installed.id,
+                installed.version,
+                installed.path.display()
+            );
+            return Ok(());
+        }
+        Some(cli::Commands::Extensions { command: cli::ExtensionCommands::List {} }) => {
+            let installed = extensions::list_installed(&paths::data_dir().join("extensions"))?;
+            if installed.is_empty() {
+                println!("no extensions installed");
+            } else {
+                for item in installed {
+                    println!("{}\tv{}\t{}", item.id, item.version, item.path.display());
+                }
+            }
+            return Ok(());
+        }
+        Some(cli::Commands::Extensions { command: cli::ExtensionCommands::Remove { id } }) => {
+            extensions::remove_installed(&paths::data_dir().join("extensions"), id)?;
+            println!("removed extension {id}");
+            return Ok(());
+        }
         #[cfg(windows)]
         Some(cli::Commands::WorkerSid { verify_launch }) => {
             let workspace = args.cwd()?;

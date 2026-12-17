@@ -82,10 +82,15 @@ has the architecture overview and links to the project documentation.
 ## Extension bundles
 
 Local extension bundle directories and `.tar.gz`/`.tgz` archives can be checked
-before they are installed or activated:
+before installation. `install`, `list`, and `remove` manage the per-user bundle
+store under Picogent's data directory. Installation copies validated files but
+does not activate tools or runtime resources:
 
 ```sh
 picogent extensions validate ./review-kit
+picogent extensions install ./review-kit.tar.gz
+picogent extensions list
+picogent extensions remove review-kit
 ```
 
 The bundle root contains `picogent-extension.toml`. Resource paths are relative
@@ -107,6 +112,7 @@ symlinked members, repeated member paths, unsupported file types, and bundles
 over the current size limits. Validation does not install the bundle or make
 its resources active. It checks command-tool TOML syntax and member types; the
 runtime still applies its normal tool schema and executable checks when those
-tools are activated. Archive extraction rejects links, special files, extra
+tools are activated. Install refuses to overwrite an existing extension ID;
+remove accepts only a valid installed bundle. Archive extraction rejects links, special files, extra
 files, and directories that do not contain declared members; it does not apply
 archive ownership or permission bits.

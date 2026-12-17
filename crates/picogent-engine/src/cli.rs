@@ -223,6 +223,12 @@ pub enum ScheduleCommands {
 pub enum ExtensionCommands {
     /// Validate a local extension bundle without activating it
     Validate { path: PathBuf },
+    /// Install a local bundle into the per-user extension store
+    Install { path: PathBuf },
+    /// List valid bundles in the per-user extension store
+    List {},
+    /// Remove a bundle from the per-user extension store
+    Remove { id: String },
 }
 
 #[derive(Subcommand, Debug, Clone)]
@@ -424,6 +430,26 @@ mod tests {
             Some(Commands::Extensions {
                 command: ExtensionCommands::Validate { path }
             }) if path == std::path::Path::new("./review-kit")
+        ));
+    }
+
+    #[test]
+    fn extension_install_list_and_remove_commands_parse() {
+        assert!(matches!(
+            Cli::try_parse_from(["picogent", "extensions", "install", "./review-kit"])
+                .unwrap()
+                .command,
+            Some(Commands::Extensions { command: ExtensionCommands::Install { .. } })
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["picogent", "extensions", "list"]).unwrap().command,
+            Some(Commands::Extensions { command: ExtensionCommands::List {} })
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["picogent", "extensions", "remove", "review-kit"])
+                .unwrap()
+                .command,
+            Some(Commands::Extensions { command: ExtensionCommands::Remove { .. } })
         ));
     }
 }
