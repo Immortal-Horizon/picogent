@@ -4511,6 +4511,8 @@ async fn workspace_mcp_status_in_daemon(
         .collect::<std::collections::HashMap<_, _>>();
     let configured_servers =
         configured_mcp_server_status(&runtime.config.mcp, &connected, &failures);
+    let exposed_tool_names = registry.tools().iter().map(|tool| tool.name()).collect::<Vec<_>>();
+    let server_tools = mcp_server_tool_status(&server_names, &exposed_tool_names);
     #[cfg(target_os = "linux")]
     let resource_limits = server_names
         .iter()
@@ -4560,6 +4562,7 @@ async fn workspace_mcp_status_in_daemon(
     Ok(serde_json::json!({
         "servers": server_names,
         "configured_servers": configured_servers,
+        "server_tools": server_tools,
         "resource_limits": resource_limits,
         "failures": registry.failures().iter().map(|failure| {
             serde_json::json!({ "server": failure.server, "reason": failure.reason })
@@ -4567,6 +4570,23 @@ async fn workspace_mcp_status_in_daemon(
         "warnings": warnings,
         "tool_count": registry.tools().len(),
     }))
+}
+
+fn mcp_server_tool_status(server_names: &[String], tool_names: &[&str]) -> Vec<serde_json::Value> {
+    server_names
+        .iter()
+        .map(|server| {
+            let prefix = format!("mcp__{server}__");
+            let mut tools = tool_names
+                .iter()
+                .filter_map(|name| name.strip_prefix(&prefix))
+                .filter(|name| !name.is_empty())
+                .map(str::to_owned)
+                .collect::<Vec<_>>();
+            tools.sort();
+            serde_json::json!({ "server": server, "tools": tools })
+        })
+        .collect()
 }
 
 fn configured_mcp_server_status(
@@ -5288,6 +5308,19 @@ mod tests {
         assert_eq!(by_name["failed"]["status"], "failed");
         assert_eq!(by_name["failed"]["failure"], "refused");
         assert_eq!(by_name["unavailable"]["status"], "unavailable");
+    }
+
+    #[test]
+    fn mcp_tool_status_groups_namespaced_tools_by_server() {
+        let status = mcp_server_tool_status(
+            &["docs".to_owned(), "db".to_owned()],
+            &["mcp__docs__search", "mcp__docs__resources_list", "mcp__db__lookup"],
+        );
+
+        assert_eq!(status[0]["server"], "docs");
+        assert_eq!(status[0]["tools"], serde_json::json!(["resources_list", "search"]));
+        assert_eq!(status[1]["server"], "db");
+        assert_eq!(status[1]["tools"], serde_json::json!(["lookup"]));
     }
 
     #[test]

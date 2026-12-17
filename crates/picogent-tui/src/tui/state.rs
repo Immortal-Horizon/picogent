@@ -6113,6 +6113,7 @@ impl App {
                 let warnings = status["warnings"].as_array().cloned().unwrap_or_default();
                 let resource_limits =
                     status["resource_limits"].as_array().cloned().unwrap_or_default();
+                let server_tools = status["server_tools"].as_array().cloned().unwrap_or_default();
                 let mut text = if configured.is_empty() {
                     "no MCP servers are configured".to_string()
                 } else {
@@ -6121,15 +6122,49 @@ impl App {
                 for server in configured {
                     let name = server["name"].as_str().unwrap_or("unknown server");
                     let state = server["status"].as_str().unwrap_or("unknown state");
-                    write!(text, "\n  {name}: {state}").ok();
+                    write!(
+                        text,
+                        "\n  {}: {}",
+                        Self::mcp_status_text(name, 64),
+                        Self::mcp_status_text(state, 32)
+                    )
+                    .ok();
                     if let Some(reason) = server["failure"].as_str() {
-                        write!(text, " — {reason}").ok();
+                        write!(text, " — {}", Self::mcp_status_text(reason, 160)).ok();
+                    }
+                    if state == "connected" {
+                        let tools = server_tools
+                            .iter()
+                            .find(|entry| entry["server"].as_str() == Some(name))
+                            .and_then(|entry| entry["tools"].as_array())
+                            .cloned()
+                            .unwrap_or_default();
+                        if tools.is_empty() {
+                            text.push_str("\n    no tools exposed");
+                        } else {
+                            let shown = tools
+                                .iter()
+                                .take(12)
+                                .filter_map(serde_json::Value::as_str)
+                                .map(|tool| Self::mcp_status_text(tool, 64))
+                                .collect::<Vec<_>>();
+                            write!(text, "\n    tools: {}", shown.join(", ")).ok();
+                            if tools.len() > shown.len() {
+                                write!(text, ", … and {} more", tools.len() - shown.len()).ok();
+                            }
+                        }
                     }
                 }
                 for warning in warnings {
                     let server = warning["server"].as_str().unwrap_or("unknown server");
                     let reason = warning["reason"].as_str().unwrap_or("workspace risk");
-                    write!(text, "\n  warning: {server} — {reason}").ok();
+                    write!(
+                        text,
+                        "\n  warning: {} — {}",
+                        Self::mcp_status_text(server, 64),
+                        Self::mcp_status_text(reason, 160)
+                    )
+                    .ok();
                 }
                 for limits in resource_limits {
                     let server = limits["server"].as_str().unwrap_or("unknown server");
@@ -6137,7 +6172,8 @@ impl App {
                     let process_count = limits["process_count"].as_u64().unwrap_or_default();
                     write!(
                         text,
-                        "\n  {server} sandbox: {memory_bytes} bytes, {process_count} processes"
+                        "\n  {} sandbox: {memory_bytes} bytes, {process_count} processes",
+                        Self::mcp_status_text(server, 64)
                     )
                     .ok();
                 }
@@ -6151,6 +6187,10 @@ impl App {
                 self.push_row(Row::Notice { text: format!("could not read MCP status: {error}") })
             }
         }
+    }
+
+    fn mcp_status_text(value: &str, limit: usize) -> String {
+        value.chars().filter(|character| !character.is_control()).take(limit).collect()
     }
 
     /// `/context` — how much of the model's context window this session is using.
@@ -7092,5 +7132,15 @@ mod mode_tests {
         assert_eq!(steps.len(), 2);
         assert_eq!(steps[1].text, "implement");
         assert_eq!(steps[1].depends_on, vec![1]);
+    }
+}
+
+#[cfg(test)]
+mod mcp_status_tests {
+    use super::App;
+
+    #[test]
+    fn status_text_strips_controls_and_bounds_untrusted_names() {
+        assert_eq!(App::mcp_status_text("docs\u{1b}[31msearch", 9), "docs[31ms");
     }
 }
