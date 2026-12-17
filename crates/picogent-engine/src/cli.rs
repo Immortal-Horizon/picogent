@@ -134,8 +134,10 @@ pub enum Commands {
         #[arg(long, value_enum, default_value_t = Format::Table)]
         format: Format,
     },
-    /// Inspect / update agent settings
+    /// List, inspect, or create agent profiles
     Agent {
+        #[command(subcommand)]
+        command: Option<AgentCommands>,
         /// Agent id (build | plan | general)
         id: Option<String>,
         /// List available agents
@@ -220,6 +222,33 @@ pub enum ScheduleCommands {
     Reload {},
     /// Show the active task configuration generation
     Status {},
+}
+
+#[derive(Subcommand, Debug, Clone)]
+pub enum AgentCommands {
+    /// Create a user-configured agent profile
+    Create {
+        /// New agent id (letters, numbers, `-`, and `_`)
+        id: String,
+        /// Instructions added to the agent's system context
+        #[arg(long, required = true)]
+        system_prompt: String,
+        /// Short purpose shown by `picogent agent --list`
+        #[arg(long)]
+        description: Option<String>,
+        /// Model reference (`provider/model`)
+        #[arg(long)]
+        model: Option<String>,
+        /// Run this profile as a delegated subagent
+        #[arg(long)]
+        subagent: bool,
+        /// Save the profile in this workspace instead of the user config
+        #[arg(long)]
+        local: bool,
+        /// Disable a named tool for this agent; may be repeated
+        #[arg(long = "disable-tool")]
+        disabled_tools: Vec<String>,
+    },
 }
 
 #[derive(Subcommand, Debug, Clone)]
@@ -503,6 +532,42 @@ mod tests {
         assert!(matches!(
             Cli::try_parse_from(["picogent", "config", "--reload"]).unwrap().command,
             Some(Commands::Config { reload: true, .. })
+        ));
+    }
+
+    #[test]
+    fn agent_create_parses_without_changing_list_and_inspect_forms() {
+        assert!(matches!(
+            Cli::try_parse_from([
+                "picogent",
+                "agent",
+                "create",
+                "reviewer",
+                "--system-prompt",
+                "Review changes for correctness.",
+                "--description",
+                "Code reviewer",
+                "--model",
+                "local/qwen-coder",
+                "--subagent",
+                "--local",
+                "--disable-tool",
+                "shell",
+            ])
+            .unwrap()
+            .command,
+            Some(Commands::Agent {
+                command: Some(AgentCommands::Create { id, subagent: true, local: true, .. }),
+                ..
+            }) if id == "reviewer"
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["picogent", "agent", "reviewer"]).unwrap().command,
+            Some(Commands::Agent { command: None, id: Some(id), list: false }) if id == "reviewer"
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["picogent", "agent", "--list"]).unwrap().command,
+            Some(Commands::Agent { command: None, id: None, list: true })
         ));
     }
 }

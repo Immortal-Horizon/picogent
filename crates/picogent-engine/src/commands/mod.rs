@@ -59,7 +59,10 @@ pub async fn run(runtime: &Runtime, args: Cli) -> Result<(), String> {
         Commands::Rename { id, title } => ops::rename(runtime, &id, &title).await,
         Commands::Stats { days, all, format } => ops::stats(runtime, days, all, format),
         Commands::Tasks { id } => ops::tasks(runtime, &id),
-        Commands::Agent { id, list } => agents(runtime, id, list),
+        Commands::Agent { command: None, id, list } => agents(runtime, id, list),
+        Commands::Agent { command: Some(_), .. } => {
+            Err("agent profile changes require the Picogent client config service".into())
+        }
         Commands::Config { agent, model, show, .. } => config(runtime, agent, model, show),
         Commands::Tui {} => {
             Err("the terminal interface is the default: run `picogent`".to_string())

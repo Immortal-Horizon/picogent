@@ -209,7 +209,58 @@ pub fn dispatch(args: Cli) -> Result<(), String> {
         let children = tokio.block_on(daemon::session_children(&cwd, id))?;
         return commands::ops::print_tasks(id, &children);
     }
-    if let Some(cli::Commands::Agent { id, list }) = &args.command {
+    if let Some(cli::Commands::Agent {
+        command:
+            Some(cli::AgentCommands::Create {
+                id,
+                system_prompt,
+                description,
+                model,
+                subagent,
+                local,
+                disabled_tools,
+            }),
+        ..
+    }) = &args.command
+    {
+        let agent = agent_profile_value(
+            id,
+            system_prompt,
+            description.as_deref(),
+            model.as_deref(),
+            *subagent,
+            disabled_tools,
+        )?;
+        let existing = tokio.block_on(daemon::configured_agents(&cwd))?;
+        if existing
+            .iter()
+            .any(|agent| agent.get("id").and_then(serde_json::Value::as_str) == Some(id))
+        {
+            return Err(format!("agent `{id}` already exists; choose a new id"));
+        }
+        tokio.block_on(daemon::workspace_config_set_many(
+            &cwd,
+            if *local {
+                config_model::ConfigArea::Project
+            } else {
+                config_model::ConfigArea::Global
+            },
+            vec![(format!("agent.{id}"), agent)],
+        ))?;
+        match tokio.block_on(daemon::workspace_config_reload(&cwd)) {
+            Ok(_) if *local => {
+                println!("created workspace agent `{id}` and activated it for future turns")
+            }
+            Ok(_) => println!("created user agent `{id}` and activated it for future turns"),
+            Err(error) => {
+                return Err(format!(
+                    "agent `{id}` was saved, but config activation failed: {error}"
+                ));
+            }
+        }
+        return Ok(());
+    }
+    if let Some(cli::Commands::Agent { command: None, id, list }) = &args.command {
         let agents = tokio.block_on(daemon::configured_agents(&cwd))?;
         return commands::print_agents(&agents, id.clone(), *list);
     }
@@ -305,6 +356,66 @@ pub fn dispatch(args: Cli) -> Result<(), String> {
     }
 }
 
+fn agent_profile_value(
+    id: &str,
+    system_prompt: &str,
+    description: Option<&str>,
+    model: Option<&str>,
+    subagent: bool,
+    disabled_tools: &[String],
+) -> Result<serde_json::Value, String> {
+    if id.is_empty()
+        || id.len() > 64
+        || !id
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || b"-_".contains(&byte))
+    {
+        return Err("agent id must be 1–64 lowercase ASCII letters, numbers, `-`, or `_`".into());
+    }
+    if system_prompt.trim().is_empty()
+        || system_prompt.len() > 64 * 1024
+        || system_prompt.contains('\0')
+    {
+        return Err("system prompt must be non-empty, contain no NUL, and fit within 64 KiB".into());
+    }
+    if description.is_some_and(|value| value.len() > 1024 || value.contains('\0')) {
+        return Err("agent description must fit within 1 KiB and contain no NUL".into());
+    }
+    if model.is_some_and(|value| {
+        value.trim().is_empty() || value.len() > 256 || !value.contains('/') || value.contains('\0')
+    }) {
+        return Err("model must be a provider/model reference of at most 256 bytes".into());
+    }
+
+    let mut value = serde_json::Map::new();
+    value.insert("system".into(), serde_json::Value::String(system_prompt.into()));
+    if let Some(description) = description.filter(|value| !value.trim().is_empty()) {
+        value.insert("description".into(), serde_json::Value::String(description.trim().into()));
+    }
+    if let Some(model) = model {
+        value.insert("model".into(), serde_json::Value::String(model.trim().into()));
+    }
+    if subagent {
+        value.insert("mode".into(), serde_json::Value::String("subagent".into()));
+    }
+    let mut tools = serde_json::Map::new();
+    for tool in disabled_tools {
+        if tool.is_empty()
+            || tool.len() > 128
+            || !tool.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"_-.:".contains(&byte))
+        {
+            return Err(format!("invalid tool id `{tool}`"));
+        }
+        if tools.insert(tool.clone(), serde_json::Value::Bool(false)).is_some() {
+            return Err(format!("tool `{tool}` was listed more than once"));
+        }
+    }
+    if !tools.is_empty() {
+        value.insert("tools".into(), serde_json::Value::Object(tools));
+    }
+    Ok(serde_json::Value::Object(value))
+}
+
 fn extension_store(workspace: &std::path::Path, local: bool) -> Result<std::path::PathBuf, String> {
     if !local {
         return Ok(paths::data_dir().join("extensions"));
@@ -332,4 +443,42 @@ fn extension_store(workspace: &std::path::Path, local: bool) -> Result<std::path
         }
     }
     Ok(store)
+}
+
+#[cfg(test)]
+mod agent_profile_tests {
+    use super::agent_profile_value;
+
+    #[test]
+    fn custom_agent_profiles_include_only_requested_overrides() {
+        let profile = agent_profile_value(
+            "reviewer",
+            "Review for correctness and cite findings.",
+            Some("Reviews code changes"),
+            Some("local/qwen-coder"),
+            true,
+            &["write".into(), "shell".into()],
+        )
+        .expect("profile");
+        assert_eq!(profile["system"], "Review for correctness and cite findings.");
+        assert_eq!(profile["description"], "Reviews code changes");
+        assert_eq!(profile["model"], "local/qwen-coder");
+        assert_eq!(profile["mode"], "subagent");
+        assert_eq!(profile["tools"]["write"], false);
+        assert_eq!(profile["tools"]["shell"], false);
+        assert!(profile.get("disabled").is_none());
+    }
+
+    #[test]
+    fn custom_agent_profiles_reject_bad_ids_and_unbounded_fields() {
+        assert!(agent_profile_value("../bad", "prompt", None, None, false, &[]).is_err());
+        assert!(agent_profile_value("reviewer", " \n", None, None, false, &[]).is_err());
+        assert!(
+            agent_profile_value("reviewer", "prompt", None, Some("bad-model"), false, &[]).is_err()
+        );
+        assert!(
+            agent_profile_value("reviewer", "prompt", None, None, false, &["bad tool".into()])
+                .is_err()
+        );
+    }
 }
