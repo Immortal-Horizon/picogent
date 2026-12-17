@@ -58,7 +58,7 @@ pub fn dispatch(args: Cli) -> Result<(), String> {
         Some(cli::Commands::Extensions { command: cli::ExtensionCommands::Validate { path } }) => {
             let workspace = args.cwd()?;
             let source = if path.is_absolute() { path.clone() } else { workspace.join(path) };
-            let bundle = extensions::validate_directory(&source)?;
+            let bundle = extensions::validate_local_source(&source)?;
             let member_label =
                 if bundle.member_count == 1 { "member file" } else { "member files" };
             println!(

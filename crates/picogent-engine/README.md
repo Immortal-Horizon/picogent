@@ -81,8 +81,8 @@ has the architecture overview and links to the project documentation.
 
 ## Extension bundles
 
-Local extension bundle manifests can be checked before they are installed or
-activated:
+Local extension bundle directories and `.tar.gz`/`.tgz` archives can be checked
+before they are installed or activated:
 
 ```sh
 picogent extensions validate ./review-kit
@@ -107,4 +107,6 @@ symlinked members, repeated member paths, unsupported file types, and bundles
 over the current size limits. Validation does not install the bundle or make
 its resources active. It checks command-tool TOML syntax and member types; the
 runtime still applies its normal tool schema and executable checks when those
-tools are activated.
+tools are activated. Archive extraction rejects links, special files, extra
+files, and directories that do not contain declared members; it does not apply
+archive ownership or permission bits.

@@ -6,7 +6,8 @@
 
 use serde::Deserialize;
 use std::collections::HashSet;
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 
 pub const MANIFEST_FILE: &str = "picogent-extension.toml";
@@ -14,6 +15,8 @@ const MAX_MANIFEST_BYTES: u64 = 64 * 1024;
 const MAX_MEMBERS: usize = 256;
 const MAX_MEMBER_BYTES: u64 = 512 * 1024;
 const MAX_TOTAL_BYTES: u64 = 8 * 1024 * 1024;
+const MAX_ARCHIVE_ENTRIES: usize = 1024;
+const MAX_ARCHIVE_PATH_BYTES: usize = 1024;
 const RESOURCE_KINDS: [&str; 4] = ["agents", "skills", "commands", "command_tools"];
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
@@ -32,12 +35,13 @@ pub struct ExtensionManifest {
     pub command_tools: Vec<PathBuf>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Debug)]
 pub struct ValidatedBundle {
     pub root: PathBuf,
     pub manifest: ExtensionManifest,
     pub member_count: usize,
     pub total_bytes: u64,
+    _staging: Option<tempfile::TempDir>,
 }
 
 /// Read and validate a local extension directory without activating it.
@@ -154,7 +158,168 @@ pub fn validate_directory(path: &Path) -> Result<ValidatedBundle, String> {
         return Err("extension manifest must declare at least one member".to_owned());
     }
 
-    Ok(ValidatedBundle { root, manifest, member_count, total_bytes })
+    Ok(ValidatedBundle { root, manifest, member_count, total_bytes, _staging: None })
+}
+
+/// Validate a local directory bundle or a `.tar.gz`/`.tgz` archive.
+pub fn validate_local_source(path: &Path) -> Result<ValidatedBundle, String> {
+    let metadata = fs::symlink_metadata(path)
+        .map_err(|error| format!("cannot inspect extension source {}: {error}", path.display()))?;
+    if metadata.file_type().is_dir() {
+        return validate_directory(path);
+    }
+    if metadata.file_type().is_file() {
+        let name = path.file_name().and_then(|name| name.to_str()).unwrap_or_default();
+        if name.to_ascii_lowercase().ends_with(".tar.gz")
+            || name.to_ascii_lowercase().ends_with(".tgz")
+        {
+            return validate_tar_gz(path);
+        }
+        return Err(format!("unsupported extension archive format: {}", path.display()));
+    }
+    Err(format!("extension source must be a directory or tar.gz archive: {}", path.display()))
+}
+
+/// Validate a gzip-compressed tar bundle without applying archived metadata.
+///
+/// Only regular files and directories are accepted. Files are copied into a
+/// private temporary directory, so archive modes, ownership, links, and special
+/// files never reach the host filesystem.
+pub fn validate_tar_gz(path: &Path) -> Result<ValidatedBundle, String> {
+    let metadata = fs::metadata(path)
+        .map_err(|error| format!("cannot inspect extension archive {}: {error}", path.display()))?;
+    if metadata.len() > MAX_TOTAL_BYTES {
+        return Err(format!("extension archive exceeds the {MAX_TOTAL_BYTES} byte limit"));
+    }
+    let input = fs::File::open(path)
+        .map_err(|error| format!("cannot open extension archive {}: {error}", path.display()))?;
+    let decoder = flate2::read::GzDecoder::new(input);
+    let mut archive = tar::Archive::new(decoder);
+    let staging = tempfile::Builder::new()
+        .prefix("picogent-extension-")
+        .tempdir()
+        .map_err(|error| format!("cannot create extension staging directory: {error}"))?;
+    let root = staging.path();
+    let mut files = HashSet::new();
+    let mut directories = HashSet::new();
+    let mut total_bytes = 0_u64;
+    let mut entry_count = 0_usize;
+
+    let entries = archive
+        .entries()
+        .map_err(|error| format!("cannot read extension archive {}: {error}", path.display()))?;
+    for entry in entries {
+        let mut entry =
+            entry.map_err(|error| format!("invalid extension archive entry: {error}"))?;
+        entry_count += 1;
+        if entry_count > MAX_ARCHIVE_ENTRIES {
+            return Err(format!(
+                "extension archive contains more than {MAX_ARCHIVE_ENTRIES} entries"
+            ));
+        }
+        let archive_path = entry
+            .path()
+            .map_err(|error| format!("invalid extension archive path: {error}"))?
+            .into_owned();
+        if archive_path.as_os_str().len() > MAX_ARCHIVE_PATH_BYTES {
+            return Err("extension archive path exceeds the 1024 byte limit".to_owned());
+        }
+        let normalized = normalize_archive_path(&archive_path)?;
+        let entry_type = entry.header().entry_type();
+        if entry_type.is_dir() {
+            if !normalized.as_os_str().is_empty() {
+                directories.insert(normalized.clone());
+                fs::create_dir_all(root.join(&normalized)).map_err(|error| {
+                    format!("cannot create extension staging directory: {error}")
+                })?;
+            }
+            continue;
+        }
+        if !entry_type.is_file() || normalized.as_os_str().is_empty() {
+            return Err(format!(
+                "extension archive contains an unsupported entry: {}",
+                archive_path.display()
+            ));
+        }
+        if !files.insert(normalized.clone()) {
+            return Err(format!("extension archive repeats a file: {}", normalized.display()));
+        }
+        if files.len() > MAX_MEMBERS + 1 {
+            return Err(format!("extension archive contains more than {} files", MAX_MEMBERS + 1));
+        }
+        let declared_size = entry.size();
+        if declared_size > MAX_MEMBER_BYTES.max(MAX_MANIFEST_BYTES) {
+            return Err(format!("extension archive member is too large: {}", normalized.display()));
+        }
+        let mut contents = Vec::with_capacity(declared_size.min(MAX_MEMBER_BYTES) as usize);
+        entry
+            .by_ref()
+            .take(MAX_MEMBER_BYTES.max(MAX_MANIFEST_BYTES).saturating_add(1))
+            .read_to_end(&mut contents)
+            .map_err(|error| {
+                format!("cannot read extension archive member {}: {error}", normalized.display())
+            })?;
+        if contents.len() as u64 != declared_size {
+            return Err(format!(
+                "extension archive member has an invalid size: {}",
+                normalized.display()
+            ));
+        }
+        total_bytes = total_bytes.saturating_add(declared_size);
+        if total_bytes > MAX_TOTAL_BYTES {
+            return Err(format!(
+                "extension archive contents exceed the {MAX_TOTAL_BYTES} byte limit"
+            ));
+        }
+        let destination = root.join(&normalized);
+        let parent = destination.parent().expect("validated archive member has a parent");
+        fs::create_dir_all(parent)
+            .map_err(|error| format!("cannot create extension staging directory: {error}"))?;
+        let mut output =
+            OpenOptions::new().write(true).create_new(true).open(&destination).map_err(
+                |error| format!("cannot stage extension member {}: {error}", normalized.display()),
+            )?;
+        output.write_all(&contents).map_err(|error| {
+            format!("cannot stage extension member {}: {error}", normalized.display())
+        })?;
+    }
+
+    let mut bundle = validate_directory(root)?;
+    let mut expected = HashSet::from([PathBuf::from(MANIFEST_FILE)]);
+    for member in bundle
+        .manifest
+        .agents
+        .iter()
+        .chain(&bundle.manifest.skills)
+        .chain(&bundle.manifest.commands)
+        .chain(&bundle.manifest.command_tools)
+    {
+        expected.insert(member.clone());
+    }
+    if files != expected {
+        let extra = files.difference(&expected).next();
+        let missing = expected.difference(&files).next();
+        return Err(match (extra, missing) {
+            (Some(extra), _) => {
+                format!("extension archive contains undeclared file: {}", extra.display())
+            }
+            (_, Some(missing)) => {
+                format!("extension archive is missing declared file: {}", missing.display())
+            }
+            _ => "extension archive contents do not match the manifest".to_owned(),
+        });
+    }
+    if let Some(directory) = directories
+        .iter()
+        .find(|directory| !expected.iter().any(|member| member.starts_with(directory.as_path())))
+    {
+        return Err(format!(
+            "extension archive contains undeclared directory: {}",
+            directory.display()
+        ));
+    }
+    bundle._staging = Some(staging);
+    Ok(bundle)
 }
 
 fn validate_id(id: &str) -> Result<(), String> {
@@ -179,6 +344,27 @@ fn validate_member_path(kind: &str, path: &Path) -> Result<(), String> {
         return Err(format!("invalid {kind} member path: {}", path.display()));
     }
     Ok(())
+}
+
+fn normalize_archive_path(path: &Path) -> Result<PathBuf, String> {
+    let mut normalized = PathBuf::new();
+    let mut depth = 0;
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::Normal(part) => {
+                depth += 1;
+                if depth > 32 {
+                    return Err(format!("extension archive path is too deep: {}", path.display()));
+                }
+                normalized.push(part);
+            }
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(format!("extension archive path escapes its root: {}", path.display()));
+            }
+        }
+    }
+    Ok(normalized)
 }
 
 fn resolve_member(root: &Path, member: &Path) -> Result<PathBuf, String> {
@@ -208,6 +394,20 @@ fn resolve_member(root: &Path, member: &Path) -> Result<PathBuf, String> {
 mod tests {
     use super::*;
     use std::fs;
+
+    fn write_archive(path: &Path, members: &[(&str, &[u8])]) {
+        let output = fs::File::create(path).unwrap();
+        let encoder = flate2::write::GzEncoder::new(output, flate2::Compression::default());
+        let mut archive = tar::Builder::new(encoder);
+        for (name, contents) in members {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(contents.len() as u64);
+            header.set_mode(0o644);
+            header.set_cksum();
+            archive.append_data(&mut header, name, *contents).unwrap();
+        }
+        archive.into_inner().unwrap().finish().unwrap();
+    }
 
     fn bundle(root: &Path, manifest: &str) {
         fs::create_dir_all(root.join("agents")).unwrap();
@@ -263,6 +463,48 @@ mod tests {
         .unwrap();
 
         assert!(validate_directory(root.path()).unwrap_err().contains("at least one member"));
+    }
+
+    #[test]
+    fn validates_tar_gz_archive_and_keeps_staged_files_alive() {
+        let root = tempfile::tempdir().unwrap();
+        let archive = root.path().join("review-kit.tar.gz");
+        write_archive(
+            &archive,
+            &[
+                (
+                    MANIFEST_FILE,
+                    b"id = 'review-kit'\nversion = '1.0.0'\ndescription = 'Review helpers'\nagents = ['agents/reviewer.md']\n",
+                ),
+                ("agents/reviewer.md", b"Review changes carefully."),
+            ],
+        );
+
+        let bundle = validate_local_source(&archive).unwrap();
+        assert_eq!(bundle.manifest.id, "review-kit");
+        assert!(bundle._staging.is_some());
+        assert!(bundle.root.join("agents/reviewer.md").is_file());
+    }
+
+    #[test]
+    fn archive_rejects_unlisted_files_and_traversal() {
+        let root = tempfile::tempdir().unwrap();
+        let archive = root.path().join("review-kit.tgz");
+        write_archive(
+            &archive,
+            &[
+                (
+                    MANIFEST_FILE,
+                    b"id = 'review-kit'\nversion = '1'\ndescription = 'Review helpers'\nagents = ['agents/reviewer.md']\n",
+                ),
+                ("agents/reviewer.md", b"Review changes carefully."),
+                ("extra.txt", b"undeclared"),
+            ],
+        );
+        assert!(validate_tar_gz(&archive).unwrap_err().contains("undeclared file"));
+
+        assert!(normalize_archive_path(Path::new("../outside.txt")).is_err());
+        assert!(normalize_archive_path(Path::new("/outside.txt")).is_err());
     }
 
     #[cfg(unix)]
