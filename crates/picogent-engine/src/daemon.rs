@@ -8561,6 +8561,24 @@ pub async fn workspace_mcp_add_stdio(
     workspace_config_set(workspace, area, &format!("mcp.{server}"), value).await
 }
 
+/// Adds a remote HTTP MCP entry in the disabled state and activates its saved
+/// client-owned configuration snapshot.
+pub async fn workspace_mcp_add_http(
+    workspace: &std::path::Path,
+    server: &str,
+    endpoint: &str,
+    area: crate::config_model::ConfigArea,
+) -> Result<serde_json::Value, String> {
+    crate::config_model::mcp_server_enabled_updates(server, false)?;
+    let config =
+        crate::config_model::ConfigWalk::load_client(&crate::identity::identity(), workspace)?;
+    if config.structured.mcp.contains_key(server) {
+        return Err(format!("MCP server `{server}` is already configured"));
+    }
+    let value = crate::config_model::mcp_http_server_config(endpoint)?;
+    workspace_config_set(workspace, area, &format!("mcp.{server}"), value).await
+}
+
 /// Removes a configured MCP server and activates the new workspace snapshot.
 pub async fn workspace_mcp_remove(
     workspace: &std::path::Path,

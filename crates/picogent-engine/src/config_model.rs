@@ -155,6 +155,37 @@ pub fn mcp_stdio_server_config(command: &[String], cwd: Option<&str>) -> Result<
     Ok(config)
 }
 
+/// Creates a default-off config value for a remote HTTP MCP server.
+///
+/// # Errors
+///
+/// Returns an error when the endpoint is malformed or contains user info or a
+/// fragment. Credentials belong in configured headers, not in the URL.
+pub fn mcp_http_server_config(endpoint: &str) -> Result<Value, String> {
+    if endpoint.is_empty() || endpoint.len() > 8192 || endpoint.chars().any(char::is_control) {
+        return Err("MCP endpoint must be a URL of at most 8192 bytes".into());
+    }
+    let url = url::Url::parse(endpoint).map_err(|_| "MCP endpoint URL is invalid".to_string())?;
+    if !matches!(url.scheme(), "https" | "http")
+        || url.host_str().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.fragment().is_some()
+    {
+        return Err(
+            "MCP endpoint must be an HTTP(S) URL with a host and without user info or a fragment"
+                .into(),
+        );
+    }
+    Ok(serde_json::json!({
+        "server_url": url.to_string(),
+        "enabled": false,
+        "disabled": false,
+        "headers": {},
+        "tool_egress": {},
+    }))
+}
+
 /// Resolves an MCP working directory and returns its canonical workspace-relative path.
 ///
 /// # Errors
@@ -2379,6 +2410,28 @@ mod tests {
         assert!(!config.is_enabled());
         assert!(mcp_stdio_server_config(&[], None).is_err());
         assert!(mcp_stdio_server_config(&["".to_owned()], None).is_err());
+    }
+
+    #[test]
+    fn remote_mcp_setup_validates_endpoint_and_stays_disabled() {
+        let value = mcp_http_server_config("https://mcp.example.test/v1").unwrap();
+        let config: neurust::config::McpServerConfig =
+            serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(config.server_url.as_deref(), Some("https://mcp.example.test/v1"));
+        assert_eq!(config.enabled, Some(false));
+        assert!(!config.is_enabled());
+        assert!(config.tool_egress.is_empty());
+        assert!(config.headers.is_empty());
+
+        for endpoint in [
+            "file:///etc/passwd",
+            "https://",
+            "https://user:password@mcp.example.test/",
+            "https://mcp.example.test/#fragment",
+            "https://mcp.example.test/\n",
+        ] {
+            assert!(mcp_http_server_config(endpoint).is_err(), "accepted {endpoint:?}");
+        }
     }
 
     #[test]

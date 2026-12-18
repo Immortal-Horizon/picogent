@@ -269,6 +269,17 @@ pub enum McpCommands {
         #[arg(long)]
         local: bool,
     },
+    /// Add a remote HTTP MCP server in the disabled state
+    AddHttp {
+        /// Config key used to identify the server
+        name: String,
+        /// HTTP(S) MCP endpoint URL
+        #[arg(long)]
+        url: String,
+        /// Change the workspace config instead of user config
+        #[arg(long)]
+        local: bool,
+    },
     /// Remove a configured server and stop it on reload
     Remove {
         server: String,
@@ -718,6 +729,22 @@ mod tests {
             Some(Commands::Mcp {
                 command: McpCommands::Remove { server, local: false }
             }) if server == "docs"
+        ));
+        assert!(matches!(
+            Cli::try_parse_from([
+                "picogent",
+                "mcp",
+                "add-http",
+                "docs",
+                "--url",
+                "https://mcp.example.test/v1",
+                "--local",
+            ])
+            .unwrap()
+            .command,
+            Some(Commands::Mcp {
+                command: McpCommands::AddHttp { name, url, local: true }
+            }) if name == "docs" && url == "https://mcp.example.test/v1"
         ));
     }
 

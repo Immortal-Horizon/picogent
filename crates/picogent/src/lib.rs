@@ -242,6 +242,17 @@ pub fn dispatch(args: Cli) -> Result<(), String> {
                     "added MCP server `{name}` as disabled; run `picogent mcp enable {name}` to review and start it"
                 );
             }
+            cli::McpCommands::AddHttp { name, url, local } => {
+                let area = if *local {
+                    config_model::ConfigArea::Project
+                } else {
+                    config_model::ConfigArea::Global
+                };
+                tokio.block_on(daemon::workspace_mcp_add_http(&cwd, name, url, area))?;
+                println!(
+                    "added remote MCP server `{name}` as disabled; configure per-tool egress, then run `picogent mcp enable {name}` to connect"
+                );
+            }
             cli::McpCommands::Remove { server, local } => {
                 let area = if *local {
                     config_model::ConfigArea::Project

@@ -6465,6 +6465,42 @@ impl App {
     /// `/mcp` — server connection, exposed tool, and session permission status.
     async fn mcp(&mut self, runtime: &UiRuntime, argument: &str) {
         let fields = argument.split_whitespace().collect::<Vec<_>>();
+        if fields.first() == Some(&"add-http") {
+            let local = fields.get(3).is_some_and(|field| *field == "--local");
+            if fields.len() != 3 + usize::from(local) {
+                self.push_row(Row::Notice {
+                    text: "usage: /mcp add-http <server> <http(s)-url> [--local]".into(),
+                });
+                return;
+            }
+            let area = if local {
+                crate::config_model::ConfigArea::Project
+            } else {
+                crate::config_model::ConfigArea::Global
+            };
+            match crate::daemon::workspace_mcp_add_http(
+                &runtime.cwd,
+                fields[1],
+                fields[2],
+                area,
+            )
+            .await
+            {
+                Ok(_) => self.push_row(Row::Notice {
+                    text: format!(
+                        "added remote MCP server `{}` disabled; set per-tool egress, then enable it",
+                        Self::mcp_status_text(fields[1], 64)
+                    ),
+                }),
+                Err(error) => self.push_row(Row::Notice {
+                    text: format!(
+                        "could not add remote MCP server: {}",
+                        Self::mcp_status_text(&error, 240)
+                    ),
+                }),
+            }
+            return;
+        }
         if fields.first() == Some(&"egress") {
             let Some(action) = fields.get(1).copied() else {
                 self.push_row(Row::Notice {
@@ -6672,7 +6708,7 @@ impl App {
         }
         if !argument.is_empty() {
             self.push_row(Row::Notice {
-                text: "usage: /mcp [enable <server> [--local]|disable <server> [--local]|remove <server> [--local]|egress set|clear ...|reconnect <server>|revoke <exact-tool-action> <exact-resource>]".into(),
+                text: "usage: /mcp [add-http <server> <url> [--local]|enable <server> [--local]|disable <server> [--local]|remove <server> [--local]|egress set|clear ...|reconnect <server>|revoke <exact-tool-action> <exact-resource>]".into(),
             });
             return;
         }
@@ -6843,6 +6879,7 @@ impl App {
                     write!(text, "\n{count} tool(s) offered").ok();
                 }
                 text.push_str("\n/mcp reconnect <server> retries one enabled server");
+                text.push_str("\n/mcp add-http <server> <url> [--local] adds a disabled remote HTTP MCP server");
                 text.push_str("\n/mcp enable <server> [--local] explicitly enables a configured server and reloads");
                 text.push_str(
                     "\n/mcp disable <server> [--local] disables a server and stops its process",
@@ -6855,6 +6892,9 @@ impl App {
                 text.push_str("\n/mcp revoke <action> <resource> removes one saved allow rule");
                 text.push_str(
                     "\nCLI: `picogent mcp add-stdio <name> --command <executable> [--cwd <path>] [--arg <arg>]` adds a disabled local server",
+                );
+                text.push_str(
+                    "\nCLI: `picogent mcp add-http <name> --url <http(s)-url> [--local]` adds a disabled remote server",
                 );
                 self.push_row(Row::Notice { text });
             }
