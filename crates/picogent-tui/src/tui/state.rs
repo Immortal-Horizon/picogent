@@ -1126,6 +1126,34 @@ struct McpStdioAdd {
     local: bool,
 }
 
+enum AgentCommand {
+    List,
+    Select(String),
+    Create {
+        id: String,
+        system: String,
+        description: Option<String>,
+        model: Option<String>,
+        subagent: bool,
+        local: bool,
+        disabled_tools: Vec<String>,
+    },
+    Update {
+        id: String,
+        system: Option<String>,
+        description: Option<String>,
+        model: Option<String>,
+        mode: Option<String>,
+        local: bool,
+        disabled_tools: Vec<String>,
+        enabled_tools: Vec<String>,
+    },
+    Delete {
+        id: String,
+        local: bool,
+    },
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ChatgptAuthAction {
     Connect,
@@ -6120,6 +6148,22 @@ impl App {
     /// created before this command existed, or switched by something else, still
     /// reports correctly.
     fn agents(&mut self, runtime: &UiRuntime, tokio: &tokio::runtime::Handle, argument: &str) {
+        let command = match Self::parse_agent_command(argument) {
+            Ok(command) => command,
+            Err(error) => {
+                self.push_row(Row::Notice { text: error });
+                return;
+            }
+        };
+        if !matches!(command, AgentCommand::List | AgentCommand::Select(_)) {
+            self.mutate_agent_profile(runtime, tokio, command);
+            return;
+        }
+        let selected = match command {
+            AgentCommand::List => None,
+            AgentCommand::Select(id) => Some(id),
+            _ => unreachable!(),
+        };
         let agents = match tokio.block_on(crate::daemon::workspace_agents(&runtime.cwd)) {
             Ok(agents) => agents,
             Err(error) => {
@@ -6133,7 +6177,7 @@ impl App {
         }
         let current = self.current_agent_id();
 
-        if !argument.is_empty() {
+        if let Some(argument) = selected {
             let Some(target) = agents.iter().find(|agent| agent.id == argument) else {
                 self.push_row(Row::Notice {
                     text: format!(
@@ -6150,7 +6194,7 @@ impl App {
                 });
                 return;
             }
-            match self.switch_agent(runtime, tokio, argument) {
+            match self.switch_agent(runtime, tokio, &argument) {
                 Ok(()) => {
                     self.push_row(Row::Notice { text: format!("switched to agent `{argument}`") })
                 }
@@ -6175,6 +6219,7 @@ impl App {
             write!(text, "\n{marker} {}{kind}{tools}", agent.name).ok();
         }
         text.push_str("\n/agents <name> to switch");
+        text.push_str("\n/agents create|update|delete ... to manage user profiles");
         self.push_row(Row::Notice { text });
     }
 
@@ -7501,6 +7546,312 @@ impl App {
         Ok(Some(McpAuthRequest { action, server: fields[2].to_owned() }))
     }
 
+    fn parse_agent_command(argument: &str) -> Result<AgentCommand, String> {
+        let fields = shlex::split(argument).ok_or_else(|| {
+            "usage: /agents [<id>|create|update|delete ...] (quote values containing spaces)"
+                .to_string()
+        })?;
+        if fields.is_empty() {
+            return Ok(AgentCommand::List);
+        }
+        match fields[0].as_str() {
+            "create" => {
+                if fields.len() < 4 {
+                    return Err("usage: /agents create <id> --system <prompt> [--description <text>] [--model <provider/model>] [--subagent] [--disable-tool <tool>]... [--local]".into());
+                }
+                let id = fields.get(1).cloned().ok_or("agent id is required")?;
+                let mut system = None;
+                let mut description = None;
+                let mut model = None;
+                let mut local = false;
+                let mut subagent = false;
+                let mut disabled_tools = Vec::new();
+                let mut index = 2;
+                while index < fields.len() {
+                    match fields[index].as_str() {
+                        "--system" if system.is_none() => {
+                            index += 1;
+                            system = fields.get(index).cloned();
+                        }
+                        "--description" if description.is_none() => {
+                            index += 1;
+                            description = fields.get(index).cloned();
+                        }
+                        "--model" if model.is_none() => {
+                            index += 1;
+                            model = fields.get(index).cloned();
+                        }
+                        "--disable-tool" => {
+                            index += 1;
+                            disabled_tools.push(
+                                fields
+                                    .get(index)
+                                    .cloned()
+                                    .ok_or("missing tool after --disable-tool")?,
+                            );
+                        }
+                        "--subagent" if !subagent => subagent = true,
+                        "--local" if !local => local = true,
+                        _ => return Err("invalid or repeated /agents create option".into()),
+                    }
+                    index += 1;
+                }
+                Ok(AgentCommand::Create {
+                    id,
+                    system: system.ok_or("--system is required")?,
+                    description,
+                    model,
+                    subagent,
+                    local,
+                    disabled_tools,
+                })
+            }
+            "update" => {
+                if fields.len() < 4 {
+                    return Err("usage: /agents update <id> [--system <prompt>] [--description <text>] [--model <provider/model>] [--mode primary|subagent] [--enable-tool <tool>]... [--disable-tool <tool>]... [--local]".into());
+                }
+                let id = fields.get(1).cloned().ok_or("agent id is required")?;
+                let mut system = None;
+                let mut description = None;
+                let mut model = None;
+                let mut mode = None;
+                let mut local = false;
+                let mut disabled_tools = Vec::new();
+                let mut enabled_tools = Vec::new();
+                let mut index = 2;
+                while index < fields.len() {
+                    match fields[index].as_str() {
+                        "--system" if system.is_none() => {
+                            index += 1;
+                            system = fields.get(index).cloned();
+                        }
+                        "--description" if description.is_none() => {
+                            index += 1;
+                            description = fields.get(index).cloned();
+                        }
+                        "--model" if model.is_none() => {
+                            index += 1;
+                            model = fields.get(index).cloned();
+                        }
+                        "--mode" if mode.is_none() => {
+                            index += 1;
+                            let value =
+                                fields.get(index).cloned().ok_or("missing value after --mode")?;
+                            if value != "primary" && value != "subagent" {
+                                return Err("--mode must be primary or subagent".into());
+                            }
+                            mode = Some(value);
+                        }
+                        "--disable-tool" => {
+                            index += 1;
+                            disabled_tools.push(
+                                fields
+                                    .get(index)
+                                    .cloned()
+                                    .ok_or("missing tool after --disable-tool")?,
+                            );
+                        }
+                        "--enable-tool" => {
+                            index += 1;
+                            enabled_tools.push(
+                                fields
+                                    .get(index)
+                                    .cloned()
+                                    .ok_or("missing tool after --enable-tool")?,
+                            );
+                        }
+                        "--local" if !local => local = true,
+                        _ => return Err("invalid or repeated /agents update option".into()),
+                    }
+                    index += 1;
+                }
+                if system.is_none()
+                    && description.is_none()
+                    && model.is_none()
+                    && mode.is_none()
+                    && disabled_tools.is_empty()
+                    && enabled_tools.is_empty()
+                {
+                    return Err("provide at least one /agents update field".into());
+                }
+                Ok(AgentCommand::Update {
+                    id,
+                    system,
+                    description,
+                    model,
+                    mode,
+                    local,
+                    disabled_tools,
+                    enabled_tools,
+                })
+            }
+            "delete" => {
+                if fields.len() < 2
+                    || fields.len() > 3
+                    || (fields.len() == 3 && fields[2] != "--local")
+                {
+                    return Err("usage: /agents delete <id> [--local]".into());
+                }
+                Ok(AgentCommand::Delete { id: fields[1].clone(), local: fields.get(2).is_some() })
+            }
+            id if fields.len() == 1 => Ok(AgentCommand::Select(id.to_owned())),
+            _ => Err("usage: /agents [<id>|create|update|delete ...]".into()),
+        }
+    }
+
+    fn mutate_agent_profile(
+        &mut self,
+        runtime: &UiRuntime,
+        tokio: &tokio::runtime::Handle,
+        command: AgentCommand,
+    ) {
+        let configured = match tokio.block_on(crate::daemon::configured_agents(&runtime.cwd)) {
+            Ok(agents) => agents,
+            Err(error) => {
+                self.push_row(Row::Notice {
+                    text: format!("could not inspect configured agents: {error}"),
+                });
+                return;
+            }
+        };
+        let id = match &command {
+            AgentCommand::Create { id, .. }
+            | AgentCommand::Update { id, .. }
+            | AgentCommand::Delete { id, .. } => id,
+            AgentCommand::List | AgentCommand::Select(_) => unreachable!(),
+        };
+        let existing = configured.iter().find(|agent| agent["id"].as_str() == Some(id));
+        match command {
+            AgentCommand::Create { .. } if existing.is_some() => {
+                self.push_row(Row::Notice { text: format!("agent `{id}` already exists") });
+                return;
+            }
+            AgentCommand::Update { .. } | AgentCommand::Delete { .. } => {
+                let Some(agent) = existing else {
+                    self.push_row(Row::Notice { text: format!("agent `{id}` is not configured") });
+                    return;
+                };
+                if agent["builtin"].as_bool() == Some(true) {
+                    self.push_row(Row::Notice {
+                        text: format!("`{id}` is a built-in profile and cannot be changed"),
+                    });
+                    return;
+                }
+                if !agent["source"].is_null() {
+                    self.push_row(Row::Notice {
+                        text: format!(
+                            "`{id}` comes from an agent file or extension; edit that source instead"
+                        ),
+                    });
+                    return;
+                }
+            }
+            AgentCommand::Create { .. } => {}
+            AgentCommand::List | AgentCommand::Select(_) => unreachable!(),
+        }
+        let result = match command {
+            AgentCommand::Create {
+                id,
+                system,
+                description,
+                model,
+                subagent,
+                local,
+                disabled_tools,
+            } => {
+                let mut profile = serde_json::json!({"system": system, "mode": if subagent { "subagent" } else { "primary" }});
+                if let Some(value) = description {
+                    profile["description"] = value.into();
+                }
+                if let Some(value) = model {
+                    profile["model"] = value.into();
+                }
+                if !disabled_tools.is_empty() {
+                    profile["tools"] = disabled_tools
+                        .into_iter()
+                        .map(|tool| (tool, serde_json::Value::Bool(false)))
+                        .collect::<serde_json::Map<_, _>>()
+                        .into();
+                }
+                tokio
+                    .block_on(crate::daemon::workspace_config_set_many(
+                        &runtime.cwd,
+                        if local {
+                            crate::config_model::ConfigArea::Project
+                        } else {
+                            crate::config_model::ConfigArea::Global
+                        },
+                        vec![(format!("agent.{id}"), profile)],
+                    ))
+                    .map(|_| format!("created agent `{id}` and activated it for future turns"))
+            }
+            AgentCommand::Update {
+                id,
+                system,
+                description,
+                model,
+                mode,
+                local,
+                disabled_tools,
+                enabled_tools,
+            } => {
+                let mut seen = std::collections::HashSet::new();
+                let mut updates = Vec::new();
+                if let Some(value) = system {
+                    updates.push((format!("agent.{id}.system"), value.into()));
+                }
+                if let Some(value) = description {
+                    updates.push((format!("agent.{id}.description"), value.into()));
+                }
+                if let Some(value) = model {
+                    updates.push((format!("agent.{id}.model"), value.into()));
+                }
+                if let Some(value) = mode {
+                    updates.push((format!("agent.{id}.mode"), value.into()));
+                }
+                for (tools, enabled) in [(disabled_tools, false), (enabled_tools, true)] {
+                    for tool in tools {
+                        if !seen.insert(tool.clone()) {
+                            return self.push_row(Row::Notice {
+                                text: format!("tool `{tool}` was listed more than once"),
+                            });
+                        }
+                        updates.push((format!("agent.{id}.tools.{tool}"), enabled.into()));
+                    }
+                }
+                tokio
+                    .block_on(crate::daemon::workspace_config_set_many(
+                        &runtime.cwd,
+                        if local {
+                            crate::config_model::ConfigArea::Project
+                        } else {
+                            crate::config_model::ConfigArea::Global
+                        },
+                        updates,
+                    ))
+                    .map(|_| format!("updated agent `{id}` and activated it for future turns"))
+            }
+            AgentCommand::Delete { id, local } => tokio
+                .block_on(crate::daemon::workspace_config_remove(
+                    &runtime.cwd,
+                    if local {
+                        crate::config_model::ConfigArea::Project
+                    } else {
+                        crate::config_model::ConfigArea::Global
+                    },
+                    &format!("agent.{id}"),
+                ))
+                .map(|_| format!("removed agent `{id}")),
+            AgentCommand::List | AgentCommand::Select(_) => unreachable!(),
+        };
+        match result {
+            Ok(text) => self.push_row(Row::Notice { text }),
+            Err(error) => {
+                self.push_row(Row::Notice { text: format!("agent update failed: {error}") })
+            }
+        }
+    }
+
     fn parse_mcp_stdio_add(argument: &str) -> Result<McpStdioAdd, ()> {
         let fields = shlex::split(argument).ok_or(())?;
         if fields.first().map(String::as_str) != Some("add-stdio") || fields.len() < 4 {
@@ -8585,8 +8936,9 @@ mod mode_tests {
 #[cfg(test)]
 mod mcp_status_tests {
     use super::{
-        App, ChatgptAuthAction, ChatgptAuthRequest, ExtensionCommand, ExtensionListScope,
-        ExtensionResource, McpAuthAction, McpAuthRequest, ScheduleAction, TerminalCommandRequest,
+        AgentCommand, App, ChatgptAuthAction, ChatgptAuthRequest, ExtensionCommand,
+        ExtensionListScope, ExtensionResource, McpAuthAction, McpAuthRequest, ScheduleAction,
+        TerminalCommandRequest,
     };
 
     #[test]
@@ -8643,6 +8995,46 @@ mod mcp_status_tests {
             "add-stdio docs --command 'unclosed",
         ] {
             assert!(App::parse_mcp_stdio_add(input).is_err(), "accepted {input:?}");
+        }
+    }
+
+    #[test]
+    fn agent_command_parser_supports_profile_lifecycle_and_quoted_values() {
+        let AgentCommand::Create { id, system, description, model, subagent, local, disabled_tools } =
+            App::parse_agent_command("create reviewer --system 'Review all changes' --description 'Code reviewer' --model local/qwen --subagent --disable-tool shell --local").unwrap()
+        else { panic!("expected create command"); };
+        assert_eq!(id, "reviewer");
+        assert_eq!(system, "Review all changes");
+        assert_eq!(description.as_deref(), Some("Code reviewer"));
+        assert_eq!(model.as_deref(), Some("local/qwen"));
+        assert!(subagent && local);
+        assert_eq!(disabled_tools, ["shell"]);
+
+        let AgentCommand::Update { id, mode, enabled_tools, .. } =
+            App::parse_agent_command("update reviewer --mode primary --enable-tool read").unwrap()
+        else {
+            panic!("expected update command");
+        };
+        assert_eq!(id, "reviewer");
+        assert_eq!(mode.as_deref(), Some("primary"));
+        assert_eq!(enabled_tools, ["read"]);
+        assert!(matches!(
+            App::parse_agent_command("delete reviewer --local").unwrap(),
+            AgentCommand::Delete { local: true, .. }
+        ));
+    }
+
+    #[test]
+    fn agent_command_parser_rejects_missing_required_fields() {
+        for input in [
+            "create reviewer",
+            "create reviewer --system",
+            "update reviewer",
+            "update reviewer --mode invalid",
+            "delete",
+            "delete reviewer --local extra",
+        ] {
+            assert!(App::parse_agent_command(input).is_err(), "accepted {input:?}");
         }
     }
 
