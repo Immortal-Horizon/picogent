@@ -504,6 +504,21 @@ pub enum ExtensionCommands {
         #[arg(long)]
         local: bool,
     },
+    /// Save or revoke one command tool's exact executable permission
+    Grant {
+        id: String,
+        tool: String,
+        /// Resolve the bundle from the selected workspace extension store
+        #[arg(long)]
+        local: bool,
+    },
+    Revoke {
+        id: String,
+        tool: String,
+        /// Resolve the bundle from the selected workspace extension store
+        #[arg(long)]
+        local: bool,
+    },
     /// Remove a bundle from the per-user extension store
     Remove {
         id: String,
@@ -1140,6 +1155,29 @@ mod tests {
             Some(Commands::Extensions {
                 command: ExtensionCommands::Show { id, local: true }
             }) if id == "review-kit"
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["picogent", "extensions", "grant", "review-kit", "notify"])
+                .unwrap()
+                .command,
+            Some(Commands::Extensions {
+                command: ExtensionCommands::Grant { id, tool, local: false }
+            }) if id == "review-kit" && tool == "notify"
+        ));
+        assert!(matches!(
+            Cli::try_parse_from([
+                "picogent",
+                "extensions",
+                "revoke",
+                "review-kit",
+                "notify",
+                "--local",
+            ])
+            .unwrap()
+            .command,
+            Some(Commands::Extensions {
+                command: ExtensionCommands::Revoke { id, tool, local: true }
+            }) if id == "review-kit" && tool == "notify"
         ));
         assert!(matches!(
             Cli::try_parse_from(["picogent", "extensions", "remove", "review-kit"])

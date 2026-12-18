@@ -1232,6 +1232,7 @@ impl ExtensionResource {
 pub enum ExtensionCommand {
     List(ExtensionListScope),
     Show { id: String, local: bool },
+    Permission { id: String, tool: String, grant: bool, local: bool },
     SetResource { id: String, resource: Option<ExtensionResource>, enabled: bool, local: bool },
 }
 
@@ -1272,6 +1273,18 @@ impl TerminalCommandRequest {
             }
             Self::Extensions(ExtensionCommand::Show { id, local }) => {
                 let mut args = vec!["extensions", "show", id.as_str()];
+                if *local {
+                    args.push("--local");
+                }
+                args
+            }
+            Self::Extensions(ExtensionCommand::Permission { id, tool, grant, local }) => {
+                let mut args = vec![
+                    "extensions",
+                    if *grant { "grant" } else { "revoke" },
+                    id.as_str(),
+                    tool.as_str(),
+                ];
                 if *local {
                     args.push("--local");
                 }
@@ -1325,6 +1338,11 @@ impl TerminalCommandRequest {
             Self::Extensions(ExtensionCommand::Show { id, local }) => {
                 let scope = if *local { "workspace" } else { "user" };
                 format!("review {scope} extension `{id}`")
+            }
+            Self::Extensions(ExtensionCommand::Permission { id, tool, grant, local }) => {
+                let action = if *grant { "grant" } else { "revoke" };
+                let scope = if *local { "workspace" } else { "user" };
+                format!("{action} {scope} permission for `{id}/{tool}`")
             }
             Self::Extensions(ExtensionCommand::SetResource { id, resource, enabled, local }) => {
                 let state = if *enabled { "enable" } else { "disable" };
@@ -7578,7 +7596,7 @@ impl App {
             Ok(command) => command,
             Err(()) => {
                 self.push_row(Row::Notice {
-                    text: "usage: /extensions [list [--local]|show <id> [--local]|enable|disable <id> [--resource <agents|skills|commands|command-tools|hooks>] [--local]]".into(),
+                    text: "usage: /extensions [list [--local]|show <id> [--local]|grant|revoke <bundle-id> <tool-id> [--local]|enable|disable <id> [--resource <agents|skills|commands|command-tools|hooks>] [--local]]".into(),
                 });
                 return;
             }
@@ -7607,6 +7625,20 @@ impl App {
             ["show", id] => Ok(ExtensionCommand::Show { id: (*id).to_owned(), local: false }),
             ["show", id, "--local"] => {
                 Ok(ExtensionCommand::Show { id: (*id).to_owned(), local: true })
+            }
+            [action @ ("grant" | "revoke"), id, tool] => Ok(ExtensionCommand::Permission {
+                id: (*id).to_owned(),
+                tool: (*tool).to_owned(),
+                grant: *action == "grant",
+                local: false,
+            }),
+            [action @ ("grant" | "revoke"), id, tool, "--local"] => {
+                Ok(ExtensionCommand::Permission {
+                    id: (*id).to_owned(),
+                    tool: (*tool).to_owned(),
+                    grant: *action == "grant",
+                    local: true,
+                })
             }
             [action @ ("enable" | "disable"), id, rest @ ..] => {
                 let mut local = false;
@@ -9409,6 +9441,16 @@ mod mcp_status_tests {
             ExtensionCommand::Show { id: "review-kit".into(), local: true }
         );
         assert_eq!(
+            App::parse_extension_command("grant review-kit notify --local").unwrap(),
+            ExtensionCommand::Permission {
+                id: "review-kit".into(),
+                tool: "notify".into(),
+                grant: true,
+                local: true,
+            }
+        );
+        assert!(App::parse_extension_command("grant review-kit notify extra").is_err());
+        assert_eq!(
             App::parse_extension_command("enable review-kit --resource command-tools --local")
                 .unwrap(),
             ExtensionCommand::SetResource {
@@ -9449,6 +9491,16 @@ mod mcp_status_tests {
             })
             .cli_args(),
             vec!["extensions", "show", "review-kit", "--local"]
+        );
+        assert_eq!(
+            TerminalCommandRequest::Extensions(ExtensionCommand::Permission {
+                id: "review-kit".into(),
+                tool: "notify".into(),
+                grant: false,
+                local: false,
+            })
+            .cli_args(),
+            vec!["extensions", "revoke", "review-kit", "notify"]
         );
         assert_eq!(
             TerminalCommandRequest::Extensions(ExtensionCommand::SetResource {

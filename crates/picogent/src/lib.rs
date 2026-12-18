@@ -281,6 +281,34 @@ pub fn dispatch(args: Cli) -> Result<(), String> {
     if let Some(cli::Commands::Provider { command }) = &args.command {
         return run_provider_command(&tokio, &cwd, command);
     }
+    if let Some(cli::Commands::Extensions { command }) = &args.command {
+        let Some((id, tool, local, grant)) = (match command {
+            cli::ExtensionCommands::Grant { id, tool, local } => Some((id, tool, *local, true)),
+            cli::ExtensionCommands::Revoke { id, tool, local } => Some((id, tool, *local, false)),
+            _ => None,
+        }) else {
+            return Ok(());
+        };
+        let store = extension_store(&cwd, local)?;
+        let tool_name = extensions::installed_command_tool_name(&store, id, tool)?;
+        let result =
+            tokio.block_on(daemon::workspace_command_tool_permission(&cwd, &tool_name, grant))?;
+        let changed = result["changed"].as_bool().unwrap_or(false);
+        let resource = result["resource"].as_str().unwrap_or("unknown executable");
+        match (grant, changed) {
+            (true, true) => println!(
+                "saved exact permission for `{tool_name}` to execute `{resource}`; network access still requires its own permission"
+            ),
+            (true, false) => println!("exact permission for `{tool_name}` is already saved"),
+            (false, true) => println!(
+                "revoked saved permission for `{tool_name}` at `{resource}`; configured rules may still allow it"
+            ),
+            (false, false) => println!(
+                "no saved permission for `{tool_name}` at `{resource}`; configured rules may still allow it"
+            ),
+        }
+        return Ok(());
+    }
     if let Some(cli::Commands::Review { target, session, model, format }) = &args.command {
         let scope = target.join(" ").trim().to_owned();
         let text = if scope.is_empty() {

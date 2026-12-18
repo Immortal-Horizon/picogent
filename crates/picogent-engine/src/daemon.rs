@@ -2662,6 +2662,29 @@ where
                     Err(error) => ("error", serde_json::json!({"error": error})),
                 }
             }
+            "workspace.command_tool_permission" => {
+                let result = match (
+                    request.workspace.as_deref(),
+                    request.mode.as_deref(),
+                    request.data.get("tool").and_then(serde_json::Value::as_str),
+                    request.data.get("grant").and_then(serde_json::Value::as_bool),
+                ) {
+                    (Some(workspace), Some(mode), Some(tool), Some(grant)) => {
+                        workspace_command_tool_permission_in_daemon(
+                            &state, workspace, mode, tool, grant,
+                        )
+                        .await
+                    }
+                    _ => Err(
+                        "workspace.command_tool_permission requires workspace, mode, tool, and grant"
+                            .to_string(),
+                    ),
+                };
+                match result {
+                    Ok(data) => ("ok", data),
+                    Err(error) => ("error", serde_json::json!({"error": error})),
+                }
+            }
             "workspace.catalog_refresh" => {
                 let result = match (request.workspace.as_deref(), request.mode.as_deref()) {
                     (Some(workspace), Some(mode)) => {
@@ -4772,6 +4795,43 @@ async fn workspace_mcp_permission_revoke_in_daemon(
         .revoke_saved_permission(action, resource)
         .map_err(|error| error.to_string())?;
     Ok(serde_json::json!({"revoked": revoked, "action": action, "resource": resource}))
+}
+
+async fn workspace_command_tool_permission_in_daemon(
+    state: &DaemonState,
+    workspace: &str,
+    mode: &str,
+    tool_name: &str,
+    grant: bool,
+) -> Result<serde_json::Value, String> {
+    if !tool_name.starts_with("command_")
+        || tool_name.len() > 128
+        || !tool_name.bytes().all(|byte| {
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_' || byte == b'-'
+        })
+    {
+        return Err("command-tool permissions require one exact registered tool name".into());
+    }
+    let runtime = state.runtime(workspace, mode).await?;
+    let (action, resource) = runtime.command_tool_permission_target(tool_name)?;
+    let changed = if grant {
+        runtime
+            .permissions
+            .grant_saved_permission(&action, &resource)
+            .map_err(|error| error.to_string())?
+    } else {
+        runtime
+            .permissions
+            .revoke_saved_permission(&action, &resource)
+            .map_err(|error| error.to_string())?
+    };
+    Ok(serde_json::json!({
+        "tool": tool_name,
+        "action": action,
+        "resource": resource,
+        "grant": grant,
+        "changed": changed,
+    }))
 }
 
 fn is_exact_mcp_permission_action(action: &str) -> bool {
@@ -9796,6 +9856,25 @@ pub async fn workspace_mcp_permission_revoke(
     )
     .await?;
     successful_data(response, "workspace.mcp_permission_revoke")
+}
+
+/// Grants or revokes the exact executable permission for an active extension command tool.
+pub async fn workspace_command_tool_permission(
+    workspace: &std::path::Path,
+    tool: &str,
+    grant: bool,
+) -> Result<serde_json::Value, String> {
+    let response = request(
+        "workspace.command_tool_permission",
+        Some(&workspace.to_string_lossy()),
+        Some("terminal"),
+        None,
+        None,
+        None,
+        serde_json::json!({"tool": tool, "grant": grant}),
+    )
+    .await?;
+    successful_data(response, "workspace.command_tool_permission")
 }
 
 /// Fetches the current models.dev catalog through the workspace daemon.

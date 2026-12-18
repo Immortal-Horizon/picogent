@@ -434,6 +434,41 @@ pub fn inspect_installed(store: &Path, id: &str) -> Result<String, String> {
     Ok(output)
 }
 
+/// Resolve an unprefixed command-tool ID to its installed bundle-qualified tool name.
+pub fn installed_command_tool_name(
+    store: &Path,
+    bundle_id: &str,
+    tool_id: &str,
+) -> Result<String, String> {
+    validate_id(bundle_id)?;
+    validate_command_tool_id(tool_id)?;
+    let installed = list_installed(store)?
+        .into_iter()
+        .find(|extension| extension.id == bundle_id)
+        .ok_or_else(|| format!("extension `{bundle_id}` is not installed in this store"))?;
+    let bundle = validate_directory(&installed.path)?;
+    let canonical_store = store
+        .canonicalize()
+        .map_err(|error| format!("cannot resolve extension store {}: {error}", store.display()))?;
+    if bundle.manifest.id != bundle_id || !bundle.root.starts_with(&canonical_store) {
+        return Err(format!("extension `{bundle_id}` does not resolve to its installed bundle"));
+    }
+    for member in &bundle.manifest.command_tools {
+        let source = read_bounded_text(&bundle.root.join(member), MAX_MEMBER_BYTES as usize)?;
+        let tool: toml::Value = toml::from_str(&source)
+            .map_err(|error| format!("invalid command tool {}: {error}", member.display()))?;
+        let declared_id = tool
+            .get("id")
+            .and_then(toml::Value::as_str)
+            .ok_or_else(|| format!("command tool {} must declare an id", member.display()))?;
+        validate_command_tool_id(declared_id)?;
+        if declared_id == tool_id {
+            return Ok(format!("command_{bundle_id}-{tool_id}"));
+        }
+    }
+    Err(format!("extension `{bundle_id}` has no command tool `{tool_id}`"))
+}
+
 fn safe_extension_text(value: &str) -> String {
     value.chars().filter(|character| !character.is_control()).take(512).collect()
 }
@@ -1380,6 +1415,10 @@ destinations = [{ host = "notify.example.test", port = 443 }]
 
         let report = inspect_installed(&store, "review-kit").unwrap();
 
+        assert_eq!(
+            installed_command_tool_name(&store, "review-kit", "notify").unwrap(),
+            "command_review-kit-notify"
+        );
         assert!(report.contains("command_review-kit-notify"), "{report}");
         assert!(report.contains("/usr/bin/notify"), "{report}");
         assert!(report.contains("notify.example.test:443"), "{report}");

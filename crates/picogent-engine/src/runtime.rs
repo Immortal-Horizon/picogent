@@ -40,14 +40,14 @@ use neurust::session::{
     Recovery, SessionManager, discover_commands_with_roots, discover_skills_with_roots,
 };
 use neurust::skill::Skill;
-use neurust::tool::ToolRegistry;
+use neurust::tool::{ToolContext, ToolRegistry};
 #[cfg(all(
     not(target_os = "linux"),
     not(target_os = "freebsd"),
     not(target_os = "openbsd"),
     not(windows)
 ))]
-use neurust::tool::{Tool, ToolContext, ToolExecutionCapabilities, ToolExecutor, ToolOutput};
+use neurust::tool::{ToolExecutionCapabilities, ToolExecutor, ToolOutput};
 use neurust_providers::provider::registry::Registry;
 use neurust_store::Store;
 use neurust_tools::search::consent::ConsentGate;
@@ -733,6 +733,61 @@ impl Runtime {
     #[must_use]
     pub fn sessions(&self, limit: usize) -> Vec<neurust_store::Session> {
         self.store.sessions(&self.project, limit).unwrap_or_default()
+    }
+
+    /// Resolve the exact permission rule target for one active extension command tool.
+    pub fn command_tool_permission_target(&self, name: &str) -> Result<(String, String), String> {
+        let is_command_tool = self
+            .command_tool_names
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(&name);
+        if !is_command_tool {
+            return Err(format!("command tool `{name}` is not active in this workspace"));
+        }
+        let tool = self
+            .tools
+            .get(name)
+            .ok_or_else(|| format!("active command tool `{name}` is unavailable"))?;
+        let context = ToolContext {
+            session_id: String::new(),
+            message_id: String::new(),
+            call_id: String::new(),
+            agent: neurust::agent::Agent::fallback(),
+            cwd: self.cwd.clone(),
+            workspace_root: self.cwd.clone(),
+            workspace_fs: None,
+            bus: self.bus.clone(),
+            permissions: None,
+            subagent: None,
+            interaction: None,
+            interrupt: None,
+            shell: None,
+            identity: Arc::clone(&self.identity),
+        };
+        let action = tool.permission_action();
+        if action != name {
+            return Err(format!("command tool `{name}` has an unexpected permission action"));
+        }
+        let resources = tool.permission_resources(&context, &serde_json::Value::Null);
+        if resources.len() != 1 {
+            return Err(format!("command tool `{name}` does not declare one exact executable"));
+        }
+        let executable = PathBuf::from(&resources[0]);
+        if !executable.is_absolute() {
+            return Err(format!("command tool `{name}` executable is not an absolute path"));
+        }
+        let canonical = executable
+            .canonicalize()
+            .map_err(|error| format!("cannot resolve command tool `{name}` executable: {error}"))?;
+        if !canonical.is_file() || canonical.to_string_lossy() != resources[0] {
+            return Err(format!("command tool `{name}` executable changed since config load"));
+        }
+        let resource = resources
+            .into_iter()
+            .next()
+            .ok_or_else(|| format!("command tool `{name}` no longer declares an executable"))?;
+        Ok((action.to_owned(), resource))
     }
 
     /// Reopens sessions whose execution was cut off by a crash or shutdown.
