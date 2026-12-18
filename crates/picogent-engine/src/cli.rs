@@ -1,7 +1,7 @@
 //! CLI command tree.
 
 use crate::runtime::FrontEnd;
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use neurust::permission::Mode;
 use std::path::PathBuf;
 
@@ -252,6 +252,12 @@ pub enum Commands {
     },
     /// Show version
     Version {},
+    /// Generate shell completion scripts
+    Completion {
+        /// Shell to generate for
+        #[arg(value_enum)]
+        shell: CompletionShell,
+    },
 }
 
 #[derive(Subcommand, Debug, Clone)]
@@ -757,6 +763,16 @@ pub enum DoctorFormat {
     #[default]
     Table,
     Json,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum CompletionShell {
+    Bash,
+    Elvish,
+    Fish,
+    #[value(name = "powershell", alias = "pwsh")]
+    PowerShell,
+    Zsh,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
@@ -1283,5 +1299,14 @@ mod tests {
                 }
             }) if id == "openai"
         ));
+    }
+
+    #[test]
+    fn completion_command_parses_supported_shells() {
+        assert!(matches!(
+            Cli::try_parse_from(["picogent", "completion", "powershell"]).unwrap().command,
+            Some(Commands::Completion { shell: CompletionShell::PowerShell })
+        ));
+        assert!(Cli::try_parse_from(["picogent", "completion", "cmd"]).is_err());
     }
 }

@@ -10,6 +10,7 @@ pub use picogent_tui::tui;
 #[cfg(any(target_os = "linux", windows))]
 pub mod browser_worker;
 
+use clap::CommandFactory;
 use picogent_engine::cli::Cli;
 use picogent_engine::runtime::FrontEnd;
 /// Routes CLI requests to the per-user daemon or starts a UI client.
@@ -31,6 +32,33 @@ use picogent_engine::runtime::FrontEnd;
 /// # }
 /// ```
 pub fn dispatch(args: Cli) -> Result<(), String> {
+    if let Some(cli::Commands::Completion { shell }) = &args.command {
+        let shell = match shell {
+            cli::CompletionShell::Bash => clap_complete::Shell::Bash,
+            cli::CompletionShell::Elvish => clap_complete::Shell::Elvish,
+            cli::CompletionShell::Fish => clap_complete::Shell::Fish,
+            cli::CompletionShell::PowerShell => clap_complete::Shell::PowerShell,
+            cli::CompletionShell::Zsh => clap_complete::Shell::Zsh,
+        };
+        std::thread::Builder::new()
+            .name("picogent-completion".into())
+            .stack_size(8 * 1024 * 1024)
+            .spawn(move || {
+                let mut command = Cli::command();
+                let mut output = Vec::new();
+                clap_complete::generate(shell, &mut command, "picogent", &mut output);
+                use std::io::Write;
+                match std::io::stdout().write_all(&output) {
+                    Ok(()) => Ok(()),
+                    Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
+                    Err(error) => Err(format!("cannot write completion script: {error}")),
+                }
+            })
+            .map_err(|error| format!("cannot start completion generator: {error}"))?
+            .join()
+            .map_err(|_| "completion generation failed".to_string())??;
+        return Ok(());
+    }
     // The UI has a local Tokio runtime for IPC and rendering. Agent execution
     // and workspace state remain owned by the per-user daemon.
     let mut runtime_builder = tokio::runtime::Builder::new_multi_thread();
