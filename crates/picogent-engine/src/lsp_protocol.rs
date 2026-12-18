@@ -26,6 +26,17 @@ pub enum Operation {
     Symbols,
 }
 
+/// Inputs for one read-only request to a configured language server.
+pub struct Query<'a> {
+    pub workspace: &'a Path,
+    pub document: &'a Path,
+    pub language_id: &'a str,
+    pub operation: Operation,
+    pub line: Option<u32>,
+    pub character: Option<u32>,
+    pub initialization_options: &'a Value,
+}
+
 impl Operation {
     pub fn parse(value: &str) -> Result<Self, String> {
         match value {
@@ -48,17 +59,19 @@ impl Operation {
 pub async fn query_server(
     executable: &Path,
     args: &[String],
-    workspace: &Path,
-    document: &Path,
-    language_id: &str,
-    operation: Operation,
-    line: Option<u32>,
-    character: Option<u32>,
-    initialization_options: &Value,
+    query: Query<'_>,
 ) -> Result<Value, String> {
-    query_server_with_timeouts(
-        executable,
-        args,
+    query_server_with_timeouts(executable, args, query, REQUEST_TIMEOUT, SHUTDOWN_TIMEOUT).await
+}
+
+async fn query_server_with_timeouts(
+    executable: &Path,
+    args: &[String],
+    query: Query<'_>,
+    request_timeout: Duration,
+    shutdown_timeout: Duration,
+) -> Result<Value, String> {
+    let Query {
         workspace,
         document,
         language_id,
@@ -66,25 +79,7 @@ pub async fn query_server(
         line,
         character,
         initialization_options,
-        REQUEST_TIMEOUT,
-        SHUTDOWN_TIMEOUT,
-    )
-    .await
-}
-
-async fn query_server_with_timeouts(
-    executable: &Path,
-    args: &[String],
-    workspace: &Path,
-    document: &Path,
-    language_id: &str,
-    operation: Operation,
-    line: Option<u32>,
-    character: Option<u32>,
-    initialization_options: &Value,
-    request_timeout: Duration,
-    shutdown_timeout: Duration,
-) -> Result<Value, String> {
+    } = query;
     if !executable.is_absolute() || !workspace.is_absolute() || !document.is_absolute() {
         return Err("language-server paths must be absolute".into());
     }
@@ -505,13 +500,15 @@ mod tests {
         let result = query_server(
             &executable,
             &[],
-            workspace.path(),
-            &document,
-            "rust",
-            Operation::Definition,
-            Some(0),
-            Some(3),
-            &Value::Null,
+            Query {
+                workspace: workspace.path(),
+                document: &document,
+                language_id: "rust",
+                operation: Operation::Definition,
+                line: Some(0),
+                character: Some(3),
+                initialization_options: &Value::Null,
+            },
         )
         .await
         .expect("fixture server completes the one-shot query");
@@ -522,13 +519,15 @@ mod tests {
         let diagnostics = query_server(
             &executable,
             &[],
-            workspace.path(),
-            &document,
-            "rust",
-            Operation::Diagnostics,
-            None,
-            None,
-            &Value::Null,
+            Query {
+                workspace: workspace.path(),
+                document: &document,
+                language_id: "rust",
+                operation: Operation::Diagnostics,
+                line: None,
+                character: None,
+                initialization_options: &Value::Null,
+            },
         )
         .await
         .expect("push-only fixture diagnostics are collected");
@@ -546,13 +545,15 @@ mod tests {
         let error = query_server_with_timeouts(
             &executable,
             &["--hang".to_owned()],
-            workspace.path(),
-            &document,
-            "rust",
-            Operation::Definition,
-            Some(0),
-            Some(3),
-            &Value::Null,
+            Query {
+                workspace: workspace.path(),
+                document: &document,
+                language_id: "rust",
+                operation: Operation::Definition,
+                line: Some(0),
+                character: Some(3),
+                initialization_options: &Value::Null,
+            },
             Duration::from_millis(100),
             Duration::from_secs(1),
         )

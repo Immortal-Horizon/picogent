@@ -412,13 +412,15 @@ async fn run_request(
     let result = crate::lsp_protocol::query_server(
         &config.executable,
         &config.args,
-        workspace,
-        &document,
-        &config.language_id,
-        operation,
-        line,
-        character,
-        &Value::Null,
+        crate::lsp_protocol::Query {
+            workspace,
+            document: &document,
+            language_id: &config.language_id,
+            operation,
+            line,
+            character,
+            initialization_options: &Value::Null,
+        },
     )
     .await
     .map_err(|error| (WorkerFailureKind::Tool, error))?;
