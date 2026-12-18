@@ -56,6 +56,18 @@ pub async fn start(runtime: &Runtime, options: RunOptions) -> Result<StartedRun,
                 .set_mode(&session.id, options.permission_mode)
                 .await
                 .map_err(|err| err.to_string())?;
+            if let Some(agent) = &options.agent {
+                manager
+                    .switch_agent(&session.id, agent)
+                    .await
+                    .map_err(|err| format!("cannot select agent `{agent}`: {err}"))?;
+            }
+            if let Some(model) = &options.model {
+                manager
+                    .switch_model(&session.id, model)
+                    .await
+                    .map_err(|err| format!("cannot select model `{model}`: {err}"))?;
+            }
             manager.get(&session.id).await.map_err(|err| err.to_string())?
         }
         None => {

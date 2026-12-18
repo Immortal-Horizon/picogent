@@ -273,6 +273,31 @@ pub fn dispatch(args: Cli) -> Result<(), String> {
     if let Some(cli::Commands::Provider { command }) = &args.command {
         return run_provider_command(&tokio, &cwd, command);
     }
+    if let Some(cli::Commands::Review { target, session, model, format }) = &args.command {
+        let scope = target.join(" ").trim().to_owned();
+        let text = if scope.is_empty() {
+            "Review the current workspace changes for correctness, security, and regressions. Inspect relevant files and report severity-ordered findings with precise paths and line numbers. Do not modify files."
+                .to_owned()
+        } else {
+            format!(
+                "Review the requested scope `{scope}` for correctness, security, and regressions. Inspect relevant files and report severity-ordered findings with precise paths and line numbers. Do not modify files."
+            )
+        };
+        return tokio.block_on(daemon::run(
+            &cwd,
+            "auto",
+            daemon::RunRequest {
+                text,
+                session: session.clone(),
+                continue_last: false,
+                model: model.clone(),
+                agent: Some("review".to_owned()),
+                new_session_id: None,
+                submission_id: None,
+            },
+            *format,
+        ));
+    }
     if let Some(cli::Commands::Mcp { command }) = &args.command {
         match command {
             cli::McpCommands::Auth { command } => {

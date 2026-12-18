@@ -44,6 +44,7 @@ pub async fn run(runtime: &Runtime, args: Cli) -> Result<(), String> {
             )
             .await
         }
+        Commands::Review { .. } => Err("review requires the Picogent client daemon service".into()),
         Commands::Sessions { limit, format } => sessions::list(runtime, limit, format),
         Commands::Search { query, limit, format } => {
             sessions::search(runtime, &query, limit, format)

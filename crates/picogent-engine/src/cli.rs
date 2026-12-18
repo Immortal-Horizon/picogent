@@ -46,6 +46,20 @@ pub enum Commands {
         #[arg(long)]
         yolo: bool,
     },
+    /// Run the read-only review agent against the current workspace
+    Review {
+        /// Optional review scope or target description
+        target: Vec<String>,
+        /// Resume a session instead of creating a review session
+        #[arg(short, long)]
+        session: Option<String>,
+        /// Model reference (provider/model#variant)
+        #[arg(long)]
+        model: Option<String>,
+        /// Output format: default | json | silent
+        #[arg(long, value_enum, default_value_t = Format::Default)]
+        format: Format,
+    },
     /// List sessions
     Sessions {
         #[arg(long, default_value = "10")]
@@ -605,6 +619,7 @@ impl Cli {
             Some(Commands::Run { auto, yolo, .. }) => {
                 FrontEnd::Headless(permission_mode(*auto, *yolo))
             }
+            Some(Commands::Review { .. }) => FrontEnd::Headless(Mode::AutoAccept),
             // Every other command is headless and runs no tools, so it denies
             // by default: a command with nobody to answer it must not block.
             Some(_) => FrontEnd::Headless(Mode::DenyAll),
@@ -1308,5 +1323,26 @@ mod tests {
             Some(Commands::Completion { shell: CompletionShell::PowerShell })
         ));
         assert!(Cli::try_parse_from(["picogent", "completion", "cmd"]).is_err());
+    }
+
+    #[test]
+    fn review_command_parses_scope_and_output_options() {
+        assert!(matches!(
+            Cli::try_parse_from([
+                "picogent",
+                "review",
+                "src",
+                "--session",
+                "ses_1",
+                "--model",
+                "openai/gpt-5",
+                "--format",
+                "json",
+            ])
+            .unwrap()
+            .command,
+            Some(Commands::Review { target, session: Some(session), model: Some(model), format: Format::Json })
+                if target == vec!["src"] && session == "ses_1" && model == "openai/gpt-5"
+        ));
     }
 }
