@@ -849,6 +849,8 @@ fn run_provider_command(
     workspace: &std::path::Path,
     command: &cli::ProviderCommands,
 ) -> Result<(), String> {
+    use std::io::IsTerminal;
+
     match command {
         cli::ProviderCommands::List { format } => {
             let snapshot = tokio.block_on(daemon::workspace_config_snapshot(workspace))?;
@@ -933,6 +935,48 @@ fn run_provider_command(
                 "saved provider `{id}` in {} config{}",
                 if *local { "workspace" } else { "user" },
                 if secrets.is_empty() { " without credentials" } else { " with credentials" }
+            );
+            Ok(())
+        }
+        cli::ProviderCommands::Login { id, local, authorization } => {
+            validate_provider_id(id)?;
+            if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
+                return Err(
+                    "provider login requires an interactive terminal; use an environment variable or the TUI for non-interactive setup"
+                        .into(),
+                );
+            }
+            let snapshot = tokio.block_on(daemon::workspace_config_snapshot(workspace))?;
+            if snapshot
+                .tree
+                .get("provider")
+                .and_then(serde_json::Value::as_object)
+                .is_none_or(|providers| !providers.contains_key(id))
+            {
+                return Err(format!("provider {id} is not configured; add its profile first"));
+            }
+            let secret = prompt_provider_secret(if *authorization {
+                "Authorization header value"
+            } else {
+                "API key"
+            })?;
+            let field = if *authorization { "header:Authorization" } else { "api_key" };
+            let area = if *local {
+                config_model::ConfigArea::Project
+            } else {
+                config_model::ConfigArea::Global
+            };
+            tokio.block_on(daemon::provider_secrets_set(
+                workspace,
+                area,
+                id,
+                &[(field.to_string(), secret)],
+            ))?;
+            println!(
+                "saved {} credential for provider {} in {} config",
+                if *authorization { "Authorization" } else { "API key" },
+                id,
+                if *local { "workspace" } else { "user" }
             );
             Ok(())
         }
@@ -1031,6 +1075,51 @@ fn read_provider_secret(environment: &str) -> Result<String, String> {
         ));
     }
     Ok(value)
+}
+
+fn prompt_provider_secret(label: &str) -> Result<String, String> {
+    use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
+    use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
+    use std::io::{self, IsTerminal, Write};
+
+    if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+        return Err("provider credential prompt requires an interactive terminal".into());
+    }
+    let mut secret = String::new();
+    print!("{label}: ");
+    io::stdout().flush().map_err(|error| format!("cannot display credential prompt: {error}"))?;
+    enable_raw_mode().map_err(|error| format!("cannot hide credential input: {error}"))?;
+    let result = loop {
+        match event::read() {
+            Ok(Event::Key(key)) if key.kind == KeyEventKind::Press => match key.code {
+                KeyCode::Enter => break Ok(()),
+                KeyCode::Esc => break Err("provider credential prompt cancelled".to_owned()),
+                KeyCode::Backspace => {
+                    secret.pop();
+                }
+                KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    break Err("provider credential prompt cancelled".to_owned());
+                }
+                KeyCode::Char(character) if !character.is_control() => {
+                    if secret.len() >= 64 * 1024 {
+                        break Err("provider credential exceeds the 64 KiB limit".to_owned());
+                    }
+                    secret.push(character);
+                }
+                _ => {}
+            },
+            Ok(_) => {}
+            Err(error) => break Err(format!("cannot read provider credential: {error}")),
+        }
+    };
+    let disable_result = disable_raw_mode();
+    println!();
+    disable_result.map_err(|error| format!("cannot restore terminal input: {error}"))?;
+    result?;
+    if secret.is_empty() || secret.chars().any(char::is_control) {
+        return Err("provider credential cannot be empty or contain control characters".into());
+    }
+    Ok(secret)
 }
 
 fn provider_records(tree: &serde_json::Value) -> Vec<serde_json::Value> {

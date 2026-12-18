@@ -710,6 +710,17 @@ pub enum ProviderCommands {
         #[arg(long)]
         disabled: bool,
     },
+    /// Prompt for and save one provider credential without echoing it
+    Login {
+        /// Existing provider id
+        id: String,
+        /// Save in workspace-local credential scope instead of user scope
+        #[arg(long)]
+        local: bool,
+        /// Save an Authorization header instead of an API key
+        #[arg(long)]
+        authorization: bool,
+    },
     /// Remove a provider profile from one config scope
     Remove {
         id: String,
@@ -1248,6 +1259,29 @@ mod tests {
                     ..
                 }
             }) if id == "example" && env == "EXAMPLE_KEY" && headers == vec!["X-Tenant=alpha"]
+        ));
+    }
+
+    #[test]
+    fn provider_login_parses_scope_and_authorization_mode() {
+        assert!(matches!(
+            Cli::try_parse_from([
+                "picogent",
+                "provider",
+                "login",
+                "openai",
+                "--local",
+                "--authorization",
+            ])
+            .unwrap()
+            .command,
+            Some(Commands::Provider {
+                command: ProviderCommands::Login {
+                    id,
+                    local: true,
+                    authorization: true,
+                }
+            }) if id == "openai"
         ));
     }
 }
