@@ -14,6 +14,7 @@ pub const MAX_MESSAGE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_DOCUMENT_BYTES: u64 = 2 * 1024 * 1024;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
+const PUSH_DIAGNOSTICS_GRACE: Duration = Duration::from_secs(5);
 
 /// A read-only operation supported by the first LSP integration slice.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -54,6 +55,35 @@ pub async fn query_server(
     line: Option<u32>,
     character: Option<u32>,
     initialization_options: &Value,
+) -> Result<Value, String> {
+    query_server_with_timeouts(
+        executable,
+        args,
+        workspace,
+        document,
+        language_id,
+        operation,
+        line,
+        character,
+        initialization_options,
+        REQUEST_TIMEOUT,
+        SHUTDOWN_TIMEOUT,
+    )
+    .await
+}
+
+async fn query_server_with_timeouts(
+    executable: &Path,
+    args: &[String],
+    workspace: &Path,
+    document: &Path,
+    language_id: &str,
+    operation: Operation,
+    line: Option<u32>,
+    character: Option<u32>,
+    initialization_options: &Value,
+    request_timeout: Duration,
+    shutdown_timeout: Duration,
 ) -> Result<Value, String> {
     if !executable.is_absolute() || !workspace.is_absolute() || !document.is_absolute() {
         return Err("language-server paths must be absolute".into());
@@ -96,7 +126,7 @@ pub async fn query_server(
         child.stdin.take().ok_or_else(|| "language-server stdin was not created".to_owned())?;
     let stdout =
         child.stdout.take().ok_or_else(|| "language-server stdout was not created".to_owned())?;
-    let mut rpc = RpcProcess::new(child, stdin, stdout);
+    let mut rpc = RpcProcess::new(child, stdin, stdout, request_timeout, shutdown_timeout);
 
     let result = async {
         rpc.request(
@@ -113,13 +143,15 @@ pub async fn query_server(
                         "references": {"dynamicRegistration": false},
                         "hover": {"dynamicRegistration": false, "contentFormat": ["markdown", "plaintext"]},
                         "documentSymbol": {"dynamicRegistration": false, "hierarchicalDocumentSymbolSupport": true},
-                        "publishDiagnostics": {"relatedInformation": true}
+                        "publishDiagnostics": {"relatedInformation": true},
+                        "diagnostic": {"dynamicRegistration": false, "relatedDocumentSupport": false}
                     },
                     "workspace": {"workspaceFolders": true, "configuration": false}
                 }
             }),
         )
         .await?;
+        rpc.track_document(&document_uri);
         rpc.notify("initialized", serde_json::json!({})).await?;
         rpc.notify(
             "textDocument/didOpen",
@@ -158,7 +190,12 @@ pub async fn query_server(
             Operation::Hover => "textDocument/hover",
             Operation::Symbols => "textDocument/documentSymbol",
         };
-        rpc.request(method, params).await
+        match rpc.request(method, params).await {
+            Err(error) if operation == Operation::Diagnostics && error.contains("-32601") => {
+                rpc.push_diagnostics(&document_uri).await
+            }
+            result => result,
+        }
     }
     .await;
 
@@ -175,16 +212,39 @@ struct RpcProcess {
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
     next_id: u64,
+    tracked_document_uri: Option<String>,
+    pending_diagnostics: Option<(String, Value)>,
+    request_timeout: Duration,
+    shutdown_timeout: Duration,
 }
 
 impl RpcProcess {
-    fn new(child: Child, stdin: ChildStdin, stdout: ChildStdout) -> Self {
-        Self { child, stdin, stdout: BufReader::new(stdout), next_id: 1 }
+    fn new(
+        child: Child,
+        stdin: ChildStdin,
+        stdout: ChildStdout,
+        request_timeout: Duration,
+        shutdown_timeout: Duration,
+    ) -> Self {
+        Self {
+            child,
+            stdin,
+            stdout: BufReader::new(stdout),
+            next_id: 1,
+            tracked_document_uri: None,
+            pending_diagnostics: None,
+            request_timeout,
+            shutdown_timeout,
+        }
+    }
+
+    fn track_document(&mut self, uri: &str) {
+        self.tracked_document_uri = Some(uri.to_owned());
     }
 
     async fn request(&mut self, method: &str, params: Value) -> Result<Value, String> {
-        let deadline =
-            Instant::now() + if method == "shutdown" { SHUTDOWN_TIMEOUT } else { REQUEST_TIMEOUT };
+        let deadline = Instant::now()
+            + if method == "shutdown" { self.shutdown_timeout } else { self.request_timeout };
         let id = self.next_id;
         self.next_id = self.next_id.checked_add(1).ok_or("LSP request ID overflowed")?;
         write_message(
@@ -196,25 +256,61 @@ impl RpcProcess {
             let message = tokio::time::timeout_at(deadline, read_message(&mut self.stdout))
                 .await
                 .map_err(|_| format!("language server timed out while handling {method}"))??;
-            if message.get("id") == Some(&Value::from(id)) {
+            if message.get("id") == Some(&Value::from(id)) && message.get("method").is_none() {
                 if let Some(error) = message.get("error") {
                     return Err(format!("language server rejected {method}: {error}"));
                 }
                 return Ok(message.get("result").cloned().unwrap_or(Value::Null));
             }
-            if message.get("method").is_some() && message.get("id").is_some() {
-                let server_id = message.get("id").cloned().unwrap_or(Value::Null);
-                write_message(
-                    &mut self.stdin,
-                    &serde_json::json!({
-                        "jsonrpc": "2.0",
-                        "id": server_id,
-                        "error": {"code": -32601, "message": "Picogent does not support server requests"}
-                    }),
-                )
-                .await?;
+            self.handle_unsolicited(&message).await?;
+        }
+    }
+
+    async fn push_diagnostics(&mut self, uri: &str) -> Result<Value, String> {
+        let deadline = Instant::now() + PUSH_DIAGNOSTICS_GRACE;
+        while self.pending_diagnostics.is_none() {
+            match tokio::time::timeout_at(deadline, read_message(&mut self.stdout)).await {
+                Ok(Ok(message)) => self.handle_unsolicited(&message).await?,
+                Ok(Err(_)) | Err(_) => break,
             }
         }
+        let items = self
+            .pending_diagnostics
+            .take()
+            .filter(|(diagnostics_uri, _)| diagnostics_uri == uri)
+            .map(|(_, diagnostics)| diagnostics)
+            .unwrap_or_else(|| Value::Array(Vec::new()));
+        Ok(serde_json::json!({"kind": "full", "items": items}))
+    }
+
+    async fn handle_unsolicited(&mut self, message: &Value) -> Result<(), String> {
+        if message.get("method").is_some() && message.get("id").is_some() {
+            let server_id = message.get("id").cloned().unwrap_or(Value::Null);
+            write_message(
+                &mut self.stdin,
+                &serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": server_id,
+                    "error": {"code": -32601, "message": "Picogent does not support server requests"}
+                }),
+            )
+            .await?;
+        } else if message.get("method").and_then(Value::as_str)
+            == Some("textDocument/publishDiagnostics")
+        {
+            let params = &message["params"];
+            if self.tracked_document_uri.as_deref() == params["uri"].as_str() {
+                self.pending_diagnostics = Some((
+                    params["uri"].as_str().unwrap_or_default().to_owned(),
+                    params["diagnostics"]
+                        .as_array()
+                        .cloned()
+                        .map(Value::Array)
+                        .unwrap_or_else(|| Value::Array(Vec::new())),
+                ));
+            }
+        }
+        Ok(())
     }
 
     async fn notify(&mut self, method: &str, params: Value) -> Result<(), String> {
@@ -231,7 +327,7 @@ impl RpcProcess {
         if shutdown_result.is_err() || exit_result.is_err() {
             return self.terminate().await;
         }
-        match tokio::time::timeout(SHUTDOWN_TIMEOUT, self.child.wait()).await {
+        match tokio::time::timeout(self.shutdown_timeout, self.child.wait()).await {
             Ok(Ok(_)) => Ok(()),
             Ok(Err(error)) => Err(format!("cannot reap language server: {error}")),
             Err(_) => {
@@ -248,7 +344,7 @@ impl RpcProcess {
 
     async fn terminate(&mut self) -> Result<(), String> {
         let _ = self.child.start_kill();
-        match tokio::time::timeout(SHUTDOWN_TIMEOUT, self.child.wait()).await {
+        match tokio::time::timeout(self.shutdown_timeout, self.child.wait()).await {
             Ok(Ok(_)) => Ok(()),
             Ok(Err(error)) => Err(format!("cannot reap language server: {error}")),
             Err(_) => {
@@ -404,29 +500,7 @@ mod tests {
         let workspace = tempfile::tempdir().expect("temporary workspace");
         let document = workspace.path().join("main.rs");
         tokio::fs::write(&document, "fn main() {}\n").await.expect("write test document");
-        let source = workspace.path().join("fixture.rs");
-        let executable = workspace.path().join(if cfg!(windows) {
-            "fixture-server.exe"
-        } else {
-            "fixture-server"
-        });
-        tokio::fs::write(&source, FIXTURE_SERVER_SOURCE)
-            .await
-            .expect("write fixture server source");
-        let compiler = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
-        let compilation = tokio::process::Command::new(compiler)
-            .arg("--edition=2021")
-            .arg(&source)
-            .arg("-o")
-            .arg(&executable)
-            .output()
-            .await
-            .expect("compile fixture server");
-        assert!(
-            compilation.status.success(),
-            "fixture server compilation failed: {}",
-            String::from_utf8_lossy(&compilation.stderr)
-        );
+        let executable = compile_fixture_server(workspace.path()).await;
 
         let result = query_server(
             &executable,
@@ -444,6 +518,74 @@ mod tests {
 
         assert_eq!(result[0]["range"]["start"]["line"], 0);
         assert!(workspace.path().join(".lsp-fixture-exited").is_file());
+
+        let diagnostics = query_server(
+            &executable,
+            &[],
+            workspace.path(),
+            &document,
+            "rust",
+            Operation::Diagnostics,
+            None,
+            None,
+            &Value::Null,
+        )
+        .await
+        .expect("push-only fixture diagnostics are collected");
+        assert_eq!(diagnostics["items"][0]["message"], "fixture diagnostic");
+        assert!(workspace.path().join(".lsp-fixture-exited").is_file());
+    }
+
+    #[tokio::test]
+    async fn timed_out_server_is_killed_and_reaped() {
+        let workspace = tempfile::tempdir().expect("temporary workspace");
+        let document = workspace.path().join("main.rs");
+        tokio::fs::write(&document, "fn main() {}\n").await.expect("write test document");
+        let executable = compile_fixture_server(workspace.path()).await;
+        let started = Instant::now();
+        let error = query_server_with_timeouts(
+            &executable,
+            &["--hang".to_owned()],
+            workspace.path(),
+            &document,
+            "rust",
+            Operation::Definition,
+            Some(0),
+            Some(3),
+            &Value::Null,
+            Duration::from_millis(100),
+            Duration::from_secs(1),
+        )
+        .await
+        .expect_err("nonresponsive server times out");
+
+        assert!(error.contains("timed out while handling textDocument/definition"));
+        assert!(workspace.path().join(".lsp-fixture-hung").is_file());
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    async fn compile_fixture_server(workspace: &Path) -> std::path::PathBuf {
+        let source = workspace.join("fixture.rs");
+        let executable =
+            workspace.join(if cfg!(windows) { "fixture-server.exe" } else { "fixture-server" });
+        tokio::fs::write(&source, FIXTURE_SERVER_SOURCE)
+            .await
+            .expect("write fixture server source");
+        let compiler = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+        let compilation = tokio::process::Command::new(compiler)
+            .arg("--edition=2021")
+            .arg(&source)
+            .arg("-o")
+            .arg(&executable)
+            .output()
+            .await
+            .expect("compile fixture server");
+        assert!(
+            compilation.status.success(),
+            "fixture server compilation failed: {}",
+            String::from_utf8_lossy(&compilation.stderr)
+        );
+        executable
     }
 }
 
@@ -462,6 +604,8 @@ fn main() {
     let mut output = stdout.lock();
     let mut initialized = false;
     let mut opened = false;
+    let mut document_uri = String::new();
+    let mut initialization_id: Option<String> = None;
     loop {
         let mut length = None;
         loop {
@@ -475,12 +619,20 @@ fn main() {
         let mut bytes = vec![0; length.expect("Content-Length")];
         input.read_exact(&mut bytes).unwrap();
         let message = String::from_utf8(bytes).unwrap();
+        if let Some(id) = initialization_id.take() {
+            assert!(message.contains("\"error\":"), "server request was not answered");
+            let response = format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{\"capabilities\":{{\"definitionProvider\":true}}}}}}");
+            send(&mut output, &response);
+            continue;
+        }
         let method = if message.contains("\"method\":\"initialize\"") {
             "initialize"
         } else if message.contains("\"method\":\"textDocument/didOpen\"") {
             "didOpen"
         } else if message.contains("\"method\":\"textDocument/definition\"") {
             "definition"
+        } else if message.contains("\"method\":\"textDocument/diagnostic\"") {
+            "diagnostics"
         } else if message.contains("\"method\":\"shutdown\"") {
             "shutdown"
         } else if message.contains("\"method\":\"exit\"") {
@@ -491,16 +643,40 @@ fn main() {
         };
         if method == "didOpen" {
             opened = initialized && message.contains("fn main() {}\\n");
+            let uri = message
+                .split_once("\"uri\":\"")
+                .unwrap()
+                .1
+                .split('"')
+                .next()
+                .unwrap();
+            document_uri = uri.to_owned();
+            let notification = format!(
+                "{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{{\"uri\":\"{}\",\"diagnostics\":[{{\"message\":\"fixture diagnostic\",\"severity\":1}}]}}}}",
+                document_uri
+            );
+            send(&mut output, &notification);
             continue;
         }
         let id = message.split_once("\"id\":").unwrap().1
             .chars().take_while(|character| character.is_ascii_digit()).collect::<String>();
+        if method == "initialize" {
+            initialized = message.contains("\"rootUri\":\"")
+                && message.contains("\"diagnostic\":");
+            let server_request = format!(
+                "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"method\":\"workspace/configuration\",\"params\":{{\"items\":[]}}}}"
+            );
+            send(&mut output, &server_request);
+            initialization_id = Some(id);
+            continue;
+        }
+        if method == "definition" && std::env::args().any(|argument| argument == "--hang") {
+            let _ = std::fs::write(".lsp-fixture-hung", b"waiting");
+            loop { std::thread::sleep(std::time::Duration::from_secs(60)); }
+        }
         let response = match method {
-            "initialize" => {
-                initialized = message.contains("\"rootUri\":\"");
-                format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{\"capabilities\":{{\"definitionProvider\":true}}}}}}")
-            }
             "definition" if initialized && opened => format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":[{{\"uri\":\"file:///fixture.rs\",\"range\":{{\"start\":{{\"line\":0,\"character\":0}},\"end\":{{\"line\":0,\"character\":8}}}}}}]}}"),
+            "diagnostics" => format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"error\":{{\"code\":-32601,\"message\":\"pull diagnostics not supported\"}}}}"),
             "shutdown" => format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":null}}"),
             _ => format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"error\":{{\"code\":-32603,\"message\":\"fixture initialization failed\"}}}}"),
         };
