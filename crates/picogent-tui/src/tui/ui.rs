@@ -2101,6 +2101,7 @@ pub fn palette_entries() -> Vec<(&'static str, &'static str)> {
             "review changed files, tool statuses, and bounded outputs from the latest turn",
         ),
         ("/mcp", "review MCP grants, revoke a saved grant, or reconnect a server"),
+        ("/credentials", "connect, inspect, list models, or disconnect ChatGPT Plan"),
         ("/reload", "re-read config and reconnect MCP servers"),
         ("/theme", "cycle through the color themes"),
         ("/settings", "edit global or project configuration"),

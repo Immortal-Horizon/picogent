@@ -5,7 +5,7 @@
 
 use crate::runtime::UiRuntime;
 use crate::tui::state::{
-    App, CheckResult, Confirm, ExportResult, McpAuthAction, McpAuthRequest, MessageMenu, ModeKind,
+    App, AuthCommandRequest, CheckResult, Confirm, ExportResult, MessageMenu, ModeKind,
     ReviewRestoreResult, Row,
 };
 use crate::tui::ui;
@@ -67,8 +67,8 @@ fn event_loop(
     tokio: &tokio::runtime::Handle,
 ) -> std::io::Result<()> {
     let mut app = App::new(runtime, tokio.clone());
-    let (mcp_auth_tx, mut mcp_auth_rx) = tokio::sync::mpsc::unbounded_channel();
-    app.set_mcp_auth_sender(mcp_auth_tx);
+    let (auth_command_tx, mut auth_command_rx) = tokio::sync::mpsc::unbounded_channel();
+    app.set_auth_command_sender(auth_command_tx);
     let (command_expansion_tx, mut command_expansion_rx) = tokio::sync::mpsc::unbounded_channel();
     app.set_command_expansion_sender(command_expansion_tx);
     let (check_tx, mut check_rx) = tokio::sync::mpsc::unbounded_channel::<CheckResult>();
@@ -162,10 +162,10 @@ fn event_loop(
             dirty = true;
         }
 
-        while let Ok(request) = mcp_auth_rx.try_recv() {
-            match run_mcp_auth_command(terminal, runtime, &mut app, &mut follow_rx, &request)? {
+        while let Ok(request) = auth_command_rx.try_recv() {
+            match run_auth_command(terminal, runtime, &mut app, &mut follow_rx, &request)? {
                 Ok(status) if status.success() => {
-                    if request.action != McpAuthAction::Status {
+                    if request.refreshes_settings() {
                         match tokio.block_on(runtime.refresh()) {
                             Ok(settings) => {
                                 app.settings = settings;
@@ -180,27 +180,18 @@ fn event_loop(
                         }
                     }
                     app.push_row(Row::Notice {
-                        text: format!(
-                            "MCP OAuth {} finished for `{}`",
-                            request.action.cli_name(),
-                            request.server
-                        ),
+                        text: format!("{} finished", request.description()),
                     });
                 }
                 Ok(status) => app.push_row(Row::Notice {
                     text: format!(
-                        "MCP OAuth {} failed for `{}` (exit {})",
-                        request.action.cli_name(),
-                        request.server,
+                        "{} failed (exit {})",
+                        request.description(),
                         status.code().map_or_else(|| "unknown".to_owned(), |code| code.to_string())
                     ),
                 }),
                 Err(error) => app.push_row(Row::Notice {
-                    text: format!(
-                        "could not run MCP OAuth {} for `{}`: {error}",
-                        request.action.cli_name(),
-                        request.server
-                    ),
+                    text: format!("could not run {}: {error}", request.description()),
                 }),
             }
             dirty = true;
@@ -285,28 +276,26 @@ fn drain_follow_events(
     changed
 }
 
-fn run_mcp_auth_command(
+fn run_auth_command(
     terminal: &mut Terminal<CrosstermBackend<Stdout>>,
     runtime: &UiRuntime,
     app: &mut App,
     follow_rx: &mut tokio::sync::mpsc::UnboundedReceiver<(String, serde_json::Value)>,
-    request: &McpAuthRequest,
+    request: &AuthCommandRequest,
 ) -> std::io::Result<Result<ExitStatus, String>> {
     let mut suspended = SuspendedTerminal::new(terminal, runtime.settings().mouse)?;
+    let args = request.cli_args();
     let result = match std::env::current_exe() {
         Err(error) => Err(format!("cannot find Picogent executable: {error}")),
         Ok(executable) => match Command::new(executable)
-            .arg("mcp")
-            .arg("auth")
-            .arg(request.action.cli_name())
-            .arg(&request.server)
+            .args(args)
             .current_dir(&runtime.cwd)
             .stdin(Stdio::inherit())
             .stdout(Stdio::inherit())
             .stderr(Stdio::inherit())
             .spawn()
         {
-            Err(error) => Err(format!("cannot start Picogent OAuth command: {error}")),
+            Err(error) => Err(format!("cannot start Picogent authentication command: {error}")),
             Ok(mut child) => loop {
                 match child.try_wait() {
                     Ok(Some(status)) => break Ok(status),

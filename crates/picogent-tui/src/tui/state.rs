@@ -899,7 +899,7 @@ pub struct App {
     /// was lost, keyed by session and the exact serialized input.
     pending_prompt_ids: HashMap<(String, String), String>,
     command_expansion_tx: Option<tokio::sync::mpsc::UnboundedSender<CommandExpansionResult>>,
-    mcp_auth_tx: Option<tokio::sync::mpsc::UnboundedSender<McpAuthRequest>>,
+    auth_command_tx: Option<tokio::sync::mpsc::UnboundedSender<AuthCommandRequest>>,
     pending_command_expansion: bool,
     ready_command_expansion: Option<(String, String, Option<neurust::command::Expansion>)>,
     check_tx: Option<tokio::sync::mpsc::UnboundedSender<CheckResult>>,
@@ -1045,6 +1045,74 @@ impl McpAuthAction {
 pub struct McpAuthRequest {
     pub action: McpAuthAction,
     pub server: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChatgptAuthAction {
+    Connect,
+    Models,
+    Status,
+    Disconnect,
+}
+
+impl ChatgptAuthAction {
+    #[must_use]
+    pub const fn cli_name(self) -> &'static str {
+        match self {
+            Self::Connect => "connect",
+            Self::Models => "models",
+            Self::Status => "status",
+            Self::Disconnect => "disconnect",
+        }
+    }
+
+    #[must_use]
+    pub const fn refreshes_settings(self) -> bool {
+        matches!(self, Self::Connect | Self::Disconnect)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChatgptAuthRequest {
+    pub action: ChatgptAuthAction,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AuthCommandRequest {
+    Mcp(McpAuthRequest),
+    Chatgpt(ChatgptAuthRequest),
+}
+
+impl AuthCommandRequest {
+    #[must_use]
+    pub fn cli_args(&self) -> Vec<&str> {
+        match self {
+            Self::Mcp(request) => vec!["mcp", "auth", request.action.cli_name(), &request.server],
+            Self::Chatgpt(request) => {
+                vec!["credentials", "chatgpt", request.action.cli_name()]
+            }
+        }
+    }
+
+    #[must_use]
+    pub const fn refreshes_settings(&self) -> bool {
+        match self {
+            Self::Mcp(request) => !matches!(request.action, McpAuthAction::Status),
+            Self::Chatgpt(request) => request.action.refreshes_settings(),
+        }
+    }
+
+    #[must_use]
+    pub fn description(&self) -> String {
+        match self {
+            Self::Mcp(request) => {
+                format!("MCP OAuth {} for `{}`", request.action.cli_name(), request.server)
+            }
+            Self::Chatgpt(request) => {
+                format!("ChatGPT {}", request.action.cli_name())
+            }
+        }
+    }
 }
 
 pub struct CheckResult {
@@ -1767,7 +1835,7 @@ impl App {
             attachments: Vec::new(),
             pending_prompt_ids: HashMap::new(),
             command_expansion_tx: None,
-            mcp_auth_tx: None,
+            auth_command_tx: None,
             pending_command_expansion: false,
             ready_command_expansion: None,
             check_tx: None,
@@ -1817,11 +1885,11 @@ impl App {
         self.command_expansion_tx = Some(sender);
     }
 
-    pub fn set_mcp_auth_sender(
+    pub fn set_auth_command_sender(
         &mut self,
-        sender: tokio::sync::mpsc::UnboundedSender<McpAuthRequest>,
+        sender: tokio::sync::mpsc::UnboundedSender<AuthCommandRequest>,
     ) {
-        self.mcp_auth_tx = Some(sender);
+        self.auth_command_tx = Some(sender);
     }
 
     #[must_use]
@@ -4254,6 +4322,7 @@ impl App {
             "/agents" => self.agents(runtime, tokio, argument),
             "/model" => self.model(runtime, tokio, argument),
             "/models" => self.models(runtime, tokio, argument),
+            "/credentials" => self.credentials(argument),
             "/compact" => self.compact(runtime, tokio),
             "/delete" => self.delete(runtime, argument),
             "/queue" => self.queue(runtime, tokio),
@@ -6506,13 +6575,13 @@ impl App {
                 return;
             }
             Ok(Some(request)) => {
-                let Some(sender) = self.mcp_auth_tx.as_ref() else {
+                let Some(sender) = self.auth_command_tx.as_ref() else {
                     self.push_row(Row::Notice {
                         text: "MCP OAuth command channel is unavailable".into(),
                     });
                     return;
                 };
-                if sender.send(request.clone()).is_err() {
+                if sender.send(AuthCommandRequest::Mcp(request.clone())).is_err() {
                     self.push_row(Row::Notice {
                         text: "MCP OAuth command channel is closed".into(),
                     });
@@ -6988,6 +7057,48 @@ impl App {
                 self.push_row(Row::Notice { text: format!("could not read MCP status: {error}") })
             }
         }
+    }
+
+    fn credentials(&mut self, argument: &str) {
+        let fields = argument.split_whitespace().collect::<Vec<_>>();
+        let request = match Self::parse_chatgpt_auth_request(&fields) {
+            Ok(Some(request)) => request,
+            _ => {
+                self.push_row(Row::Notice {
+                    text: "usage: /credentials chatgpt <connect|models|status|disconnect>".into(),
+                });
+                return;
+            }
+        };
+        let Some(sender) = self.auth_command_tx.as_ref() else {
+            self.push_row(Row::Notice { text: "credential command channel is unavailable".into() });
+            return;
+        };
+        let request = AuthCommandRequest::Chatgpt(request);
+        if sender.send(request.clone()).is_err() {
+            self.push_row(Row::Notice { text: "credential command channel is closed".into() });
+            return;
+        }
+        self.push_row(Row::Notice {
+            text: format!("running `picogent {}` in the terminal", request.cli_args().join(" ")),
+        });
+    }
+
+    fn parse_chatgpt_auth_request(fields: &[&str]) -> Result<Option<ChatgptAuthRequest>, ()> {
+        if fields.first() != Some(&"chatgpt") {
+            return Ok(None);
+        }
+        if fields.len() != 2 {
+            return Err(());
+        }
+        let action = match fields[1] {
+            "connect" => ChatgptAuthAction::Connect,
+            "models" => ChatgptAuthAction::Models,
+            "status" => ChatgptAuthAction::Status,
+            "disconnect" => ChatgptAuthAction::Disconnect,
+            _ => return Err(()),
+        };
+        Ok(Some(ChatgptAuthRequest { action }))
     }
 
     fn mcp_status_text(value: &str, limit: usize) -> String {
@@ -8053,7 +8164,10 @@ mod mode_tests {
 
 #[cfg(test)]
 mod mcp_status_tests {
-    use super::{App, McpAuthAction, McpAuthRequest};
+    use super::{
+        App, AuthCommandRequest, ChatgptAuthAction, ChatgptAuthRequest, McpAuthAction,
+        McpAuthRequest,
+    };
 
     #[test]
     fn status_text_strips_controls_and_bounds_untrusted_names() {
@@ -8076,6 +8190,35 @@ mod mcp_status_tests {
         assert!(App::parse_mcp_auth_request(&["auth", "connect", "docs", "extra"]).is_err());
         assert!(App::parse_mcp_auth_request(&["auth", "refresh", "docs"]).is_err());
         assert_eq!(App::parse_mcp_auth_request(&["status"]).unwrap(), None);
+    }
+
+    #[test]
+    fn parses_chatgpt_auth_actions_and_builds_fixed_cli_arguments() {
+        for (action, expected) in [
+            ("connect", ChatgptAuthAction::Connect),
+            ("models", ChatgptAuthAction::Models),
+            ("status", ChatgptAuthAction::Status),
+            ("disconnect", ChatgptAuthAction::Disconnect),
+        ] {
+            assert_eq!(
+                App::parse_chatgpt_auth_request(&["chatgpt", action]).unwrap(),
+                Some(ChatgptAuthRequest { action: expected })
+            );
+            let request = AuthCommandRequest::Chatgpt(ChatgptAuthRequest { action: expected });
+            assert_eq!(request.cli_args(), vec!["credentials", "chatgpt", expected.cli_name()]);
+        }
+        assert!(App::parse_chatgpt_auth_request(&["chatgpt", "connect", "extra"]).is_err());
+        assert!(App::parse_chatgpt_auth_request(&["chatgpt", "refresh"]).is_err());
+        assert_eq!(App::parse_chatgpt_auth_request(&["other"]).unwrap(), None);
+    }
+
+    #[test]
+    fn auth_command_arguments_keep_mcp_server_names_as_one_argument() {
+        let request = AuthCommandRequest::Mcp(McpAuthRequest {
+            action: McpAuthAction::Connect,
+            server: "server with spaces".into(),
+        });
+        assert_eq!(request.cli_args(), vec!["mcp", "auth", "connect", "server with spaces"]);
     }
 }
 
