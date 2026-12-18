@@ -7,7 +7,7 @@ pub mod ops;
 pub mod run;
 pub mod sessions;
 
-use crate::cli::{Cli, Commands};
+use crate::cli::{AgentFormat, Cli, Commands};
 use crate::runtime::Runtime;
 use serde_json::json;
 
@@ -59,7 +59,7 @@ pub async fn run(runtime: &Runtime, args: Cli) -> Result<(), String> {
         Commands::Rename { id, title } => ops::rename(runtime, &id, &title).await,
         Commands::Stats { days, all, format } => ops::stats(runtime, days, all, format),
         Commands::Tasks { id } => ops::tasks(runtime, &id),
-        Commands::Agent { command: None, id, list } => agents(runtime, id, list),
+        Commands::Agent { command: None, id, list, format } => agents(runtime, id, list, format),
         Commands::Agent { command: Some(_), .. } => {
             Err("agent profile changes require the Picogent client config service".into())
         }
@@ -99,54 +99,77 @@ pub async fn run(runtime: &Runtime, args: Cli) -> Result<(), String> {
     }
 }
 
-fn agents(runtime: &Runtime, id: Option<String>, list: bool) -> Result<(), String> {
+fn agents(
+    runtime: &Runtime,
+    id: Option<String>,
+    list: bool,
+    format: AgentFormat,
+) -> Result<(), String> {
     let agents = neurust::agent::load(&runtime.config);
     let agents = agents
         .iter()
         .map(serde_json::to_value)
         .collect::<Result<Vec<_>, _>>()
         .map_err(|error| error.to_string())?;
-    print_agents(&agents, id, list)
+    print_agents(&agents, id, list, format)
 }
 
 pub fn print_agents(
     agents: &[serde_json::Value],
     id: Option<String>,
     list: bool,
+    format: AgentFormat,
 ) -> Result<(), String> {
     if agents.is_empty() {
         return Err("no agents are defined".to_string());
     }
-    match id {
-        Some(id) if !list => {
-            let agent = agents
-                .iter()
-                .find(|agent| agent.get("id").and_then(serde_json::Value::as_str) == Some(&id))
-                .ok_or_else(|| format!("agent `{id}` not found"))?;
-            println!("{}", serde_json::to_string_pretty(agent).map_err(|err| err.to_string())?);
-        }
-        _ => {
-            for agent in agents {
-                if agent.get("hidden").and_then(serde_json::Value::as_bool).unwrap_or(false)
-                    && !list
-                {
-                    continue;
-                }
-                println!(
-                    "{:<12} {:<10} steps={:<5} model={}",
-                    agent.get("id").and_then(serde_json::Value::as_str).unwrap_or("?"),
-                    agent.get("mode").and_then(serde_json::Value::as_str).unwrap_or("unknown"),
-                    agent
-                        .get("steps")
-                        .and_then(serde_json::Value::as_u64)
-                        .map(|n| n.to_string())
-                        .unwrap_or_else(|| "∞".to_string()),
-                    agent.get("model").and_then(serde_json::Value::as_str).unwrap_or("-")
-                );
-            }
-        }
-    }
+    println!("{}", render_agents(agents, id, list, format)?);
     Ok(())
+}
+
+fn render_agents(
+    agents: &[serde_json::Value],
+    id: Option<String>,
+    list: bool,
+    format: AgentFormat,
+) -> Result<String, String> {
+    let inspect_json = matches!(format, AgentFormat::Json)
+        || (matches!(format, AgentFormat::Auto) && id.is_some() && !list);
+    if let Some(id) = id.as_deref().filter(|_| !list) {
+        let agent = agents
+            .iter()
+            .find(|agent| agent.get("id").and_then(serde_json::Value::as_str) == Some(id))
+            .ok_or_else(|| format!("agent `{id}` not found"))?;
+        if inspect_json {
+            return serde_json::to_string_pretty(agent).map_err(|err| err.to_string());
+        }
+        return Ok(agent_table_row(agent));
+    }
+
+    let visible = agents
+        .iter()
+        .filter(|agent| {
+            list || !agent.get("hidden").and_then(serde_json::Value::as_bool).unwrap_or(false)
+        })
+        .collect::<Vec<_>>();
+    if matches!(format, AgentFormat::Json) {
+        return serde_json::to_string_pretty(&visible).map_err(|err| err.to_string());
+    }
+    Ok(visible.iter().map(|agent| agent_table_row(agent)).collect::<Vec<_>>().join("\n"))
+}
+
+fn agent_table_row(agent: &serde_json::Value) -> String {
+    format!(
+        "{:<12} {:<10} steps={:<5} model={}",
+        agent.get("id").and_then(serde_json::Value::as_str).unwrap_or("?"),
+        agent.get("mode").and_then(serde_json::Value::as_str).unwrap_or("unknown"),
+        agent
+            .get("steps")
+            .and_then(serde_json::Value::as_u64)
+            .map(|n| n.to_string())
+            .unwrap_or_else(|| "∞".to_string()),
+        agent.get("model").and_then(serde_json::Value::as_str).unwrap_or("-")
+    )
 }
 
 fn config(
@@ -198,5 +221,37 @@ pub fn age(created: i64, updated: i64) -> String {
         format!("{}h", seconds / 3600)
     } else {
         format!("{}d", seconds / 86_400)
+    }
+}
+
+#[cfg(test)]
+mod agent_tests {
+    use super::render_agents;
+    use crate::cli::AgentFormat;
+    use serde_json::json;
+
+    fn agents() -> Vec<serde_json::Value> {
+        vec![
+            json!({"id": "build", "mode": "primary", "steps": 4, "model": "m"}),
+            json!({"id": "hidden", "mode": "subagent", "hidden": true}),
+        ]
+    }
+
+    #[test]
+    fn auto_preserves_json_for_single_agent_inspection() {
+        let output =
+            render_agents(&agents(), Some("build".to_string()), false, AgentFormat::Auto).unwrap();
+        assert!(output.contains("\"id\": \"build\""));
+        assert!(output.starts_with('{'));
+    }
+
+    #[test]
+    fn json_list_hides_hidden_agents_unless_list_is_requested() {
+        let output = render_agents(&agents(), None, false, AgentFormat::Json).unwrap();
+        assert!(output.contains("build"));
+        assert!(!output.contains("hidden"));
+
+        let output = render_agents(&agents(), None, true, AgentFormat::Json).unwrap();
+        assert!(output.contains("hidden"));
     }
 }

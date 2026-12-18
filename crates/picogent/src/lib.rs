@@ -545,9 +545,9 @@ pub fn dispatch(args: Cli) -> Result<(), String> {
         );
         return Ok(());
     }
-    if let Some(cli::Commands::Agent { command: None, id, list }) = &args.command {
+    if let Some(cli::Commands::Agent { command: None, id, list, format }) = &args.command {
         let agents = tokio.block_on(daemon::configured_agents(&cwd))?;
-        return commands::print_agents(&agents, id.clone(), *list);
+        return commands::print_agents(&agents, id.clone(), *list, *format);
     }
     if let Some(cli::Commands::Config { reload, agent, model, show }) = &args.command {
         if *reload {

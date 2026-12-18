@@ -145,6 +145,9 @@ pub enum Commands {
         /// List available agents
         #[arg(long)]
         list: bool,
+        /// Output format: auto | table | json
+        #[arg(long, value_enum, default_value_t = AgentFormat::Auto)]
+        format: AgentFormat,
     },
     /// Inspect / update configuration
     Config {
@@ -629,6 +632,15 @@ pub enum Format {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
+pub enum AgentFormat {
+    /// Preserve existing behavior: inspect one agent as JSON, lists as a table.
+    #[default]
+    Auto,
+    Table,
+    Json,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
 pub enum DoctorFormat {
     #[default]
     Table,
@@ -1040,11 +1052,15 @@ mod tests {
         ));
         assert!(matches!(
             Cli::try_parse_from(["picogent", "agent", "reviewer"]).unwrap().command,
-            Some(Commands::Agent { command: None, id: Some(id), list: false }) if id == "reviewer"
+            Some(Commands::Agent { command: None, id: Some(id), list: false, .. }) if id == "reviewer"
         ));
         assert!(matches!(
             Cli::try_parse_from(["picogent", "agent", "--list"]).unwrap().command,
-            Some(Commands::Agent { command: None, id: None, list: true })
+            Some(Commands::Agent { command: None, id: None, list: true, .. })
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["picogent", "agent", "--format", "json"]).unwrap().command,
+            Some(Commands::Agent { format: AgentFormat::Json, .. })
         ));
         assert!(matches!(
             Cli::try_parse_from([
