@@ -9,6 +9,7 @@ use neurust::config::{AgentConfig, AgentMode, Config, Effect, PermissionRule, Pe
 const BUILD: &str = "build";
 const PLAN: &str = "plan";
 const GENERAL: &str = "general";
+const REVIEW: &str = "review";
 
 const PLAN_PROMPT: &str = r#"You are the planning agent. You are read-only: you may inspect the codebase, run read-only commands and think out loud, but you must not create, modify or delete any file.
 
@@ -19,6 +20,27 @@ Your job is to turn the user's request into a concrete, actionable plan.
 - Call out risks, unknowns and decisions the user needs to make.
 - Do not write code or make edits; hand implementation back to the user.
 - When the user asks you to implement, explain that they should switch to the build agent."#;
+
+const REVIEW_PROMPT: &str = r#"You are a code review agent. Inspect the proposed changes for concrete correctness, security, and regression risks.
+
+- Report findings first, ordered by severity.
+- Cite precise file paths and line numbers whenever possible.
+- Check behavior, error handling, boundary conditions, and tests.
+- Do not modify files or run commands that change state.
+- If you find no material issue, say so and summarize the remaining uncertainty."#;
+
+fn deny_stateful_toolbox_actions() -> PermissionSpec {
+    PermissionSpec(
+        ["write", "edit", "patch", "shell", "task", "sandbox"]
+            .into_iter()
+            .map(|action| PermissionRule {
+                action: action.into(),
+                resource: "*".into(),
+                effect: Effect::Deny,
+            })
+            .collect(),
+    )
+}
 
 pub(crate) fn install_defaults(config: &mut Config, identity: &neurust::Identity) {
     let defaults = [
@@ -70,6 +92,16 @@ pub(crate) fn install_defaults(config: &mut Config, identity: &neurust::Identity
                 ..Default::default()
             },
         ),
+        (
+            REVIEW,
+            AgentConfig {
+                description: Some("Read-only subagent for reviewing proposed changes.".into()),
+                mode: Some(AgentMode::Subagent),
+                system: Some(REVIEW_PROMPT.into()),
+                permissions: Some(deny_stateful_toolbox_actions()),
+                ..Default::default()
+            },
+        ),
     ];
 
     for (id, default) in defaults {
@@ -106,7 +138,7 @@ mod tests {
         assert_eq!(config.default_agent.as_deref(), Some(BUILD));
         assert_eq!(config.default_subagent.as_deref(), Some(GENERAL));
         let agents = neurust::agent::load(&config);
-        assert_eq!(agents.len(), 2);
+        assert_eq!(agents.len(), 3);
         assert_eq!(
             neurust::agent::get(&agents, BUILD).and_then(|agent| agent.description.as_deref()),
             Some("user build role")
@@ -116,6 +148,15 @@ mod tests {
             neurust::agent::get(&agents, GENERAL).map(|agent| agent.mode),
             Some(AgentMode::Subagent)
         );
+        let review = neurust::agent::get(&agents, REVIEW).expect("Picogent review profile");
+        assert_eq!(review.mode, AgentMode::Subagent);
+        assert!(review.permissions.as_ref().is_some_and(|permissions| {
+            ["write", "edit", "patch", "shell", "task", "sandbox"].iter().all(|action| {
+                permissions.rules().iter().any(|rule| {
+                    rule.action == *action && rule.resource == "*" && rule.effect == Effect::Deny
+                })
+            })
+        }));
     }
 
     #[test]
