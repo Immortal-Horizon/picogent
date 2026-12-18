@@ -2510,6 +2510,24 @@ impl App {
     }
 
     /// Composer height, including its border, clamped to leave room for chat.
+    fn open_session_command(&mut self, runtime: &UiRuntime, session_id: &str) {
+        if session_id.trim().is_empty() {
+            self.push_row(Row::Notice { text: "usage: /open <session-id>".into() });
+            return;
+        }
+        self.load_sessions(runtime, 1000);
+        let Some(index) = self.sessions.iter().position(|session| session.id == session_id) else {
+            self.push_row(Row::Notice {
+                text: format!(
+                    "session `{}` was not found in this workspace",
+                    single_line_detail(session_id, 128)
+                ),
+            });
+            return;
+        };
+        self.open(runtime, index);
+    }
+
     #[must_use]
     pub fn composer_height(&self, width: u16) -> u16 {
         let columns = usize::from(width.saturating_sub(4).max(1));
@@ -4359,6 +4377,7 @@ impl App {
             }
             "/sessions" => self.show_sessions(runtime),
             "/tree" => self.show_session_tree(runtime),
+            "/open" => self.open_session_command(runtime, argument),
             "/search" => self.search_sessions(runtime, tokio, argument),
             "/tasks" => self.coding_tasks(runtime, tokio, argument),
             "/delegations" => self.delegations(runtime, tokio, argument),

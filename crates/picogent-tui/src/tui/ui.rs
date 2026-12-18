@@ -2079,6 +2079,7 @@ pub fn palette_entries() -> Vec<(&'static str, &'static str)> {
         ),
         ("/commands", "list the commands you have defined"),
         ("/sessions", "switch session; press / in the picker to filter by title, ID, or agent"),
+        ("/open", "open a durable session directly by ID"),
         ("/tree", "browse sessions grouped by their fork lineage"),
         ("/search", "search message text and tool output across workspace sessions"),
         ("/check", "run a workspace check command through this session's shell policy"),
