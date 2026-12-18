@@ -7705,6 +7705,10 @@ impl App {
         tokio: &tokio::runtime::Handle,
         command: AgentCommand,
     ) {
+        if let Err(error) = Self::validate_agent_command(&command) {
+            self.push_row(Row::Notice { text: error });
+            return;
+        }
         let configured = match tokio.block_on(crate::daemon::configured_agents(&runtime.cwd)) {
             Ok(agents) => agents,
             Err(error) => {
@@ -7850,6 +7854,80 @@ impl App {
                 self.push_row(Row::Notice { text: format!("agent update failed: {error}") })
             }
         }
+    }
+
+    fn validate_agent_command(command: &AgentCommand) -> Result<(), String> {
+        let (id, fields, disabled, enabled) = match command {
+            AgentCommand::Create { id, system, description, model, disabled_tools, .. } => (
+                id,
+                Some((system.as_str(), description.as_deref(), model.as_deref())),
+                disabled_tools.as_slice(),
+                &[][..],
+            ),
+            AgentCommand::Update {
+                id,
+                system,
+                description,
+                model,
+                disabled_tools,
+                enabled_tools,
+                ..
+            } => (
+                id,
+                Some((system.as_deref().unwrap_or(""), description.as_deref(), model.as_deref())),
+                disabled_tools.as_slice(),
+                enabled_tools.as_slice(),
+            ),
+            AgentCommand::Delete { id, .. } => (id, None, &[][..], &[][..]),
+            AgentCommand::List | AgentCommand::Select(_) => return Ok(()),
+        };
+        if id.is_empty()
+            || id.len() > 128
+            || !id.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"_-".contains(&byte))
+        {
+            return Err(format!("invalid agent id `{id}`"));
+        }
+        if let Some((system, description, model)) = fields {
+            if !system.is_empty()
+                && (system.trim().is_empty() || system.len() > 64 * 1024 || system.contains('\0'))
+            {
+                return Err(
+                    "system prompt must be non-empty, contain no NUL, and fit within 64 KiB".into(),
+                );
+            }
+            if let Some(description) = description
+                && (description.trim().is_empty()
+                    || description.len() > 1024
+                    || description.contains('\0'))
+            {
+                return Err(
+                    "description must be non-empty, contain no NUL, and fit within 1 KiB".into()
+                );
+            }
+            if let Some(model) = model
+                && (model.trim().is_empty()
+                    || model.len() > 256
+                    || !model.contains('/')
+                    || model.contains('\0'))
+            {
+                return Err("model must be a provider/model reference of at most 256 bytes".into());
+            }
+        }
+        let mut seen = std::collections::HashSet::new();
+        for tool in disabled.iter().chain(enabled.iter()) {
+            if tool.is_empty()
+                || tool.len() > 128
+                || !tool.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"_-:".contains(&byte))
+            {
+                return Err(format!("invalid tool id `{tool}`"));
+            }
+            if !seen.insert(tool.as_str()) {
+                return Err(format!(
+                    "tool `{tool}` was listed more than once or both enabled and disabled"
+                ));
+            }
+        }
+        Ok(())
     }
 
     fn parse_mcp_stdio_add(argument: &str) -> Result<McpStdioAdd, ()> {
@@ -9036,6 +9114,24 @@ mod mcp_status_tests {
         ] {
             assert!(App::parse_agent_command(input).is_err(), "accepted {input:?}");
         }
+    }
+
+    #[test]
+    fn agent_profile_validation_matches_cli_boundaries() {
+        let invalid_id = App::parse_agent_command("create bad.id --system prompt").unwrap();
+        assert!(App::validate_agent_command(&invalid_id).is_err());
+        let invalid_model =
+            App::parse_agent_command("create reviewer --system prompt --model local").unwrap();
+        assert!(App::validate_agent_command(&invalid_model).is_err());
+        let invalid_tool =
+            App::parse_agent_command("create reviewer --system prompt --disable-tool shell.unsafe")
+                .unwrap();
+        assert!(App::validate_agent_command(&invalid_tool).is_err());
+        let valid = App::parse_agent_command(
+            "create reviewer --system prompt --model local/qwen --disable-tool shell",
+        )
+        .unwrap();
+        assert!(App::validate_agent_command(&valid).is_ok());
     }
 
     #[test]
