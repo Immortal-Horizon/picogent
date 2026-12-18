@@ -899,6 +899,7 @@ pub struct App {
     /// was lost, keyed by session and the exact serialized input.
     pending_prompt_ids: HashMap<(String, String), String>,
     command_expansion_tx: Option<tokio::sync::mpsc::UnboundedSender<CommandExpansionResult>>,
+    mcp_auth_tx: Option<tokio::sync::mpsc::UnboundedSender<McpAuthRequest>>,
     pending_command_expansion: bool,
     ready_command_expansion: Option<(String, String, Option<neurust::command::Expansion>)>,
     check_tx: Option<tokio::sync::mpsc::UnboundedSender<CheckResult>>,
@@ -1020,6 +1021,30 @@ pub struct CommandExpansionResult {
     pub typed: String,
     pub session_id: String,
     pub result: Result<Option<neurust::command::Expansion>, String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum McpAuthAction {
+    Connect,
+    Status,
+    Disconnect,
+}
+
+impl McpAuthAction {
+    #[must_use]
+    pub const fn cli_name(self) -> &'static str {
+        match self {
+            Self::Connect => "connect",
+            Self::Status => "status",
+            Self::Disconnect => "disconnect",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct McpAuthRequest {
+    pub action: McpAuthAction,
+    pub server: String,
 }
 
 pub struct CheckResult {
@@ -1742,6 +1767,7 @@ impl App {
             attachments: Vec::new(),
             pending_prompt_ids: HashMap::new(),
             command_expansion_tx: None,
+            mcp_auth_tx: None,
             pending_command_expansion: false,
             ready_command_expansion: None,
             check_tx: None,
@@ -1789,6 +1815,13 @@ impl App {
         sender: tokio::sync::mpsc::UnboundedSender<CommandExpansionResult>,
     ) {
         self.command_expansion_tx = Some(sender);
+    }
+
+    pub fn set_mcp_auth_sender(
+        &mut self,
+        sender: tokio::sync::mpsc::UnboundedSender<McpAuthRequest>,
+    ) {
+        self.mcp_auth_tx = Some(sender);
     }
 
     #[must_use]
@@ -6465,6 +6498,37 @@ impl App {
     /// `/mcp` — server connection, exposed tool, and session permission status.
     async fn mcp(&mut self, runtime: &UiRuntime, argument: &str) {
         let fields = argument.split_whitespace().collect::<Vec<_>>();
+        match Self::parse_mcp_auth_request(&fields) {
+            Err(()) => {
+                self.push_row(Row::Notice {
+                    text: "usage: /mcp auth <connect|status|disconnect> <server>".into(),
+                });
+                return;
+            }
+            Ok(Some(request)) => {
+                let Some(sender) = self.mcp_auth_tx.as_ref() else {
+                    self.push_row(Row::Notice {
+                        text: "MCP OAuth command channel is unavailable".into(),
+                    });
+                    return;
+                };
+                if sender.send(request.clone()).is_err() {
+                    self.push_row(Row::Notice {
+                        text: "MCP OAuth command channel is closed".into(),
+                    });
+                    return;
+                }
+                self.push_row(Row::Notice {
+                    text: format!(
+                        "running `picogent mcp auth {} {}` in the terminal",
+                        request.action.cli_name(),
+                        Self::mcp_status_text(&request.server, 64)
+                    ),
+                });
+                return;
+            }
+            Ok(None) => {}
+        }
         if fields.first() == Some(&"add-http") {
             let mut local = false;
             let mut client_metadata_url = None;
@@ -6727,7 +6791,7 @@ impl App {
         }
         if !argument.is_empty() {
             self.push_row(Row::Notice {
-                text: "usage: /mcp [add-http <server> <url> [--local]|enable <server> [--local]|disable <server> [--local]|remove <server> [--local]|egress set|clear ...|reconnect <server>|revoke <exact-tool-action> <exact-resource>]".into(),
+                text: "usage: /mcp [add-http <server> <url> [--local]|auth <connect|status|disconnect> <server>|enable <server> [--local]|disable <server> [--local]|remove <server> [--local]|egress set|clear ...|reconnect <server>|revoke <exact-tool-action> <exact-resource>]".into(),
             });
             return;
         }
@@ -6898,6 +6962,9 @@ impl App {
                     write!(text, "\n{count} tool(s) offered").ok();
                 }
                 text.push_str("\n/mcp reconnect <server> retries one enabled server");
+                text.push_str(
+                    "\n/mcp auth <connect|status|disconnect> <server> opens OAuth in the terminal",
+                );
                 text.push_str("\n/mcp add-http <server> <url> [--client-metadata-url <https-url>] [--local] adds a disabled remote HTTP MCP server");
                 text.push_str("\n/mcp enable <server> [--local] explicitly enables a configured server and reloads");
                 text.push_str(
@@ -6925,6 +6992,22 @@ impl App {
 
     fn mcp_status_text(value: &str, limit: usize) -> String {
         value.chars().filter(|character| !character.is_control()).take(limit).collect()
+    }
+
+    fn parse_mcp_auth_request(fields: &[&str]) -> Result<Option<McpAuthRequest>, ()> {
+        if fields.first() != Some(&"auth") {
+            return Ok(None);
+        }
+        if fields.len() != 3 {
+            return Err(());
+        }
+        let action = match fields[1] {
+            "connect" => McpAuthAction::Connect,
+            "status" => McpAuthAction::Status,
+            "disconnect" => McpAuthAction::Disconnect,
+            _ => return Err(()),
+        };
+        Ok(Some(McpAuthRequest { action, server: fields[2].to_owned() }))
     }
 
     /// `/context` — how much of the model's context window this session is using.
@@ -7970,11 +8053,29 @@ mod mode_tests {
 
 #[cfg(test)]
 mod mcp_status_tests {
-    use super::App;
+    use super::{App, McpAuthAction, McpAuthRequest};
 
     #[test]
     fn status_text_strips_controls_and_bounds_untrusted_names() {
         assert_eq!(App::mcp_status_text("docs\u{1b}[31msearch", 9), "docs[31ms");
+    }
+
+    #[test]
+    fn parses_tui_mcp_auth_actions_without_accepting_extra_arguments() {
+        for (action, expected) in [
+            ("connect", McpAuthAction::Connect),
+            ("status", McpAuthAction::Status),
+            ("disconnect", McpAuthAction::Disconnect),
+        ] {
+            assert_eq!(
+                App::parse_mcp_auth_request(&["auth", action, "docs"]).unwrap(),
+                Some(McpAuthRequest { action: expected, server: "docs".into() })
+            );
+        }
+        assert!(App::parse_mcp_auth_request(&["auth", "connect"]).is_err());
+        assert!(App::parse_mcp_auth_request(&["auth", "connect", "docs", "extra"]).is_err());
+        assert!(App::parse_mcp_auth_request(&["auth", "refresh", "docs"]).is_err());
+        assert_eq!(App::parse_mcp_auth_request(&["status"]).unwrap(), None);
     }
 }
 

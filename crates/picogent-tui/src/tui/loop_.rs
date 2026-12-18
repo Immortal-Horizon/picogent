@@ -5,7 +5,8 @@
 
 use crate::runtime::UiRuntime;
 use crate::tui::state::{
-    App, CheckResult, Confirm, ExportResult, MessageMenu, ModeKind, ReviewRestoreResult, Row,
+    App, CheckResult, Confirm, ExportResult, McpAuthAction, McpAuthRequest, MessageMenu, ModeKind,
+    ReviewRestoreResult, Row,
 };
 use crate::tui::ui;
 use crossterm::event::{
@@ -19,6 +20,7 @@ use crossterm::terminal::{
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use std::io::Stdout;
+use std::process::{Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
 /// How often the loop wakes when nothing is happening.
@@ -65,6 +67,8 @@ fn event_loop(
     tokio: &tokio::runtime::Handle,
 ) -> std::io::Result<()> {
     let mut app = App::new(runtime, tokio.clone());
+    let (mcp_auth_tx, mut mcp_auth_rx) = tokio::sync::mpsc::unbounded_channel();
+    app.set_mcp_auth_sender(mcp_auth_tx);
     let (command_expansion_tx, mut command_expansion_rx) = tokio::sync::mpsc::unbounded_channel();
     app.set_command_expansion_sender(command_expansion_tx);
     let (check_tx, mut check_rx) = tokio::sync::mpsc::unbounded_channel::<CheckResult>();
@@ -136,62 +140,7 @@ fn event_loop(
         }
 
         // Drain events from the daemon-owned durable follow stream.
-        let mut changed = false;
-        while let Ok((status, data)) = follow_rx.try_recv() {
-            match status.as_str() {
-                "replay_event" | "live_event" => {
-                    if let Some(event) = followed_event(&data) {
-                        app.on_event(runtime, &event);
-                        changed = true;
-                    }
-                }
-                "attached" => {
-                    let session_id = app.session_id.clone();
-                    if let Some(session_id) = session_id.as_deref() {
-                        app.set_session_running(
-                            session_id,
-                            data["running"].as_bool().unwrap_or(false),
-                        );
-                        app.reconcile_task_run_on_attach(
-                            runtime,
-                            data["running"].as_bool().unwrap_or(false),
-                        );
-                    }
-                    for permission in data["permissions"].as_array().into_iter().flatten() {
-                        let event = followed_prompt_event(
-                            permission,
-                            neurust::bus::kind::PERMISSION_ASKED,
-                            session_id.as_deref(),
-                        );
-                        app.on_event(runtime, &event);
-                    }
-                    for question in data["questions"].as_array().into_iter().flatten() {
-                        let event = followed_prompt_event(
-                            question,
-                            neurust::bus::kind::QUESTION_ASKED,
-                            session_id.as_deref(),
-                        );
-                        app.on_event(runtime, &event);
-                    }
-                    changed = true;
-                }
-                "gap" => {
-                    app.reload_transcript(runtime);
-                    changed = true;
-                }
-                "follow_ended" => {
-                    app.set_status(format!(
-                        "daemon event stream disconnected: {}",
-                        data["error"].as_str().unwrap_or("connection closed")
-                    ));
-                    changed = true;
-                }
-                _ => {}
-            }
-        }
-        if changed {
-            dirty = true;
-        }
+        dirty |= drain_follow_events(&mut app, runtime, &mut follow_rx);
 
         while let Ok(result) = command_expansion_rx.try_recv() {
             app.finish_command_expansion(runtime, tokio, result);
@@ -213,6 +162,51 @@ fn event_loop(
             dirty = true;
         }
 
+        while let Ok(request) = mcp_auth_rx.try_recv() {
+            match run_mcp_auth_command(terminal, runtime, &mut app, &mut follow_rx, &request)? {
+                Ok(status) if status.success() => {
+                    if request.action != McpAuthAction::Status {
+                        match tokio.block_on(runtime.refresh()) {
+                            Ok(settings) => {
+                                app.settings = settings;
+                                app.theme = app.settings.theme;
+                                app.skills = runtime.skills();
+                            }
+                            Err(error) => app.push_row(Row::Notice {
+                                text: format!(
+                                    "OAuth command completed, but the TUI config refresh failed: {error}"
+                                ),
+                            }),
+                        }
+                    }
+                    app.push_row(Row::Notice {
+                        text: format!(
+                            "MCP OAuth {} finished for `{}`",
+                            request.action.cli_name(),
+                            request.server
+                        ),
+                    });
+                }
+                Ok(status) => app.push_row(Row::Notice {
+                    text: format!(
+                        "MCP OAuth {} failed for `{}` (exit {})",
+                        request.action.cli_name(),
+                        request.server,
+                        status.code().map_or_else(|| "unknown".to_owned(), |code| code.to_string())
+                    ),
+                }),
+                Err(error) => app.push_row(Row::Notice {
+                    text: format!(
+                        "could not run MCP OAuth {} for `{}`: {error}",
+                        request.action.cli_name(),
+                        request.server
+                    ),
+                }),
+            }
+            dirty = true;
+            last_redraw = Instant::now() - TICK;
+        }
+
         // While a command's output is on screen, read what it has written since
         // last time. Polled rather than pushed, because the spool file is the
         // only source and a file does not publish events. Kept off the frame
@@ -231,6 +225,167 @@ fn event_loop(
     // Restore the cursor before the alternate screen is torn down.
     terminal.draw(|frame| ui::draw_with(frame, &mut app, Some(runtime)))?;
     Ok(())
+}
+
+fn drain_follow_events(
+    app: &mut App,
+    runtime: &UiRuntime,
+    follow_rx: &mut tokio::sync::mpsc::UnboundedReceiver<(String, serde_json::Value)>,
+) -> bool {
+    let mut changed = false;
+    while let Ok((status, data)) = follow_rx.try_recv() {
+        match status.as_str() {
+            "replay_event" | "live_event" => {
+                if let Some(event) = followed_event(&data) {
+                    app.on_event(runtime, &event);
+                    changed = true;
+                }
+            }
+            "attached" => {
+                let session_id = app.session_id.clone();
+                if let Some(session_id) = session_id.as_deref() {
+                    app.set_session_running(session_id, data["running"].as_bool().unwrap_or(false));
+                    app.reconcile_task_run_on_attach(
+                        runtime,
+                        data["running"].as_bool().unwrap_or(false),
+                    );
+                }
+                for permission in data["permissions"].as_array().into_iter().flatten() {
+                    let event = followed_prompt_event(
+                        permission,
+                        neurust::bus::kind::PERMISSION_ASKED,
+                        session_id.as_deref(),
+                    );
+                    app.on_event(runtime, &event);
+                }
+                for question in data["questions"].as_array().into_iter().flatten() {
+                    let event = followed_prompt_event(
+                        question,
+                        neurust::bus::kind::QUESTION_ASKED,
+                        session_id.as_deref(),
+                    );
+                    app.on_event(runtime, &event);
+                }
+                changed = true;
+            }
+            "gap" => {
+                app.reload_transcript(runtime);
+                changed = true;
+            }
+            "follow_ended" => {
+                app.set_status(format!(
+                    "daemon event stream disconnected: {}",
+                    data["error"].as_str().unwrap_or("connection closed")
+                ));
+                changed = true;
+            }
+            _ => {}
+        }
+    }
+    changed
+}
+
+fn run_mcp_auth_command(
+    terminal: &mut Terminal<CrosstermBackend<Stdout>>,
+    runtime: &UiRuntime,
+    app: &mut App,
+    follow_rx: &mut tokio::sync::mpsc::UnboundedReceiver<(String, serde_json::Value)>,
+    request: &McpAuthRequest,
+) -> std::io::Result<Result<ExitStatus, String>> {
+    let mut suspended = SuspendedTerminal::new(terminal, runtime.settings().mouse)?;
+    let result = match std::env::current_exe() {
+        Err(error) => Err(format!("cannot find Picogent executable: {error}")),
+        Ok(executable) => match Command::new(executable)
+            .arg("mcp")
+            .arg("auth")
+            .arg(request.action.cli_name())
+            .arg(&request.server)
+            .current_dir(&runtime.cwd)
+            .stdin(Stdio::inherit())
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::inherit())
+            .spawn()
+        {
+            Err(error) => Err(format!("cannot start Picogent OAuth command: {error}")),
+            Ok(mut child) => loop {
+                match child.try_wait() {
+                    Ok(Some(status)) => break Ok(status),
+                    Ok(None) => {
+                        drain_follow_events(app, runtime, follow_rx);
+                        std::thread::sleep(TICK);
+                    }
+                    Err(error) => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break Err(format!("cannot inspect Picogent OAuth command: {error}"));
+                    }
+                }
+            },
+        },
+    };
+    suspended.restore()?;
+    Ok(result)
+}
+
+struct SuspendedTerminal<'a> {
+    terminal: &'a mut Terminal<CrosstermBackend<Stdout>>,
+    mouse: bool,
+    active: bool,
+}
+
+impl<'a> SuspendedTerminal<'a> {
+    fn new(
+        terminal: &'a mut Terminal<CrosstermBackend<Stdout>>,
+        mouse: bool,
+    ) -> std::io::Result<Self> {
+        let suspended = Self { terminal, mouse, active: true };
+        disable_raw_mode()?;
+        if mouse {
+            execute!(suspended.terminal.backend_mut(), DisableMouseCapture)?;
+        }
+        execute!(suspended.terminal.backend_mut(), LeaveAlternateScreen)?;
+        suspended.terminal.show_cursor()?;
+        Ok(suspended)
+    }
+
+    fn restore(&mut self) -> std::io::Result<()> {
+        if !self.active {
+            return Ok(());
+        }
+        let mut failure = None;
+        if let Err(error) = execute!(self.terminal.backend_mut(), EnterAlternateScreen) {
+            failure = Some(error);
+        }
+        if self.mouse
+            && let Err(error) = execute!(self.terminal.backend_mut(), EnableMouseCapture)
+            && failure.is_none()
+        {
+            failure = Some(error);
+        }
+        if let Err(error) = enable_raw_mode()
+            && failure.is_none()
+        {
+            failure = Some(error);
+        }
+        if let Err(error) = self.terminal.clear()
+            && failure.is_none()
+        {
+            failure = Some(error);
+        }
+        if let Err(error) = self.terminal.hide_cursor()
+            && failure.is_none()
+        {
+            failure = Some(error);
+        }
+        self.active = false;
+        failure.map_or(Ok(()), Err)
+    }
+}
+
+impl Drop for SuspendedTerminal<'_> {
+    fn drop(&mut self) {
+        let _ = self.restore();
+    }
 }
 
 fn followed_event(value: &serde_json::Value) -> Option<neurust::bus::Event> {
