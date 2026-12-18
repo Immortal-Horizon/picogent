@@ -64,6 +64,15 @@ impl WorkspaceClient {
         crate::daemon::sessions(&self.workspace, limit).await
     }
 
+    /// Reads one bounded page of sessions, ordered by the daemon's session list.
+    pub async fn sessions_page(
+        &self,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<neurust_store::Session>, String> {
+        crate::daemon::sessions_page(&self.workspace, limit, offset).await
+    }
+
     /// Creates a daemon-owned session in this workspace.
     pub async fn create_session(
         &self,
@@ -96,6 +105,33 @@ impl SessionClient {
     /// Returns the daemon session identifier.
     pub fn id(&self) -> &str {
         &self.session_id
+    }
+
+    /// Changes the durable permission mode used for future turns in this session.
+    ///
+    /// Prompts already admitted by the daemon retain the mode captured when
+    /// they were submitted.
+    pub async fn set_mode(&mut self, mode: ClientMode) -> Result<(), String> {
+        crate::daemon::set_session_permission_mode(
+            &self.workspace,
+            self.mode.as_str(),
+            &self.session_id,
+            mode.as_str(),
+        )
+        .await?;
+        self.mode = mode;
+        Ok(())
+    }
+
+    /// Interrupts active work in this session.
+    pub async fn interrupt(&self) -> Result<(), String> {
+        crate::daemon::interrupt_session(&self.workspace, self.mode.as_str(), &self.session_id)
+            .await
+    }
+
+    /// Cancels active work and releases session resources while preserving history.
+    pub async fn close(&self) -> Result<(), String> {
+        crate::daemon::close_session(&self.workspace, self.mode.as_str(), &self.session_id).await
     }
 
     /// Submits a prompt to this session.
