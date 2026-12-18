@@ -1,11 +1,16 @@
 //! Validation and endpoint construction for remote MCP OAuth discovery.
 
+use futures_util::StreamExt;
 use serde::Deserialize;
+use serde::de::DeserializeOwned;
 use std::collections::HashSet;
+use std::time::Duration;
 use url::Url;
 
+const MAX_DISCOVERY_RESPONSE_BYTES: usize = 1024 * 1024;
+const MAX_DISCOVERY_REDIRECTS: usize = 5;
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
 pub struct ProtectedResourceMetadata {
     pub resource: String,
     #[serde(default)]
@@ -15,7 +20,6 @@ pub struct ProtectedResourceMetadata {
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
 pub struct AuthorizationServerMetadata {
     pub issuer: String,
     pub authorization_endpoint: String,
@@ -83,6 +87,76 @@ pub fn origin_for_confirmation(url: &Url) -> Result<String, String> {
         return Err("OAuth endpoint must be an HTTP(S) URL without user info".into());
     }
     Ok(url.origin().ascii_serialization())
+}
+
+/// Fetches a JSON discovery document after approving every request origin.
+/// Redirects are followed manually so a new origin cannot bypass confirmation.
+pub async fn fetch_json<T: DeserializeOwned>(
+    start_url: Url,
+    approvals: &mut HostApprovals,
+    mut confirm: impl FnMut(&str) -> Result<bool, String>,
+) -> Result<T, String> {
+    let client = discovery_http_client()?;
+    let mut current = start_url;
+    for redirect_count in 0..=MAX_DISCOVERY_REDIRECTS {
+        approvals.confirm_url(&current, &mut confirm)?;
+        let display_origin = origin_for_confirmation(&current)?;
+        let response =
+            client.get(current.clone()).send().await.map_err(|_| {
+                format!("cannot fetch OAuth discovery document from {display_origin}")
+            })?;
+        if response.status().is_redirection() {
+            if redirect_count == MAX_DISCOVERY_REDIRECTS {
+                return Err("OAuth discovery exceeded the redirect limit".into());
+            }
+            let location = response
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .ok_or_else(|| "OAuth discovery redirect omitted its location".to_string())?
+                .to_str()
+                .map_err(|_| "OAuth discovery redirect location was invalid".to_string())?;
+            let next = current
+                .join(location)
+                .map_err(|_| "OAuth discovery redirect URL was invalid".to_string())?;
+            origin_for_confirmation(&next)?;
+            if current.scheme() == "https" && next.scheme() != "https" {
+                return Err("OAuth discovery refused an HTTPS-to-HTTP redirect".into());
+            }
+            current = next;
+            continue;
+        }
+        if !response.status().is_success() {
+            return Err(format!("OAuth discovery returned HTTP {}", response.status()));
+        }
+        if let Some(length) = response.content_length()
+            && length > MAX_DISCOVERY_RESPONSE_BYTES as u64
+        {
+            return Err("OAuth discovery response exceeds the 1 MiB limit".into());
+        }
+        let mut stream = response.bytes_stream();
+        let mut body = Vec::new();
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.map_err(|_| "cannot read OAuth discovery response".to_string())?;
+            if body.len().saturating_add(chunk.len()) > MAX_DISCOVERY_RESPONSE_BYTES {
+                return Err("OAuth discovery response exceeds the 1 MiB limit".into());
+            }
+            body.extend_from_slice(&chunk);
+        }
+        return serde_json::from_slice(&body)
+            .map_err(|_| "OAuth discovery document was invalid JSON".to_string());
+    }
+    Err("OAuth discovery exceeded the redirect limit".into())
+}
+
+/// Creates an HTTP client that does not follow redirects behind the approval
+/// layer's back and bounds discovery requests with a short timeout.
+pub fn discovery_http_client() -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        .user_agent(format!("picogent/{}", env!("CARGO_PKG_VERSION")))
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(20))
+        .build()
+        .map_err(|_| "cannot initialize OAuth discovery HTTP client".to_string())
 }
 
 impl ProtectedResourceMetadata {
@@ -226,6 +300,15 @@ fn validate_https_url(value: &str, name: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    async fn serve_once(listener: TcpListener, response: String) {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut request = [0_u8; 4096];
+        let _ = stream.read(&mut request).await.unwrap();
+        stream.write_all(response.as_bytes()).await.unwrap();
+    }
 
     #[test]
     fn protected_resource_discovery_prefers_path_specific_metadata() {
@@ -367,5 +450,50 @@ mod tests {
             let parsed = Url::parse(url).unwrap();
             assert!(origin_for_confirmation(&parsed).is_err());
         }
+    }
+
+    #[tokio::test]
+    async fn discovery_fetch_confirms_each_redirect_origin_before_request() {
+        let first_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let first_addr = first_listener.local_addr().unwrap();
+        let second_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let second_addr = second_listener.local_addr().unwrap();
+        let redirect_response = format!(
+            "HTTP/1.1 302 Found\r\nLocation: http://{second_addr}/metadata\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+        let redirect = tokio::spawn(serve_once(first_listener, redirect_response));
+        let body = r#"{"resource":"x"}"#;
+        let metadata = tokio::spawn(serve_once(
+            second_listener,
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            ),
+        ));
+        let start = Url::parse(&format!("http://{first_addr}/metadata")).unwrap();
+        let mut approvals = HostApprovals::default();
+        let mut prompts = Vec::new();
+        let result: serde_json::Value = fetch_json(start, &mut approvals, |origin| {
+            prompts.push(origin.to_owned());
+            Ok(true)
+        })
+        .await
+        .unwrap();
+        redirect.await.unwrap();
+        metadata.await.unwrap();
+        assert_eq!(result["resource"], "x");
+        assert_eq!(prompts, [format!("http://{first_addr}"), format!("http://{second_addr}"),]);
+    }
+
+    #[tokio::test]
+    async fn discovery_fetch_does_not_contact_unapproved_origin() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let start = Url::parse(&format!("http://{addr}/metadata")).unwrap();
+        let mut approvals = HostApprovals::default();
+        let result: Result<serde_json::Value, _> =
+            fetch_json(start, &mut approvals, |_| Ok(false)).await;
+        assert!(result.is_err());
+        assert!(tokio::time::timeout(Duration::from_millis(20), listener.accept()).await.is_err());
     }
 }
