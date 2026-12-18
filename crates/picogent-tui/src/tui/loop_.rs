@@ -5,8 +5,8 @@
 
 use crate::runtime::UiRuntime;
 use crate::tui::state::{
-    App, AuthCommandRequest, CheckResult, Confirm, ExportResult, MessageMenu, ModeKind,
-    ReviewRestoreResult, Row,
+    App, CheckResult, Confirm, ExportResult, MessageMenu, ModeKind, ReviewRestoreResult, Row,
+    TerminalCommandRequest,
 };
 use crate::tui::ui;
 use crossterm::event::{
@@ -67,8 +67,8 @@ fn event_loop(
     tokio: &tokio::runtime::Handle,
 ) -> std::io::Result<()> {
     let mut app = App::new(runtime, tokio.clone());
-    let (auth_command_tx, mut auth_command_rx) = tokio::sync::mpsc::unbounded_channel();
-    app.set_auth_command_sender(auth_command_tx);
+    let (terminal_command_tx, mut terminal_command_rx) = tokio::sync::mpsc::unbounded_channel();
+    app.set_terminal_command_sender(terminal_command_tx);
     let (command_expansion_tx, mut command_expansion_rx) = tokio::sync::mpsc::unbounded_channel();
     app.set_command_expansion_sender(command_expansion_tx);
     let (check_tx, mut check_rx) = tokio::sync::mpsc::unbounded_channel::<CheckResult>();
@@ -162,8 +162,8 @@ fn event_loop(
             dirty = true;
         }
 
-        while let Ok(request) = auth_command_rx.try_recv() {
-            match run_auth_command(terminal, runtime, &mut app, &mut follow_rx, &request)? {
+        while let Ok(request) = terminal_command_rx.try_recv() {
+            match run_terminal_command(terminal, runtime, &mut app, &mut follow_rx, &request)? {
                 Ok(status) if status.success() => {
                     if request.refreshes_settings() {
                         match tokio.block_on(runtime.refresh()) {
@@ -276,12 +276,12 @@ fn drain_follow_events(
     changed
 }
 
-fn run_auth_command(
+fn run_terminal_command(
     terminal: &mut Terminal<CrosstermBackend<Stdout>>,
     runtime: &UiRuntime,
     app: &mut App,
     follow_rx: &mut tokio::sync::mpsc::UnboundedReceiver<(String, serde_json::Value)>,
-    request: &AuthCommandRequest,
+    request: &TerminalCommandRequest,
 ) -> std::io::Result<Result<ExitStatus, String>> {
     let mut suspended = SuspendedTerminal::new(terminal, runtime.settings().mouse)?;
     let args = request.cli_args();

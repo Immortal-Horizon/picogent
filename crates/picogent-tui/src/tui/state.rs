@@ -899,7 +899,7 @@ pub struct App {
     /// was lost, keyed by session and the exact serialized input.
     pending_prompt_ids: HashMap<(String, String), String>,
     command_expansion_tx: Option<tokio::sync::mpsc::UnboundedSender<CommandExpansionResult>>,
-    auth_command_tx: Option<tokio::sync::mpsc::UnboundedSender<AuthCommandRequest>>,
+    terminal_command_tx: Option<tokio::sync::mpsc::UnboundedSender<TerminalCommandRequest>>,
     pending_command_expansion: bool,
     ready_command_expansion: Option<(String, String, Option<neurust::command::Expansion>)>,
     check_tx: Option<tokio::sync::mpsc::UnboundedSender<CheckResult>>,
@@ -1087,13 +1087,20 @@ pub struct ChatgptAuthRequest {
     pub action: ChatgptAuthAction,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum AuthCommandRequest {
-    Mcp(McpAuthRequest),
-    Chatgpt(ChatgptAuthRequest),
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScheduleAction {
+    Status,
+    Reload,
 }
 
-impl AuthCommandRequest {
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TerminalCommandRequest {
+    Mcp(McpAuthRequest),
+    Chatgpt(ChatgptAuthRequest),
+    Schedule(ScheduleAction),
+}
+
+impl TerminalCommandRequest {
     #[must_use]
     pub fn cli_args(&self) -> Vec<&str> {
         match self {
@@ -1112,6 +1119,8 @@ impl AuthCommandRequest {
                     vec!["credentials", "chatgpt-background-usage", "deny"]
                 }
             },
+            Self::Schedule(ScheduleAction::Status) => vec!["schedule", "status"],
+            Self::Schedule(ScheduleAction::Reload) => vec!["schedule", "reload"],
         }
     }
 
@@ -1120,6 +1129,7 @@ impl AuthCommandRequest {
         match self {
             Self::Mcp(request) => !matches!(request.action, McpAuthAction::Status),
             Self::Chatgpt(request) => request.action.refreshes_settings(),
+            Self::Schedule(_) => false,
         }
     }
 
@@ -1136,6 +1146,8 @@ impl AuthCommandRequest {
                 }
                 action => format!("ChatGPT {}", action.cli_name()),
             },
+            Self::Schedule(ScheduleAction::Status) => "scheduled-task status".to_owned(),
+            Self::Schedule(ScheduleAction::Reload) => "scheduled-task reload".to_owned(),
         }
     }
 }
@@ -1860,7 +1872,7 @@ impl App {
             attachments: Vec::new(),
             pending_prompt_ids: HashMap::new(),
             command_expansion_tx: None,
-            auth_command_tx: None,
+            terminal_command_tx: None,
             pending_command_expansion: false,
             ready_command_expansion: None,
             check_tx: None,
@@ -1910,11 +1922,11 @@ impl App {
         self.command_expansion_tx = Some(sender);
     }
 
-    pub fn set_auth_command_sender(
+    pub fn set_terminal_command_sender(
         &mut self,
-        sender: tokio::sync::mpsc::UnboundedSender<AuthCommandRequest>,
+        sender: tokio::sync::mpsc::UnboundedSender<TerminalCommandRequest>,
     ) {
-        self.auth_command_tx = Some(sender);
+        self.terminal_command_tx = Some(sender);
     }
 
     #[must_use]
@@ -4348,6 +4360,7 @@ impl App {
             "/model" => self.model(runtime, tokio, argument),
             "/models" => self.models(runtime, tokio, argument),
             "/credentials" => self.credentials(argument),
+            "/schedule" => self.schedule(argument),
             "/compact" => self.compact(runtime, tokio),
             "/delete" => self.delete(runtime, argument),
             "/queue" => self.queue(runtime, tokio),
@@ -6600,13 +6613,13 @@ impl App {
                 return;
             }
             Ok(Some(request)) => {
-                let Some(sender) = self.auth_command_tx.as_ref() else {
+                let Some(sender) = self.terminal_command_tx.as_ref() else {
                     self.push_row(Row::Notice {
                         text: "MCP OAuth command channel is unavailable".into(),
                     });
                     return;
                 };
-                if sender.send(AuthCommandRequest::Mcp(request.clone())).is_err() {
+                if sender.send(TerminalCommandRequest::Mcp(request.clone())).is_err() {
                     self.push_row(Row::Notice {
                         text: "MCP OAuth command channel is closed".into(),
                     });
@@ -7095,11 +7108,11 @@ impl App {
                 return;
             }
         };
-        let Some(sender) = self.auth_command_tx.as_ref() else {
+        let Some(sender) = self.terminal_command_tx.as_ref() else {
             self.push_row(Row::Notice { text: "credential command channel is unavailable".into() });
             return;
         };
-        let request = AuthCommandRequest::Chatgpt(request);
+        let request = TerminalCommandRequest::Chatgpt(request);
         if sender.send(request.clone()).is_err() {
             self.push_row(Row::Notice { text: "credential command channel is closed".into() });
             return;
@@ -7107,6 +7120,38 @@ impl App {
         self.push_row(Row::Notice {
             text: format!("running `picogent {}` in the terminal", request.cli_args().join(" ")),
         });
+    }
+
+    fn schedule(&mut self, argument: &str) {
+        let action = match Self::parse_schedule_action(argument) {
+            Ok(action) => action,
+            Err(()) => {
+                self.push_row(Row::Notice { text: "usage: /schedule [status|reload]".into() });
+                return;
+            }
+        };
+        let Some(sender) = self.terminal_command_tx.as_ref() else {
+            self.push_row(Row::Notice {
+                text: "scheduled-task command channel is unavailable".into(),
+            });
+            return;
+        };
+        let request = TerminalCommandRequest::Schedule(action);
+        if sender.send(request.clone()).is_err() {
+            self.push_row(Row::Notice { text: "scheduled-task command channel is closed".into() });
+            return;
+        }
+        self.push_row(Row::Notice {
+            text: format!("running `picogent {}` in the terminal", request.cli_args().join(" ")),
+        });
+    }
+
+    fn parse_schedule_action(argument: &str) -> Result<ScheduleAction, ()> {
+        match argument.split_whitespace().collect::<Vec<_>>().as_slice() {
+            [] | ["status"] => Ok(ScheduleAction::Status),
+            ["reload"] => Ok(ScheduleAction::Reload),
+            _ => Err(()),
+        }
     }
 
     fn parse_chatgpt_auth_request(fields: &[&str]) -> Result<Option<ChatgptAuthRequest>, ()> {
@@ -8201,8 +8246,8 @@ mod mode_tests {
 #[cfg(test)]
 mod mcp_status_tests {
     use super::{
-        App, AuthCommandRequest, ChatgptAuthAction, ChatgptAuthRequest, McpAuthAction,
-        McpAuthRequest,
+        App, ChatgptAuthAction, ChatgptAuthRequest, McpAuthAction, McpAuthRequest, ScheduleAction,
+        TerminalCommandRequest,
     };
 
     #[test]
@@ -8240,7 +8285,7 @@ mod mcp_status_tests {
                 App::parse_chatgpt_auth_request(&["chatgpt", action]).unwrap(),
                 Some(ChatgptAuthRequest { action: expected })
             );
-            let request = AuthCommandRequest::Chatgpt(ChatgptAuthRequest { action: expected });
+            let request = TerminalCommandRequest::Chatgpt(ChatgptAuthRequest { action: expected });
             assert_eq!(request.cli_args(), vec!["credentials", "chatgpt", expected.cli_name()]);
         }
         assert!(App::parse_chatgpt_auth_request(&["chatgpt", "connect", "extra"]).is_err());
@@ -8266,7 +8311,7 @@ mod mcp_status_tests {
                 .unwrap()
                 .unwrap();
             assert_eq!(request.action, action);
-            let command = AuthCommandRequest::Chatgpt(request);
+            let command = TerminalCommandRequest::Chatgpt(request);
             assert_eq!(command.cli_args(), expected_args);
             assert!(command.refreshes_settings());
         }
@@ -8280,12 +8325,29 @@ mod mcp_status_tests {
     }
 
     #[test]
-    fn auth_command_arguments_keep_mcp_server_names_as_one_argument() {
-        let request = AuthCommandRequest::Mcp(McpAuthRequest {
+    fn terminal_command_arguments_keep_mcp_server_names_as_one_argument() {
+        let request = TerminalCommandRequest::Mcp(McpAuthRequest {
             action: McpAuthAction::Connect,
             server: "server with spaces".into(),
         });
         assert_eq!(request.cli_args(), vec!["mcp", "auth", "connect", "server with spaces"]);
+    }
+
+    #[test]
+    fn schedule_command_defaults_to_status_and_only_accepts_supported_actions() {
+        assert_eq!(App::parse_schedule_action("").unwrap(), ScheduleAction::Status);
+        assert_eq!(App::parse_schedule_action("status").unwrap(), ScheduleAction::Status);
+        assert_eq!(App::parse_schedule_action("reload").unwrap(), ScheduleAction::Reload);
+        assert!(App::parse_schedule_action("run nightly").is_err());
+        assert!(App::parse_schedule_action("reload extra").is_err());
+        assert_eq!(
+            TerminalCommandRequest::Schedule(ScheduleAction::Status).cli_args(),
+            vec!["schedule", "status"]
+        );
+        assert_eq!(
+            TerminalCommandRequest::Schedule(ScheduleAction::Reload).cli_args(),
+            vec!["schedule", "reload"]
+        );
     }
 }
 
