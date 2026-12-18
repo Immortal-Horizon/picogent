@@ -78,6 +78,9 @@ pub fn dispatch(args: Cli) -> Result<(), String> {
             return Ok(());
         }
         Some(cli::Commands::Init {}) => return run_project_init(&args, &tokio),
+        Some(cli::Commands::Worktree { reference, path, detach }) => {
+            return create_worktree(&args.cwd()?, reference, path.as_deref(), *detach);
+        }
         Some(cli::Commands::Serve {}) => return tokio.block_on(daemon::serve()),
         Some(cli::Commands::SystemServe {}) => return tokio.block_on(daemon::serve_system()),
         Some(cli::Commands::CredentialBroker {}) => {
@@ -897,6 +900,109 @@ fn matches_terms(fields: &[&str], terms: &[String]) -> bool {
     terms.iter().all(|term| fields.iter().any(|field| field.to_lowercase().contains(term)))
 }
 
+fn create_worktree(
+    workspace: &std::path::Path,
+    reference: &str,
+    requested_path: Option<&std::path::Path>,
+    detach: bool,
+) -> Result<(), String> {
+    let reference = reference.trim();
+    if reference.is_empty()
+        || reference.len() > 256
+        || reference.starts_with('-')
+        || reference.chars().any(char::is_control)
+    {
+        return Err(
+            "worktree reference must be 1–256 non-control characters and cannot start with `-`"
+                .into(),
+        );
+    }
+    let root_output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(workspace)
+        .args(["rev-parse", "--show-toplevel"])
+        .output()
+        .map_err(|error| format!("cannot run git: {error}"))?;
+    if !root_output.status.success() {
+        return Err(format!("not a Git repository: {}", bounded_process_text(&root_output.stderr)));
+    }
+    let root =
+        std::path::PathBuf::from(String::from_utf8_lossy(&root_output.stdout).trim().to_owned());
+    if !root.is_dir() {
+        return Err("Git returned a repository root that is not a directory".into());
+    }
+    let destination = requested_path.map_or_else(
+        || {
+            let name = root.file_name().and_then(|value| value.to_str()).unwrap_or("repository");
+            root.parent()
+                .unwrap_or(&root)
+                .join(format!("{name}-picogent-{}", worktree_slug(reference)))
+        },
+        |path| {
+            if path.is_absolute() { path.to_path_buf() } else { root.join(path) }
+        },
+    );
+    if std::fs::symlink_metadata(&destination).is_ok() {
+        return Err(format!("worktree destination already exists: {}", destination.display()));
+    }
+    if !destination.parent().is_some_and(std::path::Path::is_dir) {
+        return Err(format!(
+            "worktree destination parent does not exist: {}",
+            destination.parent().unwrap_or(&destination).display()
+        ));
+    }
+
+    let mut command = std::process::Command::new("git");
+    command.arg("-C").arg(&root).arg("worktree").arg("add");
+    if detach {
+        command.arg("--detach");
+    }
+    let output = command.arg(&destination).arg(reference).output().map_err(|error| {
+        format!("cannot create Git worktree at {}: {error}", destination.display())
+    })?;
+    if !output.status.success() {
+        return Err(format!(
+            "git worktree add failed: {}",
+            bounded_process_text(if output.stderr.is_empty() {
+                &output.stdout
+            } else {
+                &output.stderr
+            })
+        ));
+    }
+    println!(
+        "created {} worktree at {} for {}",
+        if detach { "detached" } else { "branch" },
+        destination.display(),
+        reference
+    );
+    Ok(())
+}
+
+fn worktree_slug(reference: &str) -> String {
+    let mut slug = String::new();
+    for character in reference.chars() {
+        if character.is_ascii_alphanumeric() {
+            slug.push(character.to_ascii_lowercase());
+        } else if !slug.ends_with('-') {
+            slug.push('-');
+        }
+        if slug.len() >= 64 {
+            break;
+        }
+    }
+    while slug.ends_with('-') {
+        slug.pop();
+    }
+    if slug.is_empty() { "worktree".into() } else { slug }
+}
+
+fn bounded_process_text(bytes: &[u8]) -> String {
+    let text = String::from_utf8_lossy(bytes);
+    let text = text.trim().replace(['\r', '\n'], " ");
+    text.chars().take(512).collect()
+}
+
 fn run_provider_command(
     tokio: &tokio::runtime::Runtime,
     workspace: &std::path::Path,
@@ -1697,6 +1803,7 @@ mod agent_profile_tests {
     use super::{
         agent_profile_updates, agent_profile_value, matches_terms, mcp_status_text,
         parse_provider_headers, provider_records, query_terms, require_configured_agent,
+        worktree_slug,
     };
     use crate::cli::AgentProfileMode;
     use serde_json::json;
@@ -1828,5 +1935,13 @@ mod agent_profile_tests {
         assert_eq!(records[0]["secrets"], true);
         assert!(parse_provider_headers(&["X-Tenant=alpha".into()]).is_ok());
         assert!(parse_provider_headers(&["X-API-Key=secret".into()]).is_err());
+    }
+
+    #[test]
+    fn worktree_slug_is_bounded_and_filesystem_safe() {
+        assert_eq!(worktree_slug("Feature/demo issue"), "feature-demo-issue");
+        assert_eq!(worktree_slug("!!!"), "worktree");
+        assert!(worktree_slug(&"x".repeat(200)).len() <= 64);
+        assert!(!worktree_slug("feature/demo").contains('/'));
     }
 }

@@ -60,6 +60,17 @@ pub enum Commands {
         #[arg(long, value_enum, default_value_t = Format::Default)]
         format: Format,
     },
+    /// Create an isolated Git worktree for a branch, tag, or commit
+    Worktree {
+        /// Git reference to check out in the new worktree
+        reference: String,
+        /// Destination path; relative paths are resolved from the repository root
+        #[arg(long)]
+        path: Option<PathBuf>,
+        /// Create a detached worktree instead of checking out a branch
+        #[arg(long)]
+        detach: bool,
+    },
     /// List sessions
     Sessions {
         #[arg(long, default_value = "10")]
@@ -1343,6 +1354,24 @@ mod tests {
             .command,
             Some(Commands::Review { target, session: Some(session), model: Some(model), format: Format::Json })
                 if target == vec!["src"] && session == "ses_1" && model == "openai/gpt-5"
+        ));
+    }
+
+    #[test]
+    fn worktree_command_parses_reference_path_and_detach() {
+        assert!(matches!(
+            Cli::try_parse_from([
+                "picogent",
+                "worktree",
+                "feature/demo",
+                "--path",
+                "../demo-worktree",
+                "--detach",
+            ])
+            .unwrap()
+            .command,
+            Some(Commands::Worktree { reference, path: Some(path), detach: true })
+                if reference == "feature/demo" && path == std::path::Path::new("../demo-worktree")
         ));
     }
 }
