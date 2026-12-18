@@ -2,13 +2,14 @@ use agent_client_protocol::v1::ConnectionTo;
 use agent_client_protocol::v1::schema::{
     AgentCapabilities, CancelNotification, ContentBlock, ContentChunk, CreateElicitationRequest,
     ElicitationAction, ElicitationFormMode, ElicitationSchema, ElicitationSessionScope,
-    Implementation, InitializeRequest, InitializeResponse, LoadSessionRequest, LoadSessionResponse,
-    NewSessionRequest, NewSessionResponse, PermissionOption, PermissionOptionKind,
-    PromptCapabilities, PromptRequest, PromptResponse, RequestPermissionOutcome,
-    RequestPermissionRequest, SelectedPermissionOutcome, SessionMode, SessionModeId,
-    SessionModeState, SessionNotification, SessionUpdate, SetSessionModeRequest,
-    SetSessionModeResponse, StopReason, TextContent, ToolCall, ToolCallContent, ToolCallId,
-    ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields, ToolKind,
+    Implementation, InitializeRequest, InitializeResponse, ListSessionsRequest,
+    ListSessionsResponse, LoadSessionRequest, LoadSessionResponse, NewSessionRequest,
+    NewSessionResponse, PermissionOption, PermissionOptionKind, PromptCapabilities, PromptRequest,
+    PromptResponse, RequestPermissionOutcome, RequestPermissionRequest, SelectedPermissionOutcome,
+    SessionCapabilities, SessionListCapabilities, SessionMode, SessionModeId, SessionModeState,
+    SessionNotification, SessionUpdate, SetSessionModeRequest, SetSessionModeResponse, StopReason,
+    TextContent, ToolCall, ToolCallContent, ToolCallId, ToolCallStatus, ToolCallUpdate,
+    ToolCallUpdateFields, ToolKind,
 };
 use agent_client_protocol::{Agent, Client, Error, Stdio, schema::ProtocolVersion};
 use base64::Engine as _;
@@ -55,6 +56,41 @@ pub async fn serve() -> Result<(), String> {
                             env!("CARGO_PKG_VERSION"),
                         )),
                 )
+                }
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
+        .on_receive_request(
+            async move |request: ListSessionsRequest, responder, _connection| {
+                if request.cursor.is_some() {
+                    return responder.respond_with_error(Error::invalid_params().data(
+                        "Picogent ACP session listing does not support pagination",
+                    ));
+                }
+                let Some(cwd) = request.cwd else {
+                    return responder.respond_with_error(Error::invalid_params().data(
+                        "Picogent ACP session listing requires a workspace cwd",
+                    ));
+                };
+                let workspace = match canonical_workspace(&cwd) {
+                    Ok(path) => path,
+                    Err(error) => return responder.respond_with_error(Error::invalid_params().data(error)),
+                };
+                match daemon::sessions(&workspace, 1000).await {
+                    Ok(sessions) => {
+                        let infos = sessions
+                            .into_iter()
+                            .map(|session| {
+                                agent_client_protocol::v1::schema::SessionInfo::new(
+                                    session.id,
+                                    workspace.clone(),
+                                )
+                                .title(session.title)
+                            })
+                            .collect();
+                        responder.respond(ListSessionsResponse::new(infos))
+                    }
+                    Err(error) => responder.respond_with_error(Error::internal_error().data(error)),
                 }
             },
             agent_client_protocol::on_receive_request!(),
@@ -276,6 +312,7 @@ pub async fn serve() -> Result<(), String> {
 fn agent_capabilities() -> AgentCapabilities {
     AgentCapabilities::new()
         .load_session(true)
+        .session_capabilities(SessionCapabilities::new().list(SessionListCapabilities::new()))
         .prompt_capabilities(PromptCapabilities::new().image(true))
 }
 
@@ -885,6 +922,7 @@ mod tests {
     fn initialization_advertises_supported_session_and_image_features_only() {
         let capabilities = serde_json::to_value(agent_capabilities()).expect("capabilities");
         assert_eq!(capabilities["loadSession"], true);
+        assert!(capabilities["sessionCapabilities"]["list"].is_object());
         assert_eq!(capabilities["promptCapabilities"]["image"], true);
         assert_eq!(capabilities["promptCapabilities"]["audio"], false);
         assert_eq!(capabilities["promptCapabilities"]["embeddedContext"], false);
