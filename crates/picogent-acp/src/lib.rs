@@ -1,15 +1,16 @@
 use agent_client_protocol::v1::ConnectionTo;
 use agent_client_protocol::v1::schema::{
     AgentCapabilities, CancelNotification, ContentBlock, ContentChunk, CreateElicitationRequest,
-    ElicitationAction, ElicitationFormMode, ElicitationSchema, ElicitationSessionScope,
-    Implementation, InitializeRequest, InitializeResponse, ListSessionsRequest,
-    ListSessionsResponse, LoadSessionRequest, LoadSessionResponse, NewSessionRequest,
-    NewSessionResponse, PermissionOption, PermissionOptionKind, PromptCapabilities, PromptRequest,
-    PromptResponse, RequestPermissionOutcome, RequestPermissionRequest, SelectedPermissionOutcome,
-    SessionCapabilities, SessionListCapabilities, SessionMode, SessionModeId, SessionModeState,
-    SessionNotification, SessionTitleCapabilities, SessionUpdate, SetSessionModeRequest,
-    SetSessionModeResponse, SetSessionTitleRequest, SetSessionTitleResponse, StopReason,
-    TextContent, ToolCall, ToolCallContent, ToolCallId, ToolCallStatus, ToolCallUpdate,
+    DeleteSessionRequest, DeleteSessionResponse, ElicitationAction, ElicitationFormMode,
+    ElicitationSchema, ElicitationSessionScope, Implementation, InitializeRequest,
+    InitializeResponse, ListSessionsRequest, ListSessionsResponse, LoadSessionRequest,
+    LoadSessionResponse, NewSessionRequest, NewSessionResponse, PermissionOption,
+    PermissionOptionKind, PromptCapabilities, PromptRequest, PromptResponse,
+    RequestPermissionOutcome, RequestPermissionRequest, SelectedPermissionOutcome,
+    SessionCapabilities, SessionDeleteCapabilities, SessionListCapabilities, SessionMode,
+    SessionModeId, SessionModeState, SessionNotification, SessionTitleCapabilities, SessionUpdate,
+    SetSessionModeRequest, SetSessionModeResponse, SetSessionTitleRequest, SetSessionTitleResponse,
+    StopReason, TextContent, ToolCall, ToolCallContent, ToolCallId, ToolCallStatus, ToolCallUpdate,
     ToolCallUpdateFields, ToolKind,
 };
 use agent_client_protocol::{Agent, Client, Error, Stdio, schema::ProtocolVersion};
@@ -65,41 +66,103 @@ pub async fn serve() -> Result<(), String> {
             agent_client_protocol::on_receive_request!(),
         )
         .on_receive_request(
-            async move |request: ListSessionsRequest, responder, _connection| {
-                let offset = match parse_session_list_cursor(request.cursor.as_deref()) {
-                    Ok(offset) => offset,
-                    Err(error) => return responder.respond_with_error(Error::invalid_params().data(error)),
-                };
-                let Some(cwd) = request.cwd else {
-                    return responder.respond_with_error(Error::invalid_params().data(
-                        "Picogent ACP session listing requires a workspace cwd",
-                    ));
-                };
-                let workspace = match canonical_workspace(&cwd) {
-                    Ok(path) => path,
-                    Err(error) => return responder.respond_with_error(Error::invalid_params().data(error)),
-                };
-                match daemon::sessions_page(&workspace, SESSION_LIST_PAGE_SIZE + 1, offset).await {
-                    Ok(mut sessions) => {
-                        let has_more = sessions.len() > SESSION_LIST_PAGE_SIZE;
-                        sessions.truncate(SESSION_LIST_PAGE_SIZE);
-                        let infos = sessions
-                            .into_iter()
-                            .map(|session| {
-                                agent_client_protocol::v1::schema::SessionInfo::new(
-                                    session.id,
-                                    workspace.clone(),
-                                )
-                                .title(session.title)
-                            })
-                            .collect();
-                        let next_cursor = has_more
-                            .then(|| (offset + SESSION_LIST_PAGE_SIZE).to_string());
-                        responder.respond(
-                            ListSessionsResponse::new(infos).next_cursor(next_cursor),
-                        )
+            {
+                let sessions = sessions.clone();
+                async move |request: ListSessionsRequest, responder, _connection| {
+                    let offset = match parse_session_list_cursor(request.cursor.as_deref()) {
+                        Ok(offset) => offset,
+                        Err(error) => {
+                            return responder.respond_with_error(
+                                Error::invalid_params().data(error),
+                            );
+                        }
+                    };
+                    let Some(cwd) = request.cwd else {
+                        return responder.respond_with_error(Error::invalid_params().data(
+                            "Picogent ACP session listing requires a workspace cwd",
+                        ));
+                    };
+                    let workspace = match canonical_workspace(&cwd) {
+                        Ok(path) => path,
+                        Err(error) => {
+                            return responder.respond_with_error(
+                                Error::invalid_params().data(error),
+                            );
+                        }
+                    };
+                    match daemon::sessions_page(&workspace, SESSION_LIST_PAGE_SIZE + 1, offset).await {
+                        Ok(mut rows) => {
+                            let has_more = rows.len() > SESSION_LIST_PAGE_SIZE;
+                            rows.truncate(SESSION_LIST_PAGE_SIZE);
+                            {
+                                let mut bindings = sessions
+                                    .lock()
+                                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                                for session in &rows {
+                                    bindings.insert(
+                                        session.id.clone(),
+                                        SessionBinding {
+                                            workspace: workspace.clone(),
+                                            daemon_session: session.id.clone(),
+                                            permission_mode: session.permission_mode.as_str().into(),
+                                        },
+                                    );
+                                }
+                            }
+                            let infos = rows
+                                .into_iter()
+                                .map(|session| {
+                                    agent_client_protocol::v1::schema::SessionInfo::new(
+                                        session.id,
+                                        workspace.clone(),
+                                    )
+                                    .title(session.title)
+                                })
+                                .collect();
+                            let next_cursor =
+                                has_more.then(|| (offset + SESSION_LIST_PAGE_SIZE).to_string());
+                            responder.respond(
+                                ListSessionsResponse::new(infos).next_cursor(next_cursor),
+                            )
+                        }
+                        Err(error) => {
+                            responder.respond_with_error(Error::internal_error().data(error))
+                        }
                     }
-                    Err(error) => responder.respond_with_error(Error::internal_error().data(error)),
+                }
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
+        .on_receive_request(
+            {
+                let sessions = sessions.clone();
+                async move |request: DeleteSessionRequest, responder, _connection| {
+                    let id = request.session_id.to_string();
+                    let binding = sessions
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .get(&id)
+                        .cloned();
+                    let Some(binding) = binding else {
+                        return responder.respond_with_error(Error::invalid_params().data(
+                            "unknown ACP session; list or load it from its workspace first",
+                        ));
+                    };
+                    if let Err(error) = daemon::mutate_session(
+                        &binding.workspace,
+                        &binding.daemon_session,
+                        "delete",
+                        Value::Null,
+                    )
+                    .await
+                    {
+                        return responder.respond_with_error(Error::internal_error().data(error));
+                    }
+                    sessions
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .remove(&id);
+                    responder.respond(DeleteSessionResponse::new())
                 }
             },
             agent_client_protocol::on_receive_request!(),
@@ -366,6 +429,7 @@ fn agent_capabilities() -> AgentCapabilities {
         .session_capabilities(
             SessionCapabilities::new()
                 .list(SessionListCapabilities::new())
+                .delete(SessionDeleteCapabilities::new())
                 .title(SessionTitleCapabilities::new()),
         )
         .prompt_capabilities(PromptCapabilities::new().image(true))
@@ -989,6 +1053,7 @@ mod tests {
         let capabilities = serde_json::to_value(agent_capabilities()).expect("capabilities");
         assert_eq!(capabilities["loadSession"], true);
         assert!(capabilities["sessionCapabilities"]["list"].is_object());
+        assert!(capabilities["sessionCapabilities"]["delete"].is_object());
         assert!(capabilities["sessionCapabilities"]["title"].is_object());
         assert_eq!(capabilities["promptCapabilities"]["image"], true);
         assert_eq!(capabilities["promptCapabilities"]["audio"], false);
