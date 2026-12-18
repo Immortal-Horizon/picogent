@@ -150,10 +150,6 @@ impl Tool for TodoTool {
         true
     }
 
-    fn requires_permission(&self) -> bool {
-        false
-    }
-
     fn guidance(&self) -> &'static str {
         "Use todo to keep the session's implementation checklist current."
     }
