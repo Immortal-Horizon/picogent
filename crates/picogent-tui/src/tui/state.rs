@@ -1119,6 +1119,13 @@ pub struct McpAuthRequest {
     pub server: String,
 }
 
+struct McpStdioAdd {
+    server: String,
+    command: Vec<String>,
+    cwd: Option<String>,
+    local: bool,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ChatgptAuthAction {
     Connect,
@@ -6790,6 +6797,48 @@ impl App {
             }
             Ok(None) => {}
         }
+        if fields.first() == Some(&"add-stdio") {
+            let parsed = match Self::parse_mcp_stdio_add(argument) {
+                Ok(parsed) => parsed,
+                Err(()) => {
+                    self.push_row(Row::Notice {
+                        text: "usage: /mcp add-stdio <server> --command <executable> [--arg <arg>]... [--cwd <workspace-relative-dir>] [--local] (quote values containing spaces)".into(),
+                    });
+                    return;
+                }
+            };
+            let area = if parsed.local {
+                crate::config_model::ConfigArea::Project
+            } else {
+                crate::config_model::ConfigArea::Global
+            };
+            let local_flag = if parsed.local { " --local" } else { "" };
+            match crate::daemon::workspace_mcp_add_stdio(
+                &runtime.cwd,
+                &parsed.server,
+                &parsed.command,
+                parsed.cwd.as_deref(),
+                area,
+            )
+            .await
+            {
+                Ok(_) => self.push_row(Row::Notice {
+                    text: format!(
+                        "added stdio MCP server `{}` disabled; use /mcp enable {}{} to start it",
+                        Self::mcp_status_text(&parsed.server, 64),
+                        Self::mcp_status_text(&parsed.server, 64),
+                        local_flag,
+                    ),
+                }),
+                Err(error) => self.push_row(Row::Notice {
+                    text: format!(
+                        "could not add stdio MCP server: {}",
+                        Self::mcp_status_text(&error, 240)
+                    ),
+                }),
+            }
+            return;
+        }
         if fields.first() == Some(&"add-http") {
             let mut local = false;
             let mut client_metadata_url = None;
@@ -7052,7 +7101,7 @@ impl App {
         }
         if !argument.is_empty() {
             self.push_row(Row::Notice {
-                text: "usage: /mcp [add-http <server> <url> [--local]|auth <connect|status|disconnect> <server>|enable <server> [--local]|disable <server> [--local]|remove <server> [--local]|egress set|clear ...|reconnect <server>|revoke <exact-tool-action> <exact-resource>]".into(),
+                text: "usage: /mcp [add-stdio <server> --command <executable> [--arg <arg>]... [--cwd <path>] [--local]|add-http <server> <url> [--local]|auth <connect|status|disconnect> <server>|enable <server> [--local]|disable <server> [--local]|remove <server> [--local]|egress set|clear ...|reconnect <server>|revoke <exact-tool-action> <exact-resource>]".into(),
             });
             return;
         }
@@ -7238,7 +7287,7 @@ impl App {
                 );
                 text.push_str("\n/mcp revoke <action> <resource> removes one saved allow rule");
                 text.push_str(
-                    "\nCLI: `picogent mcp add-stdio <name> --command <executable> [--cwd <path>] [--arg <arg>]` adds a disabled local server",
+                    "\n/mcp add-stdio <name> --command <executable> [--arg <arg>]... [--cwd <workspace-relative-dir>] [--local] adds a disabled local server; quote values containing spaces",
                 );
                 text.push_str(
                     "\nCLI: `picogent mcp add-http <name> --url <http(s)-url> [--local]` adds a disabled remote server",
@@ -7420,6 +7469,46 @@ impl App {
             _ => return Err(()),
         };
         Ok(Some(McpAuthRequest { action, server: fields[2].to_owned() }))
+    }
+
+    fn parse_mcp_stdio_add(argument: &str) -> Result<McpStdioAdd, ()> {
+        let fields = shlex::split(argument).ok_or(())?;
+        if fields.first().map(String::as_str) != Some("add-stdio") || fields.len() < 4 {
+            return Err(());
+        }
+        let server = fields.get(1).filter(|name| !name.trim().is_empty()).ok_or(())?.clone();
+        let mut command = None;
+        let mut cwd = None;
+        let mut local = false;
+        let mut args = Vec::new();
+        let mut index = 2;
+        while index < fields.len() {
+            match fields[index].as_str() {
+                "--command" if command.is_none() => {
+                    index += 1;
+                    let value = fields.get(index).filter(|value| !value.is_empty()).ok_or(())?;
+                    command = Some(value.clone());
+                }
+                "--arg" => {
+                    index += 1;
+                    let value = fields.get(index).filter(|value| !value.is_empty()).ok_or(())?;
+                    args.push(value.clone());
+                }
+                "--cwd" if cwd.is_none() => {
+                    index += 1;
+                    let value = fields.get(index).filter(|value| !value.is_empty()).ok_or(())?;
+                    cwd = Some(value.clone());
+                }
+                "--local" if !local => local = true,
+                _ => return Err(()),
+            }
+            index += 1;
+        }
+        let executable = command.ok_or(())?;
+        let mut command = Vec::with_capacity(args.len() + 1);
+        command.push(executable);
+        command.extend(args);
+        Ok(McpStdioAdd { server, command, cwd, local })
     }
 
     /// `/context` — how much of the model's context window this session is using.
@@ -8491,6 +8580,40 @@ mod mcp_status_tests {
         assert!(App::parse_mcp_auth_request(&["auth", "connect", "docs", "extra"]).is_err());
         assert!(App::parse_mcp_auth_request(&["auth", "refresh", "docs"]).is_err());
         assert_eq!(App::parse_mcp_auth_request(&["status"]).unwrap(), None);
+    }
+
+    #[test]
+    fn mcp_stdio_add_parser_preserves_quoted_argv_and_scope() {
+        let parsed = App::parse_mcp_stdio_add(
+            "add-stdio docs --command '/opt/Local Tools/docs server' --arg 'path with spaces' --arg --verbose --cwd 'project docs' --local",
+        )
+        .unwrap();
+        assert_eq!(parsed.server, "docs");
+        assert_eq!(
+            parsed.command,
+            ["/opt/Local Tools/docs server", "path with spaces", "--verbose"]
+        );
+        assert_eq!(parsed.cwd.as_deref(), Some("project docs"));
+        assert!(parsed.local);
+
+        let windows =
+            App::parse_mcp_stdio_add(r"add-stdio docs --command 'C:\Program Files\docs.exe'")
+                .unwrap();
+        assert_eq!(windows.command[0], r"C:\Program Files\docs.exe");
+    }
+
+    #[test]
+    fn mcp_stdio_add_parser_rejects_ambiguous_or_incomplete_options() {
+        for input in [
+            "add-stdio docs",
+            "add-stdio docs --command",
+            "add-stdio docs --command server --command other",
+            "add-stdio docs --command server --cwd",
+            "add-stdio docs --command server --unknown value",
+            "add-stdio docs --command 'unclosed",
+        ] {
+            assert!(App::parse_mcp_stdio_add(input).is_err(), "accepted {input:?}");
+        }
     }
 
     #[test]
