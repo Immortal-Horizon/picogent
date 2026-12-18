@@ -1093,11 +1093,18 @@ pub enum ScheduleAction {
     Reload,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExtensionListScope {
+    User,
+    Workspace,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TerminalCommandRequest {
     Mcp(McpAuthRequest),
     Chatgpt(ChatgptAuthRequest),
     Schedule(ScheduleAction),
+    ExtensionsList(ExtensionListScope),
 }
 
 impl TerminalCommandRequest {
@@ -1121,6 +1128,10 @@ impl TerminalCommandRequest {
             },
             Self::Schedule(ScheduleAction::Status) => vec!["schedule", "status"],
             Self::Schedule(ScheduleAction::Reload) => vec!["schedule", "reload"],
+            Self::ExtensionsList(ExtensionListScope::User) => vec!["extensions", "list"],
+            Self::ExtensionsList(ExtensionListScope::Workspace) => {
+                vec!["extensions", "list", "--local"]
+            }
         }
     }
 
@@ -1130,6 +1141,7 @@ impl TerminalCommandRequest {
             Self::Mcp(request) => !matches!(request.action, McpAuthAction::Status),
             Self::Chatgpt(request) => request.action.refreshes_settings(),
             Self::Schedule(_) => false,
+            Self::ExtensionsList(_) => false,
         }
     }
 
@@ -1148,6 +1160,10 @@ impl TerminalCommandRequest {
             },
             Self::Schedule(ScheduleAction::Status) => "scheduled-task status".to_owned(),
             Self::Schedule(ScheduleAction::Reload) => "scheduled-task reload".to_owned(),
+            Self::ExtensionsList(ExtensionListScope::User) => "user extension list".to_owned(),
+            Self::ExtensionsList(ExtensionListScope::Workspace) => {
+                "workspace extension list".to_owned()
+            }
         }
     }
 }
@@ -4361,6 +4377,7 @@ impl App {
             "/models" => self.models(runtime, tokio, argument),
             "/credentials" => self.credentials(argument),
             "/schedule" => self.schedule(argument),
+            "/extensions" => self.extensions(argument),
             "/compact" => self.compact(runtime, tokio),
             "/delete" => self.delete(runtime, argument),
             "/queue" => self.queue(runtime, tokio),
@@ -7154,6 +7171,36 @@ impl App {
         }
     }
 
+    fn extensions(&mut self, argument: &str) {
+        let scope = match Self::parse_extension_list_scope(argument) {
+            Ok(scope) => scope,
+            Err(()) => {
+                self.push_row(Row::Notice { text: "usage: /extensions [list] [--local]".into() });
+                return;
+            }
+        };
+        let Some(sender) = self.terminal_command_tx.as_ref() else {
+            self.push_row(Row::Notice { text: "extension command channel is unavailable".into() });
+            return;
+        };
+        let request = TerminalCommandRequest::ExtensionsList(scope);
+        if sender.send(request.clone()).is_err() {
+            self.push_row(Row::Notice { text: "extension command channel is closed".into() });
+            return;
+        }
+        self.push_row(Row::Notice {
+            text: format!("running `picogent {}` in the terminal", request.cli_args().join(" ")),
+        });
+    }
+
+    fn parse_extension_list_scope(argument: &str) -> Result<ExtensionListScope, ()> {
+        match argument.split_whitespace().collect::<Vec<_>>().as_slice() {
+            [] | ["list"] => Ok(ExtensionListScope::User),
+            ["--local"] | ["list", "--local"] => Ok(ExtensionListScope::Workspace),
+            _ => Err(()),
+        }
+    }
+
     fn parse_chatgpt_auth_request(fields: &[&str]) -> Result<Option<ChatgptAuthRequest>, ()> {
         if fields.first() != Some(&"chatgpt") {
             return Ok(None);
@@ -8246,8 +8293,8 @@ mod mode_tests {
 #[cfg(test)]
 mod mcp_status_tests {
     use super::{
-        App, ChatgptAuthAction, ChatgptAuthRequest, McpAuthAction, McpAuthRequest, ScheduleAction,
-        TerminalCommandRequest,
+        App, ChatgptAuthAction, ChatgptAuthRequest, ExtensionListScope, McpAuthAction,
+        McpAuthRequest, ScheduleAction, TerminalCommandRequest,
     };
 
     #[test]
@@ -8347,6 +8394,30 @@ mod mcp_status_tests {
         assert_eq!(
             TerminalCommandRequest::Schedule(ScheduleAction::Reload).cli_args(),
             vec!["schedule", "reload"]
+        );
+    }
+
+    #[test]
+    fn extension_inventory_selects_user_or_workspace_store_explicitly() {
+        assert_eq!(App::parse_extension_list_scope("").unwrap(), ExtensionListScope::User);
+        assert_eq!(App::parse_extension_list_scope("list").unwrap(), ExtensionListScope::User);
+        assert_eq!(
+            App::parse_extension_list_scope("--local").unwrap(),
+            ExtensionListScope::Workspace
+        );
+        assert_eq!(
+            App::parse_extension_list_scope("list --local").unwrap(),
+            ExtensionListScope::Workspace
+        );
+        assert!(App::parse_extension_list_scope("enable test").is_err());
+        assert!(App::parse_extension_list_scope("list --local extra").is_err());
+        assert_eq!(
+            TerminalCommandRequest::ExtensionsList(ExtensionListScope::User).cli_args(),
+            vec!["extensions", "list"]
+        );
+        assert_eq!(
+            TerminalCommandRequest::ExtensionsList(ExtensionListScope::Workspace).cli_args(),
+            vec!["extensions", "list", "--local"]
         );
     }
 }
