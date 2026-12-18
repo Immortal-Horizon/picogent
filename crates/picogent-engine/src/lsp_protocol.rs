@@ -398,4 +398,113 @@ mod tests {
         sent.expect("frame writes");
         assert_eq!(received.expect("frame reads"), expected);
     }
+
+    #[tokio::test]
+    async fn one_shot_client_initializes_queries_and_reaps_the_server() {
+        let workspace = tempfile::tempdir().expect("temporary workspace");
+        let document = workspace.path().join("main.rs");
+        tokio::fs::write(&document, "fn main() {}\n").await.expect("write test document");
+        let source = workspace.path().join("fixture.rs");
+        let executable = workspace.path().join(if cfg!(windows) {
+            "fixture-server.exe"
+        } else {
+            "fixture-server"
+        });
+        tokio::fs::write(&source, FIXTURE_SERVER_SOURCE)
+            .await
+            .expect("write fixture server source");
+        let compiler = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+        let compilation = tokio::process::Command::new(compiler)
+            .arg("--edition=2021")
+            .arg(&source)
+            .arg("-o")
+            .arg(&executable)
+            .output()
+            .await
+            .expect("compile fixture server");
+        assert!(
+            compilation.status.success(),
+            "fixture server compilation failed: {}",
+            String::from_utf8_lossy(&compilation.stderr)
+        );
+
+        let result = query_server(
+            &executable,
+            &[],
+            workspace.path(),
+            &document,
+            "rust",
+            Operation::Definition,
+            Some(0),
+            Some(3),
+            &Value::Null,
+        )
+        .await
+        .expect("fixture server completes the one-shot query");
+
+        assert_eq!(result[0]["range"]["start"]["line"], 0);
+        assert!(workspace.path().join(".lsp-fixture-exited").is_file());
+    }
 }
+
+const FIXTURE_SERVER_SOURCE: &str = r#"
+use std::io::{self, BufRead, Read, Write};
+
+fn send(output: &mut impl Write, value: &str) {
+    write!(output, "Content-Length: {}\r\n\r\n{}", value.len(), value).unwrap();
+    output.flush().unwrap();
+}
+
+fn main() {
+    let stdin = io::stdin();
+    let mut input = stdin.lock();
+    let stdout = io::stdout();
+    let mut output = stdout.lock();
+    let mut initialized = false;
+    let mut opened = false;
+    loop {
+        let mut length = None;
+        loop {
+            let mut line = String::new();
+            if input.read_line(&mut line).unwrap() == 0 { return; }
+            if line == "\r\n" || line == "\n" { break; }
+            if let Some(value) = line.strip_prefix("Content-Length:") {
+                length = Some(value.trim().parse::<usize>().unwrap());
+            }
+        }
+        let mut bytes = vec![0; length.expect("Content-Length")];
+        input.read_exact(&mut bytes).unwrap();
+        let message = String::from_utf8(bytes).unwrap();
+        let method = if message.contains("\"method\":\"initialize\"") {
+            "initialize"
+        } else if message.contains("\"method\":\"textDocument/didOpen\"") {
+            "didOpen"
+        } else if message.contains("\"method\":\"textDocument/definition\"") {
+            "definition"
+        } else if message.contains("\"method\":\"shutdown\"") {
+            "shutdown"
+        } else if message.contains("\"method\":\"exit\"") {
+            let _ = std::fs::write(".lsp-fixture-exited", b"exited");
+            return;
+        } else {
+            continue;
+        };
+        if method == "didOpen" {
+            opened = initialized && message.contains("fn main() {}\\n");
+            continue;
+        }
+        let id = message.split_once("\"id\":").unwrap().1
+            .chars().take_while(|character| character.is_ascii_digit()).collect::<String>();
+        let response = match method {
+            "initialize" => {
+                initialized = message.contains("\"rootUri\":\"");
+                format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{\"capabilities\":{{\"definitionProvider\":true}}}}}}")
+            }
+            "definition" if initialized && opened => format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":[{{\"uri\":\"file:///fixture.rs\",\"range\":{{\"start\":{{\"line\":0,\"character\":0}},\"end\":{{\"line\":0,\"character\":8}}}}}}]}}"),
+            "shutdown" => format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":null}}"),
+            _ => format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"error\":{{\"code\":-32603,\"message\":\"fixture initialization failed\"}}}}"),
+        };
+        send(&mut output, &response);
+    }
+}
+"#;
