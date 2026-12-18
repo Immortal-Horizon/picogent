@@ -589,6 +589,7 @@ mod tests {
     }
 }
 
+#[cfg(test)]
 const FIXTURE_SERVER_SOURCE: &str = r#"
 use std::io::{self, BufRead, Read, Write};
 

@@ -10,8 +10,10 @@ pub mod backend;
 pub use backend::*;
 
 #[allow(unsafe_code)]
+#[cfg(target_os = "linux")]
 mod runtime;
 
+#[cfg(target_os = "linux")]
 pub use runtime::LinuxWorkerRuntimeHost;
 
 /// Fixed broker socket path inside Linux worker network namespaces.

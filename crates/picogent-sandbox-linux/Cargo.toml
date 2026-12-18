@@ -7,17 +7,15 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
-[dependencies]
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
 neurust.workspace = true
 neurust-tools.workspace = true
 picogent-sandbox.workspace = true
-sha2.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 tokio.workspace = true
 tracing.workspace = true
-
-[target.'cfg(target_os = "linux")'.dependencies]
-libc = "0.2"
 
 [dev-dependencies]
 futures-util.workspace = true
