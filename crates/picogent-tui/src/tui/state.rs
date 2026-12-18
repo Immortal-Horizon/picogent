@@ -7857,10 +7857,12 @@ impl App {
     }
 
     fn validate_agent_command(command: &AgentCommand) -> Result<(), String> {
-        let (id, fields, disabled, enabled) = match command {
+        let (id, system, description, model, disabled, enabled) = match command {
             AgentCommand::Create { id, system, description, model, disabled_tools, .. } => (
                 id,
-                Some((system.as_str(), description.as_deref(), model.as_deref())),
+                Some(system.as_str()),
+                description.as_deref(),
+                model.as_deref(),
                 disabled_tools.as_slice(),
                 &[][..],
             ),
@@ -7874,11 +7876,13 @@ impl App {
                 ..
             } => (
                 id,
-                Some((system.as_deref().unwrap_or(""), description.as_deref(), model.as_deref())),
+                system.as_deref(),
+                description.as_deref(),
+                model.as_deref(),
                 disabled_tools.as_slice(),
                 enabled_tools.as_slice(),
             ),
-            AgentCommand::Delete { id, .. } => (id, None, &[][..], &[][..]),
+            AgentCommand::Delete { id, .. } => (id, None, None, None, &[][..], &[][..]),
             AgentCommand::List | AgentCommand::Select(_) => return Ok(()),
         };
         if id.is_empty()
@@ -7887,31 +7891,29 @@ impl App {
         {
             return Err(format!("invalid agent id `{id}`"));
         }
-        if let Some((system, description, model)) = fields {
-            if !system.is_empty()
-                && (system.trim().is_empty() || system.len() > 64 * 1024 || system.contains('\0'))
-            {
-                return Err(
-                    "system prompt must be non-empty, contain no NUL, and fit within 64 KiB".into(),
-                );
-            }
-            if let Some(description) = description
-                && (description.trim().is_empty()
-                    || description.len() > 1024
-                    || description.contains('\0'))
-            {
-                return Err(
-                    "description must be non-empty, contain no NUL, and fit within 1 KiB".into()
-                );
-            }
-            if let Some(model) = model
-                && (model.trim().is_empty()
-                    || model.len() > 256
-                    || !model.contains('/')
-                    || model.contains('\0'))
-            {
-                return Err("model must be a provider/model reference of at most 256 bytes".into());
-            }
+        if let Some(system) = system
+            && (system.trim().is_empty() || system.len() > 64 * 1024 || system.contains('\0'))
+        {
+            return Err(
+                "system prompt must be non-empty, contain no NUL, and fit within 64 KiB".into()
+            );
+        }
+        if let Some(description) = description
+            && (description.trim().is_empty()
+                || description.len() > 1024
+                || description.contains('\0'))
+        {
+            return Err(
+                "description must be non-empty, contain no NUL, and fit within 1 KiB".into()
+            );
+        }
+        if let Some(model) = model
+            && (model.trim().is_empty()
+                || model.len() > 256
+                || !model.contains('/')
+                || model.contains('\0'))
+        {
+            return Err("model must be a provider/model reference of at most 256 bytes".into());
         }
         let mut seen = std::collections::HashSet::new();
         for tool in disabled.iter().chain(enabled.iter()) {
@@ -9123,6 +9125,8 @@ mod mcp_status_tests {
         let invalid_model =
             App::parse_agent_command("create reviewer --system prompt --model local").unwrap();
         assert!(App::validate_agent_command(&invalid_model).is_err());
+        let empty_update = App::parse_agent_command("update reviewer --system ''").unwrap();
+        assert!(App::validate_agent_command(&empty_update).is_err());
         let invalid_tool =
             App::parse_agent_command("create reviewer --system prompt --disable-tool shell.unsafe")
                 .unwrap();
