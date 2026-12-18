@@ -1,16 +1,15 @@
-use agent_client_protocol::Client;
 use agent_client_protocol::v1::ConnectionTo;
 use agent_client_protocol::v1::schema::{
     AgentCapabilities, CancelNotification, ContentBlock, ContentChunk, CreateElicitationRequest,
     ElicitationAction, ElicitationFormMode, ElicitationSchema, ElicitationSessionScope,
-    InitializeRequest, InitializeResponse, LoadSessionRequest, LoadSessionResponse,
+    Implementation, InitializeRequest, InitializeResponse, LoadSessionRequest, LoadSessionResponse,
     NewSessionRequest, NewSessionResponse, PermissionOption, PermissionOptionKind,
     PromptCapabilities, PromptRequest, PromptResponse, RequestPermissionOutcome,
     RequestPermissionRequest, SelectedPermissionOutcome, SessionNotification, SessionUpdate,
     StopReason, TextContent, ToolCall, ToolCallContent, ToolCallId, ToolCallStatus, ToolCallUpdate,
     ToolCallUpdateFields, ToolKind,
 };
-use agent_client_protocol::{Agent, Error, Stdio};
+use agent_client_protocol::{Agent, Client, Error, Stdio, schema::ProtocolVersion};
 use base64::Engine as _;
 use picogent_client::daemon;
 use serde_json::Value;
@@ -47,8 +46,12 @@ pub async fn serve() -> Result<(), String> {
                         Ordering::Release,
                     );
                 responder.respond(
-                    InitializeResponse::new(request.protocol_version)
-                        .agent_capabilities(agent_capabilities()),
+                    InitializeResponse::new(negotiate_protocol_version(request.protocol_version))
+                        .agent_capabilities(agent_capabilities())
+                        .agent_info(Implementation::new(
+                            "picogent",
+                            env!("CARGO_PKG_VERSION"),
+                        )),
                 )
                 }
             },
@@ -213,6 +216,10 @@ fn agent_capabilities() -> AgentCapabilities {
     AgentCapabilities::new()
         .load_session(true)
         .prompt_capabilities(PromptCapabilities::new().image(true))
+}
+
+fn negotiate_protocol_version(requested: ProtocolVersion) -> ProtocolVersion {
+    if requested == ProtocolVersion::V1 { requested } else { ProtocolVersion::V1 }
 }
 
 fn canonical_workspace(path: &Path) -> Result<PathBuf, String> {
@@ -759,9 +766,10 @@ fn is_terminal_event(event: &Value) -> bool {
 mod tests {
     use super::{
         agent_capabilities, bounded_acp_text, daemon_permission_choice, is_terminal_event,
-        loaded_session_updates, prompt_input, question_form_request, tool_call_result_update,
-        tool_call_started_update,
+        loaded_session_updates, negotiate_protocol_version, prompt_input, question_form_request,
+        tool_call_result_update, tool_call_started_update,
     };
+    use agent_client_protocol::schema::ProtocolVersion;
     use agent_client_protocol::v1::schema::{
         ContentBlock, ImageContent, ResourceLink, TextContent,
     };
@@ -777,6 +785,13 @@ mod tests {
         assert_eq!(capabilities["mcpCapabilities"]["http"], false);
         assert_eq!(capabilities["mcpCapabilities"]["sse"], false);
         assert!(capabilities["mcpCapabilities"].get("stdio").is_none());
+    }
+
+    #[test]
+    fn initialization_selects_v1_and_falls_back_for_unsupported_versions() {
+        assert_eq!(negotiate_protocol_version(ProtocolVersion::V1), ProtocolVersion::V1);
+        assert_eq!(negotiate_protocol_version(ProtocolVersion::V0), ProtocolVersion::V1);
+        assert_eq!(negotiate_protocol_version(ProtocolVersion::from(2_u16)), ProtocolVersion::V1);
     }
 
     #[test]
