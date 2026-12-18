@@ -2735,13 +2735,19 @@ where
                 let result = match (request.workspace.as_deref(), request.mode.as_deref()) {
                     (Some(workspace), Some(mode)) => {
                         let limit = request.limit.unwrap_or(10).min(1000);
+                        let offset = request
+                            .data
+                            .get("offset")
+                            .and_then(serde_json::Value::as_u64)
+                            .unwrap_or(0)
+                            .min(1_000_000) as usize;
                         state
                             .runtime(workspace, mode)
                             .await
                             .and_then(|runtime| {
                                 runtime
                                     .store
-                                    .sessions(&runtime.project, limit)
+                                    .sessions_page(&runtime.project, limit, offset)
                                     .map_err(|err| err.to_string())
                             })
                             .and_then(|sessions| {
@@ -9246,6 +9252,15 @@ pub async fn sessions(
     workspace: &std::path::Path,
     limit: usize,
 ) -> Result<Vec<neurust_store::Session>, String> {
+    sessions_page(workspace, limit, 0).await
+}
+
+/// Reads one bounded page of sessions for a workspace through the daemon.
+pub async fn sessions_page(
+    workspace: &std::path::Path,
+    limit: usize,
+    offset: usize,
+) -> Result<Vec<neurust_store::Session>, String> {
     let response = request(
         "sessions.list",
         Some(&workspace.to_string_lossy()),
@@ -9253,7 +9268,7 @@ pub async fn sessions(
         Some(limit),
         None,
         None,
-        serde_json::Value::Null,
+        serde_json::json!({"offset": offset}),
     )
     .await?;
     if response.protocol != PROTOCOL_VERSION || response.status != "ok" {

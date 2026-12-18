@@ -30,6 +30,9 @@ struct SessionBinding {
 
 type Sessions = Arc<Mutex<HashMap<String, SessionBinding>>>;
 
+const SESSION_LIST_PAGE_SIZE: usize = 100;
+const SESSION_LIST_MAX_OFFSET: usize = 1_000_000;
+
 /// Serve ACP over stdin/stdout. Agent execution remains in the Picogent daemon.
 pub async fn serve() -> Result<(), String> {
     let sessions: Sessions = Arc::default();
@@ -63,11 +66,10 @@ pub async fn serve() -> Result<(), String> {
         )
         .on_receive_request(
             async move |request: ListSessionsRequest, responder, _connection| {
-                if request.cursor.is_some() {
-                    return responder.respond_with_error(Error::invalid_params().data(
-                        "Picogent ACP session listing does not support pagination",
-                    ));
-                }
+                let offset = match parse_session_list_cursor(request.cursor.as_deref()) {
+                    Ok(offset) => offset,
+                    Err(error) => return responder.respond_with_error(Error::invalid_params().data(error)),
+                };
                 let Some(cwd) = request.cwd else {
                     return responder.respond_with_error(Error::invalid_params().data(
                         "Picogent ACP session listing requires a workspace cwd",
@@ -77,8 +79,10 @@ pub async fn serve() -> Result<(), String> {
                     Ok(path) => path,
                     Err(error) => return responder.respond_with_error(Error::invalid_params().data(error)),
                 };
-                match daemon::sessions(&workspace, 1000).await {
-                    Ok(sessions) => {
+                match daemon::sessions_page(&workspace, SESSION_LIST_PAGE_SIZE + 1, offset).await {
+                    Ok(mut sessions) => {
+                        let has_more = sessions.len() > SESSION_LIST_PAGE_SIZE;
+                        sessions.truncate(SESSION_LIST_PAGE_SIZE);
                         let infos = sessions
                             .into_iter()
                             .map(|session| {
@@ -89,7 +93,11 @@ pub async fn serve() -> Result<(), String> {
                                 .title(session.title)
                             })
                             .collect();
-                        responder.respond(ListSessionsResponse::new(infos))
+                        let next_cursor = has_more
+                            .then(|| (offset + SESSION_LIST_PAGE_SIZE).to_string());
+                        responder.respond(
+                            ListSessionsResponse::new(infos).next_cursor(next_cursor),
+                        )
                     }
                     Err(error) => responder.respond_with_error(Error::internal_error().data(error)),
                 }
@@ -371,6 +379,17 @@ fn acp_permission_mode(mode_id: &str) -> Option<&'static str> {
         "bypass" => Some("bypass"),
         _ => None,
     }
+}
+
+fn parse_session_list_cursor(cursor: Option<&str>) -> Result<usize, String> {
+    let Some(cursor) = cursor else { return Ok(0) };
+    let offset = cursor
+        .parse::<usize>()
+        .map_err(|_| "invalid Picogent ACP session list cursor".to_string())?;
+    if offset > SESSION_LIST_MAX_OFFSET || offset % SESSION_LIST_PAGE_SIZE != 0 {
+        return Err("Picogent ACP session list cursor is out of bounds".into());
+    }
+    Ok(offset)
 }
 
 fn acp_mode_from_persisted(mode: &str) -> Option<&'static str> {
@@ -956,8 +975,8 @@ mod tests {
     use super::{
         acp_mode_from_persisted, acp_mode_id, acp_mode_state, acp_permission_mode,
         agent_capabilities, bounded_acp_text, daemon_permission_choice, is_terminal_event,
-        loaded_session_updates, negotiate_protocol_version, prompt_input, question_form_request,
-        tool_call_result_update, tool_call_started_update,
+        loaded_session_updates, negotiate_protocol_version, parse_session_list_cursor,
+        prompt_input, question_form_request, tool_call_result_update, tool_call_started_update,
     };
     use agent_client_protocol::schema::ProtocolVersion;
     use agent_client_protocol::v1::schema::{
@@ -984,6 +1003,15 @@ mod tests {
         assert_eq!(negotiate_protocol_version(ProtocolVersion::V1), ProtocolVersion::V1);
         assert_eq!(negotiate_protocol_version(ProtocolVersion::V0), ProtocolVersion::V1);
         assert_eq!(negotiate_protocol_version(ProtocolVersion::from(2_u16)), ProtocolVersion::V1);
+    }
+
+    #[test]
+    fn session_list_cursors_are_bounded_page_offsets() {
+        assert_eq!(parse_session_list_cursor(None), Ok(0));
+        assert_eq!(parse_session_list_cursor(Some("200")), Ok(200));
+        assert!(parse_session_list_cursor(Some("not-a-cursor")).is_err());
+        assert!(parse_session_list_cursor(Some("101")).is_err());
+        assert!(parse_session_list_cursor(Some("1000001")).is_err());
     }
 
     #[test]
