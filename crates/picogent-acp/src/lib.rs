@@ -5,9 +5,10 @@ use agent_client_protocol::v1::schema::{
     Implementation, InitializeRequest, InitializeResponse, LoadSessionRequest, LoadSessionResponse,
     NewSessionRequest, NewSessionResponse, PermissionOption, PermissionOptionKind,
     PromptCapabilities, PromptRequest, PromptResponse, RequestPermissionOutcome,
-    RequestPermissionRequest, SelectedPermissionOutcome, SessionNotification, SessionUpdate,
-    StopReason, TextContent, ToolCall, ToolCallContent, ToolCallId, ToolCallStatus, ToolCallUpdate,
-    ToolCallUpdateFields, ToolKind,
+    RequestPermissionRequest, SelectedPermissionOutcome, SessionMode, SessionModeId,
+    SessionModeState, SessionNotification, SessionUpdate, SetSessionModeRequest,
+    SetSessionModeResponse, StopReason, TextContent, ToolCall, ToolCallContent, ToolCallId,
+    ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields, ToolKind,
 };
 use agent_client_protocol::{Agent, Client, Error, Stdio, schema::ProtocolVersion};
 use base64::Engine as _;
@@ -22,6 +23,7 @@ use std::sync::{Arc, Mutex};
 struct SessionBinding {
     workspace: PathBuf,
     daemon_session: String,
+    permission_mode: String,
 }
 
 type Sessions = Arc<Mutex<HashMap<String, SessionBinding>>>;
@@ -85,9 +87,15 @@ pub async fn serve() -> Result<(), String> {
                             let id = session.id.clone();
                             sessions.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).insert(
                                 id.clone(),
-                                SessionBinding { workspace, daemon_session: session.id },
+                                SessionBinding {
+                                    workspace,
+                                    daemon_session: session.id,
+                                    permission_mode: "terminal".into(),
+                                },
                             );
-                            responder.respond(NewSessionResponse::new(id))
+                            responder.respond(
+                                NewSessionResponse::new(id).modes(acp_mode_state("terminal")),
+                            )
                         }
                         Err(error) => responder.respond_with_error(Error::internal_error().data(error)),
                     }
@@ -124,6 +132,12 @@ pub async fn serve() -> Result<(), String> {
                             "daemon returned a transcript for a different session",
                         ));
                     }
+                    let permission_mode = transcript
+                        .pointer("/session/permission_mode")
+                        .and_then(Value::as_str)
+                        .and_then(acp_mode_from_persisted)
+                        .unwrap_or("terminal")
+                        .to_owned();
                     let returned = transcript.get("messages").and_then(Value::as_array).map_or(0, Vec::len);
                     let total = transcript.get("message_count").and_then(Value::as_u64).unwrap_or(returned as u64);
                     if total > returned as u64 {
@@ -142,9 +156,56 @@ pub async fn serve() -> Result<(), String> {
                     }
                     sessions.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).insert(
                         id.clone(),
-                        SessionBinding { workspace, daemon_session: id },
+                        SessionBinding {
+                            workspace,
+                            daemon_session: id,
+                            permission_mode: permission_mode.clone(),
+                        },
                     );
-                    responder.respond(LoadSessionResponse::new())
+                    responder.respond(
+                        LoadSessionResponse::new().modes(acp_mode_state(&permission_mode)),
+                    )
+                }
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
+        .on_receive_request(
+            {
+                let sessions = sessions.clone();
+                async move |request: SetSessionModeRequest, responder, _connection| {
+                    let id = request.session_id.to_string();
+                    let requested_id = request.mode_id.to_string();
+                    let Some(permission_mode) = acp_permission_mode(&requested_id) else {
+                        return responder.respond_with_error(Error::invalid_params().data(
+                            format!("unsupported Picogent session mode `{requested_id}`"),
+                        ));
+                    };
+                    let binding = sessions
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .get(&id)
+                        .cloned();
+                    let Some(mut binding) = binding else {
+                        return responder.respond_with_error(Error::invalid_params().data(
+                            "unknown ACP session",
+                        ));
+                    };
+                    if let Err(error) = daemon::set_session_permission_mode(
+                        &binding.workspace,
+                        &binding.permission_mode,
+                        &binding.daemon_session,
+                        permission_mode,
+                    )
+                    .await
+                    {
+                        return responder.respond_with_error(Error::internal_error().data(error));
+                    }
+                    binding.permission_mode = permission_mode.to_owned();
+                    sessions
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .insert(id, binding);
+                    responder.respond(SetSessionModeResponse::new())
                 }
             },
             agent_client_protocol::on_receive_request!(),
@@ -216,6 +277,50 @@ fn agent_capabilities() -> AgentCapabilities {
     AgentCapabilities::new()
         .load_session(true)
         .prompt_capabilities(PromptCapabilities::new().image(true))
+}
+
+fn acp_permission_mode(mode_id: &str) -> Option<&'static str> {
+    match mode_id {
+        "interactive" => Some("terminal"),
+        "auto" => Some("auto"),
+        "deny" => Some("deny"),
+        "bypass" => Some("bypass"),
+        _ => None,
+    }
+}
+
+fn acp_mode_from_persisted(mode: &str) -> Option<&'static str> {
+    match mode {
+        "prompt" | "terminal" => Some("terminal"),
+        "auto_accept" | "auto" => Some("auto"),
+        "deny_all" | "deny" => Some("deny"),
+        "bypass" => Some("bypass"),
+        _ => None,
+    }
+}
+
+fn acp_mode_id(mode: &str) -> &'static str {
+    match mode {
+        "auto" | "auto_accept" => "auto",
+        "deny" | "deny_all" => "deny",
+        "bypass" => "bypass",
+        _ => "interactive",
+    }
+}
+
+fn acp_mode_state(mode: &str) -> SessionModeState {
+    SessionModeState::new(
+        SessionModeId::new(acp_mode_id(mode)),
+        vec![
+            SessionMode::new("interactive", "Interactive")
+                .description("Ask the connected editor to approve permission requests"),
+            SessionMode::new("auto", "Auto")
+                .description("Automatically approve permission requests subject to policy"),
+            SessionMode::new("deny", "Deny").description("Deny operations that require permission"),
+            SessionMode::new("bypass", "YOLO")
+                .description("Skip tool permission checks for this session"),
+        ],
+    )
 }
 
 fn negotiate_protocol_version(requested: ProtocolVersion) -> ProtocolVersion {
@@ -474,7 +579,7 @@ async fn run_prompt(
     }
     if let Err(error) = daemon::prompt_session(
         &binding.workspace,
-        "terminal",
+        &binding.permission_mode,
         &binding.daemon_session,
         input,
         false,
@@ -765,6 +870,7 @@ fn is_terminal_event(event: &Value) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
+        acp_mode_from_persisted, acp_mode_id, acp_mode_state, acp_permission_mode,
         agent_capabilities, bounded_acp_text, daemon_permission_choice, is_terminal_event,
         loaded_session_updates, negotiate_protocol_version, prompt_input, question_form_request,
         tool_call_result_update, tool_call_started_update,
@@ -792,6 +898,26 @@ mod tests {
         assert_eq!(negotiate_protocol_version(ProtocolVersion::V1), ProtocolVersion::V1);
         assert_eq!(negotiate_protocol_version(ProtocolVersion::V0), ProtocolVersion::V1);
         assert_eq!(negotiate_protocol_version(ProtocolVersion::from(2_u16)), ProtocolVersion::V1);
+    }
+
+    #[test]
+    fn session_modes_roundtrip_picogent_permission_modes() {
+        for (id, persisted) in [
+            ("interactive", "prompt"),
+            ("auto", "auto_accept"),
+            ("deny", "deny_all"),
+            ("bypass", "bypass"),
+        ] {
+            let internal = acp_permission_mode(id).expect("advertised mode maps");
+            assert_eq!(acp_mode_id(internal), id);
+            assert_eq!(acp_mode_from_persisted(persisted), Some(internal));
+            let state =
+                serde_json::to_value(acp_mode_state(internal)).expect("mode state serializes");
+            assert_eq!(state["currentModeId"], id);
+            assert_eq!(state["availableModes"].as_array().unwrap().len(), 4);
+        }
+        assert!(acp_permission_mode("unknown").is_none());
+        assert!(acp_mode_from_persisted("unknown").is_none());
     }
 
     #[test]

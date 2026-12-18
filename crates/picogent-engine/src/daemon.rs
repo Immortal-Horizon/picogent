@@ -3015,6 +3015,30 @@ where
                     Err(error) => ("error", serde_json::json!({"error": error})),
                 }
             }
+            "session.permission_mode.set" => {
+                let result = match (
+                    request.workspace.as_deref(),
+                    request.mode.as_deref(),
+                    request.session.as_deref(),
+                ) {
+                    (Some(workspace), Some(mode), Some(session_id)) => {
+                        session_permission_mode_set_in_daemon(
+                            &state,
+                            workspace,
+                            mode,
+                            session_id,
+                            request.data,
+                        )
+                        .await
+                    }
+                    _ => Err("session.permission_mode.set requires workspace, mode, and session"
+                        .to_owned()),
+                };
+                match result {
+                    Ok(data) => ("ok", data),
+                    Err(error) => ("error", serde_json::json!({"error": error})),
+                }
+            }
             "command.expand" => {
                 let result = match (
                     request.workspace.as_deref(),
@@ -5067,6 +5091,24 @@ async fn prompt_session_in_daemon(
     Ok(serde_json::json!({"accepted": true}))
 }
 
+async fn session_permission_mode_set_in_daemon(
+    state: &DaemonState,
+    workspace: &str,
+    current_mode: &str,
+    session_id: &str,
+    data: serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    let requested = data
+        .get("permission_mode")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| "session.permission_mode.set requires permission_mode".to_owned())?;
+    let mode = permission_mode(requested)?;
+    let runtime = state.runtime(workspace, current_mode).await?;
+    let session = session_in_workspace(&runtime, session_id)?;
+    runtime.manager.set_mode(&session.id, mode).await.map_err(|error| error.to_string())?;
+    Ok(serde_json::json!({"permission_mode": mode.as_str()}))
+}
+
 async fn expand_command_in_daemon(
     state: &DaemonState,
     workspace: &str,
@@ -6044,6 +6086,59 @@ mod tests {
         state.restore_workspace(&path).await.expect("restore after ACL grant");
         let restored = state.runtime(&path, "terminal").await.expect("new runtime");
         assert!(!Arc::ptr_eq(&original, &restored));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn session_permission_mode_rpc_persists_future_turn_mode() {
+        let home = tempfile::tempdir().expect("user home");
+        let data = tempfile::tempdir().expect("daemon state");
+        let workspace = tempfile::tempdir().expect("workspace");
+        let identity = Arc::new(crate::identity::system_user_identity_at(
+            home.path().to_path_buf(),
+            data.path().to_path_buf(),
+        ));
+        let state = Arc::new(DaemonState::new_with_identity(identity).expect("daemon state"));
+        let workspace_path = workspace.path().to_string_lossy().into_owned();
+        let created = daemon_rpc(
+            Arc::clone(&state),
+            Request {
+                protocol: PROTOCOL_VERSION,
+                operation: "session.create".into(),
+                workspace: Some(workspace_path.clone()),
+                mode: Some("terminal".into()),
+                limit: None,
+                session: None,
+                after: None,
+                data: serde_json::to_value(CreateSessionRequest::default()).unwrap(),
+                client_config: None,
+                client_configs: Vec::new(),
+            },
+        )
+        .await;
+        assert_eq!(created.status, "ok", "{}", created.data);
+        let session_id = created.data["id"].as_str().expect("session ID").to_owned();
+        let response = daemon_rpc(
+            Arc::clone(&state),
+            Request {
+                protocol: PROTOCOL_VERSION,
+                operation: "session.permission_mode.set".into(),
+                workspace: Some(workspace_path),
+                mode: Some("terminal".into()),
+                limit: None,
+                session: Some(session_id.clone()),
+                after: None,
+                data: serde_json::json!({"permission_mode": "auto"}),
+                client_config: None,
+                client_configs: Vec::new(),
+            },
+        )
+        .await;
+        assert_eq!(response.status, "ok", "{}", response.data);
+        let session =
+            state.store.session(&session_id).expect("read session").expect("session exists");
+        assert_eq!(session.permission_mode, neurust::permission::Mode::AutoAccept);
+        assert_eq!(response.data["permission_mode"], "auto_accept");
+        state.shutdown_workspaces().await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -9845,6 +9940,26 @@ pub async fn prompt_session(
     )
     .await?;
     successful_data(response, "session.prompt").map(|_| ())
+}
+
+/// Persist a session permission mode for turns admitted after the change.
+pub async fn set_session_permission_mode(
+    workspace: &std::path::Path,
+    current_mode: &str,
+    session_id: &str,
+    permission_mode: &str,
+) -> Result<(), String> {
+    let response = request(
+        "session.permission_mode.set",
+        Some(&workspace.to_string_lossy()),
+        Some(current_mode),
+        None,
+        Some(session_id),
+        None,
+        serde_json::json!({"permission_mode": permission_mode}),
+    )
+    .await?;
+    successful_data(response, "session.permission_mode.set").map(|_| ())
 }
 
 /// Read the durable coding plan attached to a session.
