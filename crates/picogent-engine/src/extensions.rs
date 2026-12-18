@@ -440,6 +440,7 @@ pub fn validate_directory(path: &Path) -> Result<ValidatedBundle, String> {
     let mut resolved_members = HashSet::new();
     let mut total_bytes = manifest_metadata.len();
     let mut member_count = 0;
+    let mut issues = Vec::new();
     for (kind, paths) in [
         (RESOURCE_KINDS[0], &manifest.agents),
         (RESOURCE_KINDS[1], &manifest.skills),
@@ -447,69 +448,122 @@ pub fn validate_directory(path: &Path) -> Result<ValidatedBundle, String> {
         (RESOURCE_KINDS[3], &manifest.command_tools),
     ] {
         for member in paths {
-            validate_member_path(kind, member)?;
+            if let Err(error) = validate_member_path(kind, member) {
+                issues.push(format!("[{kind}] {}: {error}", member.display()));
+                continue;
+            }
             if !members.insert(member.clone()) {
-                return Err(format!(
-                    "extension member is listed more than once: {}",
+                issues.push(format!(
+                    "[{kind}] {}: extension member is listed more than once",
                     member.display()
                 ));
+                continue;
             }
             member_count += 1;
             if member_count > MAX_MEMBERS {
-                return Err(format!("extension contains more than {MAX_MEMBERS} members"));
+                if member_count == MAX_MEMBERS + 1 {
+                    issues.push(format!("extension contains more than {MAX_MEMBERS} members"));
+                }
+                continue;
             }
-            let file = resolve_member(&root, member)?;
+            let file = match resolve_member(&root, member) {
+                Ok(file) => file,
+                Err(error) => {
+                    issues.push(format!("[{kind}] {}: {error}", member.display()));
+                    continue;
+                }
+            };
             if !resolved_members.insert(file.clone()) {
-                return Err(format!(
-                    "extension members resolve to the same file: {}",
+                issues.push(format!(
+                    "[{kind}] {}: extension members resolve to the same file",
                     member.display()
                 ));
+                continue;
             }
-            let metadata = fs::symlink_metadata(&file).map_err(|error| {
-                format!("cannot inspect extension member {}: {error}", member.display())
-            })?;
+            let metadata = match fs::symlink_metadata(&file) {
+                Ok(metadata) => metadata,
+                Err(error) => {
+                    issues.push(format!(
+                        "[{kind}] {}: cannot inspect member: {error}",
+                        member.display()
+                    ));
+                    continue;
+                }
+            };
             if !metadata.file_type().is_file() {
-                return Err(format!(
-                    "extension member is not a regular file: {}",
-                    member.display()
-                ));
+                issues.push(format!("[{kind}] {}: member is not a regular file", member.display()));
+                continue;
             }
             if metadata.len() > MAX_MEMBER_BYTES {
-                return Err(format!(
-                    "extension member {} exceeds the {MAX_MEMBER_BYTES} byte limit",
+                issues.push(format!(
+                    "[{kind}] {}: member exceeds the {MAX_MEMBER_BYTES} byte limit",
                     member.display()
                 ));
+                continue;
             }
             total_bytes = total_bytes.saturating_add(metadata.len());
             if total_bytes > MAX_TOTAL_BYTES {
-                return Err(format!("extension contents exceed the {MAX_TOTAL_BYTES} byte limit"));
+                issues.push(format!(
+                    "[{kind}] {}: extension contents exceed the {MAX_TOTAL_BYTES} byte limit",
+                    member.display()
+                ));
             }
             if kind == "command_tools"
                 && file.extension().is_none_or(|extension| extension != "toml")
             {
-                return Err(format!("command tool member must be TOML: {}", member.display()));
+                issues.push(format!(
+                    "[{kind}] {}: command tool member must be TOML",
+                    member.display()
+                ));
+                continue;
             }
             if kind != "command_tools" && file.extension().is_none_or(|extension| extension != "md")
             {
-                return Err(format!("{kind} member must be Markdown: {}", member.display()));
+                issues.push(format!("[{kind}] {}: member must be Markdown", member.display()));
+                continue;
             }
-            if kind == "command_tools" {
-                let text = fs::read_to_string(&file).map_err(|error| {
-                    format!("cannot read command tool member {}: {error}", member.display())
-                })?;
-                toml::from_str::<toml::Value>(&text).map_err(|error| {
-                    format!("invalid command tool TOML {}: {error}", member.display())
-                })?;
-            } else {
-                fs::read_to_string(&file).map_err(|error| {
-                    format!("extension member is not UTF-8 text {}: {error}", member.display())
-                })?;
+            let text = match fs::read_to_string(&file) {
+                Ok(text) => text,
+                Err(error) => {
+                    issues.push(format!(
+                        "[{kind}] {}: cannot read member as UTF-8 text: {error}",
+                        member.display()
+                    ));
+                    continue;
+                }
+            };
+            if kind == "command_tools"
+                && let Err(error) = toml::from_str::<toml::Value>(&text)
+            {
+                issues.push(format!(
+                    "[{kind}] {}: invalid command tool TOML: {error}",
+                    member.display()
+                ));
             }
         }
     }
-    validate_hook_tools(&root, &manifest)?;
     if member_count == 0 {
-        return Err("extension manifest must declare at least one member".to_owned());
+        issues.push("extension manifest must declare at least one member".to_owned());
+    }
+    if let Err(error) = validate_hook_tools(&root, &manifest) {
+        issues.push(format!("[hooks]: {error}"));
+    }
+    if !issues.is_empty() {
+        const MAX_REPORTED_ISSUES: usize = 32;
+        let total = issues.len();
+        issues.truncate(MAX_REPORTED_ISSUES);
+        let mut report = format!("extension validation found {total} issue(s):");
+        for issue in issues {
+            report.push_str("\n- ");
+            report.push_str(&issue);
+        }
+        if total > MAX_REPORTED_ISSUES {
+            report.push_str(&format!(
+                "\n- {} additional issue(s) omitted",
+                total - MAX_REPORTED_ISSUES
+            ));
+        }
+        return Err(report);
     }
 
     Ok(ValidatedBundle { root, manifest, member_count, total_bytes, _staging: None })
@@ -925,6 +979,24 @@ mod tests {
         .unwrap();
 
         assert!(validate_directory(root.path()).unwrap_err().contains("at least one member"));
+    }
+
+    #[test]
+    fn reports_multiple_member_activation_issues_together() {
+        let root = tempfile::tempdir().unwrap();
+        bundle(
+            root.path(),
+            "id = 'review-kit'\nversion = '1'\ndescription = 'Review helpers'\nagents = ['agents/reviewer.md', 'agents/missing.md']\nskills = ['skills/review/SKILL.md']\ncommand_tools = ['command_tools/broken.toml']\n",
+        );
+        fs::create_dir_all(root.path().join("command_tools")).unwrap();
+        fs::write(root.path().join("command_tools/broken.toml"), "id = [\n").unwrap();
+
+        let error = validate_directory(root.path()).unwrap_err();
+
+        assert!(error.contains("[agents] agents/missing.md"), "{error}");
+        assert!(error.contains("[skills] skills/review/SKILL.md"), "{error}");
+        assert!(error.contains("[command_tools] command_tools/broken.toml"), "{error}");
+        assert!(error.contains("3 issue(s)"), "{error}");
     }
 
     #[test]
