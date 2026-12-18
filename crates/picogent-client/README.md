@@ -28,7 +28,9 @@ async fn example() -> Result<(), String> {
 the transcript available for later resume. Session handles also support
 rename, fork, model/agent selection, transcript reads and export, and explicit
 deletion. For a retry after a lost connection, set a stable ID on `PromptInput`
-and persist it in the calling application.
+and persist it in the calling application. Session handles also expose the
+durable coding task list, per-capability sandbox selections, and the interactive
+shell's host/port allowlist for policy-aware clients.
 
 The `daemon` module also re-exports the lower-level operations for frontends
 that need less common RPCs or want to manage workspace routing themselves.

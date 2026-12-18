@@ -44,6 +44,7 @@ impl WorkspaceClient {
     }
 
     /// Sets the permission behavior used for session creation and prompts.
+    #[must_use]
     pub fn with_mode(mut self, mode: ClientMode) -> Self {
         self.mode = mode;
         self
@@ -211,6 +212,73 @@ impl SessionClient {
         )
         .await
         .map(|_| ())
+    }
+
+    /// Reads this session's durable per-capability sandbox selections.
+    pub async fn sandbox_modes(
+        &self,
+    ) -> Result<
+        std::collections::BTreeMap<
+            crate::security_policy::SandboxCapability,
+            crate::security_policy::SandboxSelection,
+        >,
+        String,
+    > {
+        crate::daemon::session_sandbox_modes(&self.workspace, self.mode.as_str(), &self.session_id)
+            .await
+    }
+
+    /// Saves per-capability sandbox selections for future turns.
+    pub async fn set_sandbox_modes(
+        &self,
+        modes: std::collections::BTreeMap<
+            crate::security_policy::SandboxCapability,
+            crate::security_policy::SandboxSelection,
+        >,
+    ) -> Result<(), String> {
+        crate::daemon::set_session_sandbox_modes(
+            &self.workspace,
+            self.mode.as_str(),
+            &self.session_id,
+            modes,
+        )
+        .await
+    }
+
+    /// Reads the session's interactive shell host/port allowlist.
+    pub async fn shell_egress(&self) -> Result<Vec<neurust::tool::NetworkDestination>, String> {
+        crate::daemon::session_shell_egress(&self.workspace, self.mode.as_str(), &self.session_id)
+            .await
+    }
+
+    /// Replaces the session's interactive shell host/port allowlist.
+    pub async fn set_shell_egress(
+        &self,
+        destinations: Vec<neurust::tool::NetworkDestination>,
+    ) -> Result<(), String> {
+        crate::daemon::set_session_shell_egress(
+            &self.workspace,
+            self.mode.as_str(),
+            &self.session_id,
+            destinations,
+        )
+        .await
+    }
+
+    /// Reads this session's durable coding task list.
+    pub async fn tasks(&self) -> Result<crate::coding_tasks::TaskList, String> {
+        crate::daemon::session_tasks(&self.workspace, self.mode.as_str(), &self.session_id).await
+    }
+
+    /// Replaces this session's durable coding task list.
+    pub async fn set_tasks(&self, tasks: &crate::coding_tasks::TaskList) -> Result<(), String> {
+        crate::daemon::set_session_tasks(
+            &self.workspace,
+            self.mode.as_str(),
+            &self.session_id,
+            tasks,
+        )
+        .await
     }
 
     /// Deletes the session and its durable transcript.
