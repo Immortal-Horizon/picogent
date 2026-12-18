@@ -146,6 +146,7 @@ fn the_pick_moves_between_messages_not_lines() {
             diff_path: None,
             diff_before: None,
             diff_after: None,
+            review_changes: Vec::new(),
         },
     );
     app.rows.push(Row::Step { text: "10 tokens".into(), tokens: 10, cost: 0.0, duration_ms: 1 });

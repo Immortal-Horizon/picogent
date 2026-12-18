@@ -14,7 +14,7 @@
 #![allow(dead_code)]
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyEventState, KeyModifiers};
-use picogent::tui::state::{App, DiffOverlay, Mode, ModeKind, Row};
+use picogent::tui::state::{App, ModeKind, ReviewChange, Row};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use serde_json::json;
@@ -327,7 +327,7 @@ fn ctrl_c_quits_even_with_a_prompt_open() {
 fn the_session_panel_takes_the_arrows() {
     let harness = harness();
     let mut app = harness.app();
-    app.show_sessions();
+    app.show_sessions(&harness.runtime);
     assert!(app.in_mode(ModeKind::Sessions), "the panel should open");
     typed(&harness, &mut app, 'q');
     assert_eq!(app.composer, "", "a keystroke reached the composer behind the panel");
@@ -473,7 +473,7 @@ fn opening_a_mode_replaces_the_one_before_it() {
     let harness = harness();
     let mut app = with_transcript(&harness);
 
-    app.show_sessions();
+    app.show_sessions(&harness.runtime);
     // The transcript fixture uses a synthetic session ID; this check is about
     // mode replacement, so leave no session selected before opening /jobs.
     app.session_id = None;
@@ -528,7 +528,29 @@ fn scrolling_clamps_rather_than_wrapping() {
 fn the_diff_view_takes_keys_without_typing() {
     let harness = harness();
     let mut app = harness.app();
-    app.enter(Mode::Diff(Box::new(DiffOverlay { path: "a.rs".into(), body: "-old\n+new".into() })));
+    app.rows = vec![
+        Row::User { id: "msg_user".into(), text: "change this".into() },
+        Row::Tool {
+            id: "call_edit".into(),
+            name: "edit".into(),
+            status: "completed".into(),
+            detail: "updated a.rs".into(),
+            failed: false,
+            diff: None,
+            diff_path: None,
+            diff_before: None,
+            diff_after: None,
+            review_changes: vec![ReviewChange {
+                path: "a.rs".into(),
+                before: Some("old".into()),
+                after: Some("new".into()),
+                before_bom: false,
+                after_bom: false,
+            }],
+        },
+    ];
+    app.show_review();
+    app.open_review_diff();
     typed(&harness, &mut app, 'q');
     assert_eq!(app.composer, "", "a keystroke reached the composer behind the diff");
     press(&harness, &mut app, KeyCode::Esc);

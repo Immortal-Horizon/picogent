@@ -165,7 +165,7 @@ sidebar = 'hidden'"#,
     );
     let mut app = harness.app();
     assert_eq!(app.settings.sidebar, Sidebar::Hidden);
-    app.show_sessions();
+    app.show_sessions(&harness.runtime);
     assert!(!app.in_mode(ModeKind::Sessions), "the session panel opened with sidebar hidden");
     assert!(
         app.status.contains("hidden"),
@@ -183,7 +183,7 @@ fn an_auto_sidebar_still_opens() {
 sidebar = 'auto'"#,
     );
     let mut app = harness.app();
-    app.show_sessions();
+    app.show_sessions(&harness.runtime);
     assert!(app.in_mode(ModeKind::Sessions), "the session panel must still open by default");
 }
 

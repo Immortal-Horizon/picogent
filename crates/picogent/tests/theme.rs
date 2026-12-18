@@ -65,6 +65,7 @@ fn busy(theme: Theme) -> App {
             diff_path: None,
             diff_before: None,
             diff_after: None,
+            review_changes: Vec::new(),
         },
         Row::Tool {
             id: "t2".into(),
@@ -76,6 +77,7 @@ fn busy(theme: Theme) -> App {
             diff_path: None,
             diff_before: None,
             diff_after: None,
+            review_changes: Vec::new(),
         },
         Row::Tool {
             id: "t3".into(),
@@ -87,6 +89,7 @@ fn busy(theme: Theme) -> App {
             diff_path: None,
             diff_before: None,
             diff_after: None,
+            review_changes: Vec::new(),
         },
         Row::Tool {
             id: "t4".into(),
@@ -98,6 +101,7 @@ fn busy(theme: Theme) -> App {
             diff_path: None,
             diff_before: None,
             diff_after: None,
+            review_changes: Vec::new(),
         },
         Row::Step { text: "step".into(), tokens: 120, cost: 0.42, duration_ms: 900 },
         Row::Notice { text: "this revert cannot be undone".into() },

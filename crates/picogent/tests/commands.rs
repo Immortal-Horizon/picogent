@@ -169,7 +169,7 @@ fn model_lists_the_catalog() {
     let mut app = harness.app();
     run(&harness, &mut app, "/model");
     let text = notice(&app);
-    assert!(text.contains("model(s) in the catalog"), "{text}");
+    assert!(text.contains("model(s) in catalog"), "{text}");
     assert!(text.contains('/'), "models are `provider/model` and should read that way: {text}");
 }
 

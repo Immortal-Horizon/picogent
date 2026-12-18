@@ -391,6 +391,15 @@
         "server_url": {
           "type": "string"
         },
+        "oauth_client_metadata_url": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "oauth_enabled": {
+          "type": "boolean"
+        },
         "command": {
           "$ref": "#/$defs/string_array"
         },

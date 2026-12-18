@@ -210,6 +210,15 @@ async fn degraded_shell_worker_uses_only_its_pregranted_workspace_acl() {
     };
     let executor = picogent::WindowsSandboxExecutor::new().with_worker_executable(executable);
     let shell = neurust::config::ShellConfig::default();
+    let mut capabilities = ToolExecutionCapabilities::default();
+    capabilities.sandbox_modes.insert(
+        "shell".into(),
+        neurust::permission::SandboxSelection {
+            mode: neurust::permission::SandboxMode::Minimal,
+            acknowledged: true,
+            ..Default::default()
+        },
+    );
     let output = executor
         .execute(
             Arc::new(ShellTool::new(shell)),
@@ -217,7 +226,7 @@ async fn degraded_shell_worker_uses_only_its_pregranted_workspace_acl() {
             serde_json::json!({
                 "command": "Get-Content -Raw (Join-Path $env:NEURUST_WORKSPACE_ROOT '.env')",
             }),
-            ToolExecutionCapabilities::default(),
+            capabilities,
         )
         .await
         .expect("execute a foreground command inside the degraded AppContainer");

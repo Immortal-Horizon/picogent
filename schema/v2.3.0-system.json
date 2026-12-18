@@ -26,6 +26,7 @@
           "items": { "type": "string" },
           "uniqueItems": true
         },
+        "deny_chatgpt_plan_background_usage": { "type": "boolean" },
         "egress": {
           "type": "object",
           "additionalProperties": {
@@ -35,7 +36,18 @@
         },
         "max_memory_bytes": { "type": "integer", "minimum": 1 },
         "max_process_count": { "type": "integer", "minimum": 1, "maximum": 4294967295 },
-        "minimum_sandbox": { "enum": ["none", "strong"] }
+        "minimum_sandbox": { "enum": ["none", "strong"] },
+        "network_scope_allow": {
+          "type": ["object", "null"],
+          "additionalProperties": {
+            "type": "array",
+            "items": { "enum": ["brokered_destinations", "direct_public", "private_only", "unrestricted"] }
+          }
+        },
+        "sandbox_mode_max": {
+          "type": ["object", "null"],
+          "additionalProperties": { "enum": ["secure", "minimal", "off"] }
+        }
       }
     },
     "egress_ceiling": {

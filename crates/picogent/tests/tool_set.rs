@@ -95,14 +95,15 @@ image = "python:3.12-slim""#,
     assert_eq!(runtime.config.sandbox.image, "python:3.12-slim");
 }
 
-/// Browser support is deferred until Picogent has a verified sandboxed engine.
+/// Only hosts with a Picogent-owned browser worker route advertise the tool.
 #[tokio::test]
-async fn the_unimplemented_browser_is_not_offered() {
+async fn browser_is_offered_only_on_supported_worker_hosts() {
     let runtime = runtime_for(FrontEnd::Terminal, "").await;
 
-    assert!(
-        !tool_names(&runtime).contains(&"browser".to_string()),
-        "a browser without a Picogent-owned sandbox route must not be advertised"
+    assert_eq!(
+        tool_names(&runtime).contains(&"browser".to_string()),
+        cfg!(any(target_os = "linux", windows)),
+        "browser availability must match the host-owned worker routes"
     );
 }
 
