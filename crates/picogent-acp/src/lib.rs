@@ -7,7 +7,8 @@ use agent_client_protocol::v1::schema::{
     NewSessionResponse, PermissionOption, PermissionOptionKind, PromptCapabilities, PromptRequest,
     PromptResponse, RequestPermissionOutcome, RequestPermissionRequest, SelectedPermissionOutcome,
     SessionCapabilities, SessionListCapabilities, SessionMode, SessionModeId, SessionModeState,
-    SessionNotification, SessionUpdate, SetSessionModeRequest, SetSessionModeResponse, StopReason,
+    SessionNotification, SessionTitleCapabilities, SessionUpdate, SetSessionModeRequest,
+    SetSessionModeResponse, SetSessionTitleRequest, SetSessionTitleResponse, StopReason,
     TextContent, ToolCall, ToolCallContent, ToolCallId, ToolCallStatus, ToolCallUpdate,
     ToolCallUpdateFields, ToolKind,
 };
@@ -91,6 +92,48 @@ pub async fn serve() -> Result<(), String> {
                         responder.respond(ListSessionsResponse::new(infos))
                     }
                     Err(error) => responder.respond_with_error(Error::internal_error().data(error)),
+                }
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
+        .on_receive_request(
+            {
+                let sessions = sessions.clone();
+                async move |request: SetSessionTitleRequest, responder, _connection| {
+                    let id = request.session_id.to_string();
+                    let Some(binding) = sessions
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .get(&id)
+                        .cloned()
+                    else {
+                        return responder.respond_with_error(Error::invalid_params().data(
+                            "unknown ACP session",
+                        ));
+                    };
+                    let title = request.title.trim();
+                    if title.is_empty() {
+                        return responder.respond_with_error(Error::invalid_params().data(
+                            "session title cannot be empty",
+                        ));
+                    }
+                    let renamed = match daemon::mutate_session(
+                        &binding.workspace,
+                        &binding.daemon_session,
+                        "rename",
+                        serde_json::json!({"title": title}),
+                    )
+                    .await
+                    {
+                        Ok(session) => session,
+                        Err(error) => return responder.respond_with_error(Error::invalid_params().data(error)),
+                    };
+                    let Some(stored_title) = renamed.get("title").and_then(Value::as_str) else {
+                        return responder.respond_with_error(Error::internal_error().data(
+                            "daemon rename response did not include a session title",
+                        ));
+                    };
+                    responder.respond(SetSessionTitleResponse::new(stored_title))
                 }
             },
             agent_client_protocol::on_receive_request!(),
@@ -312,7 +355,11 @@ pub async fn serve() -> Result<(), String> {
 fn agent_capabilities() -> AgentCapabilities {
     AgentCapabilities::new()
         .load_session(true)
-        .session_capabilities(SessionCapabilities::new().list(SessionListCapabilities::new()))
+        .session_capabilities(
+            SessionCapabilities::new()
+                .list(SessionListCapabilities::new())
+                .title(SessionTitleCapabilities::new()),
+        )
         .prompt_capabilities(PromptCapabilities::new().image(true))
 }
 
@@ -923,6 +970,7 @@ mod tests {
         let capabilities = serde_json::to_value(agent_capabilities()).expect("capabilities");
         assert_eq!(capabilities["loadSession"], true);
         assert!(capabilities["sessionCapabilities"]["list"].is_object());
+        assert!(capabilities["sessionCapabilities"]["title"].is_object());
         assert_eq!(capabilities["promptCapabilities"]["image"], true);
         assert_eq!(capabilities["promptCapabilities"]["audio"], false);
         assert_eq!(capabilities["promptCapabilities"]["embeddedContext"], false);
