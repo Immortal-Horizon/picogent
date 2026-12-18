@@ -182,6 +182,9 @@ pub fn dispatch(args: Cli) -> Result<(), String> {
     let cwd = args.cwd()?;
     if let Some(cli::Commands::Mcp { command }) = &args.command {
         match command {
+            cli::McpCommands::Auth { command } => {
+                return run_mcp_oauth_command(command, &cwd, &tokio);
+            }
             cli::McpCommands::Status { format } => {
                 let status = tokio.block_on(daemon::workspace_mcp_status(&cwd))?;
                 match format {
@@ -607,6 +610,91 @@ pub fn dispatch(args: Cli) -> Result<(), String> {
         }
         FrontEnd::Headless(_) => Err("headless command was not routed through the daemon".into()),
     }
+}
+
+fn run_mcp_oauth_command(
+    command: &cli::McpAuthCommands,
+    workspace: &std::path::Path,
+    tokio: &tokio::runtime::Runtime,
+) -> Result<(), String> {
+    let identity = identity::identity();
+    let config_dir = identity.paths().config_dir.clone();
+    let backend = credential_store::backend(&config_dir)?;
+    let config = config_model::ConfigWalk::load_client(&identity, workspace)?.structured;
+    match command {
+        cli::McpAuthCommands::Connect { server } => {
+            let server_config = config
+                .mcp
+                .get(server)
+                .ok_or_else(|| format!("remote MCP server `{server}` is not configured"))?;
+            let server_url = server_config
+                .server_url
+                .as_deref()
+                .ok_or_else(|| format!("MCP server `{server}` is not a remote HTTP server"))?;
+            let client_metadata_url = server_config.oauth_client_metadata_url.as_deref();
+            tokio.block_on(async {
+                daemon::require_per_user_daemon_for_mcp_oauth().await?;
+                let profile = mcp_oauth::connect(
+                    &config_dir,
+                    backend,
+                    server,
+                    workspace,
+                    server_url,
+                    client_metadata_url,
+                    confirm_mcp_oauth_origin,
+                )
+                .await?;
+                println!(
+                    "Saved OAuth credentials for MCP server `{server}` ({} scopes)",
+                    profile.scopes.len()
+                );
+                Ok(())
+            })
+        }
+        cli::McpAuthCommands::Status { server } => {
+            let server_config = config
+                .mcp
+                .get(server)
+                .ok_or_else(|| format!("MCP server `{server}` is not configured"))?;
+            let server_url = server_config
+                .server_url
+                .as_deref()
+                .ok_or_else(|| format!("MCP server `{server}` is not a remote HTTP server"))?;
+            match mcp_oauth_profile::load(&config_dir, backend, server, workspace, server_url)? {
+                Some(profile) => {
+                    println!("MCP OAuth credentials `{server}`: saved");
+                    println!("Issuer: {}", profile.issuer);
+                    println!("Expires (Unix): {}", profile.expires_at_unix);
+                    println!("Scopes: {}", profile.scopes.join(" "));
+                }
+                None => println!("MCP OAuth `{server}`: not connected"),
+            }
+            Ok(())
+        }
+        cli::McpAuthCommands::Disconnect { server } => {
+            mcp_oauth_profile::delete(&config_dir, backend, server, workspace)?;
+            println!("Removed MCP OAuth credentials for `{server}` in this workspace");
+            Ok(())
+        }
+    }
+}
+
+fn confirm_mcp_oauth_origin(origin: &str) -> Result<bool, String> {
+    use std::io::{BufRead, IsTerminal, Write};
+    if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
+        return Err("MCP OAuth host approval requires an interactive terminal".into());
+    }
+    println!("MCP OAuth will contact this origin during sign-in: {origin}");
+    print!("Allow this origin for this sign-in? [y/N] ");
+    std::io::stdout()
+        .flush()
+        .map_err(|error| format!("cannot display OAuth host approval: {error}"))?;
+    let mut answer = String::new();
+    std::io::stdin()
+        .lock()
+        .read_line(&mut answer)
+        .map_err(|error| format!("cannot read OAuth host approval: {error}"))?;
+    Ok(matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes"))
 }
 
 fn run_chatgpt_auth_command(

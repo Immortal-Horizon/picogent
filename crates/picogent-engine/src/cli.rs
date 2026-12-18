@@ -239,6 +239,11 @@ pub enum ScheduleCommands {
 
 #[derive(Subcommand, Debug, Clone)]
 pub enum McpCommands {
+    /// Connect, inspect, or disconnect OAuth credentials for a remote server
+    Auth {
+        #[command(subcommand)]
+        command: McpAuthCommands,
+    },
     /// Show configured MCP server health and exposed tools
     Status {
         /// Output format: table | json
@@ -309,6 +314,16 @@ pub enum McpCommands {
         #[arg(long)]
         local: bool,
     },
+}
+
+#[derive(Subcommand, Debug, Clone)]
+pub enum McpAuthCommands {
+    /// Authorize a configured remote MCP server
+    Connect { server: String },
+    /// Show whether this workspace has OAuth credentials for a server
+    Status { server: String },
+    /// Remove this workspace's OAuth credentials for a server
+    Disconnect { server: String },
 }
 
 #[derive(Subcommand, Debug, Clone)]
@@ -678,6 +693,24 @@ mod tests {
                 command: McpCommands::Disable { server, local: false }
             }) if server == "docs"
         ));
+    }
+
+    #[test]
+    fn mcp_oauth_commands_parse() {
+        for (verb, expected) in [("connect", 0), ("status", 1), ("disconnect", 2)] {
+            let parsed = Cli::try_parse_from(["picogent", "mcp", "auth", verb, "docs"]).unwrap();
+            let Some(Commands::Mcp { command: McpCommands::Auth { command } }) = parsed.command
+            else {
+                panic!("expected MCP auth command");
+            };
+            let (actual, server) = match command {
+                McpAuthCommands::Connect { server } => (0, server),
+                McpAuthCommands::Status { server } => (1, server),
+                McpAuthCommands::Disconnect { server } => (2, server),
+            };
+            assert_eq!(actual, expected);
+            assert_eq!(server, "docs");
+        }
     }
 
     #[test]

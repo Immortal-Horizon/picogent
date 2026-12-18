@@ -9191,6 +9191,24 @@ pub async fn require_per_user_daemon_for_chatgpt() -> Result<(), String> {
     Ok(())
 }
 
+/// Requires credentials and browser authorization to stay in a daemon owned
+/// by the current OS user, rather than the shared multi-user service.
+#[cfg(any(unix, windows))]
+pub async fn require_per_user_daemon_for_mcp_oauth() -> Result<(), String> {
+    ensure_running().await?;
+    let response = probe().await?;
+    if response.data.get("system_service").and_then(serde_json::Value::as_bool) == Some(true) {
+        return Err(
+            "remote MCP OAuth is disabled in shared system-daemon mode; use a per-user daemon"
+                .into(),
+        );
+    }
+    if response.status != "ok" {
+        return Err(format!("Picogent daemon health check failed: {}", response.status));
+    }
+    Ok(())
+}
+
 #[cfg(windows)]
 struct StandardHandleInheritance(Vec<(windows_sys::Win32::Foundation::HANDLE, u32)>);
 

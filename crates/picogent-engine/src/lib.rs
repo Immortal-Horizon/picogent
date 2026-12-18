@@ -40,6 +40,7 @@ pub mod daemon;
 pub mod egress_broker;
 pub mod identity;
 pub mod local_models;
+pub mod mcp_oauth;
 pub mod mcp_oauth_discovery;
 pub mod mcp_oauth_profile;
 #[cfg(target_os = "freebsd")]
