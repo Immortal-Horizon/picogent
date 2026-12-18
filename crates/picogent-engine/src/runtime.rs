@@ -435,6 +435,8 @@ impl Runtime {
         // ignore all five.
         let tools =
             Arc::new(neurust_tools::from_config_with_consent(&config, Some(consent), &identity));
+        tools
+            .register(ToolEdit::Add(Arc::new(crate::todo_tool::TodoTool::new(Arc::clone(&store)))));
         let command_tools = crate::command_tools::load(&config)?;
         let command_tool_names: Vec<&'static str> = command_tools
             .iter()

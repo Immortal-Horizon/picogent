@@ -62,6 +62,7 @@ pub use picogent_browser as browser;
 #[cfg(any(unix, test))]
 mod system_daemon;
 pub mod theme;
+mod todo_tool;
 // Worker broker adoption owns the inherited handles provisioned by the Windows launcher.
 #[cfg_attr(windows, allow(unsafe_code))]
 mod worker_broker;
