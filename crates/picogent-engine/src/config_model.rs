@@ -770,6 +770,12 @@ impl ConfigWalk {
             .map(|l| l.path.as_path())
     }
 
+    /// Whether a key is present in a specific config layer.
+    #[must_use]
+    pub fn contains_in(&self, area: ConfigArea, key: &str) -> bool {
+        self.layers.iter().any(|layer| layer.area == area && get_path(&layer.values, key).is_some())
+    }
+
     pub fn target_for(&self, area: ConfigArea) -> PathBuf {
         self.layers
             .iter()

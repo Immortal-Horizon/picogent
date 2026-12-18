@@ -8777,6 +8777,9 @@ pub async fn workspace_config_remove(
 ) -> Result<serde_json::Value, String> {
     let mut walk =
         crate::config_model::ConfigWalk::load_client(&crate::identity::identity(), workspace)?;
+    if !walk.contains_in(area, key) {
+        return Ok(serde_json::json!({"removed": false}));
+    }
     walk.remove(area, key).map_err(|error| error.to_string())?;
     activate_client_config(workspace).await
 }
@@ -8989,6 +8992,24 @@ pub async fn ensure_running() -> Result<(), String> {
             Err(_) => tokio::time::sleep(std::time::Duration::from_millis(50)).await,
         }
     }
+}
+
+/// Starts or connects to Picogent and refuses operations that would put a
+/// user's ChatGPT Plan credentials behind the shared system daemon.
+#[cfg(any(unix, windows))]
+pub async fn require_per_user_daemon_for_chatgpt() -> Result<(), String> {
+    ensure_running().await?;
+    let response = probe().await?;
+    if response.data.get("system_service").and_then(serde_json::Value::as_bool) == Some(true) {
+        return Err(
+            "ChatGPT Plan sign-in is disabled in shared system-daemon mode; use a per-user daemon"
+                .into(),
+        );
+    }
+    if response.status != "ok" {
+        return Err(format!("Picogent daemon health check failed: {}", response.status));
+    }
+    Ok(())
 }
 
 #[cfg(windows)]

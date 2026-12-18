@@ -105,6 +105,7 @@ impl ChatGptPlanProfile {
     #[must_use]
     pub fn can_use_chatgpt_plan(&self) -> bool {
         self.scopes.iter().any(|scope| scope == "chatgpt.tokens.use.direct")
+            && self.scopes.iter().any(|scope| scope == "resource.invoke")
     }
 }
 
@@ -336,7 +337,12 @@ mod tests {
             token_type: "Bearer".into(),
             expires_at_unix: 1_900_000_000,
             saved_at_unix: 1_800_000_000,
-            scopes: vec!["openid".into(), "profile".into(), "chatgpt.tokens.use.direct".into()],
+            scopes: vec![
+                "openid".into(),
+                "profile".into(),
+                "resource.invoke".into(),
+                "chatgpt.tokens.use.direct".into(),
+            ],
         }
     }
 
@@ -377,6 +383,8 @@ mod tests {
         profile.validate().unwrap();
         assert!(!profile.can_use_chatgpt_plan());
         profile.scopes.push("chatgpt.tokens.use.direct".into());
+        assert!(!profile.can_use_chatgpt_plan());
+        profile.scopes.push("resource.invoke".into());
         assert!(profile.can_use_chatgpt_plan());
     }
 

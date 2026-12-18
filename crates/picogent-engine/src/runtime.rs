@@ -1398,6 +1398,24 @@ async fn provider_registry(
     broker_required: bool,
 ) -> Result<Arc<Registry>, String> {
     let backend = config_walk.credential_backend;
+    let uses_chatgpt_plan = config_walk.uses_chatgpt_plan_auth("openai");
+    if uses_chatgpt_plan && broker_required {
+        return Err(
+            "ChatGPT Plan auth cannot run behind the shared system daemon; use a per-user daemon"
+                .into(),
+        );
+    }
+    let profile_config_dir = identity.paths().config_dir.clone();
+    let has_chatgpt_profile = if uses_chatgpt_plan {
+        let profile = crate::chatgpt_auth::load(&profile_config_dir, backend)?
+            .ok_or_else(|| "ChatGPT Plan is selected but no account is connected".to_string())?;
+        if !profile.can_use_chatgpt_plan() {
+            return Err("ChatGPT Plan is selected but direct plan use was not granted".into());
+        }
+        true
+    } else {
+        false
+    };
     let available_config = resolve_credentials(
         config.clone(),
         backend,
@@ -1409,11 +1427,12 @@ async fn provider_registry(
     .await?;
 
     let resolver: Option<neurust::provider::CredentialResolver> =
-        (backend == crate::credential_store::Backend::Keyring).then(|| {
+        (backend == crate::credential_store::Backend::Keyring || uses_chatgpt_plan).then(|| {
             let source_config = config.clone();
             let source_walk = config_walk.clone();
             let source_workspace = workspace.to_path_buf();
             let source_broker = broker.clone();
+            let source_profile_config_dir = profile_config_dir.clone();
             Arc::new(
                 move |provider_id: String| -> futures_util::future::BoxFuture<
                     'static,
@@ -1423,12 +1442,30 @@ async fn provider_registry(
                     let config_walk = source_walk.clone();
                     let workspace = source_workspace.clone();
                     let broker = source_broker.clone();
+                    let profile_config_dir = source_profile_config_dir.clone();
                     Box::pin(async move {
+                        if provider_id == "openai" && uses_chatgpt_plan {
+                            let profile = crate::chatgpt_oauth::load_usable_profile(
+                                &profile_config_dir,
+                                backend,
+                            )
+                            .await
+                            .map_err(|error| {
+                                neurust::Error::provider(provider_id.clone(), error)
+                            })?;
+                            return Ok(neurust::provider::ProviderCredentials {
+                                api_key: None,
+                                headers: Default::default(),
+                                oauth_access_token: Some(profile.access_token),
+                                request_profile:
+                                    neurust::provider::ProviderRequestProfile::ChatGptPlan,
+                            });
+                        }
                         let mut config = config;
                         config.provider.retain(|id, _| id == &provider_id);
                         let resolved = resolve_credentials(
                             config,
-                            crate::credential_store::Backend::Keyring,
+                            backend,
                             &config_walk,
                             &workspace,
                             broker.as_deref(),
@@ -1452,12 +1489,81 @@ async fn provider_registry(
             ) as neurust::provider::CredentialResolver
         });
 
-    Ok(Arc::new(Registry::build_with_credential_resolver(
-        &available_config,
+    let mut registry_config = available_config.clone();
+    if uses_chatgpt_plan {
+        configure_chatgpt_plan_provider(&mut registry_config)?;
+    }
+    let additional_available =
+        if has_chatgpt_profile { vec!["openai".to_owned()] } else { Vec::new() };
+    Ok(Arc::new(Registry::build_with_credential_resolver_and_available_providers(
+        &registry_config,
         Catalog::bundled(),
         identity,
         resolver,
+        &additional_available,
     )))
+}
+
+fn configure_chatgpt_plan_provider(config: &mut Config) -> Result<(), String> {
+    if config.is_provider_disabled("openai")
+        || config.provider.get("openai").is_some_and(|provider| provider.disabled)
+    {
+        return Err("ChatGPT Plan auth is selected, but the OpenAI provider is disabled".into());
+    }
+    let provider = config.provider.entry("openai".to_owned()).or_default();
+    provider.api = Some("responses".to_owned());
+    provider.base_url = Some("https://api.openai.com/v1".to_owned());
+    provider.api_key = None;
+    provider.headers.clear();
+    Ok(())
+}
+
+#[cfg(test)]
+mod chatgpt_provider_tests {
+    use super::{Catalog, Registry, configure_chatgpt_plan_provider};
+    use neurust::config::{Config, ModelOverride, ProviderConfig};
+
+    #[test]
+    fn chatgpt_auth_forces_fixed_responses_transport_and_drops_api_secrets() {
+        let mut config = Config::default();
+        config.provider.insert(
+            "openai".into(),
+            ProviderConfig {
+                api: Some("openai".into()),
+                api_key: Some("do-not-use-this-api-key".into()),
+                base_url: Some("https://custom.invalid/v1".into()),
+                headers: [("Authorization".into(), "custom-secret".into())].into(),
+                models: [("gpt-test".into(), ModelOverride::default())].into(),
+                ..Default::default()
+            },
+        );
+        configure_chatgpt_plan_provider(&mut config).unwrap();
+        let provider = config.provider("openai").unwrap();
+        assert_eq!(provider.api.as_deref(), Some("responses"));
+        assert_eq!(provider.base_url.as_deref(), Some("https://api.openai.com/v1"));
+        assert!(provider.api_key.is_none());
+        assert!(provider.headers.is_empty());
+        assert!(provider.models.contains_key("gpt-test"));
+        let registry = Registry::build_with_credential_resolver_and_available_providers(
+            &config,
+            &Catalog::bundled(),
+            &crate::identity::identity(),
+            None,
+            &["openai".to_owned()],
+        );
+        let client = registry.client("openai").unwrap();
+        assert_eq!(client.dialect, neurust::provider::Dialect::Responses);
+        assert_eq!(client.base_url, "https://api.openai.com/v1");
+    }
+
+    #[test]
+    fn disabled_openai_provider_cannot_be_reenabled_by_chatgpt_auth() {
+        let mut config = Config::default();
+        config
+            .provider
+            .insert("openai".into(), ProviderConfig { disabled: true, ..Default::default() });
+        assert!(configure_chatgpt_plan_provider(&mut config).unwrap_err().contains("disabled"));
+    }
 }
 
 #[cfg(test)]

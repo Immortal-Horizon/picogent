@@ -441,11 +441,26 @@ pub enum CredentialCommands {
     Backend { backend: CredentialBackend },
     /// Move provider secrets from config files into the selected keyring
     Migrate {},
+    /// Sign in to or disconnect from a ChatGPT Plan account
+    Chatgpt {
+        #[command(subcommand)]
+        command: ChatgptAuthCommands,
+    },
     /// Allow or deny scheduled use of a ChatGPT plan connection
     ChatgptBackgroundUsage {
         #[arg(value_enum)]
         action: ChatgptBackgroundUsageAction,
     },
+}
+
+#[derive(Subcommand, Debug, Clone)]
+pub enum ChatgptAuthCommands {
+    /// Sign in using the system browser
+    Connect {},
+    /// Show the saved ChatGPT account and granted plan scope
+    Status {},
+    /// Remove the saved ChatGPT account from this user profile
+    Disconnect {},
 }
 
 #[derive(clap::ValueEnum, Debug, Clone, Copy)]
@@ -606,6 +621,20 @@ mod tests {
                 }
             })
         ));
+
+        for (action, expected) in [
+            ("connect", ChatgptAuthCommands::Connect {}),
+            ("status", ChatgptAuthCommands::Status {}),
+            ("disconnect", ChatgptAuthCommands::Disconnect {}),
+        ] {
+            let parsed =
+                Cli::try_parse_from(["picogent", "credentials", "chatgpt", action]).unwrap();
+            assert!(matches!(
+                parsed.command,
+                Some(Commands::Credentials { command: CredentialCommands::Chatgpt { command } })
+                    if std::mem::discriminant(&command) == std::mem::discriminant(&expected)
+            ));
+        }
     }
 
     #[test]

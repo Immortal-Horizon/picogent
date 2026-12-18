@@ -534,6 +534,9 @@ pub fn dispatch(args: Cli) -> Result<(), String> {
                 tokio.block_on(daemon::credential_backend_set(backend))
             }
             cli::CredentialCommands::Migrate {} => tokio.block_on(daemon::credential_migrate(&cwd)),
+            cli::CredentialCommands::Chatgpt { command } => {
+                run_chatgpt_auth_command(command, &cwd, &tokio)
+            }
             cli::CredentialCommands::ChatgptBackgroundUsage { action } => {
                 let allow = matches!(action, cli::ChatgptBackgroundUsageAction::Allow);
                 if allow && !confirm_chatgpt_background_usage()? {
@@ -587,6 +590,71 @@ pub fn dispatch(args: Cli) -> Result<(), String> {
         }
         FrontEnd::Headless(_) => Err("headless command was not routed through the daemon".into()),
     }
+}
+
+fn run_chatgpt_auth_command(
+    command: &cli::ChatgptAuthCommands,
+    workspace: &std::path::Path,
+    tokio: &tokio::runtime::Runtime,
+) -> Result<(), String> {
+    use cli::ChatgptAuthCommands as AuthCommand;
+
+    let identity = identity::identity();
+    let config_dir = identity.paths().config_dir.clone();
+    let backend = credential_store::backend(&config_dir)?;
+    tokio.block_on(async {
+        daemon::require_per_user_daemon_for_chatgpt().await?;
+        match command {
+            AuthCommand::Connect {} => {
+                let profile = chatgpt_oauth::connect(&config_dir, backend).await?;
+                let key = "extensions.picogent.auth.openai";
+                if profile.can_use_chatgpt_plan() {
+                    daemon::workspace_config_set(
+                        workspace,
+                        config_model::ConfigArea::Global,
+                        key,
+                        serde_json::json!("chatgpt"),
+                    )
+                    .await?;
+                    println!("ChatGPT Plan account connected for {}", profile.email.as_deref().unwrap_or(&profile.subject));
+                } else {
+                    for area in [config_model::ConfigArea::Global, config_model::ConfigArea::Project] {
+                        daemon::workspace_config_remove(workspace, area, key).await?;
+                    }
+                    println!("ChatGPT account connected, but ChatGPT Plan use was not granted; provider use remains disabled");
+                }
+                Ok(())
+            }
+            AuthCommand::Status {} => {
+                let profile = chatgpt_auth::load(&config_dir, backend)?;
+                let Some(profile) = profile else {
+                    println!("ChatGPT account: not connected");
+                    return Ok(());
+                };
+                let active = config_model::ConfigWalk::load_client(&identity, workspace)?
+                    .uses_chatgpt_plan_auth("openai");
+                println!("ChatGPT account: {}", profile.email.as_deref().unwrap_or(&profile.subject));
+                println!("Plan authorization: {}", if profile.can_use_chatgpt_plan() { "granted" } else { "not granted" });
+                println!("Provider mode: {}", if active { "enabled" } else { "disabled" });
+                println!("Access token expiry (Unix): {}", profile.expires_at_unix);
+                Ok(())
+            }
+            AuthCommand::Disconnect {} => {
+                chatgpt_oauth::disconnect(&config_dir, backend).await?;
+                for area in [config_model::ConfigArea::Global, config_model::ConfigArea::Project] {
+                    daemon::workspace_config_remove(
+                        workspace,
+                        area,
+                        "extensions.picogent.auth.openai",
+                    )
+                    .await?;
+                }
+                println!("ChatGPT credentials removed from the configured local credential backend");
+                println!("Remote authorization was not revoked; remove Picogent from your OpenAI account settings if you want to revoke it");
+                Ok(())
+            }
+        }
+    })
 }
 
 fn confirm_chatgpt_background_usage() -> Result<bool, String> {
