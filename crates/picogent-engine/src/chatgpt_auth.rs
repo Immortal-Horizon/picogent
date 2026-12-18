@@ -10,6 +10,7 @@ use std::io::{Read, Write};
 use std::path::Path;
 
 const PROFILE_FILE: &str = "chatgpt-plan-auth.toml";
+const HOST_ID_FILE: &str = "chatgpt-plan-host.toml";
 const PROFILE_PROVIDER: &str = "openai-chatgpt-plan";
 const PROFILE_SCOPE: &str = "user";
 const PROFILE_FIELD: &str = "X-Picogent-ChatGPT-Plan-Profile";
@@ -21,6 +22,8 @@ const MAX_PROFILE_BYTES: u64 = 64 * 1024;
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ChatGptPlanProfile {
+    pub issuer: String,
+    pub ext_agent_host_id: String,
     pub client_id: String,
     pub subject: String,
     #[serde(default)]
@@ -30,22 +33,33 @@ pub struct ChatGptPlanProfile {
     pub refresh_token: Option<String>,
     #[serde(default)]
     pub id_token: Option<String>,
+    pub token_type: String,
     pub expires_at_unix: u64,
-    #[serde(default)]
+    pub saved_at_unix: u64,
     pub scopes: Vec<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HostIdentity {
+    ext_agent_host_id: String,
 }
 
 impl fmt::Debug for ChatGptPlanProfile {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("ChatGptPlanProfile")
+            .field("issuer", &self.issuer)
+            .field("ext_agent_host_id", &self.ext_agent_host_id)
             .field("client_id", &self.client_id)
             .field("subject", &self.subject)
             .field("email", &self.email)
             .field("access_token", &"[REDACTED]")
             .field("refresh_token", &self.refresh_token.as_ref().map(|_| "[REDACTED]"))
             .field("id_token", &self.id_token.as_ref().map(|_| "[REDACTED]"))
+            .field("token_type", &self.token_type)
             .field("expires_at_unix", &self.expires_at_unix)
+            .field("saved_at_unix", &self.saved_at_unix)
             .field("scopes", &self.scopes)
             .finish()
     }
@@ -54,19 +68,94 @@ impl fmt::Debug for ChatGptPlanProfile {
 impl ChatGptPlanProfile {
     fn validate(&self) -> Result<(), String> {
         for (name, value) in [
+            ("issuer", self.issuer.as_str()),
+            ("ext_agent_host_id", self.ext_agent_host_id.as_str()),
             ("client_id", self.client_id.as_str()),
             ("subject", self.subject.as_str()),
             ("access_token", self.access_token.as_str()),
+            ("token_type", self.token_type.as_str()),
         ] {
             if value.trim().is_empty() {
                 return Err(format!("ChatGPT Plan profile {name} must not be empty"));
             }
+        }
+        if self.issuer != "https://auth.openai.com" {
+            return Err("ChatGPT Plan profile has an unsupported issuer".into());
+        }
+        let host_uuid = self
+            .ext_agent_host_id
+            .strip_prefix("urn:uuid:")
+            .ok_or_else(|| "ChatGPT Plan profile has an invalid host identity".to_string())?;
+        uuid::Uuid::parse_str(host_uuid)
+            .map_err(|_| "ChatGPT Plan profile has an invalid host identity".to_string())?;
+        if self.client_id == "dynamic_agent_client" {
+            return Err("ChatGPT Plan profile must store the issued client_id".into());
+        }
+        if self.token_type != "Bearer" {
+            return Err("ChatGPT Plan profile has an unsupported token type".into());
+        }
+        if !self.scopes.iter().any(|scope| scope == "chatgpt.tokens.use.direct") {
+            return Err("ChatGPT Plan profile is missing the direct-use scope".into());
         }
         if self.scopes.len() > 32 || self.scopes.iter().any(|scope| scope.trim().is_empty()) {
             return Err("ChatGPT Plan profile has invalid scopes".into());
         }
         Ok(())
     }
+}
+
+/// Returns the persistent user-local OAuth host identifier, creating one on
+/// first use. It is stored separately from credentials so reconnecting does
+/// not register this installation as a new OAuth client host.
+pub fn host_id(config_dir: &Path) -> Result<String, String> {
+    let path = config_dir.join(HOST_ID_FILE);
+    match fs::symlink_metadata(&path) {
+        Ok(metadata) if !metadata.file_type().is_file() => {
+            return Err("ChatGPT Plan host identity must be a regular file".into());
+        }
+        Ok(_) => return read_host_id(&path),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(format!("cannot inspect ChatGPT Plan host identity: {error}")),
+    }
+
+    fs::create_dir_all(config_dir)
+        .map_err(|error| format!("cannot create user config directory: {error}"))?;
+    let value = HostIdentity { ext_agent_host_id: format!("urn:uuid:{}", uuid::Uuid::new_v4()) };
+    let serialized = toml::to_string_pretty(&value)
+        .map_err(|error| format!("cannot encode ChatGPT Plan host identity: {error}"))?;
+    let mut temporary = private_temp_file(config_dir, "ChatGPT Plan host identity")?;
+    temporary
+        .write_all(serialized.as_bytes())
+        .and_then(|()| temporary.as_file().sync_all())
+        .map_err(|error| format!("cannot write ChatGPT Plan host identity: {error}"))?;
+    match temporary.persist_noclobber(&path) {
+        Ok(_) => Ok(value.ext_agent_host_id),
+        Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => {
+            read_host_id(&path)
+        }
+        Err(error) => Err(format!("cannot activate ChatGPT Plan host identity: {}", error.error)),
+    }
+}
+
+fn read_host_id(path: &Path) -> Result<String, String> {
+    let file = fs::File::open(path)
+        .map_err(|error| format!("cannot read ChatGPT Plan host identity: {error}"))?;
+    let mut contents = String::new();
+    file.take(4097)
+        .read_to_string(&mut contents)
+        .map_err(|error| format!("cannot read ChatGPT Plan host identity: {error}"))?;
+    if contents.len() > 4096 {
+        return Err("ChatGPT Plan host identity exceeds the size limit".into());
+    }
+    let identity: HostIdentity = toml::from_str(&contents)
+        .map_err(|_| "ChatGPT Plan host identity is invalid".to_string())?;
+    let uuid_text = identity
+        .ext_agent_host_id
+        .strip_prefix("urn:uuid:")
+        .ok_or_else(|| "ChatGPT Plan host identity is invalid".to_string())?;
+    uuid::Uuid::parse_str(uuid_text)
+        .map_err(|_| "ChatGPT Plan host identity is invalid".to_string())?;
+    Ok(identity.ext_agent_host_id)
 }
 
 /// Loads the active profile. Keyring failures are returned without falling
@@ -90,7 +179,9 @@ pub fn load(
             if serialized.len() as u64 > MAX_PROFILE_BYTES {
                 return Err("ChatGPT Plan profile exceeds the 64 KiB limit".into());
             }
-            parse_profile(&serialized).map(Some)
+            let profile = parse_profile(&serialized)?;
+            verify_host_binding(config_dir, &profile)?;
+            Ok(Some(profile))
         }
     }
 }
@@ -102,6 +193,7 @@ pub fn save(
     profile: &ChatGptPlanProfile,
 ) -> Result<(), String> {
     profile.validate()?;
+    verify_host_binding(config_dir, profile)?;
     match backend {
         crate::credential_store::Backend::Config => save_config(config_dir, profile),
         crate::credential_store::Backend::Keyring => {
@@ -168,7 +260,9 @@ fn load_config(config_dir: &Path) -> Result<Option<ChatGptPlanProfile>, String> 
     }
     let serialized =
         std::str::from_utf8(&bytes).map_err(|_| "ChatGPT Plan profile must be UTF-8")?;
-    parse_profile(serialized).map(Some)
+    let profile = parse_profile(serialized)?;
+    verify_host_binding(config_dir, &profile)?;
+    Ok(Some(profile))
 }
 
 fn parse_profile(serialized: &str) -> Result<ChatGptPlanProfile, String> {
@@ -176,6 +270,13 @@ fn parse_profile(serialized: &str) -> Result<ChatGptPlanProfile, String> {
         toml::from_str(serialized).map_err(|_| "ChatGPT Plan profile is invalid".to_string())?;
     profile.validate()?;
     Ok(profile)
+}
+
+fn verify_host_binding(config_dir: &Path, profile: &ChatGptPlanProfile) -> Result<(), String> {
+    if host_id(config_dir)? != profile.ext_agent_host_id {
+        return Err("ChatGPT Plan profile belongs to a different host identity".into());
+    }
+    Ok(())
 }
 
 fn save_config(config_dir: &Path, profile: &ChatGptPlanProfile) -> Result<(), String> {
@@ -186,15 +287,7 @@ fn save_config(config_dir: &Path, profile: &ChatGptPlanProfile) -> Result<(), St
     if serialized.len() as u64 > MAX_PROFILE_BYTES {
         return Err("ChatGPT Plan profile exceeds the 64 KiB limit".into());
     }
-    let mut temporary = tempfile::NamedTempFile::new_in(config_dir)
-        .map_err(|error| format!("cannot stage ChatGPT Plan profile: {error}"))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        temporary.as_file().set_permissions(fs::Permissions::from_mode(0o600)).map_err(
-            |error| format!("cannot restrict ChatGPT Plan profile permissions: {error}"),
-        )?;
-    }
+    let mut temporary = private_temp_file(config_dir, "ChatGPT Plan profile")?;
     temporary
         .write_all(serialized.as_bytes())
         .and_then(|()| temporary.as_file().sync_all())
@@ -205,27 +298,50 @@ fn save_config(config_dir: &Path, profile: &ChatGptPlanProfile) -> Result<(), St
     Ok(())
 }
 
+fn private_temp_file(
+    config_dir: &Path,
+    description: &str,
+) -> Result<tempfile::NamedTempFile, String> {
+    let temporary = tempfile::NamedTempFile::new_in(config_dir)
+        .map_err(|error| format!("cannot stage {description}: {error}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        temporary
+            .as_file()
+            .set_permissions(fs::Permissions::from_mode(0o600))
+            .map_err(|error| format!("cannot restrict {description} permissions: {error}"))?;
+    }
+    Ok(temporary)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn sample_profile() -> ChatGptPlanProfile {
         ChatGptPlanProfile {
+            issuer: "https://auth.openai.com".into(),
+            ext_agent_host_id: "urn:uuid:123e4567-e89b-42d3-a456-426614174000".into(),
             client_id: "registered-client".into(),
             subject: "account-subject".into(),
             email: Some("person@example.test".into()),
             access_token: "access-secret-value".into(),
             refresh_token: Some("refresh-secret-value".into()),
             id_token: Some("id-secret-value".into()),
+            token_type: "Bearer".into(),
             expires_at_unix: 1_900_000_000,
-            scopes: vec!["openid".into(), "profile".into()],
+            saved_at_unix: 1_800_000_000,
+            scopes: vec!["openid".into(), "profile".into(), "chatgpt.tokens.use.direct".into()],
         }
     }
 
     #[test]
     fn config_backend_round_trips_private_profile_and_delete() {
         let dir = tempfile::tempdir().unwrap();
-        save(dir.path(), crate::credential_store::Backend::Config, &sample_profile()).unwrap();
+        let mut profile = sample_profile();
+        profile.ext_agent_host_id = host_id(dir.path()).unwrap();
+        save(dir.path(), crate::credential_store::Backend::Config, &profile).unwrap();
         let loaded = load(dir.path(), crate::credential_store::Backend::Config).unwrap().unwrap();
         assert_eq!(loaded.subject, "account-subject");
         assert_eq!(loaded.access_token, "access-secret-value");
@@ -248,6 +364,36 @@ mod tests {
             assert!(!debug.contains(secret));
         }
         assert!(debug.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn host_id_is_stable_and_separate_from_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = host_id(dir.path()).unwrap();
+        let second = host_id(dir.path()).unwrap();
+        assert_eq!(first, second);
+        assert!(first.starts_with("urn:uuid:"));
+        assert!(!dir.path().join(PROFILE_FILE).exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(dir.path().join(HOST_ID_FILE)).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+    }
+
+    #[test]
+    fn profile_must_match_the_persisted_host_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let _ = host_id(dir.path()).unwrap();
+        let profile = sample_profile();
+        assert!(
+            save(dir.path(), crate::credential_store::Backend::Config, &profile)
+                .unwrap_err()
+                .contains("different host identity")
+        );
     }
 
     #[test]
