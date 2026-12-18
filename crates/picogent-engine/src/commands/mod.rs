@@ -48,7 +48,9 @@ pub async fn run(runtime: &Runtime, args: Cli) -> Result<(), String> {
         Commands::Worktree { .. } => {
             Err("worktree creation requires the Picogent client process".into())
         }
-        Commands::Sessions { limit, format } => sessions::list(runtime, limit, format),
+        Commands::Sessions { limit, pinned, format } => {
+            sessions::list(runtime, limit, pinned, format)
+        }
         Commands::Search { query, limit, format } => {
             sessions::search(runtime, &query, limit, format)
         }

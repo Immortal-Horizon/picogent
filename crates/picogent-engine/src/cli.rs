@@ -75,6 +75,9 @@ pub enum Commands {
     Sessions {
         #[arg(long, default_value = "10")]
         limit: usize,
+        /// Show only pinned sessions
+        #[arg(long)]
+        pinned: bool,
         #[arg(long, default_value_t = Format::Table)]
         format: Format,
     },
@@ -1393,6 +1396,14 @@ mod tests {
                 .unwrap()
                 .command,
             Some(Commands::Pin { id, unpin: true }) if id == "ses_1"
+        ));
+    }
+
+    #[test]
+    fn sessions_command_parses_pinned_filter() {
+        assert!(matches!(
+            Cli::try_parse_from(["picogent", "sessions", "--pinned"]).unwrap().command,
+            Some(Commands::Sessions { pinned: true, .. })
         ));
     }
 }

@@ -6,9 +6,17 @@ use crate::runtime::Runtime;
 use serde_json::json;
 use std::path::Path;
 
-pub fn list(runtime: &Runtime, limit: usize, format: Format) -> Result<(), String> {
+pub fn list(
+    runtime: &Runtime,
+    limit: usize,
+    pinned_only: bool,
+    format: Format,
+) -> Result<(), String> {
     let project = runtime.project_id()?;
-    let sessions = runtime.store.sessions(&project, limit).map_err(|err| err.to_string())?;
+    let mut sessions = runtime.store.sessions(&project, limit).map_err(|err| err.to_string())?;
+    if pinned_only {
+        sessions.retain(|session| session.pinned);
+    }
     list_rows(&sessions, format)
 }
 

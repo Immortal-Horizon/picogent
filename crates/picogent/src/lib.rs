@@ -480,8 +480,11 @@ pub fn dispatch(args: Cli) -> Result<(), String> {
         }
         return Ok(());
     }
-    if let Some(cli::Commands::Sessions { limit, format }) = &args.command {
-        let sessions = tokio.block_on(daemon::sessions(&cwd, *limit))?;
+    if let Some(cli::Commands::Sessions { limit, pinned, format }) = &args.command {
+        let mut sessions = tokio.block_on(daemon::sessions(&cwd, *limit))?;
+        if *pinned {
+            sessions.retain(|session| session.pinned);
+        }
         return commands::sessions::list_rows(&sessions, *format);
     }
     if let Some(cli::Commands::Session { id, format }) = &args.command {
