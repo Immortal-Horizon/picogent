@@ -150,6 +150,72 @@ impl SessionClient {
         .await
     }
 
+    /// Renames this session and returns the daemon's updated session record.
+    pub async fn rename(&self, title: &str) -> Result<neurust_store::Session, String> {
+        let value = crate::daemon::mutate_session(
+            &self.workspace,
+            &self.session_id,
+            "rename",
+            serde_json::json!({"title": title}),
+        )
+        .await?;
+        serde_json::from_value(value).map_err(|error| format!("invalid renamed session: {error}"))
+    }
+
+    /// Forks this session, optionally through a specific transcript message.
+    pub async fn fork(&self, at: Option<&str>) -> Result<SessionClient, String> {
+        let value = crate::daemon::mutate_session(
+            &self.workspace,
+            &self.session_id,
+            "fork",
+            serde_json::json!({"at": at}),
+        )
+        .await?;
+        let fork: neurust_store::Session = serde_json::from_value(value)
+            .map_err(|error| format!("invalid forked session: {error}"))?;
+        Ok(SessionClient {
+            workspace: self.workspace.clone(),
+            mode: self.mode,
+            session_id: fork.id,
+        })
+    }
+
+    /// Selects a model for future turns in this session.
+    pub async fn set_model(&self, model: &str) -> Result<(), String> {
+        crate::daemon::mutate_session(
+            &self.workspace,
+            &self.session_id,
+            "switch_model",
+            serde_json::json!({"model": model}),
+        )
+        .await
+        .map(|_| ())
+    }
+
+    /// Selects an agent for future turns in this session.
+    pub async fn set_agent(&self, agent: &str) -> Result<(), String> {
+        crate::daemon::mutate_session(
+            &self.workspace,
+            &self.session_id,
+            "switch_agent",
+            serde_json::json!({"agent": agent}),
+        )
+        .await
+        .map(|_| ())
+    }
+
+    /// Deletes the session and its durable transcript.
+    pub async fn delete(self) -> Result<(), String> {
+        crate::daemon::mutate_session(
+            &self.workspace,
+            &self.session_id,
+            "delete",
+            serde_json::Value::Null,
+        )
+        .await
+        .map(|_| ())
+    }
+
     /// Follows durable session events after `cursor` until `on_update` returns false.
     pub async fn follow<F>(&self, cursor: i64, on_update: F) -> Result<i64, String>
     where

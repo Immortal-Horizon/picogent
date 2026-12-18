@@ -22,7 +22,8 @@ session.follow(0, |event, payload| {
 `WorkspaceClient::sessions_page` provides bounded session listing. A mutable
 `SessionClient` can change its durable permission mode for future turns, while
 `interrupt` cancels current work and `close` releases active resources but keeps
-the transcript available for later resume.
+the transcript available for later resume. Session handles also support
+rename, fork, model/agent selection, and explicit deletion.
 
 The `daemon` module also re-exports the lower-level operations for frontends
 that need less common RPCs or want to manage workspace routing themselves.
