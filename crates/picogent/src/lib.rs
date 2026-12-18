@@ -504,6 +504,20 @@ pub fn dispatch(args: Cli) -> Result<(), String> {
     if let Some(cli::Commands::Rename { id, title }) = &args.command {
         return tokio.block_on(commands::ops::rename_through_daemon(&cwd, id, title));
     }
+    if let Some(cli::Commands::Pin { id, unpin }) = &args.command {
+        let pinned = !unpin;
+        let result = tokio.block_on(daemon::mutate_session(
+            &cwd,
+            id,
+            "set_pinned",
+            serde_json::json!(pinned),
+        ))?;
+        if result.get("pinned").and_then(serde_json::Value::as_bool) != Some(pinned) {
+            return Err("daemon returned an invalid session pin result".into());
+        }
+        println!("{} session {id}", if pinned { "pinned" } else { "unpinned" });
+        return Ok(());
+    }
     if let Some(cli::Commands::Stats { days, all, format }) = &args.command {
         let report = tokio.block_on(daemon::usage_report(&cwd, *days as usize, *all))?;
         let report: commands::ops::UsageReport = serde_json::from_value(report)

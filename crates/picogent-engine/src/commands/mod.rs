@@ -61,6 +61,9 @@ pub async fn run(runtime: &Runtime, args: Cli) -> Result<(), String> {
         Commands::Revert { id, from } => ops::revert(runtime, &id, from.as_deref()).await,
         Commands::Undo { id } => ops::undo(runtime, &id).await,
         Commands::Rename { id, title } => ops::rename(runtime, &id, &title).await,
+        Commands::Pin { .. } => {
+            Err("session pinning requires the Picogent client daemon service".into())
+        }
         Commands::Stats { days, all, format } => ops::stats(runtime, days, all, format),
         Commands::Tasks { id } => ops::tasks(runtime, &id),
         Commands::Agent { command: None, id, list, format } => agents(runtime, id, list, format),

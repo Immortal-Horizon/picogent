@@ -134,6 +134,13 @@ pub enum Commands {
         /// New title
         title: String,
     },
+    /// Pin a session in workspace listings
+    Pin {
+        id: String,
+        /// Remove the session pin instead of adding it
+        #[arg(long)]
+        unpin: bool,
+    },
     /// Show token and cost usage
     Stats {
         /// Days back to include; 0 means everything
@@ -1372,6 +1379,20 @@ mod tests {
             .command,
             Some(Commands::Worktree { reference, path: Some(path), detach: true })
                 if reference == "feature/demo" && path == std::path::Path::new("../demo-worktree")
+        ));
+    }
+
+    #[test]
+    fn pin_command_parses_pin_and_unpin_forms() {
+        assert!(matches!(
+            Cli::try_parse_from(["picogent", "pin", "ses_1"]).unwrap().command,
+            Some(Commands::Pin { id, unpin: false }) if id == "ses_1"
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["picogent", "pin", "ses_1", "--unpin"])
+                .unwrap()
+                .command,
+            Some(Commands::Pin { id, unpin: true }) if id == "ses_1"
         ));
     }
 }
