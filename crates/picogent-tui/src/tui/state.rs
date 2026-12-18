@@ -6116,6 +6116,56 @@ impl App {
 
     /// `/models [query]` — search the catalog, or refresh it on explicit request.
     fn models(&mut self, runtime: &UiRuntime, tokio: &tokio::runtime::Handle, query: &str) {
+        if let Some(chatgpt_query) = query.trim().strip_prefix("chatgpt")
+            && (chatgpt_query.is_empty() || chatgpt_query.starts_with(char::is_whitespace))
+        {
+            let filter = chatgpt_query.trim();
+            let current = self.open_session().and_then(|session| session.model_ref.as_deref());
+            match tokio.block_on(crate::daemon::workspace_chatgpt_models(&runtime.cwd)) {
+                Ok(models) => {
+                    let mut text = String::new();
+                    let mut shown = 0;
+                    for model in models.iter().filter(|model| {
+                        filter.is_empty()
+                            || model.slug.to_lowercase().contains(&filter.to_lowercase())
+                            || model.name.as_deref().is_some_and(|name| {
+                                name.to_lowercase().contains(&filter.to_lowercase())
+                            })
+                    }) {
+                        let reference = format!("openai/{}", model.slug);
+                        let marker = if Some(reference.as_str()) == current { "*" } else { " " };
+                        let label = model
+                            .name
+                            .as_deref()
+                            .filter(|name| !name.trim().is_empty() && *name != model.slug)
+                            .map(|name| format!(" · {}", Self::mcp_status_text(name, 128)))
+                            .unwrap_or_default();
+                        writeln!(
+                            text,
+                            "{marker} {reference}{}",
+                            Self::mcp_status_text(&label, 200)
+                        )
+                        .ok();
+                        shown += 1;
+                    }
+                    if text.is_empty() {
+                        text.push_str(if models.is_empty() {
+                            "No ChatGPT Plan models are available to this account."
+                        } else {
+                            "No account models matched that filter."
+                        });
+                    } else {
+                        text = format!("{shown} account model(s)\n{text}");
+                        text.push_str("\n/model openai/<slug> to switch this session");
+                    }
+                    self.push_row(Row::Notice { text });
+                }
+                Err(error) => self.push_row(Row::Notice {
+                    text: format!("could not list ChatGPT account models: {error}"),
+                }),
+            }
+            return;
+        }
         if let Some(local_query) = query.trim().strip_prefix("local")
             && (local_query.is_empty() || local_query.starts_with(char::is_whitespace))
         {
@@ -6244,6 +6294,7 @@ impl App {
         text.push_str("\n/model <provider/model> to switch");
         text.push_str("\n/models refresh to fetch the latest public catalog");
         text.push_str("\n/models local [provider-id] to query configured local endpoints");
+        text.push_str("\n/models chatgpt [query] to list account models (per-user daemon only)");
         self.push_row(Row::Notice { text });
     }
 

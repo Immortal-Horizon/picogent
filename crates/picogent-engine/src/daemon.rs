@@ -2688,6 +2688,18 @@ where
                     Err(error) => ("error", serde_json::json!({"error": error})),
                 }
             }
+            "workspace.chatgpt_models" => {
+                let result = match (request.workspace.as_deref(), request.mode.as_deref()) {
+                    (Some(workspace), Some(mode)) => {
+                        workspace_chatgpt_models_in_daemon(&state, workspace, mode).await
+                    }
+                    _ => Err("workspace.chatgpt_models requires workspace and mode".to_string()),
+                };
+                match result {
+                    Ok(data) => ("ok", data),
+                    Err(error) => ("error", serde_json::json!({"error": error})),
+                }
+            }
             "workspace.reload" => {
                 let result = match (request.workspace.as_deref(), request.mode.as_deref()) {
                     (Some(workspace), Some(mode)) => state.runtime(workspace, mode).await,
@@ -4640,6 +4652,50 @@ async fn workspace_local_models_in_daemon(
         .structured
         .clone();
     crate::local_models::discover(&config, provider).await
+}
+
+async fn workspace_chatgpt_models_in_daemon(
+    state: &DaemonState,
+    workspace: &str,
+    mode: &str,
+) -> Result<serde_json::Value, String> {
+    require_per_user_chatgpt_model_service(state.owner_uid)?;
+    let runtime = state.runtime(workspace, mode).await?;
+    let config_walk = runtime
+        .config_walk
+        .lock()
+        .map_err(|_| "workspace config is unavailable".to_string())?
+        .clone();
+    if !config_walk.uses_chatgpt_plan_auth("openai") {
+        return Err("ChatGPT Plan authentication is not enabled for this workspace".into());
+    }
+    let config_dir = runtime.identity.paths().config_dir.clone();
+    let backend = crate::credential_store::backend(&config_dir)?;
+    let models = crate::chatgpt_oauth::list_models(&config_dir, backend).await?;
+    serde_json::to_value(models).map_err(|error| error.to_string())
+}
+
+fn require_per_user_chatgpt_model_service(owner_uid: Option<u32>) -> Result<(), String> {
+    if owner_uid.is_some() {
+        Err("ChatGPT Plan model discovery is unavailable in shared system-daemon mode".into())
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod chatgpt_model_service_tests {
+    use super::require_per_user_chatgpt_model_service;
+
+    #[test]
+    fn only_per_user_daemons_may_access_account_model_listing() {
+        assert!(require_per_user_chatgpt_model_service(None).is_ok());
+        assert!(
+            require_per_user_chatgpt_model_service(Some(1000))
+                .unwrap_err()
+                .contains("shared system-daemon")
+        );
+    }
 }
 
 async fn workspace_mcp_reconnect_in_daemon(
@@ -9541,6 +9597,25 @@ pub async fn workspace_local_models(
     )
     .await?;
     successful_data(response, "workspace.local_models")
+}
+
+/// Lists account-specific ChatGPT models through a per-user daemon.
+pub async fn workspace_chatgpt_models(
+    workspace: &std::path::Path,
+) -> Result<Vec<crate::chatgpt_oauth::ChatGptModel>, String> {
+    let response = request(
+        "workspace.chatgpt_models",
+        Some(&workspace.to_string_lossy()),
+        Some("terminal"),
+        None,
+        None,
+        None,
+        serde_json::Value::Null,
+    )
+    .await?;
+    let data = successful_data(response, "workspace.chatgpt_models")?;
+    serde_json::from_value(data)
+        .map_err(|error| format!("daemon returned an invalid ChatGPT model list: {error}"))
 }
 
 /// Reports MCP connections and permission rules for one workspace session.

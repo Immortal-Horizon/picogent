@@ -71,7 +71,7 @@ struct Callback {
     error: Option<String>,
 }
 
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize, serde::Serialize, PartialEq, Eq)]
 pub struct ChatGptModel {
     pub slug: String,
     #[serde(default)]
