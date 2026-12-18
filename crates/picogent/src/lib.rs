@@ -1944,4 +1944,46 @@ mod agent_profile_tests {
         assert!(worktree_slug(&"x".repeat(200)).len() <= 64);
         assert!(!worktree_slug("feature/demo").contains('/'));
     }
+
+    #[test]
+    fn worktree_creation_checks_out_reference_and_refuses_existing_destination() {
+        let temp = tempfile::tempdir().expect("temporary directory");
+        let repository = temp.path().join("repo");
+        let destination = temp.path().join("repo-worktree");
+        std::fs::create_dir(&repository).expect("repository directory");
+        run_git(&repository, &["init", "-b", "main"]);
+        run_git(&repository, &["config", "user.name", "Picogent Test"]);
+        run_git(&repository, &["config", "user.email", "picogent@example.invalid"]);
+        std::fs::write(repository.join("README.md"), "worktree fixture\n").expect("fixture file");
+        run_git(&repository, &["add", "README.md"]);
+        run_git(&repository, &["commit", "-m", "initial"]);
+        run_git(&repository, &["branch", "feature/worktree"]);
+
+        super::create_worktree(&repository, "feature/worktree", Some(&destination), false)
+            .expect("branch worktree should be created");
+        assert_eq!(
+            std::fs::read_to_string(destination.join("README.md"))
+                .expect("checked out file")
+                .replace("\r\n", "\n"),
+            "worktree fixture\n"
+        );
+        let error =
+            super::create_worktree(&repository, "feature/worktree", Some(&destination), false)
+                .expect_err("existing destinations must be refused");
+        assert!(error.contains("already exists"));
+    }
+
+    fn run_git(repository: &std::path::Path, args: &[&str]) {
+        let output = std::process::Command::new("git")
+            .arg("-C")
+            .arg(repository)
+            .args(args)
+            .output()
+            .expect("git executable");
+        assert!(
+            output.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
 }
