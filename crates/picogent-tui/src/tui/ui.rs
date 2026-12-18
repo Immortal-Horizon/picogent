@@ -2072,7 +2072,7 @@ pub fn palette_entries() -> Vec<(&'static str, &'static str)> {
         ("/tasks", "manage persistent coding tasks for this session"),
         ("/schedule", "inspect scheduled AI tasks or reload tasks.toml"),
         ("/extensions", "list bundles or enable/disable a bundle resource category"),
-        ("/delegations", "inspect subagent sessions and their latest results"),
+        ("/delegations", "inspect subagent results or stop a delegated session"),
         (
             "/implement",
             "approve the saved plan and send its remaining steps to the implementation agent",

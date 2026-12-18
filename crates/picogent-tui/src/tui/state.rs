@@ -3415,7 +3415,15 @@ impl App {
                     return;
                 }
             };
-        if child_id.is_empty() {
+        let stop = child_id.strip_prefix("stop ").map(str::trim);
+        let target_id = stop.unwrap_or(child_id).trim();
+        if child_id == "stop" || stop.is_some_and(str::is_empty) {
+            self.push_row(Row::Notice {
+                text: "usage: /delegations stop <child-session-id>".into(),
+            });
+            return;
+        }
+        if target_id.is_empty() {
             if children.is_empty() {
                 self.push_row(Row::Notice {
                     text: "this session has not delegated to any subagents".into(),
@@ -3437,19 +3445,41 @@ impl App {
             lines.push(
                 "Pass a listed child session ID to inspect its latest assistant result.".into(),
             );
+            lines.push("Use /delegations stop <child-session-id> to interrupt a child.".into());
             self.push_row(Row::Notice { text: lines.join("\n") });
             return;
         }
-        if !children.iter().any(|child| child.id == child_id) {
+        if !children.iter().any(|child| child.id == target_id) {
             self.push_row(Row::Notice {
                 text: format!(
                     "session `{}` is not a delegation of this session",
-                    single_line_detail(child_id, 80)
+                    single_line_detail(target_id, 80)
                 ),
             });
             return;
         }
-        match tokio.block_on(crate::daemon::session_transcript(&runtime.cwd, child_id, 100)) {
+        if stop.is_some() {
+            match tokio.block_on(crate::daemon::interrupt_session(
+                &runtime.cwd,
+                "terminal",
+                target_id,
+            )) {
+                Ok(()) => self.push_row(Row::Notice {
+                    text: format!(
+                        "interrupt requested for delegated session `{}`",
+                        single_line_detail(target_id, 80)
+                    ),
+                }),
+                Err(error) => self.push_row(Row::Notice {
+                    text: format!(
+                        "could not interrupt delegated session: {}",
+                        single_line_detail(&error, 512)
+                    ),
+                }),
+            }
+            return;
+        }
+        match tokio.block_on(crate::daemon::session_transcript(&runtime.cwd, target_id, 100)) {
             Ok(transcript) => {
                 let result = last_assistant_text(&transcript)
                     .map(|text| single_line_detail(&text, 3000))
@@ -3457,7 +3487,7 @@ impl App {
                 self.push_row(Row::Notice {
                     text: format!(
                         "latest result from {}:\n{result}",
-                        single_line_detail(child_id, 80)
+                        single_line_detail(target_id, 80)
                     ),
                 });
             }
