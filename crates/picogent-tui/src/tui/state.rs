@@ -1963,6 +1963,34 @@ mod task_run_link_tests {
 }
 
 #[cfg(test)]
+mod coding_task_detail_tests {
+    use super::coding_task_detail;
+    use picogent_client::coding_tasks::{Task, TaskRun, TaskRunOutcome};
+
+    #[test]
+    fn detail_includes_dependencies_and_linked_run_messages() {
+        let text = coding_task_detail(&Task {
+            id: 4,
+            text: "fix parser".into(),
+            complete: false,
+            depends_on: vec![1, 2],
+            last_run: Some(TaskRun {
+                submission_id: "sub_4".into(),
+                outcome: TaskRunOutcome::NeedsReview,
+                user_message_id: Some("msg_user".into()),
+                assistant_message_ids: vec!["msg_a".into(), "msg_b".into()],
+            }),
+        });
+
+        assert!(text.contains("task #4 · open"));
+        assert!(text.contains("depends on: 1, 2"));
+        assert!(text.contains("last run: NeedsReview"));
+        assert!(text.contains("submission: sub_4"));
+        assert!(text.contains("assistant messages: msg_a, msg_b"));
+    }
+}
+
+#[cfg(test)]
 mod session_export_target_tests {
     use super::session_export_target;
     use std::path::Path;
@@ -3314,6 +3342,18 @@ impl App {
             self.submit(runtime, tokio);
             return;
         }
+        if action == "show" {
+            let Ok(id) = detail.parse::<u64>() else {
+                self.push_row(Row::Notice { text: "usage: /tasks show <id>".into() });
+                return;
+            };
+            let Some(task) = tasks.tasks.iter().find(|task| task.id == id) else {
+                self.push_row(Row::Notice { text: format!("task {id} does not exist") });
+                return;
+            };
+            self.push_row(Row::Notice { text: coding_task_detail(task) });
+            return;
+        }
         let result = match action {
             "" | "list" => Ok(None),
             "add" => {
@@ -3361,7 +3401,7 @@ impl App {
             },
             _ => {
                 self.push_row(Row::Notice {
-                    text: "usage: /tasks [list|add|run|done|reopen|remove]".into(),
+                    text: "usage: /tasks [list|show|add|run|done|reopen|remove]".into(),
                 });
                 return;
             }
@@ -8486,6 +8526,32 @@ fn coding_task_prompt(id: u64, text: &str) -> String {
     format!(
         "Work on coding task #{id}: {text}\n\nUse the session context and project instructions. Report what changed and what you verified."
     )
+}
+
+fn coding_task_detail(task: &picogent_client::coding_tasks::Task) -> String {
+    let status = if task.complete { "complete" } else { "open" };
+    let dependencies = if task.depends_on.is_empty() {
+        "none".to_owned()
+    } else {
+        task.depends_on.iter().map(u64::to_string).collect::<Vec<_>>().join(", ")
+    };
+    let mut detail =
+        format!("task #{} · {status}\n{}\ndepends on: {dependencies}", task.id, task.text);
+    if let Some(run) = &task.last_run {
+        let user_message = run.user_message_id.as_deref().unwrap_or("pending");
+        let assistant_messages = if run.assistant_message_ids.is_empty() {
+            "none".to_owned()
+        } else {
+            run.assistant_message_ids.join(", ")
+        };
+        detail.push_str(&format!(
+            "\nlast run: {:?}\nsubmission: {}\nuser message: {}\nassistant messages: {}",
+            run.outcome, run.submission_id, user_message, assistant_messages
+        ));
+    } else {
+        detail.push_str("\nlast run: none");
+    }
+    detail
 }
 
 fn task_run_message_ids(
