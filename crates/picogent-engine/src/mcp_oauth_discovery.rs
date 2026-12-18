@@ -94,8 +94,18 @@ pub fn origin_for_confirmation(url: &Url) -> Result<String, String> {
 pub async fn fetch_json<T: DeserializeOwned>(
     start_url: Url,
     approvals: &mut HostApprovals,
-    mut confirm: impl FnMut(&str) -> Result<bool, String>,
+    confirm: impl FnMut(&str) -> Result<bool, String>,
 ) -> Result<T, String> {
+    fetch_json_optional(start_url, approvals, confirm)
+        .await?
+        .ok_or_else(|| "OAuth discovery endpoint returned HTTP 404".into())
+}
+
+async fn fetch_json_optional<T: DeserializeOwned>(
+    start_url: Url,
+    approvals: &mut HostApprovals,
+    mut confirm: impl FnMut(&str) -> Result<bool, String>,
+) -> Result<Option<T>, String> {
     let client = discovery_http_client()?;
     let mut current = start_url;
     for redirect_count in 0..=MAX_DISCOVERY_REDIRECTS {
@@ -125,6 +135,9 @@ pub async fn fetch_json<T: DeserializeOwned>(
             current = next;
             continue;
         }
+        if response.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
         if !response.status().is_success() {
             return Err(format!("OAuth discovery returned HTTP {}", response.status()));
         }
@@ -142,10 +155,48 @@ pub async fn fetch_json<T: DeserializeOwned>(
             }
             body.extend_from_slice(&chunk);
         }
-        return serde_json::from_slice(&body)
-            .map_err(|_| "OAuth discovery document was invalid JSON".to_string());
+        let value = serde_json::from_slice(&body)
+            .map_err(|_| "OAuth discovery document was invalid JSON".to_string())?;
+        return Ok(Some(value));
     }
     Err("OAuth discovery exceeded the redirect limit".into())
+}
+
+/// Discovers and validates the configured remote MCP resource's OAuth metadata.
+/// A 404 advances to the next standardized well-known URL; other failures stop
+/// the flow so an approval refusal or server error cannot be hidden.
+pub async fn discover_protected_resource(
+    resource: &str,
+    approvals: &mut HostApprovals,
+    mut confirm: impl FnMut(&str) -> Result<bool, String>,
+) -> Result<ProtectedResourceMetadata, String> {
+    for url in protected_resource_metadata_urls(resource)? {
+        if let Some(metadata) =
+            fetch_json_optional::<ProtectedResourceMetadata>(url, approvals, &mut confirm).await?
+        {
+            metadata.validate_for(resource)?;
+            return Ok(metadata);
+        }
+    }
+    Err("remote MCP server did not publish OAuth protected-resource metadata".into())
+}
+
+/// Discovers and validates an authorization server for a previously validated
+/// protected resource. RFC 8414 is tried before the OpenID Connect variants.
+pub async fn discover_authorization_server(
+    issuer: &str,
+    approvals: &mut HostApprovals,
+    mut confirm: impl FnMut(&str) -> Result<bool, String>,
+) -> Result<AuthorizationServerMetadata, String> {
+    for url in authorization_server_metadata_urls(issuer)? {
+        if let Some(metadata) =
+            fetch_json_optional::<AuthorizationServerMetadata>(url, approvals, &mut confirm).await?
+        {
+            metadata.validate_for(issuer)?;
+            return Ok(metadata);
+        }
+    }
+    Err("authorization server did not publish supported OAuth metadata".into())
 }
 
 /// Creates an HTTP client that does not follow redirects behind the approval
@@ -308,6 +359,31 @@ mod tests {
         let mut request = [0_u8; 4096];
         let _ = stream.read(&mut request).await.unwrap();
         stream.write_all(response.as_bytes()).await.unwrap();
+    }
+
+    async fn serve_resource_metadata_fallback(listener: TcpListener, resource: String) {
+        for (status, body) in [
+            ("404 Not Found", String::new()),
+            (
+                "200 OK",
+                serde_json::json!({
+                    "resource": resource,
+                    "authorization_servers": ["https://auth.example.test"],
+                    "scopes_supported": ["mcp:tools"],
+                    "resource_name": "test server"
+                })
+                .to_string(),
+            ),
+        ] {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = [0_u8; 4096];
+            let _ = stream.read(&mut request).await.unwrap();
+            let response = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(response.as_bytes()).await.unwrap();
+        }
     }
 
     #[test]
@@ -495,5 +571,25 @@ mod tests {
             fetch_json(start, &mut approvals, |_| Ok(false)).await;
         assert!(result.is_err());
         assert!(tokio::time::timeout(Duration::from_millis(20), listener.accept()).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn protected_resource_discovery_uses_origin_fallback_after_404() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let resource = format!("http://{addr}/mcp");
+        let server = tokio::spawn(serve_resource_metadata_fallback(listener, resource.clone()));
+        let mut approvals = HostApprovals::default();
+        let mut prompts = Vec::new();
+        let metadata = discover_protected_resource(&resource, &mut approvals, |origin| {
+            prompts.push(origin.to_owned());
+            Ok(true)
+        })
+        .await
+        .unwrap();
+        server.await.unwrap();
+        assert_eq!(metadata.resource, resource);
+        assert_eq!(metadata.authorization_servers, ["https://auth.example.test"]);
+        assert_eq!(prompts, [format!("http://{addr}")]);
     }
 }
