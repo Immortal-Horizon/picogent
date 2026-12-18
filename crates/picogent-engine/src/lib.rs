@@ -14,6 +14,7 @@
 mod agent_profiles;
 mod browser_tool;
 pub use browser_tool::BrowserTool;
+pub mod chatgpt_auth;
 #[doc(hidden)]
 pub mod checkpoint_worker;
 pub mod checkpoints;
