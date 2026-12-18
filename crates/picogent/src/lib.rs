@@ -230,6 +230,18 @@ pub fn dispatch(args: Cli) -> Result<(), String> {
 
     let front_end = args.front_end();
     let cwd = args.cwd()?;
+    if let Some(cli::Commands::Models { query, refresh, source, provider, format }) = &args.command
+    {
+        return run_model_discovery(
+            &tokio,
+            &cwd,
+            &query.join(" "),
+            *refresh,
+            *source,
+            provider.as_deref(),
+            *format,
+        );
+    }
     if let Some(cli::Commands::Mcp { command }) = &args.command {
         match command {
             cli::McpCommands::Auth { command } => {
@@ -660,6 +672,173 @@ pub fn dispatch(args: Cli) -> Result<(), String> {
         }
         FrontEnd::Headless(_) => Err("headless command was not routed through the daemon".into()),
     }
+}
+
+fn run_model_discovery(
+    tokio: &tokio::runtime::Runtime,
+    workspace: &std::path::Path,
+    query: &str,
+    refresh: bool,
+    source: cli::ModelSource,
+    provider: Option<&str>,
+    format: cli::DoctorFormat,
+) -> Result<(), String> {
+    if refresh && !matches!(source, cli::ModelSource::Catalog) {
+        return Err("--refresh is only supported for the public catalog source".into());
+    }
+    let terms = query_terms(query);
+    let (records, heading) = match source {
+        cli::ModelSource::Catalog => {
+            let catalog = if refresh {
+                let response = tokio.block_on(daemon::workspace_catalog_refresh(workspace))?;
+                serde_json::from_value::<neurust::catalog::Catalog>(response["catalog"].clone())
+                    .map_err(|error| format!("daemon returned an invalid model catalog: {error}"))?
+            } else {
+                let cache_dir = picogent_engine::identity::identity().paths().cache_dir.clone();
+                neurust::catalog::Catalog::load_cached(&cache_dir, 86_400)
+            };
+            let records = catalog
+                .all_models()
+                .into_iter()
+                .filter(|(entry, _)| provider.is_none_or(|id| entry.id == id))
+                .filter_map(|(entry, model)| {
+                    let mut fields =
+                        vec![entry.id.as_str(), entry.name.as_str(), model.id.as_str()];
+                    fields.push(model.name.as_str());
+                    if model.tools {
+                        fields.push("tools");
+                    }
+                    if model.reasoning {
+                        fields.push("reasoning");
+                    }
+                    if model.attachment {
+                        fields.push("images");
+                    }
+                    if !matches_terms(&fields, &terms) {
+                        return None;
+                    }
+                    Some(serde_json::json!({
+                        "id": format!("{}/{}", entry.id, model.id),
+                        "provider": entry.id,
+                        "model": model.id,
+                        "name": model.name,
+                        "tools": model.tools,
+                        "reasoning": model.reasoning,
+                        "images": model.attachment,
+                        "context": model.limit.and_then(|limit| limit.ctx),
+                    }))
+                })
+                .collect::<Vec<_>>();
+            (records, format!("public catalog {}", catalog.generated))
+        }
+        cli::ModelSource::Local => {
+            let result = tokio.block_on(daemon::workspace_local_models(workspace, provider))?;
+            let records = result
+                .get("providers")
+                .and_then(serde_json::Value::as_array)
+                .into_iter()
+                .flatten()
+                .flat_map(|entry| {
+                    let provider_id =
+                        entry.get("id").and_then(serde_json::Value::as_str).unwrap_or("unknown");
+                    if let Some(error) = entry.get("error").and_then(serde_json::Value::as_str) {
+                        return if matches_terms(&[provider_id, error], &terms) {
+                            vec![serde_json::json!({"provider": provider_id, "error": error})]
+                        } else {
+                            Vec::new()
+                        };
+                    }
+                    entry
+                        .get("models")
+                        .and_then(serde_json::Value::as_array)
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|model| model.as_str())
+                        .filter(|model| matches_terms(&[provider_id, model], &terms))
+                        .map(|model| {
+                            serde_json::json!({
+                                "id": format!("{provider_id}/{model}"),
+                                "provider": provider_id,
+                                "model": model,
+                            })
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .collect::<Vec<_>>();
+            (records, "configured local providers".to_string())
+        }
+        cli::ModelSource::Chatgpt => {
+            let models = tokio.block_on(daemon::workspace_chatgpt_models(workspace))?;
+            let records = models
+                .into_iter()
+                .filter(|model| matches_terms(&[model.slug.as_str(), model.name.as_str()], &terms))
+                .map(|model| {
+                    serde_json::json!({
+                        "id": format!("openai/{}", model.slug),
+                        "provider": "openai",
+                        "model": model.slug,
+                        "name": model.name,
+                    })
+                })
+                .collect::<Vec<_>>();
+            (records, "ChatGPT account models".to_string())
+        }
+    };
+
+    if matches!(format, cli::DoctorFormat::Json) {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&records)
+                .map_err(|error| format!("cannot encode model list: {error}"))?
+        );
+        return Ok(());
+    }
+    println!("{} model(s) · {heading}", records.len());
+    for record in records.iter().take(50) {
+        let id = record.get("id").and_then(serde_json::Value::as_str).unwrap_or("?");
+        if let Some(error) = record.get("error").and_then(serde_json::Value::as_str) {
+            println!("{id}: {error}");
+            continue;
+        }
+        let mut details = Vec::new();
+        if record.get("tools").and_then(serde_json::Value::as_bool) == Some(true) {
+            details.push("tools");
+        }
+        if record.get("reasoning").and_then(serde_json::Value::as_bool) == Some(true) {
+            details.push("reasoning");
+        }
+        if record.get("images").and_then(serde_json::Value::as_bool) == Some(true) {
+            details.push("images");
+        }
+        let name = record.get("name").and_then(serde_json::Value::as_str).unwrap_or("");
+        let context = record
+            .get("context")
+            .and_then(serde_json::Value::as_u64)
+            .map(|value| format!("{}K context", value / 1024));
+        if !name.is_empty() && name != id.rsplit('/').next().unwrap_or(id) {
+            details.push(name);
+        }
+        if let Some(context) = context.as_deref() {
+            details.push(context);
+        }
+        if details.is_empty() {
+            println!("{id}");
+        } else {
+            println!("{id} · {}", details.join(", "));
+        }
+    }
+    if records.len() > 50 {
+        println!("… and {} more; refine the query", records.len() - 50);
+    }
+    Ok(())
+}
+
+fn query_terms(query: &str) -> Vec<String> {
+    query.split_whitespace().map(|term| term.to_lowercase()).collect()
+}
+
+fn matches_terms(fields: &[&str], terms: &[String]) -> bool {
+    terms.iter().all(|term| fields.iter().any(|field| field.to_lowercase().contains(term)))
 }
 
 fn run_mcp_oauth_command(
@@ -1159,7 +1338,8 @@ fn extension_store(workspace: &std::path::Path, local: bool) -> Result<std::path
 #[cfg(test)]
 mod agent_profile_tests {
     use super::{
-        agent_profile_updates, agent_profile_value, mcp_status_text, require_configured_agent,
+        agent_profile_updates, agent_profile_value, matches_terms, mcp_status_text, query_terms,
+        require_configured_agent,
     };
     use crate::cli::AgentProfileMode;
     use serde_json::json;
@@ -1264,5 +1444,12 @@ mod agent_profile_tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn model_queries_match_all_terms_case_insensitively() {
+        let terms = query_terms("TOOLS images");
+        assert!(matches_terms(&["provider", "model", "tools", "images"], &terms));
+        assert!(!matches_terms(&["provider", "model", "tools"], &terms));
     }
 }

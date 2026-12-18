@@ -149,6 +149,23 @@ pub enum Commands {
         #[arg(long, value_enum, default_value_t = AgentFormat::Auto)]
         format: AgentFormat,
     },
+    /// Discover and search provider models
+    Models {
+        /// Search terms matched against provider, model id, name, or capabilities
+        query: Vec<String>,
+        /// Refresh the public models.dev catalog before searching
+        #[arg(long)]
+        refresh: bool,
+        /// Model source to query
+        #[arg(long, value_enum, default_value_t = ModelSource::Catalog)]
+        source: ModelSource,
+        /// Restrict local discovery or catalog search to one provider id
+        #[arg(long)]
+        provider: Option<String>,
+        /// Output format: table | json
+        #[arg(long, value_enum, default_value_t = DoctorFormat::Table)]
+        format: DoctorFormat,
+    },
     /// Inspect / update configuration
     Config {
         /// Reload the current workspace's client config snapshot into the daemon
@@ -641,6 +658,14 @@ pub enum AgentFormat {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
+pub enum ModelSource {
+    #[default]
+    Catalog,
+    Local,
+    Chatgpt,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
 pub enum DoctorFormat {
     #[default]
     Table,
@@ -1088,6 +1113,32 @@ mod tests {
                 command: Some(AgentCommands::Delete { id, local: true }),
                 ..
             }) if id == "reviewer"
+        ));
+    }
+
+    #[test]
+    fn model_discovery_parses_source_refresh_provider_and_format() {
+        assert!(matches!(
+            Cli::try_parse_from([
+                "picogent",
+                "models",
+                "tools",
+                "--source",
+                "local",
+                "--provider",
+                "ollama",
+                "--format",
+                "json",
+            ])
+            .unwrap()
+            .command,
+            Some(Commands::Models {
+                query,
+                refresh: false,
+                source: ModelSource::Local,
+                provider: Some(provider),
+                format: DoctorFormat::Json,
+            }) if query == vec!["tools"] && provider == "ollama"
         ));
     }
 }
