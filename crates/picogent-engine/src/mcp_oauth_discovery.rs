@@ -170,11 +170,13 @@ pub fn protected_resource_metadata_urls(resource: &str) -> Result<Vec<Url>, Stri
 }
 
 /// Returns the RFC 8414 and OpenID Connect discovery URLs in protocol order.
-pub fn authorization_server_metadata_urls(issuer: &str) -> Result<[Url; 2], String> {
+/// Issuers with a path require both OIDC path-insertion and path-appending
+/// forms; issuers without a path only have two distinct discovery URLs.
+pub fn authorization_server_metadata_urls(issuer: &str) -> Result<Vec<Url>, String> {
     let issuer_url =
         Url::parse(issuer).map_err(|_| "authorization-server issuer is invalid".to_string())?;
     validate_https_url(issuer, "authorization server issuer")?;
-    let path = issuer_url.path().trim_matches('/');
+    let path = issuer_url.path().trim_matches('/').to_owned();
     let rfc8414_path = if path.is_empty() {
         "/.well-known/oauth-authorization-server".to_owned()
     } else {
@@ -185,16 +187,27 @@ pub fn authorization_server_metadata_urls(issuer: &str) -> Result<[Url; 2], Stri
     rfc8414.set_query(None);
     rfc8414.set_fragment(None);
 
-    let oidc_path = if path.is_empty() {
+    let mut urls = vec![rfc8414];
+    let mut oidc_path_insertion = issuer_url.clone();
+    let oidc_insertion_path = if path.is_empty() {
         "/.well-known/openid-configuration".to_owned()
     } else {
-        format!("/{path}/.well-known/openid-configuration")
+        // RFC 8414's well-known path insertion form is also used for OIDC
+        // compatibility by the MCP authorization discovery requirements.
+        format!("/.well-known/openid-configuration/{path}")
     };
-    let mut oidc = issuer_url;
-    oidc.set_path(&oidc_path);
-    oidc.set_query(None);
-    oidc.set_fragment(None);
-    Ok([rfc8414, oidc])
+    oidc_path_insertion.set_path(&oidc_insertion_path);
+    oidc_path_insertion.set_query(None);
+    oidc_path_insertion.set_fragment(None);
+    urls.push(oidc_path_insertion);
+    if !path.is_empty() {
+        let mut oidc_path_appending = issuer_url;
+        oidc_path_appending.set_path(&format!("/{path}/.well-known/openid-configuration"));
+        oidc_path_appending.set_query(None);
+        oidc_path_appending.set_fragment(None);
+        urls.push(oidc_path_appending);
+    }
+    Ok(urls)
 }
 
 fn validate_https_url(value: &str, name: &str) -> Result<(), String> {
@@ -231,10 +244,23 @@ mod tests {
     fn issuer_discovery_checks_rfc8414_then_oidc_urls() {
         let urls = authorization_server_metadata_urls("https://auth.example.test/tenant").unwrap();
         assert_eq!(
-            urls.map(|url| url.to_string()),
+            urls.into_iter().map(|url| url.to_string()).collect::<Vec<_>>(),
             [
                 "https://auth.example.test/.well-known/oauth-authorization-server/tenant",
+                "https://auth.example.test/.well-known/openid-configuration/tenant",
                 "https://auth.example.test/tenant/.well-known/openid-configuration",
+            ]
+        );
+    }
+
+    #[test]
+    fn issuer_without_path_has_two_discovery_urls() {
+        let urls = authorization_server_metadata_urls("https://auth.example.test").unwrap();
+        assert_eq!(
+            urls.into_iter().map(|url| url.to_string()).collect::<Vec<_>>(),
+            [
+                "https://auth.example.test/.well-known/oauth-authorization-server",
+                "https://auth.example.test/.well-known/openid-configuration",
             ]
         );
     }
