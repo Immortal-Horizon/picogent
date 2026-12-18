@@ -186,6 +186,45 @@ pub fn mcp_http_server_config(endpoint: &str) -> Result<Value, String> {
     }))
 }
 
+/// Validates the public URL used as an OAuth Client ID Metadata Document.
+///
+/// # Errors
+///
+/// Returns an error unless the URL is HTTPS, has a host, and contains no user
+/// info or fragment.
+pub fn validate_mcp_oauth_client_metadata_url(value: &str) -> Result<String, String> {
+    if value.is_empty() || value.len() > 8192 || value.chars().any(char::is_control) {
+        return Err("MCP OAuth client metadata URL must be at most 8192 bytes".into());
+    }
+    let url = url::Url::parse(value)
+        .map_err(|_| "MCP OAuth client metadata URL is invalid".to_string())?;
+    if url.scheme() != "https"
+        || url.host_str().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.fragment().is_some()
+    {
+        return Err(
+            "MCP OAuth client metadata URL must be HTTPS with a host and without user info or a fragment".into(),
+        );
+    }
+    Ok(url.to_string())
+}
+
+/// Creates a default-off remote HTTP MCP config with an optional Client ID
+/// Metadata Document URL.
+pub fn mcp_http_server_config_with_client_metadata(
+    endpoint: &str,
+    client_metadata_url: Option<&str>,
+) -> Result<Value, String> {
+    let mut config = mcp_http_server_config(endpoint)?;
+    if let Some(client_metadata_url) = client_metadata_url {
+        config["oauth_client_metadata_url"] =
+            Value::String(validate_mcp_oauth_client_metadata_url(client_metadata_url)?);
+    }
+    Ok(config)
+}
+
 /// Resolves an MCP working directory and returns its canonical workspace-relative path.
 ///
 /// # Errors
@@ -2432,6 +2471,36 @@ mod tests {
         ] {
             assert!(mcp_http_server_config(endpoint).is_err(), "accepted {endpoint:?}");
         }
+    }
+
+    #[test]
+    fn mcp_oauth_metadata_url_requires_public_https_url_shape() {
+        assert_eq!(
+            validate_mcp_oauth_client_metadata_url(
+                "https://client.example.test/.well-known/oauth-client"
+            )
+            .unwrap(),
+            "https://client.example.test/.well-known/oauth-client"
+        );
+        for value in [
+            "http://client.example.test/metadata",
+            "file:///tmp/client.json",
+            "https://user:password@client.example.test/metadata",
+            "https://client.example.test/metadata#fragment",
+            "https://client.example.test/metadata\n",
+        ] {
+            assert!(validate_mcp_oauth_client_metadata_url(value).is_err(), "accepted {value:?}");
+        }
+        let config = mcp_http_server_config_with_client_metadata(
+            "https://mcp.example.test/mcp",
+            Some("https://client.example.test/.well-known/oauth-client"),
+        )
+        .unwrap();
+        assert_eq!(
+            config["oauth_client_metadata_url"],
+            "https://client.example.test/.well-known/oauth-client"
+        );
+        assert_eq!(config["enabled"], false);
     }
 
     #[test]
