@@ -232,17 +232,25 @@ pub struct ReviewToolResult {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ReviewOverlay {
+pub struct ReviewTurn {
+    pub prompt: String,
     pub changes: Vec<ReviewChange>,
     pub results: Vec<ReviewToolResult>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReviewOverlay {
+    pub turns: Vec<ReviewTurn>,
+    pub selected_turn: usize,
     pub selected: usize,
 }
 
 fn review_restore_scope(review: &ReviewOverlay, whole_turn: bool) -> Option<Vec<ReviewChange>> {
+    let turn = review.turns.get(review.selected_turn)?;
     if whole_turn {
-        Some(review.changes.clone())
+        Some(turn.changes.clone())
     } else {
-        review.changes.get(review.selected).cloned().map(|change| vec![change])
+        turn.changes.get(review.selected).cloned().map(|change| vec![change])
     }
 }
 
@@ -312,37 +320,58 @@ fn session_export_target(
     Ok((format, if path.is_absolute() { path } else { workspace.join(path) }))
 }
 
-fn collect_review(rows: &[Row]) -> (Vec<ReviewChange>, Vec<ReviewToolResult>) {
+fn collect_review_turns(rows: &[Row]) -> Vec<ReviewTurn> {
     use std::collections::BTreeMap;
 
-    let start = rows.iter().rposition(|row| matches!(row, Row::User { .. })).unwrap_or(0);
-    let mut changes = BTreeMap::<String, ReviewChange>::new();
-    let mut results = Vec::new();
-    for row in rows.iter().skip(start) {
-        let Row::Tool { name, status, failed, detail, review_changes, .. } = row else {
-            continue;
-        };
-        results.push(ReviewToolResult {
-            name: name.clone(),
-            status: status.clone(),
-            detail: detail.clone(),
-            failed: *failed,
-        });
-        for change in review_changes {
-            changes
-                .entry(change.path.clone())
-                .and_modify(|entry| {
-                    entry.after.clone_from(&change.after);
-                    entry.after_bom = change.after_bom;
-                })
-                .or_insert_with(|| change.clone());
+    fn finish_turn(
+        prompt: String,
+        changes: BTreeMap<String, ReviewChange>,
+        results: Vec<ReviewToolResult>,
+        turns: &mut Vec<ReviewTurn>,
+    ) {
+        let changes = changes
+            .into_values()
+            .filter(|change| change.before != change.after || change.before_bom != change.after_bom)
+            .collect::<Vec<_>>();
+        if !changes.is_empty() || !results.is_empty() {
+            turns.push(ReviewTurn { prompt, changes, results });
         }
     }
-    let changes = changes
-        .into_values()
-        .filter(|change| change.before != change.after || change.before_bom != change.after_bom)
-        .collect();
-    (changes, results)
+
+    let mut turns = Vec::new();
+    let mut prompt = String::new();
+    let mut changes = BTreeMap::<String, ReviewChange>::new();
+    let mut results = Vec::new();
+    for row in rows {
+        match row {
+            Row::User { text, .. } => {
+                finish_turn(prompt, changes, results, &mut turns);
+                prompt = single_line_detail(text, 200);
+                changes = BTreeMap::new();
+                results = Vec::new();
+            }
+            Row::Tool { name, status, failed, detail, review_changes, .. } => {
+                results.push(ReviewToolResult {
+                    name: name.clone(),
+                    status: status.clone(),
+                    detail: detail.clone(),
+                    failed: *failed,
+                });
+                for change in review_changes {
+                    changes
+                        .entry(change.path.clone())
+                        .and_modify(|entry| {
+                            entry.after.clone_from(&change.after);
+                            entry.after_bom = change.after_bom;
+                        })
+                        .or_insert_with(|| change.clone());
+                }
+            }
+            _ => {}
+        }
+    }
+    finish_turn(prompt, changes, results, &mut turns);
+    turns
 }
 
 fn usage_count(row: &serde_json::Value, key: &str) -> u64 {
@@ -437,7 +466,7 @@ mod usage_format_tests {
 mod review_tests {
     use super::{
         MAX_REVIEW_TOOL_DETAIL_CHARS, ReviewChange, ReviewOverlay, Row, bounded_tool_detail,
-        collect_review, parse_check_diagnostics, review_restore_input, review_restore_scope,
+        collect_review_turns, parse_check_diagnostics, review_restore_input, review_restore_scope,
         tool_review_changes,
     };
     fn changed(path: &str, before: &str, after: &str, failed: bool) -> Row {
@@ -462,18 +491,33 @@ mod review_tests {
     }
 
     #[test]
-    fn review_keeps_latest_turn_and_collapses_repeated_file_edits() {
+    fn review_history_keeps_turns_separate_and_collapses_repeated_file_edits_within_each() {
         let rows = vec![
             Row::User { id: "old-turn".into(), text: "old request".into() },
             changed("old.rs", "old", "older", false),
+            changed("shared.rs", "start", "older", false),
             Row::User { id: "new-turn".into(), text: "new request".into() },
+            changed("shared.rs", "older", "intermediate", false),
             changed("src/lib.rs", "start", "middle", false),
             changed("src/lib.rs", "middle", "finish", false),
             changed("src/fail.rs", "before", "after", true),
         ];
 
-        let (changes, results) = collect_review(&rows);
-        assert_eq!(changes.len(), 2);
+        let turns = collect_review_turns(&rows);
+        assert_eq!(turns.len(), 2);
+        assert_eq!(turns[0].prompt, "old request");
+        assert!(turns[0].changes.iter().any(|change| change.path == "old.rs"));
+        assert_eq!(
+            turns[0]
+                .changes
+                .iter()
+                .find(|change| change.path == "shared.rs")
+                .map(|change| change.after.as_deref()),
+            Some(Some("older"))
+        );
+        let changes = &turns[1].changes;
+        let results = &turns[1].results;
+        assert_eq!(changes.len(), 3);
         let lib = changes.iter().find(|change| change.path == "src/lib.rs").unwrap();
         assert_eq!(lib.before.as_deref(), Some("start"));
         assert_eq!(lib.after.as_deref(), Some("finish"));
@@ -560,15 +604,43 @@ mod review_tests {
             after_bom: false,
         };
         let review = ReviewOverlay {
-            changes: vec![first.clone(), second.clone()],
-            results: Vec::new(),
+            turns: vec![
+                super::ReviewTurn {
+                    prompt: "earlier request".into(),
+                    changes: vec![ReviewChange {
+                        path: "old.rs".into(),
+                        before: Some("old".into()),
+                        after: Some("older".into()),
+                        before_bom: false,
+                        after_bom: false,
+                    }],
+                    results: Vec::new(),
+                },
+                super::ReviewTurn {
+                    prompt: "request".into(),
+                    changes: vec![first.clone(), second.clone()],
+                    results: Vec::new(),
+                },
+            ],
+            selected_turn: 1,
             selected: 1,
         };
 
         assert_eq!(review_restore_scope(&review, false), Some(vec![second.clone()]));
         assert_eq!(review_restore_scope(&review, true), Some(vec![first, second]));
         assert_eq!(
-            review_restore_scope(&ReviewOverlay { changes: Vec::new(), ..review }, false),
+            review_restore_scope(
+                &ReviewOverlay {
+                    turns: vec![super::ReviewTurn {
+                        prompt: "request".into(),
+                        changes: Vec::new(),
+                        results: Vec::new(),
+                    }],
+                    selected_turn: 1,
+                    ..review
+                },
+                false
+            ),
             None
         );
     }
@@ -1465,8 +1537,8 @@ pub enum ConfirmKind {
     ApplyCheckpoint {
         checkpoint: crate::checkpoints::Checkpoint,
     },
-    /// Restore selected files from the latest turn, checking their current
-    /// contents against the recorded post-turn versions.
+    /// Restore selected files from the selected reviewed turn, checking their
+    /// current contents against the recorded post-turn versions.
     RestoreReviewChanges {
         session: String,
         changes: Vec<ReviewChange>,
@@ -1542,11 +1614,11 @@ impl Confirm {
             }
             ConfirmKind::RestoreReviewChanges { changes, whole_turn, .. } => {
                 if *whole_turn {
-                    format!("Restore all {} files from the latest turn?", changes.len())
+                    format!("Restore all {} files from this reviewed turn?", changes.len())
                 } else {
                     changes.first().map_or_else(
-                        || "Restore the selected file from the latest turn?".to_owned(),
-                        |change| format!("Restore `{}` from the latest turn?", change.path),
+                        || "Restore the selected file from this reviewed turn?".to_owned(),
+                        |change| format!("Restore `{}` from this reviewed turn?", change.path),
                     )
                 }
             }
@@ -2152,7 +2224,7 @@ impl App {
             return;
         };
         let total = changes.len();
-        let label = if whole_turn { "latest turn".to_owned() } else { changes[0].path.clone() };
+        let label = if whole_turn { "reviewed turn".to_owned() } else { changes[0].path.clone() };
         self.pending_review_restore = true;
         self.set_status(format!("restoring {}…", single_line_detail(&label, 160)));
         let workspace = runtime.cwd.clone();
@@ -4680,12 +4752,15 @@ impl App {
     }
 
     pub fn show_review(&mut self) {
-        let (changes, results) = collect_review(&self.rows);
-        if changes.is_empty() && results.is_empty() {
-            self.set_status("the latest turn has no file changes or tool calls".to_string());
+        let turns = collect_review_turns(&self.rows);
+        if turns.is_empty() {
+            self.set_status(
+                "this transcript has no file changes or tool calls to review".to_string(),
+            );
             return;
         }
-        self.enter(Mode::Review(Box::new(ReviewOverlay { changes, results, selected: 0 })));
+        let selected_turn = turns.len() - 1;
+        self.enter(Mode::Review(Box::new(ReviewOverlay { turns, selected_turn, selected: 0 })));
     }
 
     #[must_use]
@@ -4698,7 +4773,7 @@ impl App {
 
     pub fn move_review(&mut self, delta: isize) {
         let Some(review) = self.review() else { return };
-        let count = review.changes.len();
+        let count = review.turns.get(review.selected_turn).map_or(0, |turn| turn.changes.len());
         if count == 0 {
             return;
         }
@@ -4708,10 +4783,23 @@ impl App {
         }
     }
 
+    pub fn move_review_turn(&mut self, delta: isize) {
+        let Some(review) = self.review() else { return };
+        let count = review.turns.len();
+        if count < 2 {
+            return;
+        }
+        if let Mode::Review(review) = &mut self.mode {
+            review.selected_turn =
+                (review.selected_turn as isize + delta).clamp(0, count as isize - 1) as usize;
+            review.selected = 0;
+        }
+    }
+
     pub fn open_review_diff(&mut self) {
-        let Some(change) =
-            self.review().and_then(|review| review.changes.get(review.selected)).cloned()
-        else {
+        let Some(change) = self.review().and_then(|review| {
+            review.turns.get(review.selected_turn)?.changes.get(review.selected).cloned()
+        }) else {
             return;
         };
         let before = change.before.unwrap_or_default();
@@ -8237,8 +8325,8 @@ mod mode_tests {
                 after: String::new(),
             })),
             Mode::Review(Box::new(ReviewOverlay {
-                changes: Vec::new(),
-                results: Vec::new(),
+                turns: Vec::new(),
+                selected_turn: 0,
                 selected: 0,
             })),
             Mode::Palette,

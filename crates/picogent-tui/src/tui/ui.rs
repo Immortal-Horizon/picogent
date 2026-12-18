@@ -1154,24 +1154,29 @@ fn draw_diff(frame: &mut Frame, area: Rect, app: &App, palette: &Palette) {
 
 fn draw_review(frame: &mut Frame, area: Rect, app: &App, palette: &Palette) {
     let Some(review) = app.review() else { return };
+    let Some(turn) = review.turns.get(review.selected_turn) else { return };
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(Style::default().fg(palette.accent))
         .title(
-            " latest turn review · ↑↓ file · Enter inspect · r restore file · R restore turn · Esc close ",
+            " turn review · [ ] turn · ↑↓ file · Enter inspect · r restore file · R restore turn · Esc close ",
         );
     let inner = block.inner(area);
     frame.render_widget(Clear, area);
     frame.render_widget(block, area);
 
     let mut lines = vec![Line::from(Span::styled(
-        format!("Tool results ({})", review.results.len()),
+        format!("Turn {}/{} · {}", review.selected_turn + 1, review.turns.len(), turn.prompt),
         Style::default().fg(palette.accent).add_modifier(Modifier::BOLD),
     ))];
-    if review.results.is_empty() {
+    lines.push(Line::from(Span::styled(
+        format!("Tool results ({})", turn.results.len()),
+        Style::default().fg(palette.accent).add_modifier(Modifier::BOLD),
+    )));
+    if turn.results.is_empty() {
         lines.push(Line::from(Span::styled("  none", Style::default().fg(palette.muted))));
     } else {
-        for result in &review.results {
+        for result in &turn.results {
             let marker = if result.failed { "✗" } else { "✓" };
             let style =
                 Style::default().fg(if result.failed { palette.danger } else { palette.ok });
@@ -1195,13 +1200,13 @@ fn draw_review(frame: &mut Frame, area: Rect, app: &App, palette: &Palette) {
         }
     }
     lines.push(Line::from(Span::styled(
-        format!("Changed files ({})", review.changes.len()),
+        format!("Changed files ({})", turn.changes.len()),
         Style::default().fg(palette.accent).add_modifier(Modifier::BOLD),
     )));
-    if review.changes.is_empty() {
+    if turn.changes.is_empty() {
         lines.push(Line::from(Span::styled("  none", Style::default().fg(palette.muted))));
     } else {
-        lines.extend(review.changes.iter().enumerate().map(|(index, change)| {
+        lines.extend(turn.changes.iter().enumerate().map(|(index, change)| {
             let selected = index == review.selected;
             let before = change.before.as_deref().unwrap_or_default();
             let after = change.after.as_deref().unwrap_or_default();
@@ -2098,10 +2103,7 @@ pub fn palette_entries() -> Vec<(&'static str, &'static str)> {
         ("/queue", "what is waiting to be said"),
         ("/stats", "show token categories, cache use, cost by model, and recent daily usage"),
         ("/diff", "read the last file this session changed"),
-        (
-            "/review",
-            "review changed files, tool statuses, and bounded outputs from the latest turn",
-        ),
+        ("/review", "review changed files, tool statuses, and bounded outputs by turn"),
         ("/mcp", "review MCP grants, revoke a saved grant, or reconnect a server"),
         ("/credentials", "manage ChatGPT Plan sign-in and scheduled-use consent"),
         ("/reload", "re-read config and reconnect MCP servers"),

@@ -580,6 +580,8 @@ pub fn handle_key(
 
 fn handle_review_key(app: &mut App, key: KeyEvent) {
     match key.code {
+        KeyCode::Char('[') => app.move_review_turn(-1),
+        KeyCode::Char(']') => app.move_review_turn(1),
         KeyCode::Up | KeyCode::Char('k') => app.move_review(-1),
         KeyCode::Down | KeyCode::Char('j') => app.move_review(1),
         KeyCode::Enter => app.open_review_diff(),
