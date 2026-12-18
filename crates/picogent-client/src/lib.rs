@@ -8,6 +8,9 @@ pub use picogent_engine::{
     checkpoints, coding_plan, coding_tasks, config_model, paths, security_policy, settings, theme,
 };
 
+mod client;
+pub use client::{ClientMode, SessionClient, WorkspaceClient};
+
 /// The RPC calls and response types exposed to interactive frontends.
 pub mod daemon {
     pub use picogent_engine::daemon::{

@@ -9,7 +9,9 @@ description = "Client-side workspace state and daemon IPC API for Picogent front
 
 [dependencies]
 neurust.workspace = true
+neurust-store.workspace = true
 picogent-engine.workspace = true
+serde_json.workspace = true
 
 [lints]
 workspace = true
