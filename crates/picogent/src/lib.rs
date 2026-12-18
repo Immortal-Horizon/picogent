@@ -174,6 +174,11 @@ pub fn dispatch(args: Cli) -> Result<(), String> {
             }
             return Ok(());
         }
+        Some(cli::Commands::Extensions { command: cli::ExtensionCommands::Show { id, local } }) => {
+            let store = extension_store(&args.cwd()?, *local)?;
+            println!("{}", extensions::inspect_installed(&store, id)?);
+            return Ok(());
+        }
         Some(cli::Commands::Extensions {
             command: cli::ExtensionCommands::Remove { id, local },
         }) => {

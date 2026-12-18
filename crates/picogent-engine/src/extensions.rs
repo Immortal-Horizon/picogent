@@ -6,6 +6,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
+use std::fmt::Write as FmtWrite;
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
@@ -280,6 +281,173 @@ pub fn list_installed(store: &Path) -> Result<Vec<InstalledExtension>, String> {
     }
     installed.sort_by(|left, right| left.id.cmp(&right.id));
     Ok(installed)
+}
+
+/// Format an installed bundle's declared resources and command-tool authority.
+///
+/// Fixed command arguments are deliberately summarized by count because bundle
+/// authors may place credentials in them. Tool calls still need the active
+/// session or task's normal permission grant.
+pub fn inspect_installed(store: &Path, id: &str) -> Result<String, String> {
+    validate_id(id)?;
+    let installed = list_installed(store)?
+        .into_iter()
+        .find(|extension| extension.id == id)
+        .ok_or_else(|| format!("extension `{id}` is not installed in this store"))?;
+    let bundle = validate_directory(&installed.path)?;
+    if bundle.manifest.id != id {
+        return Err(format!("extension directory does not match manifest ID `{id}`"));
+    }
+    let canonical_store = store
+        .canonicalize()
+        .map_err(|error| format!("cannot resolve extension store {}: {error}", store.display()))?;
+    if !bundle.root.starts_with(&canonical_store) {
+        return Err(format!("extension `{id}` resolves outside its store"));
+    }
+
+    let mut output = String::new();
+    let manifest = &bundle.manifest;
+    let state = if installed.enabled { "enabled" } else { "disabled" };
+    let resources = if installed.enabled_resources.is_empty() {
+        "none".to_owned()
+    } else {
+        installed.enabled_resources.iter().map(|kind| kind.as_str()).collect::<Vec<_>>().join(", ")
+    };
+    let _ = writeln!(
+        output,
+        "{} v{} — {state}",
+        safe_extension_text(&manifest.id),
+        safe_extension_text(&manifest.version)
+    );
+    let _ = writeln!(output, "{}", safe_extension_text(&manifest.description));
+    let _ = writeln!(output, "Enabled resources: {resources}");
+    let _ = writeln!(output, "\nDeclared resources:");
+    for (kind, paths) in [
+        ("agents", &manifest.agents),
+        ("skills", &manifest.skills),
+        ("commands", &manifest.commands),
+        ("command_tools", &manifest.command_tools),
+    ] {
+        if !paths.is_empty() {
+            let _ = writeln!(output, "  {kind}:");
+            for path in paths {
+                let _ =
+                    writeln!(output, "    {}", safe_extension_text(&path.display().to_string()));
+            }
+        }
+    }
+
+    if manifest.command_tools.is_empty() {
+        let _ = writeln!(output, "\nCommand tools: none");
+    } else {
+        let _ = writeln!(output, "\nCommand tools:");
+        for member in &manifest.command_tools {
+            let path = bundle.root.join(member);
+            let source = read_bounded_text(&path, MAX_MEMBER_BYTES as usize)?;
+            let tool: toml::Value = toml::from_str(&source)
+                .map_err(|error| format!("invalid command tool {}: {error}", member.display()))?;
+            let id = tool
+                .get("id")
+                .and_then(toml::Value::as_str)
+                .ok_or_else(|| format!("command tool {} must declare an id", member.display()))?;
+            validate_command_tool_id(id)?;
+            let description = tool
+                .get("description")
+                .and_then(toml::Value::as_str)
+                .map(safe_extension_text)
+                .unwrap_or_else(|| "(missing description)".to_owned());
+            let executable = tool
+                .get("executable")
+                .and_then(toml::Value::as_str)
+                .map(safe_extension_text)
+                .unwrap_or_else(|| "(missing executable)".to_owned());
+            let argument_count =
+                tool.get("args").and_then(toml::Value::as_array).map_or(0, Vec::len);
+            let _ = writeln!(output, "  command_{}-{id}", safe_extension_text(&manifest.id));
+            let _ = writeln!(output, "    {description}");
+            let _ = writeln!(output, "    executable: {executable}");
+            let _ = writeln!(output, "    fixed arguments: {argument_count} (values hidden)");
+
+            let destinations = tool
+                .get("destinations")
+                .and_then(toml::Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|destination| {
+                    let host = destination.get("host")?.as_str()?;
+                    let port = destination.get("port")?.as_integer()?;
+                    Some(format!("{}:{port}", safe_extension_text(host)))
+                })
+                .collect::<Vec<_>>();
+            let network =
+                if destinations.is_empty() { "none".to_owned() } else { destinations.join(", ") };
+            let _ = writeln!(output, "    declared network destinations: {network}");
+            if let Some(schema) = tool.get("input_schema") {
+                let properties = schema
+                    .get("properties")
+                    .and_then(toml::Value::as_table)
+                    .map(|properties| {
+                        properties
+                            .keys()
+                            .take(32)
+                            .map(|name| safe_extension_text(name))
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default();
+                let required = schema
+                    .get("required")
+                    .and_then(toml::Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(toml::Value::as_str)
+                    .take(32)
+                    .map(safe_extension_text)
+                    .collect::<Vec<_>>();
+                let _ = writeln!(
+                    output,
+                    "    input fields: {}",
+                    if properties.is_empty() { "none".to_owned() } else { properties.join(", ") }
+                );
+                if !required.is_empty() {
+                    let _ = writeln!(output, "    required fields: {}", required.join(", "));
+                }
+            }
+        }
+    }
+
+    if !manifest.hooks.is_empty() {
+        let _ = writeln!(output, "\nObservational hooks:");
+        for hook in &manifest.hooks {
+            let _ = writeln!(
+                output,
+                "  {} → command_{}-{}",
+                hook.event.as_str(),
+                safe_extension_text(&manifest.id),
+                safe_extension_text(&hook.tool)
+            );
+        }
+    }
+    let _ = writeln!(
+        output,
+        "\nCommand-tool activation does not grant permission to run tools or access their declared network destinations. Each call remains subject to the session or task policy."
+    );
+    Ok(output)
+}
+
+fn safe_extension_text(value: &str) -> String {
+    value.chars().filter(|character| !character.is_control()).take(512).collect()
+}
+
+fn validate_command_tool_id(id: &str) -> Result<(), String> {
+    if id.is_empty()
+        || id.len() > 48
+        || !id.bytes().all(|byte| {
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_' || byte == b'-'
+        })
+    {
+        return Err(format!("invalid command tool id `{id}`"));
+    }
+    Ok(())
 }
 
 /// Enable an installed bundle for inclusion in the next workspace config reload.
@@ -1184,6 +1352,40 @@ mod tests {
         assert_eq!(result.manifest.id, "review-kit");
         assert_eq!(result.member_count, 1);
         assert!(result.total_bytes > 0);
+    }
+
+    #[test]
+    fn inspection_shows_command_authority_without_printing_fixed_argument_values() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("source");
+        let store = root.path().join("store");
+        fs::create_dir_all(source.join("command_tools")).unwrap();
+        fs::write(
+            source.join(MANIFEST_FILE),
+            "id = 'review-kit'\nversion = '1'\ndescription = 'Review helpers'\ncommand_tools = ['command_tools/notify.toml']\n",
+        )
+        .unwrap();
+        fs::write(
+            source.join("command_tools/notify.toml"),
+            r#"id = "notify"
+description = "Send a review notification"
+executable = "/usr/bin/notify"
+args = ["--token", "secret-value"]
+input_schema = { type = "object", properties = { message = { type = "string" } }, required = ["message"] }
+destinations = [{ host = "notify.example.test", port = 443 }]
+"#,
+        )
+        .unwrap();
+        install_local(&source, &store).unwrap();
+
+        let report = inspect_installed(&store, "review-kit").unwrap();
+
+        assert!(report.contains("command_review-kit-notify"), "{report}");
+        assert!(report.contains("/usr/bin/notify"), "{report}");
+        assert!(report.contains("notify.example.test:443"), "{report}");
+        assert!(report.contains("fixed arguments: 2 (values hidden)"), "{report}");
+        assert!(!report.contains("secret-value"), "{report}");
+        assert!(report.contains("does not grant permission"), "{report}");
     }
 
     #[test]

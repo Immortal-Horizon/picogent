@@ -1231,6 +1231,7 @@ impl ExtensionResource {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ExtensionCommand {
     List(ExtensionListScope),
+    Show { id: String, local: bool },
     SetResource { id: String, resource: Option<ExtensionResource>, enabled: bool, local: bool },
 }
 
@@ -1268,6 +1269,13 @@ impl TerminalCommandRequest {
             }
             Self::Extensions(ExtensionCommand::List(ExtensionListScope::Workspace)) => {
                 vec!["extensions", "list", "--local"]
+            }
+            Self::Extensions(ExtensionCommand::Show { id, local }) => {
+                let mut args = vec!["extensions", "show", id.as_str()];
+                if *local {
+                    args.push("--local");
+                }
+                args
             }
             Self::Extensions(ExtensionCommand::SetResource { id, resource, enabled, local }) => {
                 let mut args =
@@ -1313,6 +1321,10 @@ impl TerminalCommandRequest {
             }
             Self::Extensions(ExtensionCommand::List(ExtensionListScope::Workspace)) => {
                 "workspace extension list".to_owned()
+            }
+            Self::Extensions(ExtensionCommand::Show { id, local }) => {
+                let scope = if *local { "workspace" } else { "user" };
+                format!("review {scope} extension `{id}`")
             }
             Self::Extensions(ExtensionCommand::SetResource { id, resource, enabled, local }) => {
                 let state = if *enabled { "enable" } else { "disable" };
@@ -7566,7 +7578,7 @@ impl App {
             Ok(command) => command,
             Err(()) => {
                 self.push_row(Row::Notice {
-                    text: "usage: /extensions [list [--local]|enable|disable <id> [--resource <agents|skills|commands|command-tools|hooks>] [--local]]".into(),
+                    text: "usage: /extensions [list [--local]|show <id> [--local]|enable|disable <id> [--resource <agents|skills|commands|command-tools|hooks>] [--local]]".into(),
                 });
                 return;
             }
@@ -7591,6 +7603,10 @@ impl App {
             [] | ["list"] => Ok(ExtensionCommand::List(ExtensionListScope::User)),
             ["--local"] | ["list", "--local"] => {
                 Ok(ExtensionCommand::List(ExtensionListScope::Workspace))
+            }
+            ["show", id] => Ok(ExtensionCommand::Show { id: (*id).to_owned(), local: false }),
+            ["show", id, "--local"] => {
+                Ok(ExtensionCommand::Show { id: (*id).to_owned(), local: true })
             }
             [action @ ("enable" | "disable"), id, rest @ ..] => {
                 let mut local = false;
@@ -9389,6 +9405,10 @@ mod mcp_status_tests {
             ExtensionCommand::List(ExtensionListScope::Workspace)
         );
         assert_eq!(
+            App::parse_extension_command("show review-kit --local").unwrap(),
+            ExtensionCommand::Show { id: "review-kit".into(), local: true }
+        );
+        assert_eq!(
             App::parse_extension_command("enable review-kit --resource command-tools --local")
                 .unwrap(),
             ExtensionCommand::SetResource {
@@ -9421,6 +9441,14 @@ mod mcp_status_tests {
             ))
             .cli_args(),
             vec!["extensions", "list", "--local"]
+        );
+        assert_eq!(
+            TerminalCommandRequest::Extensions(ExtensionCommand::Show {
+                id: "review-kit".into(),
+                local: true,
+            })
+            .cli_args(),
+            vec!["extensions", "show", "review-kit", "--local"]
         );
         assert_eq!(
             TerminalCommandRequest::Extensions(ExtensionCommand::SetResource {

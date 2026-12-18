@@ -497,6 +497,13 @@ pub enum ExtensionCommands {
         #[arg(long)]
         local: bool,
     },
+    /// Review an installed extension and its command-tool capabilities
+    Show {
+        id: String,
+        /// Inspect the extension installed in the selected workspace store
+        #[arg(long)]
+        local: bool,
+    },
     /// Remove a bundle from the per-user extension store
     Remove {
         id: String,
@@ -1125,6 +1132,14 @@ mod tests {
         assert!(matches!(
             Cli::try_parse_from(["picogent", "extensions", "list"]).unwrap().command,
             Some(Commands::Extensions { command: ExtensionCommands::List { .. } })
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["picogent", "extensions", "show", "review-kit", "--local"])
+                .unwrap()
+                .command,
+            Some(Commands::Extensions {
+                command: ExtensionCommands::Show { id, local: true }
+            }) if id == "review-kit"
         ));
         assert!(matches!(
             Cli::try_parse_from(["picogent", "extensions", "remove", "review-kit"])
