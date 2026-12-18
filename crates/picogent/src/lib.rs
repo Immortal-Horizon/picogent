@@ -631,9 +631,10 @@ fn run_chatgpt_auth_command(
                     println!("No ChatGPT Plan models are available to this account");
                 } else {
                     for model in models {
-                        match model.name.filter(|name| !name.trim().is_empty()) {
-                            Some(name) if name != model.slug => println!("{} · {}", model.slug, name),
-                            _ => println!("{}", model.slug),
+                        if model.name != model.slug {
+                            println!("{} · {}", model.slug, model.name);
+                        } else {
+                            println!("{}", model.slug);
                         }
                     }
                 }

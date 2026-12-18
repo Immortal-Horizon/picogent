@@ -77,10 +77,7 @@ struct Callback {
 #[derive(Clone, Debug, Deserialize, serde::Serialize, PartialEq, Eq)]
 pub struct ChatGptModel {
     pub slug: String,
-    #[serde(default, rename = "display_name")]
-    pub name: Option<String>,
-    #[serde(default)]
-    pub visibility: Option<String>,
+    pub name: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -88,11 +85,6 @@ pub enum DisconnectStatus {
     NotConnected,
     RemoteRevocationConfirmed,
     RemoteRevocationUnconfirmed,
-}
-
-#[derive(Deserialize)]
-struct ModelsResponse {
-    data: Vec<ChatGptModel>,
 }
 
 /// Performs the OAuth code flow and writes the verified profile to the
@@ -602,17 +594,35 @@ pub async fn list_models(
     if !status.is_success() {
         return Err(format!("ChatGPT model listing returned HTTP {status}"));
     }
-    let mut models = response
-        .json::<ModelsResponse>()
+    let body = response
+        .json::<serde_json::Value>()
         .await
-        .map_err(|error| format!("ChatGPT model listing returned an invalid response: {error}"))?
-        .data;
-    models.retain(|model| {
-        !model.slug.trim().is_empty() && model.visibility.as_deref() == Some("list")
-    });
-    models.sort_by(|left, right| left.slug.cmp(&right.slug));
-    models.dedup_by(|left, right| left.slug == right.slug);
-    Ok(models)
+        .map_err(|error| format!("ChatGPT model listing returned an invalid response: {error}"))?;
+    parse_models_response(body)
+}
+
+fn parse_models_response(body: serde_json::Value) -> Result<Vec<ChatGptModel>, String> {
+    let models = body
+        .get("models")
+        .and_then(serde_json::Value::as_array)
+        .ok_or_else(|| "ChatGPT returned an unexpected model catalog".to_owned())?;
+    let mut listed = Vec::new();
+    for model in models {
+        if model.get("visibility").and_then(serde_json::Value::as_str) != Some("list") {
+            continue;
+        }
+        let slug = model.get("slug").and_then(serde_json::Value::as_str).filter(|slug| {
+            !slug.trim().is_empty() && slug.len() <= 200 && !slug.chars().any(char::is_control)
+        });
+        let name = model.get("display_name").and_then(serde_json::Value::as_str).filter(|name| {
+            !name.trim().is_empty() && name.len() <= 200 && !name.chars().any(char::is_control)
+        });
+        let (Some(slug), Some(name)) = (slug, name) else {
+            return Err("ChatGPT returned an incomplete model listing".into());
+        };
+        listed.push(ChatGptModel { slug: slug.to_owned(), name: name.to_owned() });
+    }
+    Ok(listed)
 }
 
 /// Removes the local profile while fencing refresh attempts in this process
@@ -871,30 +881,35 @@ mod tests {
     }
 
     #[test]
-    fn model_listing_uses_account_slugs_and_deduplicates() {
-        let response: ModelsResponse = serde_json::from_value(serde_json::json!({
-            "data": [
+    fn model_listing_keeps_listed_account_slugs_in_server_order() {
+        let models = parse_models_response(serde_json::json!({
+            "models": [
                 {"slug": "gpt-account-model", "display_name": "Account model", "visibility": "list"},
-                {"slug": "gpt-account-model", "display_name": "Duplicate", "visibility": "list"},
+                {"slug": "gpt-next-model", "display_name": "Next model", "visibility": "list"},
                 {"slug": "gpt-unlisted-model", "display_name": "Unlisted", "visibility": "private"},
                 {"slug": "gpt-unknown-visibility", "display_name": "Unknown"},
-                {"slug": "", "display_name": "Invalid", "visibility": "list"}
+                {"slug": "", "display_name": "Invalid", "visibility": "private"}
             ]
         }))
         .unwrap();
-        let mut models = response.data;
-        models.retain(|model| {
-            !model.slug.trim().is_empty() && model.visibility.as_deref() == Some("list")
-        });
-        models.sort_by(|left, right| left.slug.cmp(&right.slug));
-        models.dedup_by(|left, right| left.slug == right.slug);
         assert_eq!(
             models,
-            [ChatGptModel {
-                slug: "gpt-account-model".into(),
-                name: Some("Account model".into()),
-                visibility: Some("list".into()),
-            }]
+            [
+                ChatGptModel { slug: "gpt-account-model".into(), name: "Account model".into() },
+                ChatGptModel { slug: "gpt-next-model".into(), name: "Next model".into() }
+            ]
+        );
+    }
+
+    #[test]
+    fn model_listing_rejects_incomplete_listed_entries_and_wrong_response_shape() {
+        assert!(parse_models_response(serde_json::json!({"data": []})).is_err());
+        assert!(
+            parse_models_response(serde_json::json!({
+                "models": [{"slug": "gpt-model", "visibility": "list"}]
+            }))
+            .unwrap_err()
+            .contains("incomplete")
         );
     }
 }

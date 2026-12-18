@@ -6128,18 +6128,15 @@ impl App {
                     for model in models.iter().filter(|model| {
                         filter.is_empty()
                             || model.slug.to_lowercase().contains(&filter.to_lowercase())
-                            || model.name.as_deref().is_some_and(|name| {
-                                name.to_lowercase().contains(&filter.to_lowercase())
-                            })
+                            || model.name.to_lowercase().contains(&filter.to_lowercase())
                     }) {
                         let reference = format!("openai/{}", model.slug);
                         let marker = if Some(reference.as_str()) == current { "*" } else { " " };
-                        let label = model
-                            .name
-                            .as_deref()
-                            .filter(|name| !name.trim().is_empty() && *name != model.slug)
-                            .map(|name| format!(" · {}", Self::mcp_status_text(name, 128)))
-                            .unwrap_or_default();
+                        let label = if model.name != model.slug {
+                            format!(" · {}", Self::mcp_status_text(&model.name, 128))
+                        } else {
+                            String::new()
+                        };
                         writeln!(
                             text,
                             "{marker} {reference}{}",
