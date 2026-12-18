@@ -166,6 +166,11 @@ pub enum Commands {
         #[arg(long, value_enum, default_value_t = DoctorFormat::Table)]
         format: DoctorFormat,
     },
+    /// Configure provider profiles and credentials
+    Provider {
+        #[command(subcommand)]
+        command: ProviderCommands,
+    },
     /// Inspect / update configuration
     Config {
         /// Reload the current workspace's client config snapshot into the daemon
@@ -665,6 +670,77 @@ pub enum ModelSource {
     Chatgpt,
 }
 
+#[derive(Subcommand, Debug, Clone)]
+pub enum ProviderCommands {
+    /// List merged provider profiles without revealing credentials
+    List {
+        /// Output format: table | json
+        #[arg(long, value_enum, default_value_t = DoctorFormat::Table)]
+        format: DoctorFormat,
+    },
+    /// Add or replace a provider profile
+    Add {
+        /// Provider id (letters, numbers, `-`, and `_`)
+        id: String,
+        /// API dialect
+        #[arg(long, value_enum)]
+        api: ProviderApi,
+        /// Provider base URL
+        #[arg(long)]
+        base_url: String,
+        /// Display name
+        #[arg(long)]
+        name: Option<String>,
+        /// Default model id for this provider
+        #[arg(long)]
+        model: Option<String>,
+        /// Read the API key from this environment variable
+        #[arg(long)]
+        api_key_env: Option<String>,
+        /// Read an Authorization header value from this environment variable
+        #[arg(long)]
+        authorization_env: Option<String>,
+        /// Nonsecret header assignment, repeated as NAME=VALUE
+        #[arg(long = "header", value_name = "NAME=VALUE")]
+        headers: Vec<String>,
+        /// Save in workspace-local config instead of user config
+        #[arg(long)]
+        local: bool,
+        /// Save the profile disabled
+        #[arg(long)]
+        disabled: bool,
+    },
+    /// Remove a provider profile from one config scope
+    Remove {
+        id: String,
+        /// Remove from workspace-local config instead of user config
+        #[arg(long)]
+        local: bool,
+    },
+}
+
+#[derive(clap::ValueEnum, Debug, Clone, Copy)]
+pub enum ProviderApi {
+    Openai,
+    OpenaiCompatible,
+    Anthropic,
+    Google,
+    Responses,
+}
+
+impl ProviderApi {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Openai => "openai",
+            Self::OpenaiCompatible => "openai-compatible",
+            Self::Anthropic => "anthropic",
+            Self::Google => "google",
+            Self::Responses => "responses",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
 pub enum DoctorFormat {
     #[default]
@@ -1139,6 +1215,39 @@ mod tests {
                 provider: Some(provider),
                 format: DoctorFormat::Json,
             }) if query == vec!["tools"] && provider == "ollama"
+        ));
+    }
+
+    #[test]
+    fn provider_commands_parse_nonsecret_profile_options() {
+        assert!(matches!(
+            Cli::try_parse_from([
+                "picogent",
+                "provider",
+                "add",
+                "example",
+                "--api",
+                "openai-compatible",
+                "--base-url",
+                "http://localhost:1234/v1",
+                "--api-key-env",
+                "EXAMPLE_KEY",
+                "--header",
+                "X-Tenant=alpha",
+                "--local",
+            ])
+            .unwrap()
+            .command,
+            Some(Commands::Provider {
+                command: ProviderCommands::Add {
+                    id,
+                    api: ProviderApi::OpenaiCompatible,
+                    local: true,
+                    headers,
+                    api_key_env: Some(env),
+                    ..
+                }
+            }) if id == "example" && env == "EXAMPLE_KEY" && headers == vec!["X-Tenant=alpha"]
         ));
     }
 }

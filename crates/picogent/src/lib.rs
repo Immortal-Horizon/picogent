@@ -242,6 +242,9 @@ pub fn dispatch(args: Cli) -> Result<(), String> {
             *format,
         );
     }
+    if let Some(cli::Commands::Provider { command }) = &args.command {
+        return run_provider_command(&tokio, &cwd, command);
+    }
     if let Some(cli::Commands::Mcp { command }) = &args.command {
         match command {
             cli::McpCommands::Auth { command } => {
@@ -841,6 +844,218 @@ fn matches_terms(fields: &[&str], terms: &[String]) -> bool {
     terms.iter().all(|term| fields.iter().any(|field| field.to_lowercase().contains(term)))
 }
 
+fn run_provider_command(
+    tokio: &tokio::runtime::Runtime,
+    workspace: &std::path::Path,
+    command: &cli::ProviderCommands,
+) -> Result<(), String> {
+    match command {
+        cli::ProviderCommands::List { format } => {
+            let snapshot = tokio.block_on(daemon::workspace_config_snapshot(workspace))?;
+            let records = provider_records(&snapshot.tree);
+            if matches!(format, cli::DoctorFormat::Json) {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&records)
+                        .map_err(|error| format!("cannot encode provider list: {error}"))?
+                );
+            } else if records.is_empty() {
+                println!("no provider profiles are configured");
+            } else {
+                for record in records {
+                    let id = record["id"].as_str().unwrap_or("?");
+                    let api = record["api"].as_str().unwrap_or("unknown");
+                    let enabled = if record["enabled"].as_bool().unwrap_or(false) {
+                        "enabled"
+                    } else {
+                        "disabled"
+                    };
+                    let secrets = if record["secrets"].as_bool().unwrap_or(false) {
+                        "credentials configured"
+                    } else {
+                        "no credentials"
+                    };
+                    println!("{id}: {api} · {enabled} · {secrets}");
+                }
+            }
+            Ok(())
+        }
+        cli::ProviderCommands::Add {
+            id,
+            api,
+            base_url,
+            name,
+            model,
+            api_key_env,
+            authorization_env,
+            headers,
+            local,
+            disabled,
+        } => {
+            validate_provider_id(id)?;
+            let base_url = picogent_engine::config_model::mcp_http_server_config(base_url)?
+                .get("server_url")
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(|| "provider URL validation returned no normalized URL".to_string())?
+                .to_string();
+            let headers = parse_provider_headers(headers)?;
+            let profile = serde_json::json!({
+                "api": api.as_str(),
+                "base_url": base_url,
+                "name": name.as_deref().filter(|value| !value.trim().is_empty()),
+                "disabled": *disabled,
+                "headers": headers,
+            });
+            let area = if *local {
+                config_model::ConfigArea::Project
+            } else {
+                config_model::ConfigArea::Global
+            };
+            let mut updates = vec![(format!("provider.{id}"), profile)];
+            if let Some(model) = model {
+                validate_provider_model(model)?;
+                updates.push(("model".into(), serde_json::json!(format!("{id}/{model}"))));
+            }
+            tokio.block_on(daemon::workspace_config_set_many(workspace, area, updates))?;
+
+            let mut secrets = Vec::new();
+            if let Some(environment) = api_key_env {
+                secrets.push(("api_key".to_string(), read_provider_secret(environment)?));
+            }
+            if let Some(environment) = authorization_env {
+                secrets
+                    .push(("header:Authorization".to_string(), read_provider_secret(environment)?));
+            }
+            if !secrets.is_empty() {
+                tokio.block_on(daemon::provider_secrets_set(workspace, area, id, &secrets))?;
+            }
+            println!(
+                "saved provider `{id}` in {} config{}",
+                if *local { "workspace" } else { "user" },
+                if secrets.is_empty() { " without credentials" } else { " with credentials" }
+            );
+            Ok(())
+        }
+        cli::ProviderCommands::Remove { id, local } => {
+            validate_provider_id(id)?;
+            let area = if *local {
+                config_model::ConfigArea::Project
+            } else {
+                config_model::ConfigArea::Global
+            };
+            tokio.block_on(daemon::workspace_config_remove(
+                workspace,
+                area,
+                &format!("provider.{id}"),
+            ))?;
+            println!(
+                "removed provider `{id}` from {} config",
+                if *local { "workspace" } else { "user" }
+            );
+            Ok(())
+        }
+    }
+}
+
+fn validate_provider_id(id: &str) -> Result<(), String> {
+    if id.is_empty()
+        || id.len() > 128
+        || !id.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+    {
+        return Err("provider id must use 1–128 ASCII letters, numbers, `-`, or `_`".into());
+    }
+    Ok(())
+}
+
+fn validate_provider_model(model: &str) -> Result<(), String> {
+    if model.is_empty() || model.len() > 256 || model.chars().any(char::is_control) {
+        return Err("provider model id must be 1–256 non-control characters".into());
+    }
+    Ok(())
+}
+
+fn parse_provider_headers(
+    values: &[String],
+) -> Result<serde_json::Map<String, serde_json::Value>, String> {
+    let mut headers = serde_json::Map::new();
+    for value in values {
+        let (name, header_value) = value
+            .split_once('=')
+            .ok_or_else(|| format!("provider header must use NAME=VALUE syntax: {value:?}"))?;
+        if name.is_empty()
+            || name.len() > 256
+            || name.chars().any(char::is_control)
+            || header_value.chars().any(char::is_control)
+        {
+            return Err(
+                "provider header names and values must be bounded and free of control characters"
+                    .into(),
+            );
+        }
+        if is_sensitive_provider_header(name) {
+            return Err(format!(
+                "header `{name}` is sensitive; use --api-key-env or --authorization-env"
+            ));
+        }
+        if headers
+            .insert(name.to_string(), serde_json::Value::String(header_value.to_string()))
+            .is_some()
+        {
+            return Err(format!("provider header `{name}` was supplied more than once"));
+        }
+    }
+    Ok(headers)
+}
+
+fn is_sensitive_provider_header(name: &str) -> bool {
+    let lowered = name.to_ascii_lowercase();
+    ["auth", "key", "token", "secret", "cookie", "credential"]
+        .iter()
+        .any(|marker| lowered.contains(marker))
+}
+
+fn read_provider_secret(environment: &str) -> Result<String, String> {
+    if environment.is_empty()
+        || environment.len() > 256
+        || !environment.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+    {
+        return Err(
+            "credential environment variable names must use ASCII letters, numbers, and `_`".into(),
+        );
+    }
+    let value = std::env::var(environment)
+        .map_err(|_| format!("credential environment variable `{environment}` is not set"))?;
+    if value.is_empty() || value.len() > 64 * 1024 || value.chars().any(char::is_control) {
+        return Err(format!(
+            "credential from `{environment}` is empty, oversized, or contains control characters"
+        ));
+    }
+    Ok(value)
+}
+
+fn provider_records(tree: &serde_json::Value) -> Vec<serde_json::Value> {
+    tree.get("provider")
+        .and_then(serde_json::Value::as_object)
+        .into_iter()
+        .flatten()
+        .map(|(id, provider)| {
+            let presence = provider.get("_picogentSecretPresence");
+            serde_json::json!({
+                "id": id,
+                "name": provider.get("name").cloned().unwrap_or(serde_json::Value::Null),
+                "api": provider.get("api").cloned().unwrap_or(serde_json::Value::Null),
+                "base_url": provider.get("base_url").cloned().unwrap_or(serde_json::Value::Null),
+                "enabled": !provider.get("disabled").and_then(serde_json::Value::as_bool).unwrap_or(false),
+                "secrets": presence.is_some_and(|value| {
+                    ["api_key", "authorization", "other_headers"]
+                        .iter()
+                        .any(|field| value.get(*field).and_then(serde_json::Value::as_bool) == Some(true))
+                }),
+            })
+        })
+        .collect()
+}
+
 fn run_mcp_oauth_command(
     command: &cli::McpAuthCommands,
     workspace: &std::path::Path,
@@ -1338,8 +1553,8 @@ fn extension_store(workspace: &std::path::Path, local: bool) -> Result<std::path
 #[cfg(test)]
 mod agent_profile_tests {
     use super::{
-        agent_profile_updates, agent_profile_value, matches_terms, mcp_status_text, query_terms,
-        require_configured_agent,
+        agent_profile_updates, agent_profile_value, matches_terms, mcp_status_text,
+        parse_provider_headers, provider_records, query_terms, require_configured_agent,
     };
     use crate::cli::AgentProfileMode;
     use serde_json::json;
@@ -1451,5 +1666,25 @@ mod agent_profile_tests {
         let terms = query_terms("TOOLS images");
         assert!(matches_terms(&["provider", "model", "tools", "images"], &terms));
         assert!(!matches_terms(&["provider", "model", "tools"], &terms));
+    }
+
+    #[test]
+    fn provider_listing_is_redacted_and_header_parser_rejects_secret_values() {
+        let tree = json!({
+            "provider": {
+                "example": {
+                    "api": "openai-compatible",
+                    "base_url": "https://example.test/v1",
+                    "disabled": false,
+                    "_picogentSecretPresence": {"api_key": true}
+                }
+            }
+        });
+        let records = provider_records(&tree);
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0]["id"], "example");
+        assert_eq!(records[0]["secrets"], true);
+        assert!(parse_provider_headers(&["X-Tenant=alpha".into()]).is_ok());
+        assert!(parse_provider_headers(&["X-API-Key=secret".into()]).is_err());
     }
 }

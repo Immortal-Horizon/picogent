@@ -66,6 +66,9 @@ pub async fn run(runtime: &Runtime, args: Cli) -> Result<(), String> {
         Commands::Models { .. } => {
             Err("model discovery requires the Picogent client daemon service".into())
         }
+        Commands::Provider { .. } => {
+            Err("provider management requires the Picogent client daemon service".into())
+        }
         Commands::Config { agent, model, show, .. } => config(runtime, agent, model, show),
         Commands::Tui {} => {
             Err("the terminal interface is the default: run `picogent`".to_string())
