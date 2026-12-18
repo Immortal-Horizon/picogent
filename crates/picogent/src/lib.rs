@@ -33,10 +33,16 @@ use picogent_engine::runtime::FrontEnd;
 pub fn dispatch(args: Cli) -> Result<(), String> {
     // The UI has a local Tokio runtime for IPC and rendering. Agent execution
     // and workspace state remain owned by the per-user daemon.
-    let tokio = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .map_err(|err| format!("cannot start the async runtime: {err}"))?;
+    let mut runtime_builder = tokio::runtime::Builder::new_multi_thread();
+    runtime_builder.enable_all();
+    if matches!(args.command, Some(cli::Commands::InternalDaemon { .. })) {
+        // Workspace runtime construction and tool registration run on daemon
+        // Tokio workers. Their initialization stack exceeds Tokio's small
+        // Windows default, so give daemon workers a bounded, larger stack.
+        runtime_builder.thread_stack_size(8 * 1024 * 1024);
+    }
+    let tokio =
+        runtime_builder.build().map_err(|err| format!("cannot start the async runtime: {err}"))?;
 
     match &args.command {
         Some(cli::Commands::Version {}) => {
