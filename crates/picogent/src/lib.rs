@@ -644,6 +644,14 @@ fn run_mcp_oauth_command(
                     confirm_mcp_oauth_origin,
                 )
                 .await?;
+                daemon::workspace_config_set(
+                    workspace,
+                    config_model::ConfigArea::Project,
+                    &format!("mcp.{server}.oauth_enabled"),
+                    serde_json::json!(true),
+                )
+                .await?;
+                daemon::workspace_config_reload(workspace).await?;
                 println!(
                     "Saved OAuth credentials for MCP server `{server}` ({} scopes)",
                     profile.scopes.len()
@@ -673,6 +681,17 @@ fn run_mcp_oauth_command(
         }
         cli::McpAuthCommands::Disconnect { server } => {
             mcp_oauth_profile::delete(&config_dir, backend, server, workspace)?;
+            tokio.block_on(async {
+                daemon::workspace_config_set(
+                    workspace,
+                    config_model::ConfigArea::Project,
+                    &format!("mcp.{server}.oauth_enabled"),
+                    serde_json::json!(false),
+                )
+                .await?;
+                daemon::workspace_config_reload(workspace).await?;
+                Ok::<(), String>(())
+            })?;
             println!("Removed MCP OAuth credentials for `{server}` in this workspace");
             Ok(())
         }

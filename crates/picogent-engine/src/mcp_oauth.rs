@@ -4,13 +4,15 @@
 //! not read a user's OAuth credentials or broker the user's browser session.
 
 use base64::Engine as _;
+use futures_util::future::BoxFuture;
 use serde::Deserialize;
 use serde_json::json;
 use sha2::Digest as _;
 use std::collections::HashMap;
 use std::io::IsTerminal;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -21,6 +23,140 @@ const CALLBACK_TIMEOUT: Duration = Duration::from_secs(300);
 const CALLBACK_MAX_BYTES: usize = 16 * 1024;
 const MAX_OAUTH_RESPONSE_BYTES: usize = 256 * 1024;
 const MAX_TOKEN_LIFETIME_SECONDS: u64 = 31_536_000;
+const TOKEN_REFRESH_SKEW_SECONDS: u64 = 60;
+static PROFILE_REFRESH_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+
+/// Host-side OAuth header source attached to one workspace's HTTP MCP server.
+/// The profile's token endpoint is pinned when the user approves it at connect.
+pub struct McpOAuthAuthorizationProvider {
+    config_dir: PathBuf,
+    backend: crate::credential_store::Backend,
+    server: String,
+    workspace: PathBuf,
+    server_url: String,
+}
+
+impl McpOAuthAuthorizationProvider {
+    #[must_use]
+    pub fn new(
+        config_dir: PathBuf,
+        backend: crate::credential_store::Backend,
+        server: String,
+        workspace: PathBuf,
+        server_url: String,
+    ) -> Self {
+        Self { config_dir, backend, server, workspace, server_url }
+    }
+}
+
+impl neurust::mcp::transport::HttpAuthorizationProvider for McpOAuthAuthorizationProvider {
+    fn authorization_header(&self) -> BoxFuture<'_, Result<Option<String>, String>> {
+        Box::pin(async move {
+            let Some(profile) = crate::mcp_oauth_profile::load(
+                &self.config_dir,
+                self.backend,
+                &self.server,
+                &self.workspace,
+                &self.server_url,
+            )?
+            else {
+                return Err(format!(
+                    "MCP OAuth is enabled for `{}` but no credentials are saved for this workspace",
+                    self.server
+                ));
+            };
+            let profile =
+                usable_profile(&self.config_dir, self.backend, &self.workspace, profile).await?;
+            Ok(Some(format!("Bearer {}", profile.access_token)))
+        })
+    }
+}
+
+async fn usable_profile(
+    config_dir: &Path,
+    backend: crate::credential_store::Backend,
+    workspace: &Path,
+    profile: crate::mcp_oauth_profile::McpOAuthProfile,
+) -> Result<crate::mcp_oauth_profile::McpOAuthProfile, String> {
+    if token_is_usable(&profile) {
+        return Ok(profile);
+    }
+    let lock = PROFILE_REFRESH_LOCK.get_or_init(|| tokio::sync::Mutex::new(()));
+    let _guard = lock.lock().await;
+    let current = crate::mcp_oauth_profile::load(
+        config_dir,
+        backend,
+        &profile.server,
+        workspace,
+        &profile.server_url,
+    )?
+    .ok_or_else(|| "MCP OAuth credentials were removed during token refresh".to_string())?;
+    if token_is_usable(&current) {
+        return Ok(current);
+    }
+    let refresh_token = current
+        .refresh_token
+        .as_deref()
+        .ok_or_else(|| "MCP OAuth access token expired; reconnect this server".to_string())?;
+    let http = crate::mcp_oauth_discovery::discovery_http_client()?;
+    let response = http
+        .post(&current.token_endpoint)
+        .form(&[
+            ("grant_type", "refresh_token"),
+            ("refresh_token", refresh_token),
+            ("client_id", current.client_id.as_str()),
+            ("resource", current.resource.as_str()),
+        ])
+        .send()
+        .await
+        .map_err(|_| "MCP OAuth refresh request failed".to_string())?;
+    if !response.status().is_success() {
+        return Err(format!("MCP OAuth refresh returned HTTP {}", response.status()));
+    }
+    let tokens: TokenResponse = read_json_response(response).await?;
+    if !valid_token_response(&tokens) {
+        return Err("MCP OAuth refresh returned an invalid token response".into());
+    }
+    let now = unix_now()?;
+    let mut updated = current;
+    updated.access_token = tokens.access_token;
+    updated.refresh_token = tokens.refresh_token.or(updated.refresh_token);
+    updated.token_type = "Bearer".into();
+    updated.expires_at_unix = now
+        .checked_add(tokens.expires_in)
+        .ok_or_else(|| "MCP OAuth token expiration overflowed".to_string())?;
+    if let Some(scopes) = tokens.scope {
+        updated.scopes = scopes.split_ascii_whitespace().map(str::to_owned).collect();
+    }
+    crate::mcp_oauth_profile::save(config_dir, backend, workspace, &updated)?;
+    Ok(updated)
+}
+
+fn token_is_usable(profile: &crate::mcp_oauth_profile::McpOAuthProfile) -> bool {
+    unix_now()
+        .is_ok_and(|now| profile.expires_at_unix > now.saturating_add(TOKEN_REFRESH_SKEW_SECONDS))
+}
+
+fn valid_token_response(tokens: &TokenResponse) -> bool {
+    !tokens.access_token.trim().is_empty()
+        && tokens.access_token.len() <= 8192
+        && !tokens.access_token.chars().any(char::is_control)
+        && tokens.token_type.eq_ignore_ascii_case("bearer")
+        && tokens.expires_in > 0
+        && tokens.expires_in <= MAX_TOKEN_LIFETIME_SECONDS
+        && tokens.refresh_token.as_ref().is_none_or(|refresh| {
+            !refresh.trim().is_empty()
+                && refresh.len() <= 8192
+                && !refresh.chars().any(char::is_control)
+        })
+}
+
+fn unix_now() -> Result<u64, String> {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .map_err(|_| "system clock is before the Unix epoch".to_string())
+}
 
 #[derive(Debug, Deserialize)]
 struct ClientRegistrationResponse {
@@ -204,7 +340,7 @@ pub async fn connect(
         })?;
 
     let token_response = http
-        .post(token_endpoint)
+        .post(token_endpoint.clone())
         .form(&[
             ("grant_type", "authorization_code"),
             ("code", code),
@@ -220,18 +356,7 @@ pub async fn connect(
         return Err(format!("MCP OAuth token exchange returned HTTP {}", token_response.status()));
     }
     let token: TokenResponse = read_json_response(token_response).await?;
-    if token.access_token.trim().is_empty()
-        || token.access_token.len() > 8192
-        || token.access_token.chars().any(char::is_control)
-        || !token.token_type.eq_ignore_ascii_case("bearer")
-        || token.expires_in == 0
-        || token.expires_in > MAX_TOKEN_LIFETIME_SECONDS
-        || token.refresh_token.as_ref().is_some_and(|refresh| {
-            refresh.trim().is_empty()
-                || refresh.len() > 8192
-                || refresh.chars().any(char::is_control)
-        })
-    {
+    if !valid_token_response(&token) {
         return Err("OAuth token response contained invalid credentials or expiration".into());
     }
     let scopes = token
@@ -240,10 +365,7 @@ pub async fn connect(
         .split_ascii_whitespace()
         .map(str::to_owned)
         .collect::<Vec<_>>();
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(|_| "system clock is before the Unix epoch".to_string())?
-        .as_secs();
+    let now = unix_now()?;
     let expires_at_unix = now
         .checked_add(token.expires_in)
         .ok_or_else(|| "OAuth token expiration overflowed".to_string())?;
@@ -253,6 +375,7 @@ pub async fn connect(
         server_url: server_url.to_owned(),
         resource: resource.to_string(),
         issuer: authorization_server.issuer,
+        token_endpoint: token_endpoint.to_string(),
         client_id,
         access_token: token.access_token,
         refresh_token: token.refresh_token,

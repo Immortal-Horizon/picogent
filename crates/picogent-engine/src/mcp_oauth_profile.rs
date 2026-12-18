@@ -23,6 +23,7 @@ pub struct McpOAuthProfile {
     pub server_url: String,
     pub resource: String,
     pub issuer: String,
+    pub token_endpoint: String,
     pub client_id: String,
     pub access_token: String,
     #[serde(default)]
@@ -42,6 +43,7 @@ impl fmt::Debug for McpOAuthProfile {
             .field("server_url", &self.server_url)
             .field("resource", &self.resource)
             .field("issuer", &self.issuer)
+            .field("token_endpoint", &self.token_endpoint)
             .field("client_id", &self.client_id)
             .field("access_token", &"[REDACTED]")
             .field("refresh_token", &self.refresh_token.as_ref().map(|_| "[REDACTED]"))
@@ -60,6 +62,7 @@ impl McpOAuthProfile {
             ("server_url", self.server_url.as_str()),
             ("resource", self.resource.as_str()),
             ("issuer", self.issuer.as_str()),
+            ("token_endpoint", self.token_endpoint.as_str()),
             ("client_id", self.client_id.as_str()),
             ("access_token", self.access_token.as_str()),
             ("token_type", self.token_type.as_str()),
@@ -78,6 +81,16 @@ impl McpOAuthProfile {
             || issuer.fragment().is_some()
         {
             return Err("MCP OAuth profile issuer must be an HTTPS URL".into());
+        }
+        let token_endpoint = url::Url::parse(&self.token_endpoint)
+            .map_err(|_| "MCP OAuth profile token endpoint URL is invalid".to_string())?;
+        if token_endpoint.scheme() != "https"
+            || token_endpoint.host_str().is_none()
+            || !token_endpoint.username().is_empty()
+            || token_endpoint.password().is_some()
+            || token_endpoint.fragment().is_some()
+        {
+            return Err("MCP OAuth profile token endpoint must be HTTPS".into());
         }
         if self.token_type != "Bearer" {
             return Err("MCP OAuth profile has an unsupported token type".into());
@@ -270,6 +283,7 @@ mod tests {
             server_url: "https://mcp.example.test/mcp".into(),
             resource: "https://mcp.example.test".into(),
             issuer: "https://auth.example.test".into(),
+            token_endpoint: "https://auth.example.test/token".into(),
             client_id: "https://client.example.test/metadata".into(),
             access_token: "access-secret-value".into(),
             refresh_token: Some("refresh-secret-value".into()),

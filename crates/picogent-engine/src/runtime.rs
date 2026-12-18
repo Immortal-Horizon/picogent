@@ -474,17 +474,24 @@ impl Runtime {
                 let executor = Arc::clone(&sandbox_executor);
                 let workspace = cwd.clone();
                 let system_ceiling = config_walk.effective_security_policy.clone();
+                let oauth_config_dir = identity.paths().config_dir.clone();
+                let oauth_backend = config_walk.credential_backend;
+                let system_daemon = credential_broker_required;
                 McpRegistry::connect_all_with_transport_factory(
                     &config.mcp,
                     &identity,
-                    move |config, timeout| {
+                    move |server_name, config, timeout| {
                         mcp_transport_factory(
+                            server_name,
                             config,
                             timeout,
                             Arc::clone(&executor),
                             workspace.clone(),
                             false,
                             system_ceiling.clone(),
+                            oauth_config_dir.clone(),
+                            oauth_backend,
+                            system_daemon,
                         )
                     },
                 )
@@ -867,17 +874,24 @@ impl Runtime {
             let executor = Arc::clone(&self.mcp_executor);
             let workspace = self.cwd.clone();
             let system_ceiling = config_walk.effective_security_policy.clone();
+            let oauth_config_dir = self.identity.paths().config_dir.clone();
+            let oauth_backend = config_walk.credential_backend;
+            let system_daemon = self.credential_broker_required;
             McpRegistry::connect_all_with_transport_factory(
                 &config.mcp,
                 &self.identity,
-                move |config, timeout| {
+                move |server_name, config, timeout| {
                     mcp_transport_factory(
+                        server_name,
                         config,
                         timeout,
                         Arc::clone(&executor),
                         workspace.clone(),
                         true,
                         system_ceiling.clone(),
+                        oauth_config_dir.clone(),
+                        oauth_backend,
+                        system_daemon,
                     )
                 },
             )
@@ -982,17 +996,24 @@ impl Runtime {
             let executor = Arc::clone(&self.mcp_executor);
             let workspace = self.cwd.clone();
             let system_ceiling = config_walk.effective_security_policy.clone();
+            let oauth_config_dir = self.identity.paths().config_dir.clone();
+            let oauth_backend = config_walk.credential_backend;
+            let system_daemon = self.credential_broker_required;
             McpRegistry::connect_all_with_transport_factory(
                 &server_configs,
                 &self.identity,
-                move |config, timeout| {
+                move |registered_name, config, timeout| {
                     mcp_transport_factory(
+                        registered_name,
                         config,
                         timeout,
                         Arc::clone(&executor),
                         workspace.clone(),
                         true,
                         system_ceiling.clone(),
+                        oauth_config_dir.clone(),
+                        oauth_backend,
+                        system_daemon,
                     )
                 },
             )
@@ -1196,29 +1217,51 @@ fn mcp_bootstrap_policy(
 
 #[cfg(target_os = "linux")]
 fn mcp_transport_factory(
+    server_name: String,
     config: neurust::config::McpServerConfig,
     timeout: std::time::Duration,
     executor: Arc<crate::worker_executor::LinuxSandboxExecutor>,
     workspace: PathBuf,
     bootstrap_allowed: bool,
     system_ceiling: crate::security_policy::SystemSecurityPolicy,
+    oauth_config_dir: PathBuf,
+    oauth_backend: crate::credential_store::Backend,
+    system_daemon: bool,
 ) -> Result<neurust::mcp::transport::TransportFuture, String> {
+    if config.oauth_enabled && config.server_url.is_none() {
+        return Err("MCP OAuth is supported only for remote HTTP servers".to_owned());
+    }
+    if config.oauth_enabled && system_daemon {
+        return Err("remote MCP OAuth is disabled in shared system-daemon mode".to_owned());
+    }
     if let Some(url) = config.server_url.as_deref() {
         if !bootstrap_allowed {
             return Err(
                 "remote MCP bootstrap waits for an explicit workspace config reload".to_owned()
             );
         }
+        let authorization_provider = if config.oauth_enabled {
+            Some(Arc::new(crate::mcp_oauth::McpOAuthAuthorizationProvider::new(
+                oauth_config_dir,
+                oauth_backend,
+                server_name,
+                workspace.clone(),
+                url.to_owned(),
+            )) as Arc<dyn neurust::mcp::transport::HttpAuthorizationProvider>)
+        } else {
+            None
+        };
         let destination = neurust::mcp::transport::http_destination(url)?;
         let policy = mcp_bootstrap_policy(&destination, &system_ceiling)?;
         return Ok(Box::pin(async move {
             let bootstrap =
                 crate::egress_broker::admit(&policy, "mcp-bootstrap", &destination).await?;
-            neurust::mcp::transport::transport_for_http_with_egress(
+            neurust::mcp::transport::transport_for_http_with_egress_and_authorization(
                 &config,
                 timeout,
                 bootstrap.addresses,
                 Arc::new(PicogentMcpEgressAuthorizer),
+                authorization_provider,
             )?
             .await
         }));
@@ -1242,29 +1285,98 @@ mod remote_mcp_bootstrap_tests {
             ..Default::default()
         };
         let denied = mcp_transport_factory(
+            "docs".to_owned(),
             config.clone(),
             std::time::Duration::from_secs(5),
             Arc::new(crate::worker_executor::LinuxSandboxExecutor::new()),
             PathBuf::from("/workspace"),
             false,
             crate::security_policy::SystemSecurityPolicy::default(),
+            PathBuf::new(),
+            crate::credential_store::Backend::Config,
+            false,
         );
         assert!(denied.err().unwrap().contains("explicit workspace config reload"));
 
         let admitted = mcp_transport_factory(
+            "docs".to_owned(),
             config,
             std::time::Duration::from_secs(5),
             Arc::new(crate::worker_executor::LinuxSandboxExecutor::new()),
             PathBuf::from("/workspace"),
             true,
             crate::security_policy::SystemSecurityPolicy::default(),
+            PathBuf::new(),
+            crate::credential_store::Backend::Config,
+            false,
         );
         assert!(admitted.is_ok(), "reload-authorized bootstrap must create a transport future");
+    }
+
+    #[test]
+    fn oauth_is_restricted_to_per_user_remote_http_servers() {
+        let oauth_config = neurust::config::McpServerConfig {
+            server_url: Some("https://mcp.example.test/mcp".into()),
+            oauth_enabled: true,
+            ..Default::default()
+        };
+        let args = || {
+            (
+                std::time::Duration::from_secs(5),
+                Arc::new(crate::worker_executor::LinuxSandboxExecutor::new()),
+                PathBuf::from("/workspace"),
+                true,
+                crate::security_policy::SystemSecurityPolicy::default(),
+                PathBuf::new(),
+                crate::credential_store::Backend::Config,
+            )
+        };
+        let (timeout, executor, workspace, reload, ceiling, config_dir, backend) = args();
+        let system_daemon = mcp_transport_factory(
+            "docs".to_owned(),
+            oauth_config.clone(),
+            timeout,
+            executor,
+            workspace,
+            reload,
+            ceiling,
+            config_dir,
+            backend,
+            true,
+        );
+        let system_daemon = match system_daemon {
+            Ok(_) => panic!("shared system daemon must reject MCP OAuth"),
+            Err(error) => error,
+        };
+        assert!(system_daemon.contains("disabled in shared system-daemon mode"));
+
+        let mut stdio_config = oauth_config;
+        stdio_config.server_url = None;
+        stdio_config.command = Some(vec!["mcp-server".to_owned()]);
+        let (timeout, executor, workspace, reload, ceiling, config_dir, backend) = args();
+        let stdio = mcp_transport_factory(
+            "docs".to_owned(),
+            stdio_config,
+            timeout,
+            executor,
+            workspace,
+            reload,
+            ceiling,
+            config_dir,
+            backend,
+            false,
+        );
+        let stdio = match stdio {
+            Ok(_) => panic!("stdio MCP must reject OAuth"),
+            Err(error) => error,
+        };
+        assert!(stdio.contains("only for remote HTTP servers"));
     }
 }
 
 #[cfg(not(target_os = "linux"))]
 fn unavailable_mcp_transport_factory(
+    _server_name: String,
     _config: neurust::config::McpServerConfig,
     _timeout: std::time::Duration,
 ) -> Result<neurust::mcp::transport::TransportFuture, String> {
