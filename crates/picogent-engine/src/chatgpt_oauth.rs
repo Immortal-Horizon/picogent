@@ -41,12 +41,15 @@ struct ProviderMetadataDocument {
     authorization_endpoint: String,
     token_endpoint: String,
     jwks_uri: String,
+    #[serde(default)]
+    revocation_endpoint: Option<String>,
 }
 
 struct ProviderMetadata {
     authorization_endpoint: Url,
     token_endpoint: Url,
     jwks_uri: Url,
+    revocation_endpoint: Option<Url>,
 }
 
 #[derive(Deserialize)]
@@ -74,8 +77,17 @@ struct Callback {
 #[derive(Clone, Debug, Deserialize, serde::Serialize, PartialEq, Eq)]
 pub struct ChatGptModel {
     pub slug: String,
-    #[serde(default)]
+    #[serde(default, rename = "display_name")]
     pub name: Option<String>,
+    #[serde(default)]
+    pub visibility: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DisconnectStatus {
+    NotConnected,
+    RemoteRevocationConfirmed,
+    RemoteRevocationUnconfirmed,
 }
 
 #[derive(Deserialize)]
@@ -261,9 +273,20 @@ async fn discover(http: &reqwest::Client) -> Result<ProviderMetadata, String> {
             .map_err(|_| "ChatGPT token endpoint is invalid".to_string())?,
         jwks_uri: Url::parse(&document.jwks_uri)
             .map_err(|_| "ChatGPT signing-key endpoint is invalid".to_string())?,
+        revocation_endpoint: document
+            .revocation_endpoint
+            .map(|endpoint| {
+                Url::parse(&endpoint)
+                    .map_err(|_| "ChatGPT revocation endpoint is invalid".to_string())
+            })
+            .transpose()?,
     };
-    for endpoint in [&metadata.authorization_endpoint, &metadata.token_endpoint, &metadata.jwks_uri]
-    {
+    let mut endpoints =
+        vec![&metadata.authorization_endpoint, &metadata.token_endpoint, &metadata.jwks_uri];
+    if let Some(endpoint) = &metadata.revocation_endpoint {
+        endpoints.push(endpoint);
+    }
+    for endpoint in endpoints {
         if endpoint.scheme() != "https"
             || endpoint.host_str() != Some("auth.openai.com")
             || endpoint.username() != ""
@@ -584,7 +607,9 @@ pub async fn list_models(
         .await
         .map_err(|error| format!("ChatGPT model listing returned an invalid response: {error}"))?
         .data;
-    models.retain(|model| !model.slug.trim().is_empty());
+    models.retain(|model| {
+        !model.slug.trim().is_empty() && model.visibility.as_deref() == Some("list")
+    });
     models.sort_by(|left, right| left.slug.cmp(&right.slug));
     models.dedup_by(|left, right| left.slug == right.slug);
     Ok(models)
@@ -595,11 +620,67 @@ pub async fn list_models(
 pub async fn disconnect(
     config_dir: &Path,
     backend: crate::credential_store::Backend,
-) -> Result<(), String> {
+) -> Result<DisconnectStatus, String> {
     let lock = PROFILE_REFRESH_LOCK.get_or_init(|| tokio::sync::Mutex::new(()));
     let _guard = lock.lock().await;
     let _file_lock = acquire_profile_lock(config_dir)?;
-    crate::chatgpt_auth::delete(config_dir, backend)
+    let profile = crate::chatgpt_auth::load(config_dir, backend)?;
+    let Some(profile) = profile else {
+        return Ok(DisconnectStatus::NotConnected);
+    };
+    let remote_revocation_confirmed = if let Some(refresh_token) =
+        profile.refresh_token.as_deref().filter(|token| !token.is_empty())
+    {
+        revoke_refresh_token(&profile, refresh_token).await
+    } else {
+        false
+    };
+    crate::chatgpt_auth::delete(config_dir, backend)?;
+    Ok(if remote_revocation_confirmed {
+        DisconnectStatus::RemoteRevocationConfirmed
+    } else {
+        DisconnectStatus::RemoteRevocationUnconfirmed
+    })
+}
+
+async fn revoke_refresh_token(
+    profile: &crate::chatgpt_auth::ChatGptPlanProfile,
+    refresh_token: &str,
+) -> bool {
+    let Ok(http) = reqwest::Client::builder()
+        .user_agent(format!("picogent/{}", env!("CARGO_PKG_VERSION")))
+        .https_only(true)
+        .timeout(Duration::from_secs(10))
+        .build()
+    else {
+        return false;
+    };
+    let Ok(metadata) = discover(&http).await else {
+        return false;
+    };
+    let Some(endpoint) = metadata.revocation_endpoint else {
+        return false;
+    };
+    for attempt in 0..3 {
+        let result = http
+            .post(endpoint.clone())
+            .form(&[
+                ("token", refresh_token),
+                ("token_type_hint", "refresh_token"),
+                ("client_id", profile.client_id.as_str()),
+            ])
+            .send()
+            .await;
+        match result {
+            Ok(response) if response.status().is_success() => return true,
+            Ok(response) if !response.status().is_server_error() => return false,
+            _ if attempt < 2 => {
+                tokio::time::sleep(Duration::from_millis(250 * (1 << attempt))).await;
+            }
+            _ => return false,
+        }
+    }
+    false
 }
 
 fn acquire_profile_lock(config_dir: &Path) -> Result<File, String> {
@@ -793,19 +874,27 @@ mod tests {
     fn model_listing_uses_account_slugs_and_deduplicates() {
         let response: ModelsResponse = serde_json::from_value(serde_json::json!({
             "data": [
-                {"slug": "gpt-account-model", "name": "Account model"},
-                {"slug": "gpt-account-model", "name": "Duplicate"},
-                {"slug": "", "name": "Invalid"}
+                {"slug": "gpt-account-model", "display_name": "Account model", "visibility": "list"},
+                {"slug": "gpt-account-model", "display_name": "Duplicate", "visibility": "list"},
+                {"slug": "gpt-unlisted-model", "display_name": "Unlisted", "visibility": "private"},
+                {"slug": "gpt-unknown-visibility", "display_name": "Unknown"},
+                {"slug": "", "display_name": "Invalid", "visibility": "list"}
             ]
         }))
         .unwrap();
         let mut models = response.data;
-        models.retain(|model| !model.slug.trim().is_empty());
+        models.retain(|model| {
+            !model.slug.trim().is_empty() && model.visibility.as_deref() == Some("list")
+        });
         models.sort_by(|left, right| left.slug.cmp(&right.slug));
         models.dedup_by(|left, right| left.slug == right.slug);
         assert_eq!(
             models,
-            [ChatGptModel { slug: "gpt-account-model".into(), name: Some("Account model".into()) }]
+            [ChatGptModel {
+                slug: "gpt-account-model".into(),
+                name: Some("Account model".into()),
+                visibility: Some("list".into()),
+            }]
         );
     }
 }

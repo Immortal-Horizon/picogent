@@ -654,7 +654,6 @@ fn run_chatgpt_auth_command(
                 Ok(())
             }
             AuthCommand::Disconnect {} => {
-                chatgpt_oauth::disconnect(&config_dir, backend).await?;
                 for area in [config_model::ConfigArea::Global, config_model::ConfigArea::Project] {
                     daemon::workspace_config_remove(
                         workspace,
@@ -663,8 +662,19 @@ fn run_chatgpt_auth_command(
                     )
                     .await?;
                 }
-                println!("ChatGPT credentials removed from the configured local credential backend");
-                println!("Remote authorization was not revoked; remove Picogent from your OpenAI account settings if you want to revoke it");
+                let status = chatgpt_oauth::disconnect(&config_dir, backend).await?;
+                match status {
+                    chatgpt_oauth::DisconnectStatus::NotConnected => {
+                        println!("No local ChatGPT credentials were connected");
+                    }
+                    chatgpt_oauth::DisconnectStatus::RemoteRevocationConfirmed => {
+                        println!("ChatGPT credentials removed and remote authorization revoked");
+                    }
+                    chatgpt_oauth::DisconnectStatus::RemoteRevocationUnconfirmed => {
+                        println!("Local ChatGPT credentials removed, but remote authorization could not be confirmed as revoked");
+                        println!("Remove Picogent from your OpenAI account settings if you want to ensure revocation");
+                    }
+                }
                 Ok(())
             }
         }
