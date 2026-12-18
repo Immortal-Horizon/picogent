@@ -276,6 +276,9 @@ pub enum McpCommands {
         /// HTTP(S) MCP endpoint URL
         #[arg(long)]
         url: String,
+        /// Public OAuth Client ID Metadata Document URL (otherwise use DCR)
+        #[arg(long)]
+        client_metadata_url: Option<String>,
         /// Change the workspace config instead of user config
         #[arg(long)]
         local: bool,
@@ -743,8 +746,30 @@ mod tests {
             .unwrap()
             .command,
             Some(Commands::Mcp {
-                command: McpCommands::AddHttp { name, url, local: true }
-            }) if name == "docs" && url == "https://mcp.example.test/v1"
+                command: McpCommands::AddHttp {
+                    name,
+                    url,
+                    client_metadata_url,
+                    local: true
+                }
+            }) if name == "docs" && url == "https://mcp.example.test/v1" && client_metadata_url.is_none()
+        ));
+        assert!(matches!(
+            Cli::try_parse_from([
+                "picogent",
+                "mcp",
+                "add-http",
+                "docs",
+                "--url",
+                "https://mcp.example.test/v1",
+                "--client-metadata-url",
+                "https://client.example.test/.well-known/oauth-client",
+            ])
+            .unwrap()
+            .command,
+            Some(Commands::Mcp {
+                command: McpCommands::AddHttp { client_metadata_url: Some(url), local: false, .. }
+            }) if url == "https://client.example.test/.well-known/oauth-client"
         ));
     }
 

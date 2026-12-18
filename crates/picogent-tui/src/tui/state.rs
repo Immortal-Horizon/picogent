@@ -6466,10 +6466,28 @@ impl App {
     async fn mcp(&mut self, runtime: &UiRuntime, argument: &str) {
         let fields = argument.split_whitespace().collect::<Vec<_>>();
         if fields.first() == Some(&"add-http") {
-            let local = fields.get(3).is_some_and(|field| *field == "--local");
-            if fields.len() != 3 + usize::from(local) {
+            let mut local = false;
+            let mut client_metadata_url = None;
+            let mut index = 3;
+            let mut invalid = false;
+            while index < fields.len() {
+                match fields[index] {
+                    "--local" if !local => local = true,
+                    "--client-metadata-url" if client_metadata_url.is_none() => {
+                        index += 1;
+                        if let Some(value) = fields.get(index) {
+                            client_metadata_url = Some(*value);
+                        } else {
+                            invalid = true;
+                        }
+                    }
+                    _ => invalid = true,
+                }
+                index += 1;
+            }
+            if fields.len() < 3 || invalid {
                 self.push_row(Row::Notice {
-                    text: "usage: /mcp add-http <server> <http(s)-url> [--local]".into(),
+                    text: "usage: /mcp add-http <server> <http(s)-url> [--client-metadata-url <https-url>] [--local]".into(),
                 });
                 return;
             }
@@ -6482,6 +6500,7 @@ impl App {
                 &runtime.cwd,
                 fields[1],
                 fields[2],
+                client_metadata_url,
                 area,
             )
             .await
@@ -6879,7 +6898,7 @@ impl App {
                     write!(text, "\n{count} tool(s) offered").ok();
                 }
                 text.push_str("\n/mcp reconnect <server> retries one enabled server");
-                text.push_str("\n/mcp add-http <server> <url> [--local] adds a disabled remote HTTP MCP server");
+                text.push_str("\n/mcp add-http <server> <url> [--client-metadata-url <https-url>] [--local] adds a disabled remote HTTP MCP server");
                 text.push_str("\n/mcp enable <server> [--local] explicitly enables a configured server and reloads");
                 text.push_str(
                     "\n/mcp disable <server> [--local] disables a server and stops its process",

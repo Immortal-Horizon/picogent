@@ -8668,6 +8668,7 @@ pub async fn workspace_mcp_add_http(
     workspace: &std::path::Path,
     server: &str,
     endpoint: &str,
+    client_metadata_url: Option<&str>,
     area: crate::config_model::ConfigArea,
 ) -> Result<serde_json::Value, String> {
     crate::config_model::mcp_server_enabled_updates(server, false)?;
@@ -8676,7 +8677,10 @@ pub async fn workspace_mcp_add_http(
     if config.structured.mcp.contains_key(server) {
         return Err(format!("MCP server `{server}` is already configured"));
     }
-    let value = crate::config_model::mcp_http_server_config(endpoint)?;
+    let value = crate::config_model::mcp_http_server_config_with_client_metadata(
+        endpoint,
+        client_metadata_url,
+    )?;
     workspace_config_set(workspace, area, &format!("mcp.{server}"), value).await
 }
 
