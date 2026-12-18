@@ -34,13 +34,15 @@ pub fn list_rows(sessions: &[neurust_store::Session], format: Format) -> Result<
 
     println!("{:<28} {:<10} {:>7} {:>7} {:>9}  TITLE", "ID", "AGENT", "IN", "OUT", "COST");
     for session in sessions {
+        let pin = if session.pinned { "★ " } else { "" };
         println!(
-            "{:<28} {:<10} {:>7} {:>7} {:>9.4}  {}",
+            "{:<28} {:<10} {:>7} {:>7} {:>9.4}  {}{}",
             session.id,
             session.agent_id.as_deref().unwrap_or("-"),
             session.tokens.input,
             session.tokens.output,
             session.cost,
+            pin,
             session.title.as_deref().unwrap_or("(untitled)")
         );
     }

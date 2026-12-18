@@ -219,6 +219,7 @@ pub fn session_json(session: &neurust_store::Session) -> serde_json::Value {
         "title": session.title,
         "agent": session.agent_id,
         "model": session.model_ref,
+        "pinned": session.pinned,
         "created": session.created_at,
         "updated": session.updated_at,
         "tokens": session.tokens,
@@ -241,8 +242,8 @@ pub fn age(created: i64, updated: i64) -> String {
 }
 
 #[cfg(test)]
-mod agent_tests {
-    use super::render_agents;
+mod rendering_tests {
+    use super::{render_agents, session_json};
     use crate::cli::AgentFormat;
     use serde_json::json;
 
@@ -269,5 +270,28 @@ mod agent_tests {
 
         let output = render_agents(&agents(), None, true, AgentFormat::Json).unwrap();
         assert!(output.contains("hidden"));
+    }
+
+    #[test]
+    fn session_json_includes_pinned_state() {
+        let session = neurust_store::Session {
+            id: "ses_1".into(),
+            parent_id: None,
+            forked_from: None,
+            project_id: "prj_1".into(),
+            title: Some("Pinned work".into()),
+            agent_id: Some("build".into()),
+            model_ref: None,
+            permission_mode: Default::default(),
+            policy_generation: 0,
+            pinned: true,
+            created_at: 1,
+            updated_at: 2,
+            archived_at: None,
+            tokens: Default::default(),
+            cost: 0.0,
+        };
+
+        assert!(session_json(&session)["pinned"].as_bool().unwrap_or(false));
     }
 }
