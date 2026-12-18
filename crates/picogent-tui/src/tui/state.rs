@@ -1053,6 +1053,8 @@ pub enum ChatgptAuthAction {
     Models,
     Status,
     Disconnect,
+    AllowBackgroundUsage,
+    DenyBackgroundUsage,
 }
 
 impl ChatgptAuthAction {
@@ -1063,12 +1065,20 @@ impl ChatgptAuthAction {
             Self::Models => "models",
             Self::Status => "status",
             Self::Disconnect => "disconnect",
+            Self::AllowBackgroundUsage => "allow ChatGPT background use",
+            Self::DenyBackgroundUsage => "deny ChatGPT background use",
         }
     }
 
     #[must_use]
     pub const fn refreshes_settings(self) -> bool {
-        matches!(self, Self::Connect | Self::Disconnect)
+        matches!(
+            self,
+            Self::Connect
+                | Self::Disconnect
+                | Self::AllowBackgroundUsage
+                | Self::DenyBackgroundUsage
+        )
     }
 }
 
@@ -1088,9 +1098,20 @@ impl AuthCommandRequest {
     pub fn cli_args(&self) -> Vec<&str> {
         match self {
             Self::Mcp(request) => vec!["mcp", "auth", request.action.cli_name(), &request.server],
-            Self::Chatgpt(request) => {
-                vec!["credentials", "chatgpt", request.action.cli_name()]
-            }
+            Self::Chatgpt(request) => match request.action {
+                ChatgptAuthAction::Connect
+                | ChatgptAuthAction::Models
+                | ChatgptAuthAction::Status
+                | ChatgptAuthAction::Disconnect => {
+                    vec!["credentials", "chatgpt", request.action.cli_name()]
+                }
+                ChatgptAuthAction::AllowBackgroundUsage => {
+                    vec!["credentials", "chatgpt-background-usage", "allow"]
+                }
+                ChatgptAuthAction::DenyBackgroundUsage => {
+                    vec!["credentials", "chatgpt-background-usage", "deny"]
+                }
+            },
         }
     }
 
@@ -1108,9 +1129,13 @@ impl AuthCommandRequest {
             Self::Mcp(request) => {
                 format!("MCP OAuth {} for `{}`", request.action.cli_name(), request.server)
             }
-            Self::Chatgpt(request) => {
-                format!("ChatGPT {}", request.action.cli_name())
-            }
+            Self::Chatgpt(request) => match request.action {
+                ChatgptAuthAction::AllowBackgroundUsage
+                | ChatgptAuthAction::DenyBackgroundUsage => {
+                    "ChatGPT Plan background-usage policy".to_owned()
+                }
+                action => format!("ChatGPT {}", action.cli_name()),
+            },
         }
     }
 }
@@ -7065,7 +7090,7 @@ impl App {
             Ok(Some(request)) => request,
             _ => {
                 self.push_row(Row::Notice {
-                    text: "usage: /credentials chatgpt <connect|models|status|disconnect>".into(),
+                    text: "usage: /credentials chatgpt <connect|models|status|disconnect|background-usage allow|background-usage deny>".into(),
                 });
                 return;
             }
@@ -7087,6 +7112,17 @@ impl App {
     fn parse_chatgpt_auth_request(fields: &[&str]) -> Result<Option<ChatgptAuthRequest>, ()> {
         if fields.first() != Some(&"chatgpt") {
             return Ok(None);
+        }
+        if fields.get(1) == Some(&"background-usage") {
+            if fields.len() != 3 {
+                return Err(());
+            }
+            let action = match fields[2] {
+                "allow" => ChatgptAuthAction::AllowBackgroundUsage,
+                "deny" => ChatgptAuthAction::DenyBackgroundUsage,
+                _ => return Err(()),
+            };
+            return Ok(Some(ChatgptAuthRequest { action }));
         }
         if fields.len() != 2 {
             return Err(());
@@ -8210,6 +8246,37 @@ mod mcp_status_tests {
         assert!(App::parse_chatgpt_auth_request(&["chatgpt", "connect", "extra"]).is_err());
         assert!(App::parse_chatgpt_auth_request(&["chatgpt", "refresh"]).is_err());
         assert_eq!(App::parse_chatgpt_auth_request(&["other"]).unwrap(), None);
+    }
+
+    #[test]
+    fn chatgpt_background_usage_changes_use_the_confirming_cli_command() {
+        for (choice, action, expected_args) in [
+            (
+                "allow",
+                ChatgptAuthAction::AllowBackgroundUsage,
+                vec!["credentials", "chatgpt-background-usage", "allow"],
+            ),
+            (
+                "deny",
+                ChatgptAuthAction::DenyBackgroundUsage,
+                vec!["credentials", "chatgpt-background-usage", "deny"],
+            ),
+        ] {
+            let request = App::parse_chatgpt_auth_request(&["chatgpt", "background-usage", choice])
+                .unwrap()
+                .unwrap();
+            assert_eq!(request.action, action);
+            let command = AuthCommandRequest::Chatgpt(request);
+            assert_eq!(command.cli_args(), expected_args);
+            assert!(command.refreshes_settings());
+        }
+        assert!(
+            App::parse_chatgpt_auth_request(&["chatgpt", "background-usage", "other"]).is_err()
+        );
+        assert!(
+            App::parse_chatgpt_auth_request(&["chatgpt", "background-usage", "allow", "extra"])
+                .is_err()
+        );
     }
 
     #[test]
