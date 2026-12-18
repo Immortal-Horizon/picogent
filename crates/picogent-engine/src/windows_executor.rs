@@ -34,10 +34,15 @@ const SUPPORTED_WORKERS: &[&str] = &[
     neurust_tools::worker::WEBSEARCH,
     neurust_tools::worker::SHELL,
     crate::browser_tool::WORKER_ID,
+    crate::lsp::WORKER_ID,
 ];
 
 fn worker_entrypoint_argument(worker_id: &str) -> &'static str {
-    if worker_id == crate::browser_tool::WORKER_ID { "__browser_worker" } else { "__worker" }
+    match worker_id {
+        crate::browser_tool::WORKER_ID => "__browser_worker",
+        crate::lsp::WORKER_ID => "__lsp_worker",
+        _ => "__worker",
+    }
 }
 
 pub struct WindowsSandboxExecutor {
@@ -123,12 +128,15 @@ impl ToolExecutor for WindowsSandboxExecutor {
             {
                 return Err(Error::tool(
                     tool.name(),
-                    "this Windows backend supports brokered workspace tools, brokered webfetch/websearch, and the documented degraded direct-ACL shell profile; MCP and other networked workers are unavailable",
+                    "this Windows backend supports brokered workspace tools and web tools, plus degraded direct-ACL shell and LSP workers; MCP and other networked workers are unavailable",
                 ));
             }
-            let direct_workspace =
-                tool.worker_spec().is_some_and(|worker| worker.id == neurust_tools::worker::SHELL);
-            if direct_workspace && input.get("background").and_then(Value::as_bool).unwrap_or(false)
+            let worker_id = tool.worker_spec().map(|worker| worker.id.clone());
+            let direct_workspace = worker_id.as_deref().is_some_and(|worker_id| {
+                matches!(worker_id, neurust_tools::worker::SHELL | crate::lsp::WORKER_ID)
+            });
+            if worker_id.as_deref() == Some(neurust_tools::worker::SHELL)
+                && input.get("background").and_then(Value::as_bool).unwrap_or(false)
             {
                 return Err(Error::tool(
                     tool.name(),
@@ -164,7 +172,7 @@ impl ToolExecutor for WindowsSandboxExecutor {
             {
                 return Err(Error::tool(
                     tool.name(),
-                    "secure Windows shell execution cannot mask common secret files; select minimal mode and acknowledge the leak",
+                    "secure Windows path-based workers cannot mask common secret files; select minimal mode and acknowledge the leak",
                 ));
             }
             validate_egress_runtime(&request.tool.id, &request.capabilities.egress)
@@ -172,7 +180,7 @@ impl ToolExecutor for WindowsSandboxExecutor {
             if direct_workspace && !request.capabilities.external_workspace_roots.is_empty() {
                 return Err(Error::tool(
                     tool.name(),
-                    "Windows degraded shell access cannot include external workspace roots",
+                    "Windows degraded path-based access cannot include external workspace roots",
                 ));
             }
             let root = context.workspace_root.canonicalize().map_err(|error| {
@@ -311,7 +319,7 @@ impl WindowsSandboxBackend {
         let direct_workspace = matches!(
             &spec.kind,
             SandboxWorkerKind::Tool { worker, .. }
-                if worker.id == neurust_tools::worker::SHELL
+                if matches!(worker.id.as_str(), neurust_tools::worker::SHELL | crate::lsp::WORKER_ID)
         );
         match &spec.kind {
             SandboxWorkerKind::Tool { session_id, worker }
@@ -358,7 +366,7 @@ impl WindowsSandboxBackend {
             return Err("Windows external workspace roots changed after admission".into());
         }
         if direct_workspace && !spec.capabilities.external_workspace_roots.is_empty() {
-            return Err("Windows degraded workspace access does not support external roots".into());
+            return Err("Windows degraded path-based access does not support external roots".into());
         }
         let executable = spec.executable.canonicalize().map_err(|error| error.to_string())?;
         let approved_image =
@@ -390,11 +398,19 @@ impl WindowsSandboxBackend {
         } else {
             picogent_sandbox_windows::windows_worker::WorkspaceIsolation::Brokered
         };
-        let is_browser = matches!(
-            &spec.kind,
-            SandboxWorkerKind::Tool { worker, .. }
-                if worker.id == crate::browser_tool::WORKER_ID
-        );
+        let worker_id = match &spec.kind {
+            SandboxWorkerKind::Tool { worker, .. } => worker.id.as_str(),
+            SandboxWorkerKind::McpServer { .. } => "",
+        };
+        let entrypoint = match worker_id {
+            crate::browser_tool::WORKER_ID => {
+                picogent_sandbox_windows::windows_worker::WorkerEntrypoint::Browser
+            }
+            crate::lsp::WORKER_ID => {
+                picogent_sandbox_windows::windows_worker::WorkerEntrypoint::Lsp
+            }
+            _ => picogent_sandbox_windows::windows_worker::WorkerEntrypoint::Standard,
+        };
         let process = picogent_sandbox_windows::windows_worker::spawn_worker_for_image(
             picogent_sandbox_windows::windows_worker::WindowsWorkerLaunch {
                 sandbox_mode: if off {
@@ -411,11 +427,7 @@ impl WindowsSandboxBackend {
                     scope == neurust::permission::NetworkScope::BrokeredDestinations
                 }) && !spec.capabilities.egress.is_empty(),
                 network_scope: spec.capabilities.network_scope,
-                entrypoint: if is_browser {
-                    picogent_sandbox_windows::windows_worker::WorkerEntrypoint::Browser
-                } else {
-                    picogent_sandbox_windows::windows_worker::WorkerEntrypoint::Standard
-                },
+                entrypoint,
                 memory_bytes: effective.memory_bytes,
                 process_count: effective.process_count,
                 workspace_isolation,

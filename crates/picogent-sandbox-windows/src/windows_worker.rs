@@ -257,6 +257,7 @@ pub enum WorkerSandboxMode {
 pub enum WorkerEntrypoint {
     Standard,
     Browser,
+    Lsp,
 }
 
 impl WorkerEntrypoint {
@@ -264,6 +265,7 @@ impl WorkerEntrypoint {
         match self {
             Self::Standard => "__worker",
             Self::Browser => "__browser_worker",
+            Self::Lsp => "__lsp_worker",
         }
     }
 }

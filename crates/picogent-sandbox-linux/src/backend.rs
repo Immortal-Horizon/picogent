@@ -1103,7 +1103,7 @@ pub fn unsandboxed_worker_arguments(
     workspace_root: Option<&Path>,
     broker: Option<&BrokerSocket>,
 ) -> Result<SandboxCommand, String> {
-    if !matches!(entrypoint, "__worker" | "__browser_worker" | "__shell_job") {
+    if !matches!(entrypoint, "__worker" | "__browser_worker" | "__lsp_worker" | "__shell_job") {
         return Err("unsandboxed worker entrypoint is not permitted".into());
     }
     let workspace_root = workspace_root

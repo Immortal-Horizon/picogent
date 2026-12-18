@@ -14,6 +14,7 @@ pub enum SandboxCapability {
     Webfetch,
     Websearch,
     Container,
+    Lsp,
 }
 
 impl SandboxCapability {
@@ -27,6 +28,7 @@ impl SandboxCapability {
             Self::Webfetch => "webfetch",
             Self::Websearch => "websearch",
             Self::Container => "container",
+            Self::Lsp => "lsp",
         }
     }
 }

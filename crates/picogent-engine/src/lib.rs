@@ -40,6 +40,8 @@ pub mod daemon;
 pub mod egress_broker;
 pub mod identity;
 pub mod local_models;
+pub mod lsp;
+pub mod lsp_protocol;
 pub mod mcp_oauth;
 pub mod mcp_oauth_discovery;
 pub mod mcp_oauth_profile;

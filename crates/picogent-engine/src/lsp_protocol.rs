@@ -1,0 +1,401 @@
+//! Bounded Content-Length framing for language-server JSON-RPC messages.
+
+use serde_json::Value;
+use std::path::Path;
+use tokio::io::{
+    AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader,
+};
+use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+use tokio::time::{Duration, Instant};
+use url::Url;
+
+const MAX_HEADER_BYTES: usize = 8 * 1024;
+pub const MAX_MESSAGE_BYTES: usize = 8 * 1024 * 1024;
+const MAX_DOCUMENT_BYTES: u64 = 2 * 1024 * 1024;
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// A read-only operation supported by the first LSP integration slice.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Operation {
+    Diagnostics,
+    Definition,
+    References,
+    Hover,
+    Symbols,
+}
+
+impl Operation {
+    pub fn parse(value: &str) -> Result<Self, String> {
+        match value {
+            "diagnostics" => Ok(Self::Diagnostics),
+            "definition" => Ok(Self::Definition),
+            "references" => Ok(Self::References),
+            "hover" => Ok(Self::Hover),
+            "symbols" => Ok(Self::Symbols),
+            _ => {
+                Err("operation must be diagnostics, definition, references, hover, or symbols"
+                    .into())
+            }
+        }
+    }
+}
+
+/// Starts one configured language server, performs one read-only request, and
+/// shuts the process down. The caller must run this inside its selected worker
+/// boundary; this function deliberately does not create a separate sandbox.
+pub async fn query_server(
+    executable: &Path,
+    args: &[String],
+    workspace: &Path,
+    document: &Path,
+    language_id: &str,
+    operation: Operation,
+    line: Option<u32>,
+    character: Option<u32>,
+    initialization_options: &Value,
+) -> Result<Value, String> {
+    if !executable.is_absolute() || !workspace.is_absolute() || !document.is_absolute() {
+        return Err("language-server paths must be absolute".into());
+    }
+    let canonical_workspace = workspace
+        .canonicalize()
+        .map_err(|error| format!("cannot resolve language-server workspace: {error}"))?;
+    let canonical_document = document
+        .canonicalize()
+        .map_err(|error| format!("cannot resolve language-server document: {error}"))?;
+    if !canonical_document.starts_with(&canonical_workspace) || !canonical_document.is_file() {
+        return Err("language-server document must be a file inside the workspace".into());
+    }
+    let metadata = tokio::fs::metadata(&canonical_document)
+        .await
+        .map_err(|error| format!("cannot inspect language-server document: {error}"))?;
+    if metadata.len() > MAX_DOCUMENT_BYTES {
+        return Err("language-server document exceeds the 2 MiB limit".into());
+    }
+    let text = tokio::fs::read_to_string(&canonical_document)
+        .await
+        .map_err(|error| format!("cannot read language-server document as UTF-8: {error}"))?;
+    let root_uri = Url::from_directory_path(&canonical_workspace)
+        .map_err(|()| "cannot convert language-server workspace to a file URI".to_owned())?
+        .to_string();
+    let document_uri = Url::from_file_path(&canonical_document)
+        .map_err(|()| "cannot convert language-server document to a file URI".to_owned())?
+        .to_string();
+
+    let mut child = Command::new(executable)
+        .args(args)
+        .current_dir(&canonical_workspace)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|error| format!("cannot start configured language server: {error}"))?;
+    let stdin =
+        child.stdin.take().ok_or_else(|| "language-server stdin was not created".to_owned())?;
+    let stdout =
+        child.stdout.take().ok_or_else(|| "language-server stdout was not created".to_owned())?;
+    let mut rpc = RpcProcess::new(child, stdin, stdout);
+
+    let result = async {
+        rpc.request(
+            "initialize",
+            serde_json::json!({
+                "processId": std::process::id(),
+                "rootUri": root_uri,
+                "workspaceFolders": [{"uri": root_uri, "name": "workspace"}],
+                "initializationOptions": initialization_options,
+                "capabilities": {
+                    "general": {"positionEncodings": ["utf-16"]},
+                    "textDocument": {
+                        "definition": {"dynamicRegistration": false, "linkSupport": true},
+                        "references": {"dynamicRegistration": false},
+                        "hover": {"dynamicRegistration": false, "contentFormat": ["markdown", "plaintext"]},
+                        "documentSymbol": {"dynamicRegistration": false, "hierarchicalDocumentSymbolSupport": true},
+                        "publishDiagnostics": {"relatedInformation": true}
+                    },
+                    "workspace": {"workspaceFolders": true, "configuration": false}
+                }
+            }),
+        )
+        .await?;
+        rpc.notify("initialized", serde_json::json!({})).await?;
+        rpc.notify(
+            "textDocument/didOpen",
+            serde_json::json!({
+                "textDocument": {
+                    "uri": document_uri,
+                    "languageId": language_id,
+                    "version": 1,
+                    "text": text
+                }
+            }),
+        )
+        .await?;
+        let text_document = serde_json::json!({"textDocument": {"uri": document_uri}});
+        let params = match operation {
+            Operation::Diagnostics => text_document,
+            Operation::Definition | Operation::Hover | Operation::References => {
+                let (Some(line), Some(character)) = (line, character) else {
+                    return Err("this LSP operation requires a zero-based line and UTF-16 character".into());
+                };
+                let mut params = serde_json::json!({
+                    "textDocument": {"uri": document_uri},
+                    "position": {"line": line, "character": character}
+                });
+                if operation == Operation::References {
+                    params["context"] = serde_json::json!({"includeDeclaration": true});
+                }
+                params
+            }
+            Operation::Symbols => text_document,
+        };
+        let method = match operation {
+            Operation::Diagnostics => "textDocument/diagnostic",
+            Operation::Definition => "textDocument/definition",
+            Operation::References => "textDocument/references",
+            Operation::Hover => "textDocument/hover",
+            Operation::Symbols => "textDocument/documentSymbol",
+        };
+        rpc.request(method, params).await
+    }
+    .await;
+
+    let shutdown = if result.is_ok() { rpc.shutdown().await } else { rpc.terminate().await };
+    match (result, shutdown) {
+        (Ok(value), Ok(())) => Ok(value),
+        (Err(error), _) => Err(error),
+        (Ok(_), Err(error)) => Err(error),
+    }
+}
+
+struct RpcProcess {
+    child: Child,
+    stdin: ChildStdin,
+    stdout: BufReader<ChildStdout>,
+    next_id: u64,
+}
+
+impl RpcProcess {
+    fn new(child: Child, stdin: ChildStdin, stdout: ChildStdout) -> Self {
+        Self { child, stdin, stdout: BufReader::new(stdout), next_id: 1 }
+    }
+
+    async fn request(&mut self, method: &str, params: Value) -> Result<Value, String> {
+        let deadline =
+            Instant::now() + if method == "shutdown" { SHUTDOWN_TIMEOUT } else { REQUEST_TIMEOUT };
+        let id = self.next_id;
+        self.next_id = self.next_id.checked_add(1).ok_or("LSP request ID overflowed")?;
+        write_message(
+            &mut self.stdin,
+            &serde_json::json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}),
+        )
+        .await?;
+        loop {
+            let message = tokio::time::timeout_at(deadline, read_message(&mut self.stdout))
+                .await
+                .map_err(|_| format!("language server timed out while handling {method}"))??;
+            if message.get("id") == Some(&Value::from(id)) {
+                if let Some(error) = message.get("error") {
+                    return Err(format!("language server rejected {method}: {error}"));
+                }
+                return Ok(message.get("result").cloned().unwrap_or(Value::Null));
+            }
+            if message.get("method").is_some() && message.get("id").is_some() {
+                let server_id = message.get("id").cloned().unwrap_or(Value::Null);
+                write_message(
+                    &mut self.stdin,
+                    &serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": server_id,
+                        "error": {"code": -32601, "message": "Picogent does not support server requests"}
+                    }),
+                )
+                .await?;
+            }
+        }
+    }
+
+    async fn notify(&mut self, method: &str, params: Value) -> Result<(), String> {
+        write_message(
+            &mut self.stdin,
+            &serde_json::json!({"jsonrpc": "2.0", "method": method, "params": params}),
+        )
+        .await
+    }
+
+    async fn shutdown(&mut self) -> Result<(), String> {
+        let shutdown_result = self.request("shutdown", Value::Null).await;
+        let exit_result = self.notify("exit", Value::Null).await;
+        if shutdown_result.is_err() || exit_result.is_err() {
+            return self.terminate().await;
+        }
+        match tokio::time::timeout(SHUTDOWN_TIMEOUT, self.child.wait()).await {
+            Ok(Ok(_)) => Ok(()),
+            Ok(Err(error)) => Err(format!("cannot reap language server: {error}")),
+            Err(_) => {
+                self.child.kill().await.map_err(|error| {
+                    format!("cannot stop language server after shutdown: {error}")
+                })?;
+                self.child.wait().await.map_err(|error| {
+                    format!("cannot reap language server after shutdown: {error}")
+                })?;
+                Ok(())
+            }
+        }
+    }
+
+    async fn terminate(&mut self) -> Result<(), String> {
+        let _ = self.child.start_kill();
+        match tokio::time::timeout(SHUTDOWN_TIMEOUT, self.child.wait()).await {
+            Ok(Ok(_)) => Ok(()),
+            Ok(Err(error)) => Err(format!("cannot reap language server: {error}")),
+            Err(_) => {
+                self.child.kill().await.map_err(|error| {
+                    format!("cannot stop language server after request failure: {error}")
+                })?;
+                self.child.wait().await.map_err(|error| {
+                    format!("cannot reap language server after request failure: {error}")
+                })?;
+                Ok(())
+            }
+        }
+    }
+}
+
+/// Read one language-server protocol message.
+///
+/// # Errors
+///
+/// Returns an error for malformed headers, missing or duplicate lengths,
+/// oversized messages, truncated bodies, or invalid JSON.
+pub async fn read_message<R>(reader: &mut R) -> Result<Value, String>
+where
+    R: AsyncBufRead + Unpin,
+{
+    let mut header_bytes = 0usize;
+    let mut content_length = None;
+    loop {
+        let mut line = Vec::new();
+        let read = reader
+            .read_until(b'\n', &mut line)
+            .await
+            .map_err(|error| format!("cannot read language-server header: {error}"))?;
+        if read == 0 {
+            return Err("language server closed its output before a complete message".into());
+        }
+        header_bytes = header_bytes
+            .checked_add(read)
+            .filter(|size| *size <= MAX_HEADER_BYTES)
+            .ok_or_else(|| "language-server header exceeds the 8 KiB limit".to_owned())?;
+        if line == b"\r\n" || line == b"\n" {
+            break;
+        }
+        let line = std::str::from_utf8(&line)
+            .map_err(|_| "language-server header is not valid UTF-8".to_owned())?;
+        let (name, value) = line
+            .trim_end_matches(['\r', '\n'])
+            .split_once(':')
+            .ok_or_else(|| "language-server header is malformed".to_owned())?;
+        if name.eq_ignore_ascii_case("content-length") {
+            if content_length.is_some() {
+                return Err("language-server message has duplicate Content-Length headers".into());
+            }
+            let length = value
+                .trim()
+                .parse::<usize>()
+                .map_err(|_| "language-server Content-Length is invalid".to_owned())?;
+            if length > MAX_MESSAGE_BYTES {
+                return Err("language-server message exceeds the 8 MiB limit".into());
+            }
+            content_length = Some(length);
+        }
+    }
+    let content_length = content_length
+        .ok_or_else(|| "language-server message has no Content-Length header".to_owned())?;
+    let mut body = vec![0; content_length];
+    reader
+        .read_exact(&mut body)
+        .await
+        .map_err(|error| format!("cannot read language-server message body: {error}"))?;
+    serde_json::from_slice(&body)
+        .map_err(|_| "language-server message body is invalid JSON".to_owned())
+}
+
+/// Write one JSON-RPC message using LSP Content-Length framing.
+///
+/// # Errors
+///
+/// Returns an error if the serialized message exceeds the protocol limit or
+/// the destination cannot be written.
+pub async fn write_message<W>(writer: &mut W, message: &Value) -> Result<(), String>
+where
+    W: AsyncWrite + Unpin,
+{
+    let body = serde_json::to_vec(message)
+        .map_err(|error| format!("cannot encode language-server message: {error}"))?;
+    if body.len() > MAX_MESSAGE_BYTES {
+        return Err("language-server message exceeds the 8 MiB limit".into());
+    }
+    writer
+        .write_all(format!("Content-Length: {}\r\n\r\n", body.len()).as_bytes())
+        .await
+        .map_err(|error| format!("cannot write language-server header: {error}"))?;
+    writer
+        .write_all(&body)
+        .await
+        .map_err(|error| format!("cannot write language-server message: {error}"))?;
+    writer.flush().await.map_err(|error| format!("cannot flush language-server message: {error}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{BufReader, duplex};
+
+    #[tokio::test]
+    async fn reads_lsp_message_with_optional_headers() {
+        let body = br#"{"jsonrpc":"2.0","id":1}"#;
+        let mut bytes = format!(
+            "Content-Type: application/vscode-jsonrpc; charset=utf-8\r\nContent-Length: {}\r\n\r\n",
+            body.len()
+        )
+        .into_bytes();
+        bytes.extend_from_slice(body);
+        let mut reader = BufReader::new(bytes.as_slice());
+        let value = read_message(&mut reader).await.expect("message is valid");
+        assert_eq!(value["jsonrpc"], "2.0");
+        assert_eq!(value["id"], 1);
+    }
+
+    #[tokio::test]
+    async fn rejects_missing_and_duplicate_content_lengths() {
+        for bytes in [
+            &b"Content-Type: application/json\r\n\r\n{}"[..],
+            &b"Content-Length: 2\r\nContent-Length: 2\r\n\r\n{}"[..],
+        ] {
+            let mut reader = BufReader::new(bytes);
+            assert!(read_message(&mut reader).await.is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn rejects_oversized_message_before_allocating_body() {
+        let bytes = format!("Content-Length: {}\r\n\r\n", MAX_MESSAGE_BYTES + 1);
+        let mut reader = BufReader::new(bytes.as_bytes());
+        assert!(read_message(&mut reader).await.unwrap_err().contains("8 MiB"));
+    }
+
+    #[tokio::test]
+    async fn writes_a_round_trip_frame() {
+        let (mut writer, stream) = duplex(1024);
+        let mut reader = BufReader::new(stream);
+        let expected = serde_json::json!({"jsonrpc": "2.0", "method": "initialized"});
+        let write = write_message(&mut writer, &expected);
+        let read = read_message(&mut reader);
+        let (sent, received) = tokio::join!(write, read);
+        sent.expect("frame writes");
+        assert_eq!(received.expect("frame reads"), expected);
+    }
+}

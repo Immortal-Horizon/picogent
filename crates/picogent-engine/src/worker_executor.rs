@@ -476,11 +476,7 @@ impl LinuxSandboxExecutor {
             capabilities: request.capabilities.clone(),
             executable: std::env::current_exe()
                 .map_err(|error| format!("cannot resolve Picogent executable: {error}"))?,
-            arguments: vec![if request.tool.id == crate::browser_tool::WORKER_ID {
-                "__browser_worker".to_owned()
-            } else {
-                "__worker".to_owned()
-            }],
+            arguments: vec![worker_entrypoint(&request.tool.id).to_owned()],
             environment: Vec::new(),
             executable_paths: pinned_executables,
             working_directory: None,
@@ -1527,6 +1523,30 @@ impl neurust::vcs::RepoStateProvider for LinuxSandboxExecutor {
 fn pin_shell_executables(
     request: &mut neurust::tool::worker::WorkerRequest,
 ) -> Result<Vec<PathBuf>, String> {
+    if request.tool.id == crate::lsp::WORKER_ID {
+        let executable = request
+            .tool
+            .config
+            .get("executable")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "LSP worker executable is missing".to_owned())?;
+        let host_path = PathBuf::from(executable);
+        if !host_path.is_absolute() {
+            return Err("LSP server executable must be an absolute path".into());
+        }
+        let canonical = host_path
+            .canonicalize()
+            .map_err(|error| format!("cannot resolve LSP server executable: {error}"))?;
+        if canonical != host_path || !canonical.is_file() {
+            return Err("LSP server executable is not a canonical file".into());
+        }
+        if request.capabilities.sandbox_mode != neurust::permission::SandboxMode::Off {
+            let mount = Path::new(picogent_sandbox_linux::EXECUTABLES_DIRECTORY).join("0");
+            request.tool.config["executable"] = Value::String(mount.to_string_lossy().into_owned());
+            return Ok(vec![canonical]);
+        }
+        return Ok(Vec::new());
+    }
     if request.tool.id != neurust_tools::worker::SHELL {
         return Ok(Vec::new());
     }
@@ -1587,6 +1607,14 @@ fn pin_shell_executables(
     }
     request.tool.config = serde_json::json!({"config": config});
     Ok(pinned)
+}
+
+fn worker_entrypoint(worker_id: &str) -> &'static str {
+    match worker_id {
+        crate::browser_tool::WORKER_ID => "__browser_worker",
+        crate::lsp::WORKER_ID => "__lsp_worker",
+        _ => "__worker",
+    }
 }
 
 fn pin_formatter_executable(
@@ -1698,11 +1726,7 @@ impl LinuxSandboxBackend<'_> {
     ) -> Result<Box<dyn SandboxedWorker>, String> {
         let (worker_id, session_id) = match &spec.kind {
             SandboxWorkerKind::Tool { session_id, worker } => {
-                let expected_entrypoint = if worker.id == crate::browser_tool::WORKER_ID {
-                    "__browser_worker"
-                } else {
-                    "__worker"
-                };
+                let expected_entrypoint = worker_entrypoint(&worker.id);
                 if session_id.is_empty()
                     || worker.id.is_empty()
                     || spec.arguments.as_slice() != [expected_entrypoint]
@@ -1787,12 +1811,9 @@ impl LinuxSandboxBackend<'_> {
         let worker = VerifiedWorker::current_executable()?;
         let plan = if spec.capabilities.sandbox_mode == neurust::permission::SandboxMode::Off {
             let entrypoint = match &spec.kind {
-                SandboxWorkerKind::Tool { worker: worker_spec, .. }
-                    if worker_spec.id == crate::browser_tool::WORKER_ID =>
-                {
-                    "__browser_worker"
+                SandboxWorkerKind::Tool { worker: worker_spec, .. } => {
+                    worker_entrypoint(&worker_spec.id)
                 }
-                SandboxWorkerKind::Tool { .. } => "__worker",
                 SandboxWorkerKind::McpServer { .. } => {
                     return Err("MCP Off mode is not supported by the Linux worker route".into());
                 }

@@ -160,6 +160,8 @@ pub struct Runtime {
     pub tools: Arc<ToolRegistry>,
     /// Command-tool names loaded from this workspace's host extension config.
     command_tool_names: std::sync::Mutex<Vec<&'static str>>,
+    /// Auto-discovered LSP tools currently available on this host.
+    lsp_tool_names: std::sync::Mutex<Vec<&'static str>>,
     /// Enabled extension hooks. These receive only sanitized event metadata.
     lifecycle_hooks: std::sync::RwLock<Vec<crate::extensions::HookBinding>>,
     lifecycle_hook_listener_started: AtomicBool,
@@ -441,6 +443,14 @@ impl Runtime {
                 tool.name()
             })
             .collect();
+        let lsp_tools = crate::lsp::discover()?;
+        let lsp_tool_names = lsp_tools
+            .iter()
+            .map(|tool| {
+                tools.register(ToolEdit::add(tool));
+                tool.name()
+            })
+            .collect();
         let lifecycle_hooks =
             crate::extensions::load_hook_bindings(&config.dirs, &identity.paths().data_dir)?;
         validate_hook_bindings(&lifecycle_hooks, &command_tool_names)?;
@@ -620,6 +630,7 @@ impl Runtime {
             project,
             tools,
             command_tool_names: std::sync::Mutex::new(command_tool_names),
+            lsp_tool_names: std::sync::Mutex::new(lsp_tool_names),
             lifecycle_hooks: std::sync::RwLock::new(lifecycle_hooks),
             lifecycle_hook_listener_started: AtomicBool::new(false),
             system_allowed_tools,
@@ -848,6 +859,7 @@ impl Runtime {
             }
         }
         let replacement_command_tools = crate::command_tools::load(&config)?;
+        let replacement_lsp_tools = crate::lsp::discover()?;
         let lifecycle_hooks =
             crate::extensions::load_hook_bindings(&config.dirs, &self.identity.paths().data_dir)?;
         let replacement_command_names =
@@ -930,6 +942,19 @@ impl Runtime {
         }
         *self.command_tool_names.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
             command_tool_names;
+        let old_lsp_tool_names = std::mem::take(
+            &mut *self.lsp_tool_names.lock().unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        for name in old_lsp_tool_names {
+            self.tools.register(ToolEdit::Remove(name));
+        }
+        let mut lsp_tool_names = Vec::with_capacity(replacement_lsp_tools.len());
+        for tool in replacement_lsp_tools {
+            lsp_tool_names.push(tool.name());
+            self.tools.register(ToolEdit::add(&tool));
+        }
+        *self.lsp_tool_names.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
+            lsp_tool_names;
         *self.lifecycle_hooks.write().unwrap_or_else(std::sync::PoisonError::into_inner) =
             lifecycle_hooks;
         *self.skills.lock().unwrap_or_else(|err| err.into_inner()) = skills;

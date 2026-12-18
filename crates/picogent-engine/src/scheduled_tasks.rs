@@ -21,6 +21,9 @@ const VERIFIED_SCHEDULED_TOOLS: &[&str] = &[
 ];
 #[cfg(any(target_os = "linux", windows))]
 const VERIFIED_BROWSER_SCHEDULED_TOOLS: &[&str] = &["browser"];
+#[cfg(any(target_os = "linux", windows))]
+const VERIFIED_LSP_SCHEDULED_TOOLS: &[&str] =
+    &["lsp_rust_analyzer", "lsp_clangd", "lsp_gopls", "lsp_pyright", "lsp_typescript"];
 #[cfg(not(any(target_os = "freebsd", target_os = "openbsd")))]
 const FREEBSD_CAPSICUM_SCHEDULED_TOOLS: &[&str] =
     &["read", "glob", "grep", "write", "edit", "patch"];
@@ -30,6 +33,7 @@ const FREEBSD_CAPSICUM_SCHEDULED_TOOLS: &[&str] =
 pub fn has_verified_scheduled_backend(name: &str) -> bool {
     VERIFIED_SCHEDULED_TOOLS.contains(&name)
         || verified_browser_scheduled_tool(name)
+        || verified_lsp_scheduled_tool(name)
         || is_mcp_tool_name(name)
 }
 
@@ -40,6 +44,16 @@ fn verified_browser_scheduled_tool(name: &str) -> bool {
 
 #[cfg(not(any(target_os = "linux", windows)))]
 fn verified_browser_scheduled_tool(_name: &str) -> bool {
+    false
+}
+
+#[cfg(any(target_os = "linux", windows))]
+fn verified_lsp_scheduled_tool(name: &str) -> bool {
+    VERIFIED_LSP_SCHEDULED_TOOLS.contains(&name)
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
+fn verified_lsp_scheduled_tool(_name: &str) -> bool {
     false
 }
 
@@ -820,6 +834,10 @@ overdue = "within_grace"
     fn scheduled_mcp_grants_require_a_namespaced_server_and_tool() {
         assert!(has_verified_scheduled_backend("sandbox"));
         assert!(has_verified_scheduled_backend("websearch"));
+        #[cfg(any(target_os = "linux", windows))]
+        assert!(has_verified_scheduled_backend("lsp_rust_analyzer"));
+        #[cfg(not(any(target_os = "linux", windows)))]
+        assert!(!has_verified_scheduled_backend("lsp_rust_analyzer"));
         assert!(has_verified_scheduled_backend("mcp__docs__search"));
         assert!(!has_verified_scheduled_backend("mcp__"));
         assert!(!has_verified_scheduled_backend("mcp__docs"));
