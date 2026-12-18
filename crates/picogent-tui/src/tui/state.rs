@@ -4596,6 +4596,9 @@ impl App {
             "/undo" => self.undo(runtime, tokio),
             "/stats" => self.stats(runtime, tokio),
             "/diff" => self.show_diff(),
+            "/review" if argument.eq_ignore_ascii_case("agent") => {
+                self.start_review_agent(runtime, tokio)
+            }
             "/review" => self.show_review(),
             "/reload" => self.reload(runtime, tokio),
             "/agents" => self.agents(runtime, tokio, argument),
@@ -4866,6 +4869,73 @@ impl App {
         }
         let selected_turn = turns.len() - 1;
         self.enter(Mode::Review(Box::new(ReviewOverlay { turns, selected_turn, selected: 0 })));
+    }
+
+    fn start_review_agent(&mut self, runtime: &UiRuntime, tokio: &tokio::runtime::Handle) {
+        let Some(parent_id) = self.session_id.clone() else {
+            self.push_row(Row::Notice {
+                text: "open a session before starting an agent review".into(),
+            });
+            return;
+        };
+        let changed_paths = collect_review_turns(&self.rows)
+            .into_iter()
+            .flat_map(|turn| turn.changes.into_iter().map(|change| change.path))
+            .collect::<std::collections::BTreeSet<_>>();
+        let paths = if changed_paths.is_empty() {
+            "No file changes were captured in the visible transcript window.".to_owned()
+        } else {
+            format!(
+                "Changed paths observed in the parent transcript:\n{}",
+                changed_paths
+                    .iter()
+                    .take(128)
+                    .map(|path| format!("- {path}"))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            )
+        };
+        let session = match tokio.block_on(crate::daemon::create_session(
+            &runtime.cwd,
+            "terminal",
+            crate::daemon::CreateSessionRequest {
+                title: Some("Review current changes".into()),
+                agent: Some("review".into()),
+                parent_id: Some(parent_id.clone()),
+                ..Default::default()
+            },
+        )) {
+            Ok(session) => session,
+            Err(error) => {
+                self.push_row(Row::Notice {
+                    text: format!("could not start review agent: {error}"),
+                });
+                return;
+            }
+        };
+        let prompt = neurust::session::PromptInput {
+            text: format!(
+                "Review the current workspace changes for correctness, security, and regressions.\n\n{paths}\n\nInspect the relevant files and report severity-ordered findings with precise paths and line numbers. Do not modify files."
+            ),
+            ..Default::default()
+        };
+        match tokio.block_on(crate::daemon::prompt_session(
+            &runtime.cwd,
+            "terminal",
+            &session.id,
+            prompt,
+            false,
+        )) {
+            Ok(()) => self.push_row(Row::Notice {
+                text: format!(
+                    "review agent started in child session {} · use /delegations {} to inspect its result",
+                    session.id, session.id
+                ),
+            }),
+            Err(error) => self.push_row(Row::Notice {
+                text: format!("review agent session {} was created but prompt failed: {error}", session.id),
+            }),
+        }
     }
 
     #[must_use]

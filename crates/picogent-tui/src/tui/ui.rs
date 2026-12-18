@@ -2103,7 +2103,10 @@ pub fn palette_entries() -> Vec<(&'static str, &'static str)> {
         ("/queue", "what is waiting to be said"),
         ("/stats", "show token categories, cache use, cost by model, and recent daily usage"),
         ("/diff", "read the last file this session changed"),
-        ("/review", "review changed files, tool statuses, and bounded outputs by turn"),
+        (
+            "/review",
+            "review changes by turn, or run `/review agent` for a read-only subagent review",
+        ),
         ("/mcp", "review MCP grants, revoke a saved grant, or reconnect a server"),
         ("/credentials", "manage ChatGPT Plan sign-in and scheduled-use consent"),
         ("/reload", "re-read config and reconnect MCP servers"),
