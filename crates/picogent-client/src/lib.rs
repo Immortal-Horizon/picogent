@@ -12,8 +12,8 @@ pub use picogent_engine::{
 pub mod daemon {
     pub use picogent_engine::daemon::{
         CheckOutput, CreateSessionRequest, InteractionAnswer, SessionSearchHit, ShellChunk,
-        answer_interaction, checkpoint_apply, checkpoint_create, checkpoint_list, create_session,
-        expand_command, follow, interrupt_session, mutate_session, prompt_session,
+        answer_interaction, checkpoint_apply, checkpoint_create, checkpoint_list, close_session,
+        create_session, expand_command, follow, interrupt_session, mutate_session, prompt_session,
         provider_secrets_set, reply_permission, run_check, search_sessions, session_children,
         session_cursor, session_export, session_inbox, session_plan, session_revert_state,
         session_sandbox_modes, session_shell_egress, session_shell_jobs, session_shell_kill,

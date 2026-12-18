@@ -3120,6 +3120,22 @@ where
                     Err(error) => ("error", serde_json::json!({"error": error})),
                 }
             }
+            "session.close" => {
+                let result = match (
+                    request.workspace.as_deref(),
+                    request.mode.as_deref(),
+                    request.session.as_deref(),
+                ) {
+                    (Some(workspace), Some(mode), Some(session_id)) => {
+                        close_session_in_daemon(&state, workspace, mode, session_id).await
+                    }
+                    _ => Err("session.close requires workspace, mode, and session".to_string()),
+                };
+                match result {
+                    Ok(data) => ("ok", data),
+                    Err(error) => ("error", serde_json::json!({"error": error})),
+                }
+            }
             "session.mutate" => {
                 let result = match (request.workspace.as_deref(), request.mode.as_deref()) {
                     (Some(workspace), Some(mode)) => {
@@ -5275,6 +5291,26 @@ async fn interrupt_session_in_daemon(
     Ok(serde_json::json!({"accepted": true}))
 }
 
+async fn close_session_in_daemon(
+    state: &DaemonState,
+    workspace: &str,
+    mode: &str,
+    session_id: &str,
+) -> Result<serde_json::Value, String> {
+    let runtime = state.runtime(workspace, mode).await?;
+    let session = session_in_workspace(&runtime, session_id)?;
+    if runtime.manager.is_running(&session.id) {
+        runtime.manager.interrupt(&session.id).await.map_err(|error| error.to_string())?;
+        runtime.manager.await_idle(&session.id).await.map_err(|error| error.to_string())?;
+    }
+    runtime
+        .manager
+        .close_session_resources(&session.id)
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok(serde_json::json!({"closed": true}))
+}
+
 async fn mutate_session_in_daemon(
     state: &DaemonState,
     workspace: &str,
@@ -7095,6 +7131,65 @@ mod tests {
             .await
             .is_err()
         );
+    }
+
+    #[test]
+    fn closing_an_idle_session_releases_resources_without_deleting_history() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .thread_stack_size(8 * 1024 * 1024)
+            .enable_all()
+            .build()
+            .expect("test runtime");
+        runtime.block_on(async {
+            let workspace = tempfile::tempdir().expect("temporary workspace");
+            let other_workspace = tempfile::tempdir().expect("other workspace");
+            let state = Arc::new(DaemonState {
+                identity: Arc::new(crate::identity::identity()),
+                owner_uid: None,
+                store: Arc::new(neurust_store::Store::memory().expect("shared store")),
+                buses: tokio::sync::Mutex::default(),
+                runtimes: tokio::sync::Mutex::default(),
+                runtime_gate: tokio::sync::RwLock::default(),
+                revoked_workspaces: tokio::sync::Mutex::default(),
+                workspace_configs: tokio::sync::Mutex::default(),
+                credential_broker: tokio::sync::Mutex::default(),
+                tasks: tokio::sync::RwLock::new(TaskSnapshot {
+                    generation: 0,
+                    config: crate::scheduled_tasks::TaskFile::default(),
+                    last_error: None,
+                }),
+            });
+            let workspace_path = workspace.path().to_string_lossy();
+            let runtime = state.runtime(&workspace_path, "terminal").await.expect("runtime");
+            let session = runtime
+                .manager
+                .create(neurust::session::CreateOptions::default())
+                .await
+                .expect("session");
+
+            let close_request = |workspace: &std::path::Path| Request {
+                protocol: PROTOCOL_VERSION,
+                operation: "session.close".into(),
+                workspace: Some(workspace.to_string_lossy().into_owned()),
+                mode: Some("terminal".into()),
+                limit: None,
+                session: Some(session.id.clone()),
+                after: None,
+                data: serde_json::Value::Null,
+                client_config: None,
+                client_configs: Vec::new(),
+            };
+            let response = daemon_rpc(state.clone(), close_request(workspace.path())).await;
+            assert_eq!(response.status, "ok");
+            assert_eq!(response.data["closed"], true);
+            assert!(
+                runtime.store.session(&session.id).expect("session lookup").is_some(),
+                "closing releases attached resources but keeps the durable session"
+            );
+            let rejected = daemon_rpc(state, close_request(other_workspace.path())).await;
+            assert_eq!(rejected.status, "error", "closing remains workspace-scoped");
+        });
     }
 
     #[tokio::test]
@@ -10336,6 +10431,31 @@ pub async fn interrupt_session(
     )
     .await?;
     successful_data(response, "session.interrupt").map(|_| ())
+}
+
+/// Cancels active work and releases resources for a daemon-owned session.
+/// The durable transcript and session record remain available to resume later.
+pub async fn close_session(
+    workspace: &std::path::Path,
+    mode: &str,
+    session_id: &str,
+) -> Result<(), String> {
+    let response = request(
+        "session.close",
+        Some(&workspace.to_string_lossy()),
+        Some(mode),
+        None,
+        Some(session_id),
+        None,
+        serde_json::Value::Null,
+    )
+    .await?;
+    let data = successful_data(response, "session.close")?;
+    if data.get("closed").and_then(serde_json::Value::as_bool) == Some(true) {
+        Ok(())
+    } else {
+        Err("daemon returned an invalid session close result".to_owned())
+    }
 }
 
 /// Runs a workspace-scoped session mutation in the daemon.

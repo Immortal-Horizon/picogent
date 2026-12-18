@@ -1,18 +1,18 @@
 use agent_client_protocol::v1::ConnectionTo;
 use agent_client_protocol::v1::schema::{
-    AgentCapabilities, CancelNotification, ContentBlock, ContentChunk, CreateElicitationRequest,
-    DeleteSessionRequest, DeleteSessionResponse, ElicitationAction, ElicitationFormMode,
-    ElicitationSchema, ElicitationSessionScope, Implementation, InitializeRequest,
-    InitializeResponse, ListSessionsRequest, ListSessionsResponse, LoadSessionRequest,
-    LoadSessionResponse, NewSessionRequest, NewSessionResponse, PermissionOption,
-    PermissionOptionKind, PromptCapabilities, PromptRequest, PromptResponse,
-    RequestPermissionOutcome, RequestPermissionRequest, ResumeSessionRequest,
+    AgentCapabilities, CancelNotification, CloseSessionRequest, CloseSessionResponse, ContentBlock,
+    ContentChunk, CreateElicitationRequest, DeleteSessionRequest, DeleteSessionResponse,
+    ElicitationAction, ElicitationFormMode, ElicitationSchema, ElicitationSessionScope,
+    Implementation, InitializeRequest, InitializeResponse, ListSessionsRequest,
+    ListSessionsResponse, LoadSessionRequest, LoadSessionResponse, NewSessionRequest,
+    NewSessionResponse, PermissionOption, PermissionOptionKind, PromptCapabilities, PromptRequest,
+    PromptResponse, RequestPermissionOutcome, RequestPermissionRequest, ResumeSessionRequest,
     ResumeSessionResponse, SelectedPermissionOutcome, SessionCapabilities,
-    SessionDeleteCapabilities, SessionListCapabilities, SessionMode, SessionModeId,
-    SessionModeState, SessionNotification, SessionResumeCapabilities, SessionTitleCapabilities,
-    SessionUpdate, SetSessionModeRequest, SetSessionModeResponse, SetSessionTitleRequest,
-    SetSessionTitleResponse, StopReason, TextContent, ToolCall, ToolCallContent, ToolCallId,
-    ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields, ToolKind,
+    SessionCloseCapabilities, SessionDeleteCapabilities, SessionListCapabilities, SessionMode,
+    SessionModeId, SessionModeState, SessionNotification, SessionResumeCapabilities,
+    SessionTitleCapabilities, SessionUpdate, SetSessionModeRequest, SetSessionModeResponse,
+    SetSessionTitleRequest, SetSessionTitleResponse, StopReason, TextContent, ToolCall,
+    ToolCallContent, ToolCallId, ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields, ToolKind,
 };
 use agent_client_protocol::{Agent, Client, Error, Stdio, schema::ProtocolVersion};
 use base64::Engine as _;
@@ -164,6 +164,36 @@ pub async fn serve() -> Result<(), String> {
                         .unwrap_or_else(|poisoned| poisoned.into_inner())
                         .remove(&id);
                     responder.respond(DeleteSessionResponse::new())
+                }
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
+        .on_receive_request(
+            {
+                let sessions = sessions.clone();
+                async move |request: CloseSessionRequest, responder, _connection| {
+                    let id = request.session_id.to_string();
+                    let binding = sessions
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .get(&id)
+                        .cloned();
+                    let Some(binding) = binding else {
+                        return responder.respond_with_error(Error::invalid_params().data(
+                            "unknown ACP session",
+                        ));
+                    };
+                    if let Err(error) =
+                        daemon::close_session(&binding.workspace, "terminal", &binding.daemon_session)
+                            .await
+                    {
+                        return responder.respond_with_error(Error::internal_error().data(error));
+                    }
+                    sessions
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .remove(&id);
+                    responder.respond(CloseSessionResponse::new())
                 }
             },
             agent_client_protocol::on_receive_request!(),
@@ -495,6 +525,7 @@ fn agent_capabilities() -> AgentCapabilities {
                 .list(SessionListCapabilities::new())
                 .delete(SessionDeleteCapabilities::new())
                 .resume(SessionResumeCapabilities::new())
+                .close(SessionCloseCapabilities::new())
                 .title(SessionTitleCapabilities::new()),
         )
         .prompt_capabilities(PromptCapabilities::new().image(true))
@@ -1120,6 +1151,7 @@ mod tests {
         assert!(capabilities["sessionCapabilities"]["list"].is_object());
         assert!(capabilities["sessionCapabilities"]["delete"].is_object());
         assert!(capabilities["sessionCapabilities"]["resume"].is_object());
+        assert!(capabilities["sessionCapabilities"]["close"].is_object());
         assert!(capabilities["sessionCapabilities"]["title"].is_object());
         assert_eq!(capabilities["promptCapabilities"]["image"], true);
         assert_eq!(capabilities["promptCapabilities"]["audio"], false);
