@@ -94,13 +94,17 @@ impl ChatGptPlanProfile {
         if self.token_type != "Bearer" {
             return Err("ChatGPT Plan profile has an unsupported token type".into());
         }
-        if !self.scopes.iter().any(|scope| scope == "chatgpt.tokens.use.direct") {
-            return Err("ChatGPT Plan profile is missing the direct-use scope".into());
-        }
         if self.scopes.len() > 32 || self.scopes.iter().any(|scope| scope.trim().is_empty()) {
             return Err("ChatGPT Plan profile has invalid scopes".into());
         }
         Ok(())
+    }
+
+    /// Whether OpenAI granted this registration direct ChatGPT-plan use.
+    /// A valid identity-only sign-in remains stored when plan use was declined.
+    #[must_use]
+    pub fn can_use_chatgpt_plan(&self) -> bool {
+        self.scopes.iter().any(|scope| scope == "chatgpt.tokens.use.direct")
     }
 }
 
@@ -364,6 +368,16 @@ mod tests {
             assert!(!debug.contains(secret));
         }
         assert!(debug.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn identity_only_sign_in_is_valid_but_cannot_use_the_plan() {
+        let mut profile = sample_profile();
+        profile.scopes = vec!["openid".into(), "profile".into(), "email".into()];
+        profile.validate().unwrap();
+        assert!(!profile.can_use_chatgpt_plan());
+        profile.scopes.push("chatgpt.tokens.use.direct".into());
+        assert!(profile.can_use_chatgpt_plan());
     }
 
     #[test]
