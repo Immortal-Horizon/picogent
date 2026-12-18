@@ -6,12 +6,13 @@ use agent_client_protocol::v1::schema::{
     InitializeResponse, ListSessionsRequest, ListSessionsResponse, LoadSessionRequest,
     LoadSessionResponse, NewSessionRequest, NewSessionResponse, PermissionOption,
     PermissionOptionKind, PromptCapabilities, PromptRequest, PromptResponse,
-    RequestPermissionOutcome, RequestPermissionRequest, SelectedPermissionOutcome,
-    SessionCapabilities, SessionDeleteCapabilities, SessionListCapabilities, SessionMode,
-    SessionModeId, SessionModeState, SessionNotification, SessionTitleCapabilities, SessionUpdate,
-    SetSessionModeRequest, SetSessionModeResponse, SetSessionTitleRequest, SetSessionTitleResponse,
-    StopReason, TextContent, ToolCall, ToolCallContent, ToolCallId, ToolCallStatus, ToolCallUpdate,
-    ToolCallUpdateFields, ToolKind,
+    RequestPermissionOutcome, RequestPermissionRequest, ResumeSessionRequest,
+    ResumeSessionResponse, SelectedPermissionOutcome, SessionCapabilities,
+    SessionDeleteCapabilities, SessionListCapabilities, SessionMode, SessionModeId,
+    SessionModeState, SessionNotification, SessionResumeCapabilities, SessionTitleCapabilities,
+    SessionUpdate, SetSessionModeRequest, SetSessionModeResponse, SetSessionTitleRequest,
+    SetSessionTitleResponse, StopReason, TextContent, ToolCall, ToolCallContent, ToolCallId,
+    ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields, ToolKind,
 };
 use agent_client_protocol::{Agent, Client, Error, Stdio, schema::ProtocolVersion};
 use base64::Engine as _;
@@ -322,6 +323,69 @@ pub async fn serve() -> Result<(), String> {
         .on_receive_request(
             {
                 let sessions = sessions.clone();
+                async move |request: ResumeSessionRequest, responder, _connection| {
+                    if !request.additional_directories.is_empty()
+                        || !request.mcp_servers.is_empty()
+                        || request.system_prompt.is_some()
+                    {
+                        return responder.respond_with_error(Error::invalid_params().data(
+                            "Picogent ACP resumes only the workspace root and daemon-owned session configuration, including workspace-configured MCP servers",
+                        ));
+                    }
+                    let workspace = match canonical_workspace(&request.cwd) {
+                        Ok(path) => path,
+                        Err(error) => {
+                            return responder.respond_with_error(
+                                Error::invalid_params().data(error),
+                            );
+                        }
+                    };
+                    if let Err(error) = daemon::workspace_reload(&workspace).await {
+                        return responder.respond_with_error(Error::internal_error().data(error));
+                    }
+                    let id = request.session_id.to_string();
+                    let transcript = match daemon::session_transcript(&workspace, &id, 1).await {
+                        Ok(transcript) => transcript,
+                        Err(error) => {
+                            return responder.respond_with_error(
+                                Error::invalid_params().data(error),
+                            );
+                        }
+                    };
+                    if transcript.pointer("/session/id").and_then(Value::as_str)
+                        != Some(id.as_str())
+                    {
+                        return responder.respond_with_error(Error::invalid_params().data(
+                            "daemon returned a transcript for a different session",
+                        ));
+                    }
+                    let permission_mode = transcript
+                        .pointer("/session/permission_mode")
+                        .and_then(Value::as_str)
+                        .and_then(acp_mode_from_persisted)
+                        .unwrap_or("terminal")
+                        .to_owned();
+                    sessions
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .insert(
+                            id.clone(),
+                            SessionBinding {
+                                workspace,
+                                daemon_session: id,
+                                permission_mode: permission_mode.clone(),
+                            },
+                        );
+                    responder.respond(
+                        ResumeSessionResponse::new().modes(acp_mode_state(&permission_mode)),
+                    )
+                }
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
+        .on_receive_request(
+            {
+                let sessions = sessions.clone();
                 async move |request: SetSessionModeRequest, responder, _connection| {
                     let id = request.session_id.to_string();
                     let requested_id = request.mode_id.to_string();
@@ -430,6 +494,7 @@ fn agent_capabilities() -> AgentCapabilities {
             SessionCapabilities::new()
                 .list(SessionListCapabilities::new())
                 .delete(SessionDeleteCapabilities::new())
+                .resume(SessionResumeCapabilities::new())
                 .title(SessionTitleCapabilities::new()),
         )
         .prompt_capabilities(PromptCapabilities::new().image(true))
@@ -1054,6 +1119,7 @@ mod tests {
         assert_eq!(capabilities["loadSession"], true);
         assert!(capabilities["sessionCapabilities"]["list"].is_object());
         assert!(capabilities["sessionCapabilities"]["delete"].is_object());
+        assert!(capabilities["sessionCapabilities"]["resume"].is_object());
         assert!(capabilities["sessionCapabilities"]["title"].is_object());
         assert_eq!(capabilities["promptCapabilities"]["image"], true);
         assert_eq!(capabilities["promptCapabilities"]["audio"], false);
