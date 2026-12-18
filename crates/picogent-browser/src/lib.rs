@@ -17,19 +17,12 @@ pub use servo_engine::{DirectResourceBroker, ProxyResourceBroker, retrieve_with_
 
 pub const MAX_URL_BYTES: usize = 8 * 1024;
 pub const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+pub const MAX_REQUEST_BODY_BYTES: usize = 1024 * 1024;
 pub const MAX_PAGE_TEXT_BYTES: usize = 2 * 1024 * 1024;
 pub const MAX_RESOURCE_COUNT: u16 = 256;
 pub const MAX_REDIRECTS: u8 = 12;
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 pub const MAX_TIMEOUT: Duration = Duration::from_secs(120);
-
-#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "UPPERCASE")]
-pub enum Method {
-    #[default]
-    Get,
-    Head,
-}
 
 /// Network boundary requested for one browser retrieval.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -49,8 +42,10 @@ pub enum NetworkScope {
 #[serde(deny_unknown_fields)]
 pub struct BrowserRequest {
     pub url: String,
+    #[serde(default = "default_method")]
+    pub method: String,
     #[serde(default)]
-    pub method: Method,
+    pub body: Option<String>,
     #[serde(default = "default_timeout_ms")]
     pub timeout_ms: u64,
     #[serde(default = "default_page_text_limit")]
@@ -66,6 +61,10 @@ impl BrowserRequest {
         if self.max_text_bytes == 0 || self.max_text_bytes > MAX_PAGE_TEXT_BYTES {
             return Err(format!("max_text_bytes must be between 1 and {MAX_PAGE_TEXT_BYTES}"));
         }
+        validate_method(&self.method)?;
+        if self.body.as_ref().is_some_and(|body| body.len() > MAX_REQUEST_BODY_BYTES) {
+            return Err(format!("request body exceeds {MAX_REQUEST_BODY_BYTES} bytes"));
+        }
         Ok(url)
     }
 }
@@ -77,18 +76,20 @@ pub struct ResourceRequest {
     pub method: String,
     #[serde(default)]
     pub headers: Vec<(String, String)>,
+    #[serde(default)]
+    pub body: Vec<u8>,
     pub redirect_index: u8,
 }
 
 impl ResourceRequest {
-    /// Validate before broker admission. Callers must cancel the Servo load if
-    /// this fails; they must not let an invalid request fall through.
+    /// Validate before broker admission. Servo and raw requests share these
+    /// transport bounds; the Servo adapter separately limits browser-generated
+    /// requests to GET/HEAD because its embedder API does not expose bodies.
     pub fn validate(&self) -> Result<Url, String> {
         let url = parse_http_url(&self.url)?;
-        if !matches!(self.method.as_str(), "GET" | "HEAD") {
-            return Err(
-                "browser resource method is not allowed; only GET and HEAD are supported".into()
-            );
+        validate_method(&self.method)?;
+        if self.body.len() > MAX_REQUEST_BODY_BYTES {
+            return Err(format!("browser request body exceeds {MAX_REQUEST_BODY_BYTES} bytes"));
         }
         if self.redirect_index > MAX_REDIRECTS {
             return Err(format!("browser exceeded the redirect limit of {MAX_REDIRECTS}"));
@@ -122,9 +123,7 @@ impl ResourceResponse {
         if !(100..=599).contains(&self.status) {
             return Err("broker returned an invalid HTTP status".into());
         }
-        if !matches!(method, "GET" | "HEAD") {
-            return Err("browser response is not bound to an allowed request method".into());
-        }
+        validate_method(method)?;
         if method == "HEAD" && !self.body.is_empty() {
             return Err("broker returned a body for a HEAD request".into());
         }
@@ -189,6 +188,26 @@ pub trait ResourceBroker {
     fn fetch(&mut self, request: ResourceRequest) -> Result<ResourceResponse, String>;
 }
 
+/// Send one raw request without starting Servo. Use this for caller-selected
+/// methods and bodies; the selected broker remains responsible for egress.
+pub fn request_raw<B: ResourceBroker>(
+    request: ResourceRequest,
+    broker: &mut B,
+) -> Result<ResourceResponse, String> {
+    request.validate()?;
+    let method = request.method.clone();
+    let response = broker.fetch(request)?;
+    response.validate(&method)?;
+    Ok(response)
+}
+
+fn validate_method(method: &str) -> Result<(), String> {
+    if method.is_empty() || method.len() > 32 || !method.bytes().all(is_header_name_byte) {
+        return Err("HTTP method must be a valid token between 1 and 32 bytes".into());
+    }
+    Ok(())
+}
+
 fn parse_http_url(raw: &str) -> Result<Url, String> {
     if raw.is_empty() || raw.len() > MAX_URL_BYTES || raw.chars().any(char::is_control) {
         return Err(format!(
@@ -216,6 +235,10 @@ fn default_timeout_ms() -> u64 {
     DEFAULT_TIMEOUT.as_millis() as u64
 }
 
+fn default_method() -> String {
+    "GET".into()
+}
+
 fn default_page_text_limit() -> usize {
     MAX_PAGE_TEXT_BYTES
 }
@@ -223,14 +246,15 @@ fn default_page_text_limit() -> usize {
 #[cfg(test)]
 mod tests {
     use super::{
-        BrowserRequest, MAX_PAGE_TEXT_BYTES, Method, PageSnapshot, ResourceRequest,
-        ResourceResponse,
+        BrowserRequest, MAX_PAGE_TEXT_BYTES, PageSnapshot, ResourceBroker, ResourceRequest,
+        ResourceResponse, request_raw,
     };
 
     fn request(url: &str) -> BrowserRequest {
         BrowserRequest {
             url: url.into(),
-            method: Method::Get,
+            method: "GET".into(),
+            body: None,
             timeout_ms: 30_000,
             max_text_bytes: 4096,
         }
@@ -254,16 +278,19 @@ mod tests {
     }
 
     #[test]
-    fn resources_reject_unsafe_methods_and_non_web_schemes() {
+    fn resources_allow_arbitrary_methods_with_bounded_bodies() {
         let get = ResourceRequest {
             url: "https://example.org/a".into(),
             method: "GET".into(),
             headers: Vec::new(),
+            body: Vec::new(),
             redirect_index: 0,
         };
         assert!(get.validate().is_ok());
         let mut post = get.clone();
         post.method = "POST".into();
+        assert!(post.validate().is_ok());
+        post.body = vec![0; super::MAX_REQUEST_BODY_BYTES + 1];
         assert!(post.validate().is_err());
         let mut file = get;
         file.url = "file:///etc/passwd".into();
@@ -271,16 +298,18 @@ mod tests {
     }
 
     #[test]
-    fn public_request_accepts_only_get_and_head() {
-        for method in ["GET", "HEAD"] {
+    fn public_request_accepts_arbitrary_methods_and_bounded_bodies() {
+        for method in ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"] {
             let input = format!(r#"{{"url":"https://example.org/","method":"{method}"}}"#);
             assert!(serde_json::from_str::<BrowserRequest>(&input).is_ok());
         }
 
-        for method in ["POST", "PUT", "PATCH", "DELETE", "get"] {
-            let input = format!(r#"{{"url":"https://example.org/","method":"{method}"}}"#);
-            assert!(serde_json::from_str::<BrowserRequest>(&input).is_err(), "{method}");
-        }
+        let mut request = request("https://example.org/");
+        request.method = "bad method".into();
+        assert!(request.validate().is_err());
+        request.method = "POST".into();
+        request.body = Some("x".repeat(super::MAX_REQUEST_BODY_BYTES + 1));
+        assert!(request.validate().is_err());
     }
 
     #[test]
@@ -300,5 +329,35 @@ mod tests {
         };
         assert!(snapshot.validate(&request).is_ok());
         assert!(PageSnapshot { text: "x".repeat(4097), ..snapshot }.validate(&request).is_err());
+    }
+
+    #[test]
+    fn raw_request_preserves_method_and_body_for_the_broker() {
+        #[derive(Default)]
+        struct RecordingBroker(Option<ResourceRequest>);
+
+        impl ResourceBroker for RecordingBroker {
+            fn fetch(&mut self, request: ResourceRequest) -> Result<ResourceResponse, String> {
+                self.0 = Some(request);
+                Ok(ResourceResponse { status: 204, headers: Vec::new(), body: Vec::new() })
+            }
+        }
+
+        let mut broker = RecordingBroker::default();
+        let response = request_raw(
+            ResourceRequest {
+                url: "https://example.org/submit".into(),
+                method: "PATCH".into(),
+                headers: vec![("content-type".into(), "application/json".into())],
+                body: br#"{"ok":true}"#.to_vec(),
+                redirect_index: 0,
+            },
+            &mut broker,
+        )
+        .expect("raw request");
+        assert_eq!(response.status, 204);
+        let request = broker.0.expect("broker received request");
+        assert_eq!(request.method, "PATCH");
+        assert_eq!(request.body, br#"{"ok":true}"#);
     }
 }

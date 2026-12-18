@@ -21,14 +21,16 @@ impl Tool for BrowserTool {
     }
 
     fn guidance(&self) -> &'static str {
-        "Use browser for JavaScript-rendered pages. It supports GET and HEAD only; page resources follow the session's selected browser network scope, and forms are not submitted."
+        "Use browser for JavaScript-rendered GET/HEAD pages, or send one bounded raw HTTP request with any method. Raw requests do not render pages or follow redirects."
     }
 
     fn schema(&self) -> Value {
         object_schema(
             json!({
                 "url": {"type": "string", "description": "HTTP(S) page URL to retrieve."},
-                "method": {"type": "string", "enum": ["GET", "HEAD"], "default": "GET"},
+                "method": {"type": "string", "pattern": "^[!#$%&'*+.^_`|~0-9A-Za-z-]{1,32}$", "default": "GET"},
+                "body": {"type": "string", "maxLength": 1048576, "description": "Optional UTF-8 request body. Supplying a body uses raw HTTP mode."},
+                "headers": {"type": "object", "maxProperties": 64, "additionalProperties": {"type": "string", "maxLength": 16384}},
                 "timeout": {"type": "integer", "minimum": 1000, "maximum": 120000, "default": 30000},
                 "max_text_bytes": {"type": "integer", "minimum": 1, "maximum": MAX_TOOL_TEXT_BYTES, "default": MAX_TOOL_TEXT_BYTES}
             }),

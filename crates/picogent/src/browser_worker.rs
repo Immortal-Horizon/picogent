@@ -6,6 +6,7 @@ use neurust::tool::worker::{
 use neurust_tools::worker_runtime::WorkerBrokerConnector;
 use serde::Deserialize;
 use serde_json::json;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 #[cfg(any(target_os = "linux", windows))]
 use std::time::Duration;
@@ -25,6 +26,9 @@ struct BrowserInput {
     url: String,
     #[serde(default = "default_method")]
     method: String,
+    body: Option<String>,
+    #[serde(default)]
+    headers: BTreeMap<String, String>,
     timeout: Option<u64>,
     max_text_bytes: Option<usize>,
 }
@@ -84,12 +88,6 @@ async fn run_browser_request(
     let parsed: BrowserInput = serde_json::from_value(request.input.clone()).map_err(|error| {
         (WorkerFailureKind::Setup, format!("browser input is invalid: {error}"))
     })?;
-    let method = match parsed.method.as_str() {
-        "GET" | "HEAD" => parsed.method,
-        _ => {
-            return Err((WorkerFailureKind::Setup, "browser supports GET and HEAD only".into()));
-        }
-    };
     let timeout_ms = parsed.timeout.unwrap_or(30_000.min(request.capabilities.timeout_ms));
     if timeout_ms < 1_000 || timeout_ms > request.capabilities.timeout_ms {
         return Err((
@@ -106,15 +104,71 @@ async fn run_browser_request(
     }
     let browser_request = picogent_browser::BrowserRequest {
         url: parsed.url,
-        method: match method.as_str() {
-            "GET" => picogent_browser::Method::Get,
-            "HEAD" => picogent_browser::Method::Head,
-            _ => unreachable!("method was validated above"),
-        },
+        method: parsed.method.clone(),
+        body: parsed.body.clone(),
         timeout_ms,
         max_text_bytes,
     };
     browser_request.validate().map_err(|error| (WorkerFailureKind::Setup, error))?;
+
+    if parsed.method != "GET" || parsed.body.is_some() || !parsed.headers.is_empty() {
+        if parsed.headers.len() > 64 {
+            return Err((WorkerFailureKind::Setup, "too many browser request headers".into()));
+        }
+        let raw = ResourceRequest {
+            url: browser_request.url.clone(),
+            method: parsed.method,
+            headers: parsed.headers.into_iter().collect(),
+            body: browser_request.body.unwrap_or_default().into_bytes(),
+            redirect_index: 0,
+        };
+        let response = {
+            #[cfg(target_os = "linux")]
+            {
+                raw_request_linux(
+                    raw,
+                    network_scope,
+                    &request.execution_id,
+                    request.fence_generation,
+                    timeout_ms,
+                )
+                .await?
+            }
+            #[cfg(windows)]
+            {
+                raw_request_windows(
+                    raw,
+                    network_scope,
+                    &request.execution_id,
+                    request.fence_generation,
+                    timeout_ms,
+                )
+                .await?
+            }
+            #[cfg(not(any(target_os = "linux", windows)))]
+            {
+                let _ = (raw, network_scope, timeout_ms);
+                return Err((
+                    WorkerFailureKind::Setup,
+                    "raw browser requests are unavailable on this platform".into(),
+                ));
+            }
+        };
+        let mut body = String::from_utf8_lossy(&response.body).into_owned();
+        truncate_utf8(&mut body, max_text_bytes);
+        return Ok(ToolOutput {
+            text: format!(
+                "URL: {}\nHTTP method: {}\nHTTP status: {}\n\n{}",
+                browser_request.url, browser_request.method, response.status, body
+            ),
+            attachments: Vec::new(),
+            metadata: json!({
+                "url": browser_request.url,
+                "method": browser_request.method,
+                "status": response.status,
+            }),
+        });
+    }
 
     #[cfg(target_os = "linux")]
     let snapshot = match network_scope {
@@ -269,6 +323,66 @@ async fn retrieve_with_inherited_broker(
     .map_err(|error| (WorkerFailureKind::Tool, error))
 }
 
+#[cfg(target_os = "linux")]
+async fn raw_request_linux(
+    request: ResourceRequest,
+    scope: neurust::permission::NetworkScope,
+    execution_id: &str,
+    fence_generation: u64,
+    timeout_ms: u64,
+) -> Result<ResourceResponse, (WorkerFailureKind, String)> {
+    if scope == neurust::permission::NetworkScope::BrokeredDestinations {
+        let host = picogent_engine::LinuxWorkerRuntimeHost;
+        neurust_tools::worker_runtime::WorkerRuntimeHost::prepare_broker_network(&host)
+            .map_err(|error| (WorkerFailureKind::Setup, error))?;
+        let connector: Arc<dyn WorkerBrokerConnector> =
+            Arc::new(picogent_engine::PicogentWorkerBrokerConnector);
+        let connector_for_proxy = Arc::clone(&connector);
+        let proxy = neurust::tool::worker::start_socks5_proxy(
+            execution_id.to_owned(),
+            fence_generation,
+            move || {
+                let connector = Arc::clone(&connector_for_proxy);
+                async move { connector.connect().await }
+            },
+        )
+        .await
+        .map_err(|error| (WorkerFailureKind::Setup, error))?;
+        let address = proxy.address();
+        let result = tokio::task::spawn_blocking(move || {
+            let mut broker = picogent_browser::ProxyResourceBroker::new(
+                address,
+                Duration::from_millis(timeout_ms),
+            )?;
+            picogent_browser::request_raw(request, &mut broker)
+        })
+        .await
+        .map_err(|error| (WorkerFailureKind::Tool, error.to_string()))?;
+        proxy.shutdown().await;
+        return result.map_err(|error| (WorkerFailureKind::Tool, error));
+    }
+    let scope = match scope {
+        neurust::permission::NetworkScope::DirectPublic => {
+            picogent_browser::NetworkScope::DirectPublic
+        }
+        neurust::permission::NetworkScope::PrivateOnly => {
+            picogent_browser::NetworkScope::PrivateOnly
+        }
+        neurust::permission::NetworkScope::Unrestricted => {
+            picogent_browser::NetworkScope::Unrestricted
+        }
+        neurust::permission::NetworkScope::BrokeredDestinations => unreachable!(),
+    };
+    tokio::task::spawn_blocking(move || {
+        let mut broker =
+            picogent_browser::DirectResourceBroker::new(scope, Duration::from_millis(timeout_ms))?;
+        picogent_browser::request_raw(request, &mut broker)
+    })
+    .await
+    .map_err(|error| (WorkerFailureKind::Tool, error.to_string()))?
+    .map_err(|error| (WorkerFailureKind::Tool, error))
+}
+
 #[cfg(windows)]
 async fn retrieve_with_windows_scope(
     request: picogent_browser::BrowserRequest,
@@ -304,6 +418,61 @@ async fn retrieve_with_windows_scope(
 }
 
 #[cfg(windows)]
+async fn raw_request_windows(
+    request: ResourceRequest,
+    scope: neurust::permission::NetworkScope,
+    execution_id: &str,
+    fence_generation: u64,
+    timeout_ms: u64,
+) -> Result<ResourceResponse, (WorkerFailureKind, String)> {
+    if scope == neurust::permission::NetworkScope::BrokeredDestinations {
+        let connector: Arc<dyn WorkerBrokerConnector> =
+            Arc::new(picogent_engine::PicogentWorkerBrokerConnector);
+        let egress = neurust_tools::worker_http::WorkerHttpEgress::new(
+            connector,
+            execution_id.to_owned(),
+            fence_generation,
+        );
+        return tokio::task::spawn_blocking(move || {
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(1)
+                .enable_all()
+                .build()
+                .map_err(|error| format!("cannot start inherited egress runtime: {error}"))?;
+            let mut broker = InheritedPipeResourceBroker {
+                egress,
+                runtime: runtime.handle().clone(),
+                timeout_ms,
+            };
+            picogent_browser::request_raw(request, &mut broker)
+        })
+        .await
+        .map_err(|error| (WorkerFailureKind::Tool, error.to_string()))?
+        .map_err(|error| (WorkerFailureKind::Tool, error));
+    }
+    let scope = match scope {
+        neurust::permission::NetworkScope::DirectPublic => {
+            picogent_browser::NetworkScope::DirectPublic
+        }
+        neurust::permission::NetworkScope::PrivateOnly => {
+            picogent_browser::NetworkScope::PrivateOnly
+        }
+        neurust::permission::NetworkScope::Unrestricted => {
+            picogent_browser::NetworkScope::Unrestricted
+        }
+        neurust::permission::NetworkScope::BrokeredDestinations => unreachable!(),
+    };
+    tokio::task::spawn_blocking(move || {
+        let mut broker =
+            picogent_browser::DirectResourceBroker::new(scope, Duration::from_millis(timeout_ms))?;
+        picogent_browser::request_raw(request, &mut broker)
+    })
+    .await
+    .map_err(|error| (WorkerFailureKind::Tool, error.to_string()))?
+    .map_err(|error| (WorkerFailureKind::Tool, error))
+}
+
+#[cfg(windows)]
 struct InheritedPipeResourceBroker {
     egress: neurust_tools::worker_http::WorkerHttpEgress,
     runtime: Handle,
@@ -319,6 +488,7 @@ impl ResourceBroker for InheritedPipeResourceBroker {
             &request.url,
             &request.method,
             &request.headers,
+            &request.body,
             self.timeout_ms,
             picogent_browser::MAX_RESPONSE_BYTES,
         ))?;
@@ -337,4 +507,15 @@ fn strip_controls(value: &str) -> String {
         .chars()
         .filter(|character| !character.is_control() || matches!(character, '\n' | '\t'))
         .collect()
+}
+
+fn truncate_utf8(value: &mut String, max_bytes: usize) {
+    if value.len() <= max_bytes {
+        return;
+    }
+    let mut end = max_bytes;
+    while !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    value.truncate(end);
 }

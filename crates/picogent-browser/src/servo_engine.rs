@@ -1,5 +1,5 @@
 use crate::{
-    BrowserRequest, MAX_RESOURCE_COUNT, MAX_RESPONSE_BYTES, Method, PageSnapshot, ResourceBroker,
+    BrowserRequest, MAX_RESOURCE_COUNT, MAX_RESPONSE_BYTES, PageSnapshot, ResourceBroker,
     ResourceRequest, ResourceResponse,
 };
 use dpi::PhysicalSize;
@@ -61,6 +61,9 @@ impl ResourceBroker for DirectResourceBroker {
         let method = reqwest::Method::from_bytes(method_name.as_bytes())
             .map_err(|_| "browser resource method is invalid".to_owned())?;
         let mut outbound = client.request(method, url);
+        if !request.body.is_empty() {
+            outbound = outbound.body(request.body.clone());
+        }
         for (name, value) in request.headers {
             let name = HeaderName::from_bytes(name.as_bytes())
                 .map_err(|_| "browser request header name is invalid".to_owned())?;
@@ -216,6 +219,9 @@ impl ResourceBroker for ProxyResourceBroker {
         let method = reqwest::Method::from_bytes(method_name.as_bytes())
             .map_err(|_| "browser resource method is invalid".to_owned())?;
         let mut outbound = self.client.request(method, url);
+        if !request.body.is_empty() {
+            outbound = outbound.body(request.body.clone());
+        }
         for (name, value) in request.headers {
             let name = HeaderName::from_bytes(name.as_bytes())
                 .map_err(|_| "browser request header name is invalid".to_owned())?;
@@ -275,6 +281,13 @@ impl<B: ResourceBroker> RetrievalDelegate<B> {
     fn intercept(&self, load: WebResourceLoad) {
         let servo_url = load.request.url.as_url().clone();
         let method = load.request.method.as_str().to_owned();
+        if !matches!(method.as_str(), "GET" | "HEAD") {
+            self.fail(format!(
+                "Servo-generated {method} resources are unavailable; use raw request mode"
+            ));
+            load.intercept(WebResourceResponse::new(servo_url)).cancel();
+            return;
+        }
         let mut resource_count = self.resource_count.borrow_mut();
         if *resource_count >= MAX_RESOURCE_COUNT {
             self.fail(format!("browser exceeded the resource limit of {MAX_RESOURCE_COUNT}"));
@@ -301,6 +314,7 @@ impl<B: ResourceBroker> RetrievalDelegate<B> {
                     )
                 })
                 .collect(),
+            body: Vec::new(),
             redirect_index: *redirect_count,
         };
 
@@ -409,11 +423,12 @@ pub fn retrieve_with_servo<B: ResourceBroker + 'static>(
     mut broker: B,
 ) -> Result<PageSnapshot, String> {
     let parsed_url = request.validate()?;
-    if request.method == Method::Head {
+    if request.method == "HEAD" {
         let response = broker.fetch(ResourceRequest {
             url: parsed_url.to_string(),
             method: "HEAD".into(),
             headers: Vec::new(),
+            body: Vec::new(),
             redirect_index: 0,
         })?;
         response.validate("HEAD")?;
@@ -534,7 +549,7 @@ fn truncate_utf8(value: &mut String, max_bytes: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Method as BrowserMethod, ResourceResponse};
+    use crate::ResourceResponse;
 
     #[derive(Clone, Default)]
     struct HeadBroker(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
@@ -552,7 +567,8 @@ mod tests {
         let recorded = std::sync::Arc::clone(&broker.0);
         let request = BrowserRequest {
             url: "https://example.org/".into(),
-            method: BrowserMethod::Head,
+            method: "HEAD".into(),
+            body: None,
             timeout_ms: 1000,
             max_text_bytes: 128,
         };
@@ -619,6 +635,7 @@ mod tests {
                 url: format!("http://{address}/"),
                 method: "GET".into(),
                 headers: Vec::new(),
+                body: Vec::new(),
                 redirect_index: 0,
             })
             .expect("private scope allows loopback");
@@ -634,6 +651,7 @@ mod tests {
                 url: format!("http://{address}/"),
                 method: "GET".into(),
                 headers: Vec::new(),
+                body: Vec::new(),
                 redirect_index: 0,
             })
             .expect_err("public scope denies loopback");
@@ -666,7 +684,8 @@ mod tests {
         let recorded = std::sync::Arc::clone(&broker.0);
         let request = BrowserRequest {
             url: "https://example.org/".into(),
-            method: BrowserMethod::Get,
+            method: "GET".into(),
+            body: None,
             timeout_ms: 10_000,
             max_text_bytes: 4096,
         };
