@@ -457,6 +457,8 @@ pub enum CredentialCommands {
 pub enum ChatgptAuthCommands {
     /// Sign in using the system browser
     Connect {},
+    /// List model slugs available to the connected account
+    Models {},
     /// Show the saved ChatGPT account and granted plan scope
     Status {},
     /// Remove the saved ChatGPT account from this user profile
@@ -624,6 +626,7 @@ mod tests {
 
         for (action, expected) in [
             ("connect", ChatgptAuthCommands::Connect {}),
+            ("models", ChatgptAuthCommands::Models {}),
             ("status", ChatgptAuthCommands::Status {}),
             ("disconnect", ChatgptAuthCommands::Disconnect {}),
         ] {

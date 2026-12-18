@@ -625,6 +625,20 @@ fn run_chatgpt_auth_command(
                 }
                 Ok(())
             }
+            AuthCommand::Models {} => {
+                let models = chatgpt_oauth::list_models(&config_dir, backend).await?;
+                if models.is_empty() {
+                    println!("No ChatGPT Plan models are available to this account");
+                } else {
+                    for model in models {
+                        match model.name.filter(|name| !name.trim().is_empty()) {
+                            Some(name) if name != model.slug => println!("{} · {}", model.slug, name),
+                            _ => println!("{}", model.slug),
+                        }
+                    }
+                }
+                Ok(())
+            }
             AuthCommand::Status {} => {
                 let profile = chatgpt_auth::load(&config_dir, backend)?;
                 let Some(profile) = profile else {

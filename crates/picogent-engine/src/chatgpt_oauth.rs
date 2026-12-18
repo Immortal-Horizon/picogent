@@ -71,6 +71,18 @@ struct Callback {
     error: Option<String>,
 }
 
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+pub struct ChatGptModel {
+    pub slug: String,
+    #[serde(default)]
+    pub name: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ModelsResponse {
+    data: Vec<ChatGptModel>,
+}
+
 /// Performs the OAuth code flow and writes the verified profile to the
 /// selected user credential backend. The old profile is untouched on error.
 pub async fn connect(
@@ -542,6 +554,42 @@ pub async fn load_usable_profile(
     Ok(profile)
 }
 
+/// Lists account-specific model slugs using a refreshed user-local token.
+pub async fn list_models(
+    config_dir: &Path,
+    backend: crate::credential_store::Backend,
+) -> Result<Vec<ChatGptModel>, String> {
+    let profile = load_usable_profile(config_dir, backend).await?;
+    if !profile.can_use_chatgpt_plan() {
+        return Err("ChatGPT Plan model listing requires direct-use authorization".into());
+    }
+    let http = reqwest::Client::builder()
+        .user_agent(format!("picogent/{}", env!("CARGO_PKG_VERSION")))
+        .https_only(true)
+        .timeout(Duration::from_secs(30))
+        .build()
+        .map_err(|error| format!("cannot initialize model-list HTTP client: {error}"))?;
+    let response = http
+        .get(format!("{RESOURCE}/models"))
+        .bearer_auth(profile.access_token)
+        .send()
+        .await
+        .map_err(|error| format!("ChatGPT model listing failed: {error}"))?;
+    let status = response.status();
+    if !status.is_success() {
+        return Err(format!("ChatGPT model listing returned HTTP {status}"));
+    }
+    let mut models = response
+        .json::<ModelsResponse>()
+        .await
+        .map_err(|error| format!("ChatGPT model listing returned an invalid response: {error}"))?
+        .data;
+    models.retain(|model| !model.slug.trim().is_empty());
+    models.sort_by(|left, right| left.slug.cmp(&right.slug));
+    models.dedup_by(|left, right| left.slug == right.slug);
+    Ok(models)
+}
+
 /// Removes the local profile while fencing refresh attempts in this process
 /// and other Picogent processes running as the same OS user.
 pub async fn disconnect(
@@ -739,5 +787,25 @@ mod tests {
             "client"
         ));
         assert!(!audience_is_valid(&serde_json::json!({"aud": ["client", "other"]}), "client"));
+    }
+
+    #[test]
+    fn model_listing_uses_account_slugs_and_deduplicates() {
+        let response: ModelsResponse = serde_json::from_value(serde_json::json!({
+            "data": [
+                {"slug": "gpt-account-model", "name": "Account model"},
+                {"slug": "gpt-account-model", "name": "Duplicate"},
+                {"slug": "", "name": "Invalid"}
+            ]
+        }))
+        .unwrap();
+        let mut models = response.data;
+        models.retain(|model| !model.slug.trim().is_empty());
+        models.sort_by(|left, right| left.slug.cmp(&right.slug));
+        models.dedup_by(|left, right| left.slug == right.slug);
+        assert_eq!(
+            models,
+            [ChatGptModel { slug: "gpt-account-model".into(), name: Some("Account model".into()) }]
+        );
     }
 }
