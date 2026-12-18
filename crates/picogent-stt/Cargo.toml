@@ -1,0 +1,14 @@
+[package]
+name = "picogent-stt"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Speech-to-text backend contract for Picogent"
+
+[dependencies]
+picogent-audio.workspace = true
+
+[lints]
+workspace = true

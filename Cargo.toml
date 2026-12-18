@@ -30,6 +30,11 @@ picogent-sandbox-bsd = { path = "crates/picogent-sandbox-bsd", version = "2.0.0"
 picogent-sandbox-linux = { path = "crates/picogent-sandbox-linux", version = "2.0.0" }
 picogent-browser = { path = "crates/picogent-browser", version = "2.0.0" }
 picogent-acp = { path = "crates/picogent-acp", version = "2.0.0" }
+picogent-audio = { path = "crates/picogent-audio", version = "2.0.0" }
+picogent-stt = { path = "crates/picogent-stt", version = "2.0.0" }
+picogent-tts = { path = "crates/picogent-tts", version = "2.0.0" }
+picogent-stt-sherpa = { path = "crates/picogent-stt-sherpa", version = "2.0.0" }
+picogent-tts-sherpa = { path = "crates/picogent-tts-sherpa", version = "2.0.0" }
 
 fs2 = "0.4"
 clap = { version = "4", features = ["derive", "wrap_help"] }
@@ -58,6 +63,8 @@ lopdf = { version = "0.48", default-features = false }
 quick-xml = { version = "0.42", default-features = false }
 zip = { version = "9.9", default-features = false, features = ["deflate"] }
 agent-client-protocol = { version = "5.9", features = ["stdio"] }
+sherpa-onnx = "=2.0.4"
+cpal = "=0.18.2"
 
 [workspace.lints.rust]
 # A feature-gate typo must not compile.

@@ -6,7 +6,7 @@
 use crate::runtime::UiRuntime;
 use crate::tui::state::{
     App, CheckResult, Confirm, ExportResult, MessageMenu, ModeKind, ReviewRestoreResult, Row,
-    TerminalCommandRequest,
+    TerminalCommandRequest, VoiceSynthesisResult, VoiceTranscriptionResult,
 };
 use crate::tui::ui;
 use crossterm::event::{
@@ -78,6 +78,12 @@ fn event_loop(
     app.set_review_restore_sender(review_restore_tx);
     let (export_tx, mut export_rx) = tokio::sync::mpsc::unbounded_channel::<ExportResult>();
     app.set_export_sender(export_tx);
+    let (voice_tx, mut voice_rx) =
+        tokio::sync::mpsc::unbounded_channel::<VoiceTranscriptionResult>();
+    app.set_voice_result_sender(voice_tx);
+    let (voice_synthesis_tx, mut voice_synthesis_rx) =
+        tokio::sync::mpsc::unbounded_channel::<VoiceSynthesisResult>();
+    app.set_voice_synthesis_sender(voice_synthesis_tx);
     let (follow_tx, mut follow_rx) = tokio::sync::mpsc::unbounded_channel();
     let mut followed_session: Option<String> = None;
     let mut follow_task: Option<tokio::task::JoinHandle<()>> = None;
@@ -89,6 +95,7 @@ fn event_loop(
     let mut dirty = true;
 
     while !app.should_quit {
+        dirty |= app.drain_voice_capture();
         let session_changed = app.session_id != followed_session;
         let retry_due = follow_task.as_ref().is_some_and(tokio::task::JoinHandle::is_finished)
             && follow_retry_at.is_some_and(|at| Instant::now() >= at);
@@ -161,6 +168,18 @@ fn event_loop(
             app.finish_export(result);
             dirty = true;
         }
+
+        while let Ok(result) = voice_rx.try_recv() {
+            app.finish_voice_transcription(runtime, tokio, result);
+            dirty = true;
+        }
+
+        while let Ok(result) = voice_synthesis_rx.try_recv() {
+            app.finish_voice_synthesis(result);
+            dirty = true;
+        }
+
+        dirty |= app.update_voice_playback();
 
         while let Ok(request) = terminal_command_rx.try_recv() {
             match run_terminal_command(terminal, runtime, &mut app, &mut follow_rx, &request)? {
@@ -523,6 +542,11 @@ pub fn handle_key(
 
     if ctrl && matches!(key.code, KeyCode::Char('v')) && app.mode() == ModeKind::Transcript {
         paste_clipboard(app, runtime);
+        return;
+    }
+
+    if ctrl && matches!(key.code, KeyCode::Char('g')) && app.mode() == ModeKind::Transcript {
+        app.toggle_voice_capture(tokio);
         return;
     }
 

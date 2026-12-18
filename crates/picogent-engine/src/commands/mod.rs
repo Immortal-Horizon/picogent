@@ -101,6 +101,7 @@ pub async fn run(runtime: &Runtime, args: Cli) -> Result<(), String> {
         | Commands::Schedule { .. }
         | Commands::Mcp { .. }
         | Commands::Extensions { .. }
+        | Commands::Voice { .. }
         | Commands::Workspace { .. }
         | Commands::Credentials { .. }
         | Commands::Completion { .. }

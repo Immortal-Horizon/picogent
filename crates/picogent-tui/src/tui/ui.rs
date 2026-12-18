@@ -1556,7 +1556,8 @@ fn draw_composer(
             },
         )
         .unwrap_or("");
-    let title = format!(" {hint}{context}{vision} ");
+    let voice = app.voice.status_text().map(|status| format!(" · {status}")).unwrap_or_default();
+    let title = format!(" {hint}{context}{vision}{voice} ");
     let mut lines =
         app.composer.split('\n').map(|line| Line::from(line.to_string())).collect::<Vec<_>>();
     if lines.is_empty() {

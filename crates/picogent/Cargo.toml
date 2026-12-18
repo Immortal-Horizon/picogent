@@ -54,6 +54,10 @@ toml.workspace = true
 unicode-width = "0.2"
 unicode-segmentation = "1"
 
+[features]
+default = []
+voice-sherpa = ["picogent-tui/voice-sherpa"]
+
 [target.'cfg(windows)'.dev-dependencies]
 windows-sys = { version = "0.61", features = ["Win32_System_Threading"] }
 

@@ -206,6 +206,11 @@ pub enum Commands {
         #[command(subcommand)]
         command: ProviderCommands,
     },
+    /// Configure local speech models for dictation and voice mode
+    Voice {
+        #[command(subcommand)]
+        command: VoiceCommands,
+    },
     /// Inspect / update configuration
     Config {
         /// Reload the current workspace's client config snapshot into the daemon
@@ -546,6 +551,32 @@ pub enum ExtensionCommands {
         #[arg(long)]
         local: bool,
     },
+}
+
+#[derive(Subcommand, Debug, Clone)]
+pub enum VoiceCommands {
+    /// Register manually installed local speech model files
+    Setup(Box<VoiceSetupArgs>),
+    /// Show configured local speech model paths
+    Status {},
+}
+
+#[derive(clap::Args, Debug, Clone)]
+pub struct VoiceSetupArgs {
+    #[arg(long, requires_all = ["stt_decoder", "stt_tokens"])]
+    pub stt_encoder: Option<PathBuf>,
+    #[arg(long, requires = "stt_encoder")]
+    pub stt_decoder: Option<PathBuf>,
+    #[arg(long, requires = "stt_encoder")]
+    pub stt_tokens: Option<PathBuf>,
+    #[arg(long, default_value = "en")]
+    pub language: String,
+    #[arg(long, requires_all = ["tts_tokens", "stt_encoder"])]
+    pub tts_model: Option<PathBuf>,
+    #[arg(long, requires = "tts_model")]
+    pub tts_tokens: Option<PathBuf>,
+    #[arg(long, requires = "tts_model")]
+    pub tts_lexicon: Option<PathBuf>,
 }
 
 #[derive(clap::ValueEnum, Debug, Clone, Copy)]
@@ -899,6 +930,39 @@ mod tests {
     fn system_daemon_command_is_explicit() {
         let cli = Cli::try_parse_from(["picogent", "system-serve"]).unwrap();
         assert!(matches!(cli.command, Some(Commands::SystemServe {})));
+    }
+
+    #[test]
+    fn voice_setup_accepts_complete_stt_and_optional_tts_paths() {
+        assert!(Cli::try_parse_from(["picogent", "voice", "setup"]).is_ok());
+        let cli = Cli::try_parse_from([
+            "picogent",
+            "voice",
+            "setup",
+            "--stt-encoder",
+            "encoder.onnx",
+            "--stt-decoder",
+            "decoder.onnx",
+            "--stt-tokens",
+            "tokens.txt",
+            "--tts-model",
+            "voice.onnx",
+            "--tts-tokens",
+            "tts-tokens.txt",
+        ])
+        .unwrap();
+        assert!(matches!(cli.command,
+            Some(Commands::Voice { command: VoiceCommands::Setup(setup) })
+                if setup.stt_encoder == Some(PathBuf::from("encoder.onnx"))
+                    && setup.stt_decoder == Some(PathBuf::from("decoder.onnx"))
+                    && setup.stt_tokens == Some(PathBuf::from("tokens.txt"))
+                    && setup.tts_model == Some(PathBuf::from("voice.onnx"))
+                    && setup.tts_tokens == Some(PathBuf::from("tts-tokens.txt"))
+        ));
+        assert!(
+            Cli::try_parse_from(["picogent", "voice", "setup", "--stt-encoder", "encoder.onnx"])
+                .is_err()
+        );
     }
 
     #[test]

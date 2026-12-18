@@ -1,0 +1,20 @@
+[package]
+name = "picogent-tts-sherpa"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Sherpa-ONNX text-to-speech integration for Picogent"
+
+[features]
+default = []
+sherpa = ["dep:picogent-audio", "dep:picogent-tts", "dep:sherpa-onnx"]
+
+[dependencies]
+picogent-audio = { workspace = true, optional = true }
+picogent-tts = { workspace = true, optional = true }
+sherpa-onnx = { workspace = true, optional = true }
+
+[lints]
+workspace = true

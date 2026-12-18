@@ -118,6 +118,91 @@ pub fn dispatch(args: Cli) -> Result<(), String> {
             }
             return Ok(());
         }
+        Some(cli::Commands::Voice { command: cli::VoiceCommands::Setup(setup) }) => {
+            let workspace = args.cwd()?;
+            let mut updates = Vec::new();
+            let stt_paths =
+                [setup.stt_encoder.as_ref(), setup.stt_decoder.as_ref(), setup.stt_tokens.as_ref()];
+            if stt_paths.iter().any(Option::is_some) {
+                for (key, path) in [
+                    ("extensions.picogent.voice.stt.encoder", setup.stt_encoder.as_ref()),
+                    ("extensions.picogent.voice.stt.decoder", setup.stt_decoder.as_ref()),
+                    ("extensions.picogent.voice.stt.tokens", setup.stt_tokens.as_ref()),
+                ] {
+                    if let Some(path) = path {
+                        let canonical = canonical_model_file(path)?;
+                        let bytes = std::fs::metadata(&canonical)
+                            .map_err(|error| {
+                                format!("cannot inspect {}: {error}", canonical.display())
+                            })?
+                            .len();
+                        println!("STT {key}: {} ({bytes} bytes)", canonical.display());
+                        updates.push((
+                            key.to_string(),
+                            serde_json::Value::String(canonical.display().to_string()),
+                        ));
+                    }
+                }
+                updates.push((
+                    "extensions.picogent.voice.stt.language".into(),
+                    serde_json::Value::String(setup.language.clone()),
+                ));
+            }
+            for (key, path) in [
+                ("extensions.picogent.voice.tts.model", setup.tts_model.as_ref()),
+                ("extensions.picogent.voice.tts.tokens", setup.tts_tokens.as_ref()),
+                ("extensions.picogent.voice.tts.lexicon", setup.tts_lexicon.as_ref()),
+            ] {
+                if let Some(path) = path {
+                    let canonical = canonical_model_file(path)?;
+                    let bytes = std::fs::metadata(&canonical)
+                        .map_err(|error| {
+                            format!("cannot inspect {}: {error}", canonical.display())
+                        })?
+                        .len();
+                    println!("TTS {key}: {} ({bytes} bytes)", canonical.display());
+                    updates.push((
+                        key.to_string(),
+                        serde_json::Value::String(canonical.display().to_string()),
+                    ));
+                }
+            }
+            if updates.is_empty() {
+                println!(
+                    "No model paths supplied. Pass --stt-encoder, --stt-decoder, and --stt-tokens; optional VITS paths use --tts-model and --tts-tokens."
+                );
+                println!(
+                    "No model downloads are performed by this command. Review each model's license before using it."
+                );
+                return Ok(());
+            }
+            let result = tokio.block_on(daemon::workspace_config_set_many(
+                &workspace,
+                config_model::ConfigArea::Global,
+                updates,
+            ))?;
+            println!("local voice model paths saved to user config and reloaded");
+            println!("build Picogent with `--features voice-sherpa` to enable local inference");
+            if let Some(warnings) = result.get("warnings").and_then(serde_json::Value::as_array) {
+                for warning in warnings {
+                    eprintln!("warning: {warning}");
+                }
+            }
+            return Ok(());
+        }
+        Some(cli::Commands::Voice { command: cli::VoiceCommands::Status {} }) => {
+            let snapshot = tokio.block_on(daemon::workspace_config_snapshot(&args.cwd()?))?;
+            let voice = snapshot
+                .tree
+                .pointer("/extensions/picogent/voice")
+                .cloned()
+                .unwrap_or(serde_json::Value::Null);
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&voice).map_err(|error| error.to_string())?
+            );
+            return Ok(());
+        }
         Some(cli::Commands::Extensions { command: cli::ExtensionCommands::Validate { path } }) => {
             let workspace = args.cwd()?;
             let source = if path.is_absolute() { path.clone() } else { workspace.join(path) };
@@ -1817,6 +1902,15 @@ fn agent_profile_updates(
         return Err("provide at least one profile field or tool change".into());
     }
     Ok(updates)
+}
+
+fn canonical_model_file(path: &std::path::Path) -> Result<std::path::PathBuf, String> {
+    let canonical = std::fs::canonicalize(path)
+        .map_err(|error| format!("cannot resolve speech model path {}: {error}", path.display()))?;
+    if !canonical.is_file() {
+        return Err(format!("speech model path is not a file: {}", canonical.display()));
+    }
+    Ok(canonical)
 }
 
 fn extension_store(workspace: &std::path::Path, local: bool) -> Result<std::path::PathBuf, String> {
