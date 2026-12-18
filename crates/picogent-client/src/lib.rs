@@ -10,6 +10,7 @@ pub use picogent_engine::{
 
 mod client;
 pub use client::{ClientMode, SessionClient, WorkspaceClient};
+pub use neurust::session::PromptInput;
 
 /// The RPC calls and response types exposed to interactive frontends.
 pub mod daemon {

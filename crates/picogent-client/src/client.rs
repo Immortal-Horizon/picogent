@@ -135,11 +135,10 @@ impl SessionClient {
     }
 
     /// Submits a prompt to this session.
-    pub async fn prompt(
-        &self,
-        input: neurust::session::PromptInput,
-        queue: bool,
-    ) -> Result<(), String> {
+    ///
+    /// Set [`crate::PromptInput::id`] to a stable caller-generated
+    /// value when a lost connection may lead to retrying the same submission.
+    pub async fn prompt(&self, input: crate::PromptInput, queue: bool) -> Result<(), String> {
         crate::daemon::prompt_session(
             &self.workspace,
             self.mode.as_str(),
@@ -148,6 +147,16 @@ impl SessionClient {
             queue,
         )
         .await
+    }
+
+    /// Reads a bounded transcript page and its session metadata from the daemon.
+    pub async fn transcript(&self, limit: usize) -> Result<serde_json::Value, String> {
+        crate::daemon::session_transcript(&self.workspace, &self.session_id, limit).await
+    }
+
+    /// Exports the complete transcript in `markdown` or `json` format.
+    pub async fn export(&self, format: &str) -> Result<String, String> {
+        crate::daemon::session_export(&self.workspace, &self.session_id, format).await
     }
 
     /// Renames this session and returns the daemon's updated session record.
