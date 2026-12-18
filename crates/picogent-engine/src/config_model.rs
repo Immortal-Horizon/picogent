@@ -1415,31 +1415,42 @@ fn collect_enabled_extension_assets(
             let mut assets = Vec::new();
             if installed.enabled {
                 let bundle = crate::extensions::validate_directory(&installed.path)?;
-                for member in &bundle.manifest.agents {
-                    assets.push(bundle_asset(&bundle, member, BundleAssetKind::Agent)?);
+                let enabled = &installed.enabled_resources;
+                if enabled.contains(&crate::extensions::ExtensionResourceKind::Agents) {
+                    for member in &bundle.manifest.agents {
+                        assets.push(bundle_asset(&bundle, member, BundleAssetKind::Agent)?);
+                    }
                 }
-                for member in &bundle.manifest.skills {
-                    assets.push(bundle_asset(&bundle, member, BundleAssetKind::Skill)?);
+                if enabled.contains(&crate::extensions::ExtensionResourceKind::Skills) {
+                    for member in &bundle.manifest.skills {
+                        assets.push(bundle_asset(&bundle, member, BundleAssetKind::Skill)?);
+                    }
                 }
-                for member in &bundle.manifest.commands {
-                    assets.push(bundle_asset(&bundle, member, BundleAssetKind::Command)?);
+                if enabled.contains(&crate::extensions::ExtensionResourceKind::Commands) {
+                    for member in &bundle.manifest.commands {
+                        assets.push(bundle_asset(&bundle, member, BundleAssetKind::Command)?);
+                    }
                 }
-                for member in &bundle.manifest.command_tools {
-                    assets.push(bundle_asset(&bundle, member, BundleAssetKind::CommandTool)?);
+                if enabled.contains(&crate::extensions::ExtensionResourceKind::CommandTools) {
+                    for member in &bundle.manifest.command_tools {
+                        assets.push(bundle_asset(&bundle, member, BundleAssetKind::CommandTool)?);
+                    }
                 }
-                for (index, hook) in bundle.manifest.hooks.iter().enumerate() {
-                    let binding = crate::extensions::HookBinding {
-                        event: hook.event,
-                        tool: format!("command_{}-{}", installed.id, hook.tool),
-                    };
-                    let contents = toml::to_string(&binding).map_err(|error| {
-                        format!("cannot encode extension hook for `{}`: {error}", installed.id)
-                    })?;
-                    assets.push(ConfigSnapshotAsset {
-                        path: PathBuf::from("hooks")
-                            .join(format!("{}__{index}.toml", installed.id)),
-                        contents,
-                    });
+                if enabled.contains(&crate::extensions::ExtensionResourceKind::Hooks) {
+                    for (index, hook) in bundle.manifest.hooks.iter().enumerate() {
+                        let binding = crate::extensions::HookBinding {
+                            event: hook.event,
+                            tool: format!("command_{}-{}", installed.id, hook.tool),
+                        };
+                        let contents = toml::to_string(&binding).map_err(|error| {
+                            format!("cannot encode extension hook for `{}`: {error}", installed.id)
+                        })?;
+                        assets.push(ConfigSnapshotAsset {
+                            path: PathBuf::from("hooks")
+                                .join(format!("{}__{index}.toml", installed.id)),
+                            contents,
+                        });
+                    }
                 }
             }
             // Workspace-local bundles override same-ID per-user bundles only
@@ -3204,6 +3215,71 @@ mod tests {
         assert!(
             command_tools[0].file_name().unwrap().to_string_lossy().starts_with("review-kit__")
         );
+    }
+
+    #[test]
+    fn direct_daemon_materializes_only_selected_extension_categories() {
+        let root = tempfile::tempdir().unwrap();
+        let data_dir = root.path().join("data");
+        let workspace = root.path().join("workspace");
+        let system_dir = root.path().join("system");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let identity = neurust::identity::Identity::new(
+            "picogent",
+            env!("CARGO_PKG_VERSION"),
+            neurust::identity::Paths {
+                home: root.path().to_path_buf(),
+                config_dir: root.path().join("config"),
+                data_dir: data_dir.clone(),
+                state_dir: root.path().join("state"),
+                cache_dir: root.path().join("cache"),
+                database: data_dir.join("picogent.db"),
+            },
+        );
+        let source = root.path().join("bundle");
+        std::fs::create_dir_all(source.join("agents")).unwrap();
+        std::fs::create_dir_all(source.join("skills/reviewer")).unwrap();
+        std::fs::write(
+            source.join(crate::extensions::MANIFEST_FILE),
+            "id = 'review-kit'\nversion = '1'\ndescription = 'Review helpers'\nagents = ['agents/reviewer.md']\nskills = ['skills/reviewer/SKILL.md']\n",
+        )
+        .unwrap();
+        std::fs::write(source.join("agents/reviewer.md"), "review agent").unwrap();
+        std::fs::write(
+            source.join("skills/reviewer/SKILL.md"),
+            "+++\nname = 'reviewer'\ndescription = 'Review'\n+++\n\nReview skill.",
+        )
+        .unwrap();
+        let store = data_dir.join("extensions");
+        crate::extensions::install_local(&source, &store).unwrap();
+        crate::extensions::set_installed_resource_enabled(
+            &store,
+            "review-kit",
+            crate::extensions::ExtensionResourceKind::Skills,
+            true,
+        )
+        .unwrap();
+        let config: neurust::config::Config = toml::from_str("").unwrap();
+
+        let walk = ConfigWalk::from_config_with_extensions_and_system_dir(
+            &config,
+            &identity,
+            &workspace,
+            &system_dir,
+        )
+        .unwrap();
+        let asset_dir = walk
+            .structured
+            .dirs
+            .iter()
+            .find(|directory| {
+                directory.components().any(|component| {
+                    matches!(component, std::path::Component::Normal(name) if name == "workspace-config-assets")
+                })
+            })
+            .expect("selected extension assets should be materialized");
+        assert!(asset_dir.join("skills/review-kit__reviewer/SKILL.md").is_file());
+        assert!(!asset_dir.join("agents/review-kit__reviewer.md").exists());
     }
 
     #[test]

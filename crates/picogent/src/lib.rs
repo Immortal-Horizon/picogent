@@ -118,7 +118,21 @@ pub fn dispatch(args: Cli) -> Result<(), String> {
             } else {
                 for item in installed {
                     let state = if item.enabled { "enabled" } else { "disabled" };
-                    println!("{}\tv{}\t{state}\t{}", item.id, item.version, item.path.display());
+                    let resources = if item.enabled_resources.is_empty() {
+                        "none".to_owned()
+                    } else {
+                        item.enabled_resources
+                            .iter()
+                            .map(|kind| kind.as_str())
+                            .collect::<Vec<_>>()
+                            .join(",")
+                    };
+                    println!(
+                        "{}\tv{}\t{state} [{resources}]\t{}",
+                        item.id,
+                        item.version,
+                        item.path.display()
+                    );
                 }
             }
             return Ok(());
@@ -131,17 +145,47 @@ pub fn dispatch(args: Cli) -> Result<(), String> {
             return Ok(());
         }
         Some(cli::Commands::Extensions {
-            command: cli::ExtensionCommands::Enable { id, local },
+            command: cli::ExtensionCommands::Enable { id, local, resource },
         }) => {
-            extensions::enable_installed(&extension_store(&args.cwd()?, *local)?, id)?;
-            println!("enabled extension {id}; run `picogent config --reload` to activate it");
+            let store = extension_store(&args.cwd()?, *local)?;
+            if let Some(resource) = resource {
+                extensions::set_installed_resource_enabled(
+                    &store,
+                    id,
+                    resource.engine_kind(),
+                    true,
+                )?;
+                println!(
+                    "enabled `{}` resources for {id}; run `picogent config --reload` to activate them",
+                    resource.engine_kind().as_str()
+                );
+            } else {
+                extensions::enable_installed(&store, id)?;
+                println!("enabled extension {id}; run `picogent config --reload` to activate it");
+            }
             return Ok(());
         }
         Some(cli::Commands::Extensions {
-            command: cli::ExtensionCommands::Disable { id, local },
+            command: cli::ExtensionCommands::Disable { id, local, resource },
         }) => {
-            extensions::disable_installed(&extension_store(&args.cwd()?, *local)?, id)?;
-            println!("disabled extension {id}; run `picogent config --reload` to deactivate it");
+            let store = extension_store(&args.cwd()?, *local)?;
+            if let Some(resource) = resource {
+                extensions::set_installed_resource_enabled(
+                    &store,
+                    id,
+                    resource.engine_kind(),
+                    false,
+                )?;
+                println!(
+                    "disabled `{}` resources for {id}; run `picogent config --reload` to apply the change",
+                    resource.engine_kind().as_str()
+                );
+            } else {
+                extensions::disable_installed(&store, id)?;
+                println!(
+                    "disabled extension {id}; run `picogent config --reload` to deactivate it"
+                );
+            }
             return Ok(());
         }
         #[cfg(windows)]

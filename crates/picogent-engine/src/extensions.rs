@@ -19,7 +19,38 @@ const MAX_MEMBER_BYTES: u64 = 512 * 1024;
 const MAX_TOTAL_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_ARCHIVE_ENTRIES: usize = 1024;
 const MAX_ARCHIVE_PATH_BYTES: usize = 1024;
+const MAX_RESOURCE_SELECTION_BYTES: usize = 4096;
 const RESOURCE_KINDS: [&str; 4] = ["agents", "skills", "commands", "command_tools"];
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExtensionResourceKind {
+    Agents,
+    Skills,
+    Commands,
+    CommandTools,
+    Hooks,
+}
+
+impl ExtensionResourceKind {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Agents => "agents",
+            Self::Skills => "skills",
+            Self::Commands => "commands",
+            Self::CommandTools => "command_tools",
+            Self::Hooks => "hooks",
+        }
+    }
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct ResourceSelection {
+    version: u8,
+    resources: Vec<ExtensionResourceKind>,
+}
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -158,6 +189,7 @@ pub struct InstalledExtension {
     pub version: String,
     pub path: PathBuf,
     pub enabled: bool,
+    pub enabled_resources: Vec<ExtensionResourceKind>,
 }
 
 /// Install a validated local bundle into Picogent's per-user extension store.
@@ -199,7 +231,13 @@ pub fn install_local(source: &Path, store: &Path) -> Result<InstalledExtension, 
     fs::rename(staging.path(), &destination).map_err(|error| {
         format!("cannot publish extension install {}: {error}", destination.display())
     })?;
-    Ok(InstalledExtension { id: bundle.manifest.id, version, path: destination, enabled: false })
+    Ok(InstalledExtension {
+        id: bundle.manifest.id,
+        version,
+        path: destination,
+        enabled: false,
+        enabled_resources: Vec::new(),
+    })
 }
 
 /// List valid bundles from the per-user extension store.
@@ -230,13 +268,14 @@ pub fn list_installed(store: &Path) -> Result<Vec<InstalledExtension>, String> {
                 bundle.manifest.id
             ));
         }
-        let id = bundle.manifest.id;
-        let enabled = extension_enabled(store, &id)?;
+        let id = bundle.manifest.id.clone();
+        let enabled_resources = enabled_resources(store, &id, &bundle.manifest)?;
         installed.push(InstalledExtension {
             id,
             version: bundle.manifest.version,
             path: entry.path(),
-            enabled,
+            enabled: !enabled_resources.is_empty(),
+            enabled_resources,
         });
     }
     installed.sort_by(|left, right| left.id.cmp(&right.id));
@@ -253,6 +292,55 @@ pub fn disable_installed(store: &Path, id: &str) -> Result<(), String> {
     set_installed_enabled(store, id, false)
 }
 
+/// Enable or disable one resource category in an installed bundle.
+///
+/// Hook activation includes the bundle's command tools because lifecycle
+/// bindings dispatch through those tools. Disabling command tools also
+/// disables hooks.
+pub fn set_installed_resource_enabled(
+    store: &Path,
+    id: &str,
+    kind: ExtensionResourceKind,
+    enabled: bool,
+) -> Result<(), String> {
+    validate_id(id)?;
+    let target = store.join(id);
+    let metadata = fs::symlink_metadata(&target)
+        .map_err(|error| format!("cannot inspect installed extension `{id}`: {error}"))?;
+    if !metadata.file_type().is_dir() {
+        return Err(format!("installed extension path is not a directory: {}", target.display()));
+    }
+    let bundle = validate_directory(&target)
+        .map_err(|error| format!("cannot update extension `{id}`: {error}"))?;
+    if bundle.manifest.id != id {
+        return Err(format!("extension directory does not match manifest ID `{id}`"));
+    }
+    let available = available_resource_kinds(&bundle.manifest);
+    if !available.contains(&kind) {
+        return Err(format!("extension `{id}` has no `{}` resources", kind.as_str()));
+    }
+
+    let mut selected = enabled_resources(store, id, &bundle.manifest)?;
+    if enabled {
+        if !selected.contains(&kind) {
+            selected.push(kind);
+        }
+        if kind == ExtensionResourceKind::Hooks
+            && !selected.contains(&ExtensionResourceKind::CommandTools)
+        {
+            selected.push(ExtensionResourceKind::CommandTools);
+        }
+    } else {
+        selected.retain(|selected_kind| *selected_kind != kind);
+        if kind == ExtensionResourceKind::CommandTools {
+            selected.retain(|selected_kind| *selected_kind != ExtensionResourceKind::Hooks);
+        }
+    }
+    selected.sort();
+    write_resource_selection(store, id, &selected)?;
+    clear_legacy_enabled_marker(store, id)
+}
+
 fn set_installed_enabled(store: &Path, id: &str, enabled: bool) -> Result<(), String> {
     validate_id(id)?;
     let target = store.join(id);
@@ -266,6 +354,7 @@ fn set_installed_enabled(store: &Path, id: &str, enabled: bool) -> Result<(), St
     if bundle.manifest.id != id {
         return Err(format!("extension directory does not match manifest ID `{id}`"));
     }
+    clear_resource_selection(store, id)?;
     let state = store.join(".enabled");
     let marker = state.join(id);
     if enabled {
@@ -320,10 +409,14 @@ fn set_installed_enabled(store: &Path, id: &str, enabled: bool) -> Result<(), St
     }
 }
 
-fn extension_enabled(store: &Path, id: &str) -> Result<bool, String> {
+fn enabled_resources(
+    store: &Path,
+    id: &str,
+    manifest: &ExtensionManifest,
+) -> Result<Vec<ExtensionResourceKind>, String> {
     let state = store.join(".enabled");
     match fs::symlink_metadata(&state) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => {
             return Err(format!(
                 "cannot inspect extension state directory {}: {error}",
@@ -335,10 +428,205 @@ fn extension_enabled(store: &Path, id: &str) -> Result<bool, String> {
     }
     let marker = state.join(id);
     match fs::symlink_metadata(&marker) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(format!("cannot inspect extension marker {}: {error}", marker.display()));
+        }
+        Ok(metadata) if metadata.file_type().is_file() => {
+            return Ok(available_resource_kinds(manifest));
+        }
+        Ok(_) => return Err(format!("unsafe extension enable marker: {}", marker.display())),
+    }
+    let selection_directory = store.join(".enabled_resources");
+    match fs::symlink_metadata(&selection_directory) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => {
+            return Err(format!(
+                "cannot inspect extension resource state directory {}: {error}",
+                selection_directory.display()
+            ));
+        }
+        Ok(metadata) if metadata.file_type().is_dir() => {}
+        Ok(_) => {
+            return Err(format!(
+                "unsafe extension resource state directory: {}",
+                selection_directory.display()
+            ));
+        }
+    }
+    let selection_path = resource_selection_path(store, id);
+    match fs::symlink_metadata(&selection_path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(error) => Err(format!(
+            "cannot inspect extension resource selection {}: {error}",
+            selection_path.display()
+        )),
+        Ok(metadata) if metadata.file_type().is_file() => {
+            let source = read_bounded_text(&selection_path, MAX_RESOURCE_SELECTION_BYTES)?;
+            let selection: ResourceSelection = toml::from_str(&source).map_err(|error| {
+                format!("invalid resource selection for extension `{id}`: {error}")
+            })?;
+            if selection.version != 1 {
+                return Err(format!("unsupported resource selection version for `{id}`"));
+            }
+            let available = available_resource_kinds(manifest);
+            let mut selected = selection.resources;
+            selected.sort();
+            if selected.iter().any(|kind| !available.contains(kind))
+                || selected.windows(2).any(|pair| pair[0] == pair[1])
+                || selected.contains(&ExtensionResourceKind::Hooks)
+                    && !selected.contains(&ExtensionResourceKind::CommandTools)
+            {
+                return Err(format!("invalid resource selection for extension `{id}`"));
+            }
+            Ok(selected)
+        }
+        Ok(_) => Err(format!("unsafe extension resource selection: {}", selection_path.display())),
+    }
+}
+
+fn available_resource_kinds(manifest: &ExtensionManifest) -> Vec<ExtensionResourceKind> {
+    let mut available = Vec::new();
+    if !manifest.agents.is_empty() {
+        available.push(ExtensionResourceKind::Agents);
+    }
+    if !manifest.skills.is_empty() {
+        available.push(ExtensionResourceKind::Skills);
+    }
+    if !manifest.commands.is_empty() {
+        available.push(ExtensionResourceKind::Commands);
+    }
+    if !manifest.command_tools.is_empty() {
+        available.push(ExtensionResourceKind::CommandTools);
+    }
+    if !manifest.hooks.is_empty() {
+        available.push(ExtensionResourceKind::Hooks);
+    }
+    available
+}
+
+fn resource_selection_path(store: &Path, id: &str) -> PathBuf {
+    store.join(".enabled_resources").join(format!("{id}.toml"))
+}
+
+fn write_resource_selection(
+    store: &Path,
+    id: &str,
+    resources: &[ExtensionResourceKind],
+) -> Result<(), String> {
+    let directory = store.join(".enabled_resources");
+    match fs::symlink_metadata(&directory) {
+        Ok(metadata) if metadata.file_type().is_dir() => {}
+        Ok(_) => {
+            return Err(format!(
+                "unsafe extension resource state directory: {}",
+                directory.display()
+            ));
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            fs::create_dir(&directory).map_err(|error| {
+                format!(
+                    "cannot create extension resource state directory {}: {error}",
+                    directory.display()
+                )
+            })?;
+        }
+        Err(error) => {
+            return Err(format!(
+                "cannot inspect extension resource state directory {}: {error}",
+                directory.display()
+            ));
+        }
+    }
+    let path = resource_selection_path(store, id);
+    if resources.is_empty() {
+        return match fs::symlink_metadata(&path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(format!(
+                "cannot inspect extension resource selection {}: {error}",
+                path.display()
+            )),
+            Ok(metadata) if metadata.file_type().is_file() => {
+                fs::remove_file(&path).map_err(|error| {
+                    format!("cannot clear extension resource selection `{id}`: {error}")
+                })
+            }
+            Ok(_) => Err(format!("unsafe extension resource selection: {}", path.display())),
+        };
+    }
+    let selection = ResourceSelection { version: 1, resources: resources.to_vec() };
+    let source = toml::to_string(&selection)
+        .map_err(|error| format!("cannot encode extension resource selection: {error}"))?;
+    match fs::symlink_metadata(&path) {
+        Ok(metadata) if metadata.file_type().is_file() => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(format!(
+                "cannot inspect extension resource selection {}: {error}",
+                path.display()
+            ));
+        }
+        Ok(_) => return Err(format!("unsafe extension resource selection: {}", path.display())),
+    }
+    OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(&path)
+        .and_then(|mut file| file.write_all(source.as_bytes()))
+        .map_err(|error| format!("cannot write extension resource selection `{id}`: {error}"))
+}
+
+fn clear_legacy_enabled_marker(store: &Path, id: &str) -> Result<(), String> {
+    let directory = store.join(".enabled");
+    match fs::symlink_metadata(&directory) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => {
+            return Err(format!(
+                "cannot inspect extension state directory {}: {error}",
+                directory.display()
+            ));
+        }
+        Ok(metadata) if metadata.file_type().is_dir() => {}
+        Ok(_) => return Err(format!("unsafe extension state directory: {}", directory.display())),
+    }
+    let marker = directory.join(id);
+    match fs::symlink_metadata(&marker) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(format!("cannot inspect extension marker {}: {error}", marker.display())),
-        Ok(metadata) if metadata.file_type().is_file() => Ok(true),
+        Ok(metadata) if metadata.file_type().is_file() => fs::remove_file(&marker)
+            .map_err(|error| format!("cannot update extension `{id}` activation: {error}")),
         Ok(_) => Err(format!("unsafe extension enable marker: {}", marker.display())),
+    }
+}
+
+fn clear_resource_selection(store: &Path, id: &str) -> Result<(), String> {
+    let directory = store.join(".enabled_resources");
+    match fs::symlink_metadata(&directory) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => {
+            return Err(format!(
+                "cannot inspect extension resource state directory {}: {error}",
+                directory.display()
+            ));
+        }
+        Ok(metadata) if metadata.file_type().is_dir() => {}
+        Ok(_) => {
+            return Err(format!(
+                "unsafe extension resource state directory: {}",
+                directory.display()
+            ));
+        }
+    }
+    let path = resource_selection_path(store, id);
+    match fs::symlink_metadata(&path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => {
+            Err(format!("cannot inspect extension resource selection {}: {error}", path.display()))
+        }
+        Ok(metadata) if metadata.file_type().is_file() => fs::remove_file(&path)
+            .map_err(|error| format!("cannot clear extension resource selection `{id}`: {error}")),
+        Ok(_) => Err(format!("unsafe extension resource selection: {}", path.display())),
     }
 }
 
@@ -359,6 +647,7 @@ pub fn remove_installed(store: &Path, id: &str) -> Result<(), String> {
             bundle.manifest.id
         ));
     }
+    clear_resource_selection(store, id)?;
     let state = store.join(".enabled");
     match fs::symlink_metadata(&state) {
         Ok(metadata) if metadata.file_type().is_dir() => {
@@ -1071,6 +1360,96 @@ mod tests {
         assert!(list_installed(&store).unwrap().is_empty());
         let reinstalled = install_local(&source, &store).unwrap();
         assert!(!reinstalled.enabled);
+    }
+
+    #[test]
+    fn resource_activation_preserves_legacy_all_and_supports_partial_selection() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("source");
+        fs::create_dir_all(source.join("skills/review")).unwrap();
+        fs::write(
+            source.join(MANIFEST_FILE),
+            "id = 'review-kit'\nversion = '1'\ndescription = 'Review helpers'\nagents = ['agents/reviewer.md']\nskills = ['skills/review/SKILL.md']\n",
+        )
+        .unwrap();
+        fs::create_dir_all(source.join("agents")).unwrap();
+        fs::write(source.join("agents/reviewer.md"), "review").unwrap();
+        fs::write(source.join("skills/review/SKILL.md"), "skill").unwrap();
+        let store = root.path().join("data/extensions");
+        install_local(&source, &store).unwrap();
+
+        set_installed_resource_enabled(&store, "review-kit", ExtensionResourceKind::Skills, true)
+            .unwrap();
+        let listed = list_installed(&store).unwrap();
+        assert!(listed[0].enabled);
+        assert_eq!(listed[0].enabled_resources, vec![ExtensionResourceKind::Skills]);
+        assert!(
+            read_bounded_text(
+                &resource_selection_path(&store, "review-kit"),
+                MAX_RESOURCE_SELECTION_BYTES
+            )
+            .unwrap()
+            .contains("skills")
+        );
+
+        set_installed_resource_enabled(&store, "review-kit", ExtensionResourceKind::Agents, true)
+            .unwrap();
+        assert_eq!(
+            list_installed(&store).unwrap()[0].enabled_resources,
+            vec![ExtensionResourceKind::Agents, ExtensionResourceKind::Skills]
+        );
+        set_installed_resource_enabled(&store, "review-kit", ExtensionResourceKind::Skills, false)
+            .unwrap();
+        assert_eq!(
+            list_installed(&store).unwrap()[0].enabled_resources,
+            vec![ExtensionResourceKind::Agents]
+        );
+        set_installed_resource_enabled(&store, "review-kit", ExtensionResourceKind::Agents, false)
+            .unwrap();
+        assert!(!list_installed(&store).unwrap()[0].enabled);
+
+        enable_installed(&store, "review-kit").unwrap();
+        let legacy = list_installed(&store).unwrap();
+        assert_eq!(
+            legacy[0].enabled_resources,
+            vec![ExtensionResourceKind::Agents, ExtensionResourceKind::Skills]
+        );
+        set_installed_resource_enabled(&store, "review-kit", ExtensionResourceKind::Skills, false)
+            .unwrap();
+        assert_eq!(
+            list_installed(&store).unwrap()[0].enabled_resources,
+            vec![ExtensionResourceKind::Agents]
+        );
+    }
+
+    #[test]
+    fn enabling_hooks_also_enables_tools_and_disabling_tools_disables_hooks() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("source");
+        fs::create_dir_all(source.join("command_tools")).unwrap();
+        fs::write(
+            source.join(MANIFEST_FILE),
+            "id = 'review-kit'\nversion = '1'\ndescription = 'Review helpers'\ncommand_tools = ['command_tools/notify.toml']\n[[hooks]]\nevent = 'turn_completed'\ntool = 'notify'\n",
+        )
+        .unwrap();
+        fs::write(source.join("command_tools/notify.toml"), "id = 'notify'\n").unwrap();
+        let store = root.path().join("data/extensions");
+        install_local(&source, &store).unwrap();
+
+        set_installed_resource_enabled(&store, "review-kit", ExtensionResourceKind::Hooks, true)
+            .unwrap();
+        assert_eq!(
+            list_installed(&store).unwrap()[0].enabled_resources,
+            vec![ExtensionResourceKind::CommandTools, ExtensionResourceKind::Hooks]
+        );
+        set_installed_resource_enabled(
+            &store,
+            "review-kit",
+            ExtensionResourceKind::CommandTools,
+            false,
+        )
+        .unwrap();
+        assert!(!list_installed(&store).unwrap()[0].enabled);
     }
 
     #[cfg(unix)]

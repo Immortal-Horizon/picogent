@@ -441,6 +441,9 @@ pub enum ExtensionCommands {
     /// Enable an installed bundle for the next workspace config reload
     Enable {
         id: String,
+        /// Enable only this resource category instead of the complete bundle
+        #[arg(long, value_enum)]
+        resource: Option<ExtensionResourceKindArg>,
         /// Enable this bundle from the selected workspace store
         #[arg(long)]
         local: bool,
@@ -448,10 +451,35 @@ pub enum ExtensionCommands {
     /// Disable an installed bundle for the next workspace config reload
     Disable {
         id: String,
+        /// Disable only this resource category instead of the complete bundle
+        #[arg(long, value_enum)]
+        resource: Option<ExtensionResourceKindArg>,
         /// Disable this bundle from the selected workspace store
         #[arg(long)]
         local: bool,
     },
+}
+
+#[derive(clap::ValueEnum, Debug, Clone, Copy)]
+pub enum ExtensionResourceKindArg {
+    Agents,
+    Skills,
+    Commands,
+    CommandTools,
+    Hooks,
+}
+
+impl ExtensionResourceKindArg {
+    #[must_use]
+    pub const fn engine_kind(self) -> crate::extensions::ExtensionResourceKind {
+        match self {
+            Self::Agents => crate::extensions::ExtensionResourceKind::Agents,
+            Self::Skills => crate::extensions::ExtensionResourceKind::Skills,
+            Self::Commands => crate::extensions::ExtensionResourceKind::Commands,
+            Self::CommandTools => crate::extensions::ExtensionResourceKind::CommandTools,
+            Self::Hooks => crate::extensions::ExtensionResourceKind::Hooks,
+        }
+    }
 }
 
 #[derive(Subcommand, Debug, Clone)]
@@ -939,6 +967,44 @@ mod tests {
                 .unwrap()
                 .command,
             Some(Commands::Extensions { command: ExtensionCommands::Disable { .. } })
+        ));
+        assert!(matches!(
+            Cli::try_parse_from([
+                "picogent",
+                "extensions",
+                "enable",
+                "review-kit",
+                "--resource",
+                "command-tools",
+                "--local",
+            ])
+            .unwrap()
+            .command,
+            Some(Commands::Extensions {
+                command: ExtensionCommands::Enable {
+                    resource: Some(ExtensionResourceKindArg::CommandTools),
+                    local: true,
+                    ..
+                }
+            })
+        ));
+        assert!(matches!(
+            Cli::try_parse_from([
+                "picogent",
+                "extensions",
+                "disable",
+                "review-kit",
+                "--resource",
+                "hooks",
+            ])
+            .unwrap()
+            .command,
+            Some(Commands::Extensions {
+                command: ExtensionCommands::Disable {
+                    resource: Some(ExtensionResourceKindArg::Hooks),
+                    ..
+                }
+            })
         ));
         assert!(matches!(
             Cli::try_parse_from(["picogent", "config", "--reload"]).unwrap().command,

@@ -1099,12 +1099,40 @@ pub enum ExtensionListScope {
     Workspace,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExtensionResource {
+    Agents,
+    Skills,
+    Commands,
+    CommandTools,
+    Hooks,
+}
+
+impl ExtensionResource {
+    #[must_use]
+    pub const fn cli_name(self) -> &'static str {
+        match self {
+            Self::Agents => "agents",
+            Self::Skills => "skills",
+            Self::Commands => "commands",
+            Self::CommandTools => "command-tools",
+            Self::Hooks => "hooks",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ExtensionCommand {
+    List(ExtensionListScope),
+    SetResource { id: String, resource: Option<ExtensionResource>, enabled: bool, local: bool },
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TerminalCommandRequest {
     Mcp(McpAuthRequest),
     Chatgpt(ChatgptAuthRequest),
     Schedule(ScheduleAction),
-    ExtensionsList(ExtensionListScope),
+    Extensions(ExtensionCommand),
 }
 
 impl TerminalCommandRequest {
@@ -1128,9 +1156,22 @@ impl TerminalCommandRequest {
             },
             Self::Schedule(ScheduleAction::Status) => vec!["schedule", "status"],
             Self::Schedule(ScheduleAction::Reload) => vec!["schedule", "reload"],
-            Self::ExtensionsList(ExtensionListScope::User) => vec!["extensions", "list"],
-            Self::ExtensionsList(ExtensionListScope::Workspace) => {
+            Self::Extensions(ExtensionCommand::List(ExtensionListScope::User)) => {
+                vec!["extensions", "list"]
+            }
+            Self::Extensions(ExtensionCommand::List(ExtensionListScope::Workspace)) => {
                 vec!["extensions", "list", "--local"]
+            }
+            Self::Extensions(ExtensionCommand::SetResource { id, resource, enabled, local }) => {
+                let mut args =
+                    vec!["extensions", if *enabled { "enable" } else { "disable" }, id.as_str()];
+                if let Some(resource) = resource {
+                    args.extend(["--resource", resource.cli_name()]);
+                }
+                if *local {
+                    args.push("--local");
+                }
+                args
             }
         }
     }
@@ -1141,7 +1182,7 @@ impl TerminalCommandRequest {
             Self::Mcp(request) => !matches!(request.action, McpAuthAction::Status),
             Self::Chatgpt(request) => request.action.refreshes_settings(),
             Self::Schedule(_) => false,
-            Self::ExtensionsList(_) => false,
+            Self::Extensions(_) => false,
         }
     }
 
@@ -1160,9 +1201,17 @@ impl TerminalCommandRequest {
             },
             Self::Schedule(ScheduleAction::Status) => "scheduled-task status".to_owned(),
             Self::Schedule(ScheduleAction::Reload) => "scheduled-task reload".to_owned(),
-            Self::ExtensionsList(ExtensionListScope::User) => "user extension list".to_owned(),
-            Self::ExtensionsList(ExtensionListScope::Workspace) => {
+            Self::Extensions(ExtensionCommand::List(ExtensionListScope::User)) => {
+                "user extension list".to_owned()
+            }
+            Self::Extensions(ExtensionCommand::List(ExtensionListScope::Workspace)) => {
                 "workspace extension list".to_owned()
+            }
+            Self::Extensions(ExtensionCommand::SetResource { id, resource, enabled, local }) => {
+                let state = if *enabled { "enable" } else { "disable" };
+                let scope = if *local { "workspace" } else { "user" };
+                let target = resource.map_or("complete bundle", ExtensionResource::cli_name);
+                format!("{state} {scope} extension `{id}` {target}")
             }
         }
     }
@@ -7172,10 +7221,12 @@ impl App {
     }
 
     fn extensions(&mut self, argument: &str) {
-        let scope = match Self::parse_extension_list_scope(argument) {
-            Ok(scope) => scope,
+        let command = match Self::parse_extension_command(argument) {
+            Ok(command) => command,
             Err(()) => {
-                self.push_row(Row::Notice { text: "usage: /extensions [list] [--local]".into() });
+                self.push_row(Row::Notice {
+                    text: "usage: /extensions [list [--local]|enable|disable <id> [--resource <agents|skills|commands|command-tools|hooks>] [--local]]".into(),
+                });
                 return;
             }
         };
@@ -7183,7 +7234,7 @@ impl App {
             self.push_row(Row::Notice { text: "extension command channel is unavailable".into() });
             return;
         };
-        let request = TerminalCommandRequest::ExtensionsList(scope);
+        let request = TerminalCommandRequest::Extensions(command);
         if sender.send(request.clone()).is_err() {
             self.push_row(Row::Notice { text: "extension command channel is closed".into() });
             return;
@@ -7193,10 +7244,44 @@ impl App {
         });
     }
 
-    fn parse_extension_list_scope(argument: &str) -> Result<ExtensionListScope, ()> {
-        match argument.split_whitespace().collect::<Vec<_>>().as_slice() {
-            [] | ["list"] => Ok(ExtensionListScope::User),
-            ["--local"] | ["list", "--local"] => Ok(ExtensionListScope::Workspace),
+    fn parse_extension_command(argument: &str) -> Result<ExtensionCommand, ()> {
+        let fields = argument.split_whitespace().collect::<Vec<_>>();
+        match fields.as_slice() {
+            [] | ["list"] => Ok(ExtensionCommand::List(ExtensionListScope::User)),
+            ["--local"] | ["list", "--local"] => {
+                Ok(ExtensionCommand::List(ExtensionListScope::Workspace))
+            }
+            [action @ ("enable" | "disable"), id, rest @ ..] => {
+                let mut local = false;
+                let mut resource = None;
+                let mut index = 0;
+                while index < rest.len() {
+                    match rest[index] {
+                        "--local" if !local => local = true,
+                        "--resource" if resource.is_none() && index + 1 < rest.len() => {
+                            resource = Some(match rest[index + 1] {
+                                "agents" => ExtensionResource::Agents,
+                                "skills" => ExtensionResource::Skills,
+                                "commands" => ExtensionResource::Commands,
+                                "command-tools" | "command_tools" => {
+                                    ExtensionResource::CommandTools
+                                }
+                                "hooks" => ExtensionResource::Hooks,
+                                _ => return Err(()),
+                            });
+                            index += 1;
+                        }
+                        _ => return Err(()),
+                    }
+                    index += 1;
+                }
+                Ok(ExtensionCommand::SetResource {
+                    id: (*id).to_owned(),
+                    resource,
+                    enabled: *action == "enable",
+                    local,
+                })
+            }
             _ => Err(()),
         }
     }
@@ -8293,8 +8378,8 @@ mod mode_tests {
 #[cfg(test)]
 mod mcp_status_tests {
     use super::{
-        App, ChatgptAuthAction, ChatgptAuthRequest, ExtensionListScope, McpAuthAction,
-        McpAuthRequest, ScheduleAction, TerminalCommandRequest,
+        App, ChatgptAuthAction, ChatgptAuthRequest, ExtensionCommand, ExtensionListScope,
+        ExtensionResource, McpAuthAction, McpAuthRequest, ScheduleAction, TerminalCommandRequest,
     };
 
     #[test]
@@ -8398,26 +8483,66 @@ mod mcp_status_tests {
     }
 
     #[test]
-    fn extension_inventory_selects_user_or_workspace_store_explicitly() {
-        assert_eq!(App::parse_extension_list_scope("").unwrap(), ExtensionListScope::User);
-        assert_eq!(App::parse_extension_list_scope("list").unwrap(), ExtensionListScope::User);
+    fn extension_commands_select_scope_and_resource_activation_explicitly() {
         assert_eq!(
-            App::parse_extension_list_scope("--local").unwrap(),
-            ExtensionListScope::Workspace
+            App::parse_extension_command("").unwrap(),
+            ExtensionCommand::List(ExtensionListScope::User)
         );
         assert_eq!(
-            App::parse_extension_list_scope("list --local").unwrap(),
-            ExtensionListScope::Workspace
+            App::parse_extension_command("list").unwrap(),
+            ExtensionCommand::List(ExtensionListScope::User)
         );
-        assert!(App::parse_extension_list_scope("enable test").is_err());
-        assert!(App::parse_extension_list_scope("list --local extra").is_err());
         assert_eq!(
-            TerminalCommandRequest::ExtensionsList(ExtensionListScope::User).cli_args(),
+            App::parse_extension_command("--local").unwrap(),
+            ExtensionCommand::List(ExtensionListScope::Workspace)
+        );
+        assert_eq!(
+            App::parse_extension_command("list --local").unwrap(),
+            ExtensionCommand::List(ExtensionListScope::Workspace)
+        );
+        assert_eq!(
+            App::parse_extension_command("enable review-kit --resource command-tools --local")
+                .unwrap(),
+            ExtensionCommand::SetResource {
+                id: "review-kit".into(),
+                resource: Some(ExtensionResource::CommandTools),
+                enabled: true,
+                local: true,
+            }
+        );
+        assert_eq!(
+            App::parse_extension_command("disable review-kit --resource hooks").unwrap(),
+            ExtensionCommand::SetResource {
+                id: "review-kit".into(),
+                resource: Some(ExtensionResource::Hooks),
+                enabled: false,
+                local: false,
+            }
+        );
+        assert!(App::parse_extension_command("list --local extra").is_err());
+        assert!(App::parse_extension_command("enable test --resource unknown").is_err());
+        assert!(App::parse_extension_command("disable test --local --local").is_err());
+        assert_eq!(
+            TerminalCommandRequest::Extensions(ExtensionCommand::List(ExtensionListScope::User))
+                .cli_args(),
             vec!["extensions", "list"]
         );
         assert_eq!(
-            TerminalCommandRequest::ExtensionsList(ExtensionListScope::Workspace).cli_args(),
+            TerminalCommandRequest::Extensions(ExtensionCommand::List(
+                ExtensionListScope::Workspace
+            ))
+            .cli_args(),
             vec!["extensions", "list", "--local"]
+        );
+        assert_eq!(
+            TerminalCommandRequest::Extensions(ExtensionCommand::SetResource {
+                id: "review-kit".into(),
+                resource: Some(ExtensionResource::Skills),
+                enabled: true,
+                local: true,
+            })
+            .cli_args(),
+            vec!["extensions", "enable", "review-kit", "--resource", "skills", "--local"]
         );
     }
 }
