@@ -1,6 +1,7 @@
 //! Validation and endpoint construction for remote MCP OAuth discovery.
 
 use serde::Deserialize;
+use std::collections::HashSet;
 use url::Url;
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
@@ -33,6 +34,55 @@ pub struct AuthorizationServerMetadata {
 pub enum ClientRegistration {
     ClientIdMetadataDocument,
     DynamicClientRegistration,
+}
+
+/// Tracks origins approved by the user during one interactive OAuth connect.
+/// A different scheme or port is a different origin and needs its own approval.
+#[derive(Clone, Debug, Default)]
+pub struct HostApprovals {
+    approved_origins: HashSet<String>,
+}
+
+impl HostApprovals {
+    /// Asks for approval the first time an OAuth request targets an origin.
+    ///
+    /// The callback receives a credential-free origin such as
+    /// `https://auth.example.test:8443`, suitable for display in a prompt.
+    /// Redirect handling must call this again for every redirect target.
+    pub fn confirm_url(
+        &mut self,
+        url: &Url,
+        mut confirm: impl FnMut(&str) -> Result<bool, String>,
+    ) -> Result<(), String> {
+        let origin = origin_for_confirmation(url)?;
+        if self.approved_origins.contains(&origin) {
+            return Ok(());
+        }
+        if !confirm(&origin)? {
+            return Err(format!("OAuth connection declined host {origin}"));
+        }
+        self.approved_origins.insert(origin);
+        Ok(())
+    }
+
+    #[must_use]
+    pub fn approved_origins(&self) -> Vec<&str> {
+        let mut origins = self.approved_origins.iter().map(String::as_str).collect::<Vec<_>>();
+        origins.sort_unstable();
+        origins
+    }
+}
+
+/// Returns the origin shown to the user before an OAuth network request.
+pub fn origin_for_confirmation(url: &Url) -> Result<String, String> {
+    if !matches!(url.scheme(), "https" | "http")
+        || url.host_str().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return Err("OAuth endpoint must be an HTTP(S) URL without user info".into());
+    }
+    Ok(url.origin().ascii_serialization())
 }
 
 impl ProtectedResourceMetadata {
@@ -237,5 +287,59 @@ mod tests {
         );
         server.registration_endpoint = None;
         assert!(server.select_registration(Some("https://client.example.test/metadata")).is_err());
+    }
+
+    #[test]
+    fn host_approvals_are_per_origin_and_refusal_does_not_persist() {
+        let mut approvals = HostApprovals::default();
+        let metadata = Url::parse("https://auth.example.test/metadata").unwrap();
+        let token = Url::parse("https://auth.example.test:8443/token").unwrap();
+        let redirect = Url::parse("https://other.example.test/callback").unwrap();
+        let mut prompts = Vec::new();
+
+        approvals
+            .confirm_url(&metadata, |origin| {
+                prompts.push(origin.to_owned());
+                Ok(true)
+            })
+            .unwrap();
+        approvals.confirm_url(&metadata, |_| panic!("same origin must not prompt twice")).unwrap();
+        assert!(
+            approvals
+                .confirm_url(&token, |origin| {
+                    prompts.push(origin.to_owned());
+                    Ok(false)
+                })
+                .is_err()
+        );
+        assert!(
+            approvals
+                .confirm_url(&redirect, |origin| {
+                    prompts.push(origin.to_owned());
+                    Ok(true)
+                })
+                .is_ok()
+        );
+
+        assert_eq!(
+            prompts,
+            [
+                "https://auth.example.test",
+                "https://auth.example.test:8443",
+                "https://other.example.test",
+            ]
+        );
+        assert_eq!(
+            approvals.approved_origins(),
+            ["https://auth.example.test", "https://other.example.test"]
+        );
+    }
+
+    #[test]
+    fn host_approval_display_rejects_credentials_and_non_http_schemes() {
+        for url in ["https://user:secret@auth.example.test/token", "file:///etc/passwd"] {
+            let parsed = Url::parse(url).unwrap();
+            assert!(origin_for_confirmation(&parsed).is_err());
+        }
     }
 }
