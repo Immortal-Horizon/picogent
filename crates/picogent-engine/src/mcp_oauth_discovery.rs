@@ -250,6 +250,20 @@ impl AuthorizationServerMetadata {
         Ok(())
     }
 
+    /// Validates the RFC 9207 issuer parameter before an authorization code is
+    /// sent to the token endpoint. A present value is always compared exactly;
+    /// when the server advertises support, absence is also rejected.
+    pub fn validate_response_issuer(&self, response_issuer: Option<&str>) -> Result<(), String> {
+        match response_issuer {
+            Some(issuer) if issuer == self.issuer => Ok(()),
+            Some(_) => Err("OAuth authorization response issuer did not match metadata".into()),
+            None if self.authorization_response_iss_parameter_supported => {
+                Err("OAuth authorization response omitted its required issuer".into())
+            }
+            None => Ok(()),
+        }
+    }
+
     pub fn select_registration(
         &self,
         client_metadata_url: Option<&str>,
@@ -448,6 +462,26 @@ mod tests {
         let mut no_pkce = server.clone();
         no_pkce.code_challenge_methods_supported.clear();
         assert!(no_pkce.validate_for("https://auth.example.test").is_err());
+    }
+
+    #[test]
+    fn response_issuer_is_exact_and_required_when_advertised() {
+        let mut server = AuthorizationServerMetadata {
+            issuer: "https://auth.example.test/tenant".into(),
+            authorization_endpoint: "https://auth.example.test/authorize".into(),
+            token_endpoint: "https://auth.example.test/token".into(),
+            registration_endpoint: None,
+            client_id_metadata_document_supported: false,
+            code_challenge_methods_supported: vec!["S256".into()],
+            authorization_response_iss_parameter_supported: false,
+        };
+        server.validate_response_issuer(None).unwrap();
+        server.validate_response_issuer(Some(&server.issuer)).unwrap();
+        assert!(server.validate_response_issuer(Some("https://AUTH.example.test/tenant")).is_err());
+
+        server.authorization_response_iss_parameter_supported = true;
+        assert!(server.validate_response_issuer(None).is_err());
+        server.validate_response_issuer(Some(&server.issuer)).unwrap();
     }
 
     #[test]
