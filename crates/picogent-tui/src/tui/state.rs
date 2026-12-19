@@ -300,6 +300,39 @@ fn delegation_progress_notice(kind: &str, data: &serde_json::Value) -> String {
     )
 }
 
+fn delegation_activity_status(data: &serde_json::Value) -> Option<String> {
+    let description = single_line_detail(
+        data.get("description").and_then(serde_json::Value::as_str).unwrap_or("delegated task"),
+        72,
+    );
+    let activity = match data.get("activity").and_then(serde_json::Value::as_str)? {
+        "step_started" => {
+            format!("step {} started", data.get("step").and_then(serde_json::Value::as_u64)?)
+        }
+        "step_finished" => {
+            format!("step {} finished", data.get("step").and_then(serde_json::Value::as_u64)?)
+        }
+        "step_failed" => match data.get("step").and_then(serde_json::Value::as_u64) {
+            Some(step) => format!("step {step} failed"),
+            None => "step failed".to_string(),
+        },
+        "tool_started" => format!(
+            "{} running",
+            single_line_detail(data.get("tool_name").and_then(serde_json::Value::as_str)?, 40)
+        ),
+        "tool_finished" => format!(
+            "{} completed",
+            single_line_detail(data.get("tool_name").and_then(serde_json::Value::as_str)?, 40)
+        ),
+        "tool_failed" => format!(
+            "{} failed",
+            single_line_detail(data.get("tool_name").and_then(serde_json::Value::as_str)?, 40)
+        ),
+        _ => return None,
+    };
+    Some(format!("delegation · {description} · {activity}"))
+}
+
 fn search_results_text(hits: &[crate::daemon::SessionSearchHit]) -> String {
     let mut text = format!("{} session message match(es):", hits.len());
     for hit in hits.iter().take(20) {
@@ -3896,6 +3929,11 @@ impl App {
                 self.push_row(Row::Notice {
                     text: delegation_progress_notice(&event.kind, &event.data),
                 });
+            }
+            kind::SESSION_DELEGATION_PROGRESS => {
+                if let Some(status) = delegation_activity_status(&event.data) {
+                    self.set_status(status);
+                }
             }
             _ => {}
         }
@@ -10594,7 +10632,7 @@ mod voice_speech_tests {
 
 #[cfg(test)]
 mod delegation_progress_tests {
-    use super::delegation_progress_notice;
+    use super::{delegation_activity_status, delegation_progress_notice};
 
     #[test]
     fn delegation_lifecycle_events_produce_visible_progress_notices() {
@@ -10613,5 +10651,30 @@ mod delegation_progress_tests {
             delegation_progress_notice(neurust::bus::kind::SESSION_DELEGATION_FINISHED, &completed),
             "delegation succeeded · inspect tests · review · ses_child"
         );
+    }
+
+    #[test]
+    fn delegation_activity_status_uses_only_step_and_tool_metadata() {
+        assert_eq!(
+            delegation_activity_status(&serde_json::json!({
+                "activity": "tool_finished",
+                "description": "inspect\ntests",
+                "tool_name": "read",
+                "tool_status": "completed",
+                "tool_output": "must not appear",
+            }))
+            .as_deref(),
+            Some("delegation · inspect tests · read completed")
+        );
+        assert_eq!(
+            delegation_activity_status(&serde_json::json!({
+                "activity": "step_started",
+                "description": "inspect tests",
+                "step": 2,
+            }))
+            .as_deref(),
+            Some("delegation · inspect tests · step 2 started")
+        );
+        assert!(delegation_activity_status(&serde_json::json!({"activity": "unknown"})).is_none());
     }
 }

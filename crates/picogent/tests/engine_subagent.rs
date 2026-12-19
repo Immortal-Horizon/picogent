@@ -301,7 +301,22 @@ async fn a_subagent_runs_and_its_answer_reaches_the_parent() {
 
     let (manager, bus, store) = manager(config_for(&mock.url), dir.path());
     let parent = manager.create(CreateOptions::default()).await.unwrap();
+    let mut live_events = bus.subscribe();
     turn(&manager, &bus, &parent.id, "delegate this").await;
+
+    let children = store.children_of(&parent.id).unwrap();
+    let child_id = &children[0].id;
+    let progress_events: Vec<_> = std::iter::from_fn(|| live_events.try_recv().ok())
+        .filter(|event| event.kind == neurust::bus::kind::SESSION_DELEGATION_PROGRESS)
+        .collect();
+    assert!(
+        progress_events.iter().any(|event| {
+            !event.durable
+                && event.data["child_session_id"] == *child_id
+                && event.data["activity"]["activity"] == "step_started"
+        }),
+        "the child step was not forwarded as ephemeral parent progress: {progress_events:?}"
+    );
 
     assert_eq!(mock.count(), 3, "the parent's step, the child's step, the parent's reply");
 
