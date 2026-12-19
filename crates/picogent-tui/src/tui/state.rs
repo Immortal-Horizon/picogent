@@ -1716,6 +1716,7 @@ impl ExtensionResource {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ExtensionCommand {
     List(ExtensionListScope),
+    Install { source: String, commit: Option<String>, local: bool },
     Show { id: String, local: bool },
     Permission { id: String, tool: String, grant: bool, local: bool },
     SetResource { id: String, resource: Option<ExtensionResource>, enabled: bool, local: bool },
@@ -1755,6 +1756,16 @@ impl TerminalCommandRequest {
             }
             Self::Extensions(ExtensionCommand::List(ExtensionListScope::Workspace)) => {
                 vec!["extensions", "list", "--local"]
+            }
+            Self::Extensions(ExtensionCommand::Install { source, commit, local }) => {
+                let mut args = vec!["extensions", "install", source.as_str()];
+                if let Some(commit) = commit {
+                    args.extend(["--commit", commit.as_str()]);
+                }
+                if *local {
+                    args.push("--local");
+                }
+                args
             }
             Self::Extensions(ExtensionCommand::Show { id, local }) => {
                 let mut args = vec!["extensions", "show", id.as_str()];
@@ -1819,6 +1830,14 @@ impl TerminalCommandRequest {
             }
             Self::Extensions(ExtensionCommand::List(ExtensionListScope::Workspace)) => {
                 "workspace extension list".to_owned()
+            }
+            Self::Extensions(ExtensionCommand::Install { commit, local, .. }) => {
+                let scope = if *local { "workspace" } else { "user" };
+                if commit.is_some() {
+                    format!("install pinned Git extension in {scope} scope")
+                } else {
+                    format!("install local extension in {scope} scope")
+                }
             }
             Self::Extensions(ExtensionCommand::Show { id, local }) => {
                 let scope = if *local { "workspace" } else { "user" };
@@ -9045,7 +9064,7 @@ impl App {
             Ok(command) => command,
             Err(()) => {
                 self.push_row(Row::Notice {
-                    text: "usage: /extensions [list [--local]|show <id> [--local]|grant|revoke <bundle-id> <tool-id> [--local]|enable|disable <id> [--resource <agents|skills|commands|command-tools|hooks>] [--local]]".into(),
+                    text: "usage: /extensions [list [--local]|install <directory|archive|git-url> [--commit <full-id>] [--local]|show <id> [--local]|grant|revoke <bundle-id> <tool-id> [--local]|enable|disable <id> [--resource <agents|skills|commands|command-tools|hooks>] [--local]]".into(),
                 });
                 return;
             }
@@ -9060,16 +9079,43 @@ impl App {
             return;
         }
         self.push_row(Row::Notice {
-            text: format!("running `picogent {}` in the terminal", request.cli_args().join(" ")),
+            text: format!("running {} in the terminal", request.description()),
         });
     }
 
     fn parse_extension_command(argument: &str) -> Result<ExtensionCommand, ()> {
-        let fields = argument.split_whitespace().collect::<Vec<_>>();
+        let fields = shlex::split(argument).ok_or(())?;
+        let fields = fields.iter().map(String::as_str).collect::<Vec<_>>();
         match fields.as_slice() {
             [] | ["list"] => Ok(ExtensionCommand::List(ExtensionListScope::User)),
             ["--local"] | ["list", "--local"] => {
                 Ok(ExtensionCommand::List(ExtensionListScope::Workspace))
+            }
+            ["install", source, rest @ ..] => {
+                if source.is_empty() || source.starts_with('-') {
+                    return Err(());
+                }
+                let mut local = false;
+                let mut commit = None;
+                let mut index = 0;
+                while index < rest.len() {
+                    match rest[index] {
+                        "--local" if !local => local = true,
+                        "--commit" if commit.is_none() && index + 1 < rest.len() => {
+                            index += 1;
+                            let value = rest[index];
+                            if !matches!(value.len(), 40 | 64)
+                                || !value.bytes().all(|byte| byte.is_ascii_hexdigit())
+                            {
+                                return Err(());
+                            }
+                            commit = Some(value.to_owned());
+                        }
+                        _ => return Err(()),
+                    }
+                    index += 1;
+                }
+                Ok(ExtensionCommand::Install { source: (*source).to_owned(), commit, local })
             }
             ["show", id] => Ok(ExtensionCommand::Show { id: (*id).to_owned(), local: false }),
             ["show", id, "--local"] => {
@@ -11306,6 +11352,49 @@ mod mcp_status_tests {
 
     #[test]
     fn extension_commands_select_scope_and_resource_activation_explicitly() {
+        let local_install =
+            App::parse_extension_command("install \"./review kits/review-kit.tar.gz\"").unwrap();
+        assert_eq!(
+            local_install,
+            ExtensionCommand::Install {
+                source: "./review kits/review-kit.tar.gz".into(),
+                commit: None,
+                local: false,
+            }
+        );
+        assert_eq!(
+            TerminalCommandRequest::Extensions(local_install.clone()).cli_args(),
+            vec!["extensions", "install", "./review kits/review-kit.tar.gz"]
+        );
+        let commit = "0123456789012345678901234567890123456789";
+        let git_install = App::parse_extension_command(&format!(
+            "install https://example.test/review-kit.git --commit {commit} --local"
+        ))
+        .unwrap();
+        assert_eq!(
+            git_install,
+            ExtensionCommand::Install {
+                source: "https://example.test/review-kit.git".into(),
+                commit: Some(commit.into()),
+                local: true,
+            }
+        );
+        let request = TerminalCommandRequest::Extensions(git_install);
+        assert_eq!(
+            request.cli_args(),
+            vec![
+                "extensions",
+                "install",
+                "https://example.test/review-kit.git",
+                "--commit",
+                commit,
+                "--local"
+            ]
+        );
+        assert!(!request.description().contains("example.test"));
+        assert!(App::parse_extension_command("install ./bundle --commit short").is_err());
+        assert!(App::parse_extension_command("install ./bundle --local --local").is_err());
+
         assert_eq!(
             App::parse_extension_command("").unwrap(),
             ExtensionCommand::List(ExtensionListScope::User)

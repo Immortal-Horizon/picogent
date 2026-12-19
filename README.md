@@ -863,6 +863,7 @@ image input.
 | `/jobs` | Watch a background command's output. |
 | `/skills` | Name a skill to use on the next message. |
 | `/commands` | List the commands you have defined. |
+| `/extensions` | Install, inspect, or enable/disable extension bundles from the TUI. |
 | `/sessions` | Switch session; press `/` in the picker to filter by title, ID, or agent. |
 | `/tree` | Browse sessions grouped by fork lineage; press `t` in the picker to switch between tree and recent-session order. |
 | `/search <text>` | Search message text and tool output across workspace sessions. Open a result through `/sessions` by filtering on its session ID. |
