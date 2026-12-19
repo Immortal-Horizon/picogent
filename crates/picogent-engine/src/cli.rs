@@ -579,12 +579,16 @@ pub struct VoiceSetupArgs {
     pub stt_tokens: Option<PathBuf>,
     #[arg(long, default_value = "en")]
     pub language: String,
-    #[arg(long, requires_all = ["tts_tokens", "stt_encoder"])]
+    #[arg(long, requires = "tts_tokens")]
     pub tts_model: Option<PathBuf>,
     #[arg(long, requires = "tts_model")]
     pub tts_tokens: Option<PathBuf>,
     #[arg(long, requires = "tts_model")]
     pub tts_lexicon: Option<PathBuf>,
+    #[arg(long, requires = "tts_model")]
+    pub tts_dict_dir: Option<PathBuf>,
+    #[arg(long, requires = "tts_model")]
+    pub tts_speaker_id: Option<i32>,
     #[arg(long)]
     pub vad_model: Option<PathBuf>,
 }
@@ -593,6 +597,7 @@ pub struct VoiceSetupArgs {
 pub enum VoiceDownloadModelArg {
     WhisperTinyEn,
     SileroVad,
+    LjspeechMedium,
 }
 
 #[derive(clap::ValueEnum, Debug, Clone, Copy)]
@@ -965,6 +970,10 @@ mod tests {
             "voice.onnx",
             "--tts-tokens",
             "tts-tokens.txt",
+            "--tts-dict-dir",
+            "espeak-ng-data",
+            "--tts-speaker-id",
+            "0",
             "--vad-model",
             "vad.onnx",
         ])
@@ -976,6 +985,8 @@ mod tests {
                     && setup.stt_tokens == Some(PathBuf::from("tokens.txt"))
                     && setup.tts_model == Some(PathBuf::from("voice.onnx"))
                     && setup.tts_tokens == Some(PathBuf::from("tts-tokens.txt"))
+                    && setup.tts_dict_dir == Some(PathBuf::from("espeak-ng-data"))
+                    && setup.tts_speaker_id == Some(0)
                     && setup.vad_model == Some(PathBuf::from("vad.onnx"))
         ));
         assert!(
@@ -984,6 +995,18 @@ mod tests {
         );
         assert!(
             Cli::try_parse_from(["picogent", "voice", "setup", "--vad-model", "vad.onnx"]).is_ok()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "picogent",
+                "voice",
+                "setup",
+                "--tts-model",
+                "voice.onnx",
+                "--tts-tokens",
+                "tokens.txt"
+            ])
+            .is_ok()
         );
     }
 
@@ -994,13 +1017,13 @@ mod tests {
             "voice",
             "setup",
             "--download",
-            "whisper-tiny-en,silero-vad",
+            "whisper-tiny-en,silero-vad,ljspeech-medium",
             "--yes",
         ])
         .unwrap();
         assert!(matches!(cli.command,
             Some(Commands::Voice { command: VoiceCommands::Setup(setup) })
-                if setup.download == vec![VoiceDownloadModelArg::WhisperTinyEn, VoiceDownloadModelArg::SileroVad]
+                if setup.download == vec![VoiceDownloadModelArg::WhisperTinyEn, VoiceDownloadModelArg::SileroVad, VoiceDownloadModelArg::LjspeechMedium]
                     && setup.yes
         ));
         assert!(Cli::try_parse_from(["picogent", "voice", "models"]).is_ok());

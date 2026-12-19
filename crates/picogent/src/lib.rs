@@ -183,6 +183,20 @@ pub fn dispatch(args: Cli) -> Result<(), String> {
                     ));
                 }
             }
+            if let Some(path) = &setup.tts_dict_dir {
+                let canonical = canonical_model_dir(path)?;
+                println!("TTS phoneme dictionary: {}", canonical.display());
+                updates.push((
+                    "extensions.picogent.voice.tts.dict_dir".into(),
+                    serde_json::Value::String(canonical.display().to_string()),
+                ));
+            }
+            if let Some(speaker_id) = setup.tts_speaker_id {
+                updates.push((
+                    "extensions.picogent.voice.tts.speaker_id".into(),
+                    serde_json::Value::Number(speaker_id.into()),
+                ));
+            }
             if let Some(path) = &setup.vad_model {
                 let canonical = canonical_model_file(path)?;
                 let bytes = std::fs::metadata(&canonical)
@@ -1940,6 +1954,16 @@ fn canonical_model_file(path: &std::path::Path) -> Result<std::path::PathBuf, St
         .map_err(|error| format!("cannot resolve speech model path {}: {error}", path.display()))?;
     if !canonical.is_file() {
         return Err(format!("speech model path is not a file: {}", canonical.display()));
+    }
+    Ok(canonical)
+}
+
+fn canonical_model_dir(path: &std::path::Path) -> Result<std::path::PathBuf, String> {
+    let canonical = std::fs::canonicalize(path).map_err(|error| {
+        format!("cannot resolve speech model directory {}: {error}", path.display())
+    })?;
+    if !canonical.is_dir() {
+        return Err(format!("speech model path is not a directory: {}", canonical.display()));
     }
     Ok(canonical)
 }

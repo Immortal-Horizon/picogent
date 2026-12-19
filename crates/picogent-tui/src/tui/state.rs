@@ -1169,7 +1169,8 @@ fn split_spoken_response(text: &str) -> Vec<String> {
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct VoiceModelSettings {
-    stt: SttModelSettings,
+    #[serde(default)]
+    stt: Option<SttModelSettings>,
     #[serde(default)]
     tts: Option<TtsModelSettings>,
     #[serde(default)]
@@ -1195,6 +1196,10 @@ struct TtsModelSettings {
     tokens: std::path::PathBuf,
     #[serde(default)]
     lexicon: Option<std::path::PathBuf>,
+    #[serde(default)]
+    dict_dir: Option<std::path::PathBuf>,
+    #[serde(default)]
+    speaker_id: Option<i32>,
 }
 
 #[cfg(feature = "voice-sherpa")]
@@ -2303,20 +2308,30 @@ impl App {
         let Some(voice) = extension.get("voice") else { return Ok(()) };
         let settings: VoiceModelSettings = serde_json::from_value(voice.clone())
             .map_err(|error| format!("invalid extensions.picogent.voice config: {error}"))?;
-        let stt_files = picogent_stt_sherpa::WhisperModelFiles::new(
-            settings.stt.encoder,
-            settings.stt.decoder,
-            settings.stt.tokens,
-            settings.stt.language,
-        )
-        .map_err(|error| error.to_string())?;
-        let recognizer = picogent_stt_sherpa::SherpaWhisperRecognizer::new(&stt_files)
+        let mut backends = if let Some(stt) = settings.stt {
+            let stt_files = picogent_stt_sherpa::WhisperModelFiles::new(
+                stt.encoder,
+                stt.decoder,
+                stt.tokens,
+                stt.language,
+            )
             .map_err(|error| error.to_string())?;
-        let mut backends = picogent_voice::VoiceBackends::new(recognizer);
+            let recognizer = picogent_stt_sherpa::SherpaWhisperRecognizer::new(&stt_files)
+                .map_err(|error| error.to_string())?;
+            picogent_voice::VoiceBackends::new(recognizer)
+        } else {
+            picogent_voice::VoiceBackends::empty()
+        };
         if let Some(tts) = settings.tts {
-            let files =
+            let mut files =
                 picogent_tts_sherpa::VitsVoiceFiles::new(tts.model, tts.tokens, tts.lexicon)
                     .map_err(|error| error.to_string())?;
+            if let Some(dict_dir) = tts.dict_dir {
+                files = files.with_dict_dir(dict_dir).map_err(|error| error.to_string())?;
+            }
+            if let Some(speaker_id) = tts.speaker_id {
+                files = files.with_speaker_id(speaker_id).map_err(|error| error.to_string())?;
+            }
             let synthesizer = picogent_tts_sherpa::SherpaVitsSynthesizer::new(&files)
                 .map_err(|error| error.to_string())?;
             backends = backends.with_synthesizer(synthesizer);
@@ -2474,6 +2489,13 @@ impl App {
             self.set_status("voice input needs a configured local STT model");
             return;
         };
+        if !backends.can_transcribe() {
+            self.voice_backends = Some(backends);
+            self.voice.phase =
+                picogent_voice::VoicePhase::Error("local STT model is not configured".into());
+            self.set_status("voice input needs a configured local STT model");
+            return;
+        }
         let Some(sender) = self.voice_result_tx.clone() else {
             self.voice_backends = Some(backends);
             self.voice.phase =
@@ -5015,6 +5037,14 @@ impl App {
                     if !self
                         .voice_backends
                         .as_ref()
+                        .is_some_and(picogent_voice::VoiceBackends::can_transcribe)
+                    {
+                        self.push_row(Row::Notice {
+                            text: "hands-free voice requires a configured local STT model; register one with `picogent voice setup --stt-encoder PATH --stt-decoder PATH --stt-tokens PATH`".into(),
+                        });
+                    } else if !self
+                        .voice_backends
+                        .as_ref()
                         .is_some_and(picogent_voice::VoiceBackends::can_detect_speech)
                         && !self.vad_worker_started
                     {
@@ -5039,7 +5069,10 @@ impl App {
                     }
                 }
                 "status" | "" => {
-                    let configured = self.voice_backends.is_some();
+                    let configured = self
+                        .voice_backends
+                        .as_ref()
+                        .is_some_and(picogent_voice::VoiceBackends::can_transcribe);
                     let vad = self.vad_worker_started
                         || self
                             .voice_backends

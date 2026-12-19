@@ -21,6 +21,7 @@ name = "picogent-sandbox-proxy"
 path = "src/bin/sandbox_proxy.rs"
 
 [dependencies]
+bzip2.workspace = true
 clap.workspace = true
 clap_complete.workspace = true
 crossterm = "0.27"
@@ -35,6 +36,8 @@ serde_json.workspace = true
 serde.workspace = true
 reqwest.workspace = true
 sha2.workspace = true
+tar.workspace = true
+tempfile.workspace = true
 tokio.workspace = true
 tracing-subscriber.workspace = true
 
@@ -50,7 +53,6 @@ libc = "0.2"
 neurust-store.workspace = true
 png.workspace = true
 ratatui = { version = "0.26", features = ["all-widgets"] }
-tempfile = "3"
 toml.workspace = true
 unicode-width = "0.2"
 unicode-segmentation = "1"

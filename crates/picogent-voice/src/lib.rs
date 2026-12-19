@@ -78,14 +78,19 @@ pub struct VoiceState {
 
 /// The speech engines selected by the embedding application.
 pub struct VoiceBackends {
-    pub recognizer: Box<dyn SpeechRecognizer>,
+    pub recognizer: Option<Box<dyn SpeechRecognizer>>,
     pub synthesizer: Option<Box<dyn SpeechSynthesizer>>,
     pub vad: Option<Box<dyn picogent_vad::VoiceActivityDetector>>,
 }
 
 impl VoiceBackends {
     pub fn new(recognizer: impl SpeechRecognizer + 'static) -> Self {
-        Self { recognizer: Box::new(recognizer), synthesizer: None, vad: None }
+        Self { recognizer: Some(Box::new(recognizer)), synthesizer: None, vad: None }
+    }
+
+    #[must_use]
+    pub fn empty() -> Self {
+        Self { recognizer: None, synthesizer: None, vad: None }
     }
 
     #[must_use]
@@ -106,6 +111,11 @@ impl VoiceBackends {
     }
 
     #[must_use]
+    pub fn can_transcribe(&self) -> bool {
+        self.recognizer.is_some()
+    }
+
+    #[must_use]
     pub fn can_detect_speech(&self) -> bool {
         self.vad.is_some()
     }
@@ -114,7 +124,10 @@ impl VoiceBackends {
         &mut self,
         audio: &AudioBuffer,
     ) -> Result<picogent_stt::Transcript, picogent_stt::SttError> {
-        self.recognizer.transcribe(audio)
+        self.recognizer
+            .as_mut()
+            .ok_or_else(|| picogent_stt::SttError("local STT backend is not configured".into()))?
+            .transcribe(audio)
     }
 
     pub fn synthesize(
@@ -188,6 +201,27 @@ mod tests {
         state.phase = VoicePhase::Listening;
         assert_eq!(state.response_style(), ResponseStyle::Spoken);
         assert_eq!(state.status_text().as_deref(), Some("voice · listening"));
+    }
+
+    #[test]
+    fn voice_backends_can_run_tts_without_an_stt_backend() {
+        struct StubSynthesizer;
+
+        impl picogent_tts::SpeechSynthesizer for StubSynthesizer {
+            fn synthesize(&mut self, _text: &str) -> Result<AudioBuffer, picogent_tts::TtsError> {
+                Err(picogent_tts::TtsError("test synthesizer".into()))
+            }
+        }
+
+        let mut backends = VoiceBackends::empty().with_synthesizer(StubSynthesizer);
+        let audio = AudioBuffer::new(16_000, vec![0.0]).unwrap();
+
+        assert!(backends.can_speak());
+        assert!(!backends.can_transcribe());
+        assert_eq!(
+            backends.transcribe(&audio).unwrap_err().to_string(),
+            "local STT backend is not configured"
+        );
     }
 
     #[test]

@@ -5183,6 +5183,7 @@ version = "2.0.0"
 dependencies = [
  "arboard",
  "base64 0.22.1",
+ "bzip2 0.6.1",
  "chrono",
  "chrono-tz",
  "clap",
@@ -5205,6 +5206,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "tar",
  "tempfile",
  "tokio",
  "toml 0.9.12+spec-1.1.0",
