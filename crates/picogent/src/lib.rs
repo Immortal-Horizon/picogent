@@ -272,12 +272,17 @@ pub fn dispatch(args: Cli) -> Result<(), String> {
             return Ok(());
         }
         Some(cli::Commands::Extensions {
-            command: cli::ExtensionCommands::Install { path, local },
+            command: cli::ExtensionCommands::Install { source, commit, local },
         }) => {
             let workspace = args.cwd()?;
-            let source = if path.is_absolute() { path.clone() } else { workspace.join(path) };
-            let installed =
-                extensions::install_local(&source, &extension_store(&workspace, *local)?)?;
+            let store = extension_store(&workspace, *local)?;
+            let installed = if let Some(commit) = commit {
+                extensions::install_git(source, commit, &store)?
+            } else {
+                let path = std::path::PathBuf::from(source);
+                let path = if path.is_absolute() { path } else { workspace.join(path) };
+                extensions::install_local(&path, &store)?
+            };
             println!(
                 "installed extension {} v{} at {} (not activated)",
                 installed.id,

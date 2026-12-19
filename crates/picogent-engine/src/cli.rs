@@ -502,9 +502,12 @@ pub enum AgentProfileMode {
 pub enum ExtensionCommands {
     /// Validate a local extension bundle without activating it
     Validate { path: PathBuf },
-    /// Install a local bundle into the per-user extension store
+    /// Install a local bundle, or a Git revision pinned by --commit
     Install {
-        path: PathBuf,
+        source: String,
+        /// Require and install this full Git commit ID (40 or 64 hexadecimal characters)
+        #[arg(long)]
+        commit: Option<String>,
         /// Store this extension in the selected workspace
         #[arg(long)]
         local: bool,
@@ -1335,6 +1338,23 @@ mod tests {
                 .unwrap()
                 .command,
             Some(Commands::Extensions { command: ExtensionCommands::Install { local: true, .. } })
+        ));
+        assert!(matches!(
+            Cli::try_parse_from([
+                "picogent",
+                "extensions",
+                "install",
+                "https://example.com/review-kit.git",
+                "--commit",
+                "0123456789012345678901234567890123456789",
+            ])
+            .unwrap()
+            .command,
+            Some(Commands::Extensions {
+                command: ExtensionCommands::Install {
+                    commit: Some(commit), ..
+                }
+            }) if commit == "0123456789012345678901234567890123456789"
         ));
         assert!(matches!(
             Cli::try_parse_from(["picogent", "extensions", "list"]).unwrap().command,

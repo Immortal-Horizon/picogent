@@ -82,7 +82,9 @@ has the architecture overview and links to the project documentation.
 ## Extension bundles
 
 Local extension bundle directories and `.tar.gz`/`.tgz` archives can be checked
-before installation. `install`, `list`, and `remove` manage the per-user bundle
+before installation. Git remotes can also be installed at an exact full commit
+ID. Git transport uses the invoking user's configured SSH agent or HTTPS
+credential helper; terminal prompts are disabled. `install`, `list`, and `remove` manage the per-user bundle
 store under Picogent's data directory by default. Pass `--local` to use the
 selected workspace's `.picogent/extensions` store. Installation copies
 validated files but does not activate tools or runtime resources:
@@ -90,6 +92,7 @@ validated files but does not activate tools or runtime resources:
 ```sh
 picogent extensions validate ./review-kit
 picogent extensions install ./review-kit.tar.gz
+picogent extensions install https://example.com/review-kit.git --commit 0123456789012345678901234567890123456789
 picogent extensions list
 picogent extensions enable review-kit
 picogent extensions disable review-kit

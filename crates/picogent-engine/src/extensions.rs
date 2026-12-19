@@ -241,6 +241,274 @@ pub fn install_local(source: &Path, store: &Path) -> Result<InstalledExtension, 
     })
 }
 
+/// Install a bundle from an exact Git commit. The repository is fetched without
+/// checking out files, then its tracked tree is exported through `git archive`
+/// and validated with the same manifest and member rules as local bundles.
+pub fn install_git(source: &str, commit: &str, store: &Path) -> Result<InstalledExtension, String> {
+    validate_git_commit(commit)?;
+    validate_git_source(source)?;
+    let staging = tempfile::Builder::new()
+        .prefix("picogent-extension-git-")
+        .tempdir()
+        .map_err(|error| format!("cannot create Git extension staging directory: {error}"))?;
+    let repository = staging.path().join("repository");
+    run_git(None, &["init", "--quiet"], Some(&repository), "initialize repository")?;
+    run_git(Some(&repository), &["remote", "add", "origin", source], None, "add remote")?;
+    run_git(
+        Some(&repository),
+        &["fetch", "--depth=1", "--no-tags", "origin", commit],
+        None,
+        "fetch pinned commit",
+    )?;
+    run_git(
+        Some(&repository),
+        &["update-ref", "refs/picogent/pinned", "FETCH_HEAD"],
+        None,
+        "record fetched commit",
+    )?;
+    let actual = git_output(&repository, &["rev-parse", "refs/picogent/pinned"])?;
+    if !actual.eq_ignore_ascii_case(commit) {
+        return Err("Git server returned a different commit than the requested pin".to_owned());
+    }
+    let tar = git_archive(&repository, commit)?;
+    let bundle_root = staging.path().join("bundle");
+    fs::create_dir(&bundle_root)
+        .map_err(|error| format!("cannot create Git bundle staging directory: {error}"))?;
+    extract_git_archive(&tar, &bundle_root)?;
+    install_local(&bundle_root, store)
+}
+
+fn validate_git_commit(commit: &str) -> Result<(), String> {
+    if !matches!(commit.len(), 40 | 64) || !commit.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(
+            "Git extension installs require a full 40- or 64-character commit ID".to_owned()
+        );
+    }
+    Ok(())
+}
+
+fn validate_git_source(source: &str) -> Result<(), String> {
+    if let Some(scp_source) = source.strip_prefix("git@") {
+        let Some((host, path)) = scp_source.split_once(':') else {
+            return Err("Git source must be an HTTPS, SSH, or Git remote URL".to_owned());
+        };
+        if host.is_empty()
+            || path.is_empty()
+            || source.bytes().any(|byte| byte.is_ascii_whitespace())
+        {
+            return Err("Git source must be an HTTPS, SSH, or Git remote URL".to_owned());
+        }
+        return Ok(());
+    }
+    let url = url::Url::parse(source)
+        .map_err(|_| "Git source must be an HTTPS, SSH, or Git remote URL".to_owned())?;
+    if !matches!(url.scheme(), "https" | "ssh" | "git") && url.scheme() != "file" {
+        return Err("Git source must be an HTTPS, SSH, Git, or file URL".to_owned());
+    }
+    if (url.scheme() != "file" && url.host_str().is_none())
+        || (url.scheme() == "file" && !url.path().starts_with('/'))
+        || (url.scheme() != "ssh" && !url.username().is_empty())
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return Err(
+            "Git source must be an HTTPS, SSH, Git, or file URL without embedded credentials"
+                .to_owned(),
+        );
+    }
+    Ok(())
+}
+
+fn git_command(repository: Option<&Path>, args: &[&str]) -> std::process::Command {
+    let mut command = std::process::Command::new("git");
+    command.args([
+        "-c",
+        "protocol.allow=never",
+        "-c",
+        "protocol.https.allow=always",
+        "-c",
+        "protocol.ssh.allow=always",
+        "-c",
+        "protocol.git.allow=always",
+        "-c",
+        "protocol.file.allow=always",
+    ]);
+    if let Some(repository) = repository {
+        command.arg("-C").arg(repository);
+    }
+    command.args(args).env("GIT_TERMINAL_PROMPT", "0").env("GCM_INTERACTIVE", "Never");
+    command
+}
+
+fn run_git(
+    repository: Option<&Path>,
+    args: &[&str],
+    init_path: Option<&Path>,
+    operation: &str,
+) -> Result<(), String> {
+    let mut command = git_command(repository, args);
+    if let Some(path) = init_path {
+        command.arg(path);
+    }
+    let status = command
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map_err(|error| format!("cannot {operation} for Git extension: {error}"))?;
+    if !status.success() {
+        return Err(format!("could not {operation} for Git extension (git exited with {status})"));
+    }
+    Ok(())
+}
+
+fn git_output(repository: &Path, args: &[&str]) -> Result<String, String> {
+    let output = git_command(Some(repository), args)
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .map_err(|error| format!("cannot verify fetched Git commit: {error}"))?;
+    if !output.status.success() {
+        return Err("could not verify fetched Git commit".to_owned());
+    }
+    String::from_utf8(output.stdout)
+        .map(|value| value.trim().to_owned())
+        .map_err(|_| "Git returned an invalid commit ID".to_owned())
+}
+
+fn git_archive(repository: &Path, commit: &str) -> Result<Vec<u8>, String> {
+    let max_bytes = MAX_TOTAL_BYTES.saturating_add((MAX_ARCHIVE_ENTRIES as u64) * 1024);
+    let mut child = git_command(Some(repository), &["archive", "--format=tar", commit])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|error| format!("cannot export pinned Git bundle: {error}"))?;
+    let mut archive = Vec::new();
+    let stdout = child.stdout.take().ok_or_else(|| "Git archive has no output pipe".to_owned())?;
+    stdout
+        .take(max_bytes.saturating_add(1))
+        .read_to_end(&mut archive)
+        .map_err(|error| format!("cannot read pinned Git bundle: {error}"))?;
+    if archive.len() as u64 > max_bytes {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err("Git extension archive exceeds the 9 MiB input limit".to_owned());
+    }
+    let status = child.wait().map_err(|error| format!("cannot finish Git archive: {error}"))?;
+    if !status.success() {
+        return Err("Git could not export the pinned commit".to_owned());
+    }
+    Ok(archive)
+}
+
+fn extract_git_archive(archive: &[u8], root: &Path) -> Result<(), String> {
+    let mut tar = tar::Archive::new(std::io::Cursor::new(archive));
+    let entries = tar.entries().map_err(|error| format!("invalid Git archive: {error}"))?;
+    let mut files = HashSet::new();
+    let mut directories = HashSet::new();
+    let mut total = 0_u64;
+    let mut count = 0_usize;
+    for entry in entries {
+        let mut entry = entry.map_err(|error| format!("invalid Git archive entry: {error}"))?;
+        count += 1;
+        if count > MAX_ARCHIVE_ENTRIES {
+            return Err(format!("Git archive contains more than {MAX_ARCHIVE_ENTRIES} entries"));
+        }
+        let archive_path = entry
+            .path()
+            .map_err(|error| format!("invalid Git archive path: {error}"))?
+            .into_owned();
+        let entry_type = entry.header().entry_type();
+        if entry_type.is_pax_global_extensions() {
+            if entry.size() > 16 * 1024 {
+                return Err("Git archive metadata exceeds the 16 KiB limit".to_owned());
+            }
+            let mut metadata = Vec::with_capacity(entry.size() as usize);
+            entry
+                .by_ref()
+                .take(16 * 1024 + 1)
+                .read_to_end(&mut metadata)
+                .map_err(|error| format!("cannot read Git archive metadata: {error}"))?;
+            if metadata.len() as u64 != entry.size() {
+                return Err("Git archive metadata has an invalid size".to_owned());
+            }
+            continue;
+        }
+        if entry_type.is_pax_local_extensions() {
+            return Err("Git archive contains unsupported per-file metadata".to_owned());
+        }
+        if archive_path.as_os_str().len() > MAX_ARCHIVE_PATH_BYTES {
+            return Err("Git archive path exceeds the 1024 byte limit".to_owned());
+        }
+        let path = normalize_archive_path(&archive_path)?;
+        if entry_type.is_dir() {
+            if !path.as_os_str().is_empty() {
+                directories.insert(path.clone());
+                fs::create_dir_all(root.join(path))
+                    .map_err(|error| format!("cannot stage Git bundle directory: {error}"))?;
+            }
+            continue;
+        }
+        if !entry_type.is_file() || path.as_os_str().is_empty() {
+            return Err(format!(
+                "Git archive contains an unsupported entry: {}",
+                archive_path.display()
+            ));
+        }
+        if !files.insert(path.clone()) {
+            return Err(format!("Git archive repeats a file: {}", path.display()));
+        }
+        if files.len() > MAX_MEMBERS + 1 {
+            return Err(format!("Git archive contains more than {} files", MAX_MEMBERS + 1));
+        }
+        let size = entry.size();
+        if size > MAX_MEMBER_BYTES.max(MAX_MANIFEST_BYTES) {
+            return Err(format!("Git archive member is too large: {}", path.display()));
+        }
+        total = total.saturating_add(size);
+        if total > MAX_TOTAL_BYTES {
+            return Err(format!("Git archive contents exceed the {MAX_TOTAL_BYTES} byte limit"));
+        }
+        let destination = root.join(&path);
+        let parent = destination.parent().expect("validated archive member has a parent");
+        fs::create_dir_all(parent)
+            .map_err(|error| format!("cannot stage Git bundle directory: {error}"))?;
+        let mut output =
+            OpenOptions::new().write(true).create_new(true).open(&destination).map_err(
+                |error| format!("cannot stage Git archive member {}: {error}", path.display()),
+            )?;
+        let mut contents = Vec::with_capacity(size.min(MAX_MEMBER_BYTES) as usize);
+        entry.by_ref().take(size.saturating_add(1)).read_to_end(&mut contents).map_err(
+            |error| format!("cannot read Git archive member {}: {error}", path.display()),
+        )?;
+        if contents.len() as u64 != size {
+            return Err(format!("Git archive member has an invalid size: {}", path.display()));
+        }
+        output.write_all(&contents).map_err(|error| {
+            format!("cannot stage Git archive member {}: {error}", path.display())
+        })?;
+    }
+    let bundle = validate_directory(root)?;
+    let expected = std::iter::once(PathBuf::from(MANIFEST_FILE))
+        .chain(bundle.manifest.agents.iter().cloned())
+        .chain(bundle.manifest.skills.iter().cloned())
+        .chain(bundle.manifest.commands.iter().cloned())
+        .chain(bundle.manifest.command_tools.iter().cloned())
+        .collect::<HashSet<_>>();
+    if files != expected {
+        return Err("Git archive files do not exactly match the extension manifest".to_owned());
+    }
+    if let Some(directory) = directories
+        .iter()
+        .find(|directory| !expected.iter().any(|member| member.starts_with(directory)))
+    {
+        return Err(format!("Git archive contains undeclared directory: {}", directory.display()));
+    }
+    Ok(())
+}
+
 /// List valid bundles from the per-user extension store.
 pub fn list_installed(store: &Path) -> Result<Vec<InstalledExtension>, String> {
     let entries = match fs::read_dir(store) {
@@ -1601,6 +1869,69 @@ destinations = [{ host = "notify.example.test", port = 443 }]
         assert!(list_installed(&store).unwrap().is_empty());
         let reinstalled = install_local(&source, &store).unwrap();
         assert!(!reinstalled.enabled);
+    }
+
+    #[test]
+    fn installs_only_the_requested_pinned_git_commit() {
+        use std::process::Command;
+
+        if Command::new("git").arg("--version").output().is_err() {
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("source-repository");
+        bundle(
+            &source,
+            "id = 'review-kit'\nversion = '1.0.0'\ndescription = 'Review helpers'\nagents = ['agents/reviewer.md']\n",
+        );
+        let git = |args: &[&str]| {
+            let status = Command::new("git").arg("-C").arg(&source).args(args).status().unwrap();
+            assert!(status.success(), "git {args:?} failed");
+        };
+        let status = Command::new("git").args(["init", "--quiet"]).arg(&source).status().unwrap();
+        assert!(status.success());
+        git(&["config", "user.name", "Picogent tests"]);
+        git(&["config", "user.email", "picogent@example.invalid"]);
+        git(&["config", "commit.gpgsign", "false"]);
+        git(&["add", "."]);
+        git(&["commit", "--quiet", "-m", "initial"]);
+        let commit = Command::new("git")
+            .arg("-C")
+            .arg(&source)
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .unwrap();
+        assert!(commit.status.success());
+        let commit = String::from_utf8(commit.stdout).unwrap().trim().to_owned();
+        fs::write(source.join("agents/reviewer.md"), "A later revision.").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "--quiet", "-m", "later revision"]);
+        let source_url = url::Url::from_file_path(&source).unwrap().to_string();
+        let store = root.path().join("extensions");
+
+        let installed = install_git(&source_url, &commit, &store).unwrap();
+
+        assert_eq!(installed.id, "review-kit");
+        assert_eq!(
+            fs::read_to_string(installed.path.join("agents/reviewer.md")).unwrap(),
+            "Review changes carefully."
+        );
+        assert!(!installed.enabled);
+        assert!(
+            install_git(&source_url, &commit, &store).unwrap_err().contains("already installed")
+        );
+        assert!(
+            install_git(&source_url, "deadbeef", &root.path().join("other-store"))
+                .unwrap_err()
+                .contains("full")
+        );
+    }
+
+    #[test]
+    fn git_extension_source_rejects_embedded_passwords_and_unsupported_protocols() {
+        assert!(validate_git_source("https://user:secret@example.com/repo.git").is_err());
+        assert!(validate_git_source("ext::sh -c echo").is_err());
+        assert!(validate_git_source("ssh://git@example.com/repo.git").is_ok());
     }
 
     #[test]
