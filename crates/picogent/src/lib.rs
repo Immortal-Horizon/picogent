@@ -719,8 +719,8 @@ pub fn dispatch(args: Cli) -> Result<(), String> {
         return commands::ops::print_stats_report(&report, *days, *format);
     }
     if let Some(cli::Commands::Tasks { id }) = &args.command {
-        let children = tokio.block_on(daemon::session_children(&cwd, id))?;
-        return commands::ops::print_tasks(id, &children);
+        let children = tokio.block_on(daemon::session_delegations(&cwd, id))?;
+        return commands::ops::print_delegations(id, &children);
     }
     if let Some(cli::Commands::Agent {
         command:

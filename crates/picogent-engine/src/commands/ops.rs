@@ -242,3 +242,35 @@ pub fn print_tasks(id: &str, children: &[neurust_store::Session]) -> Result<(), 
     println!("\n{} subagent(s) · {tokens} tokens · ${total:.4}", children.len());
     Ok(())
 }
+
+pub fn print_delegations(
+    id: &str,
+    children: &[crate::daemon::DelegationSummary],
+) -> Result<(), String> {
+    if children.is_empty() {
+        println!("{id} has not delegated to any subagent");
+        return Ok(());
+    }
+    println!(
+        "{:<12} {:<28} {:<10} {:>7} {:>7} {:>9}  TASK",
+        "STATUS", "ID", "AGENT", "IN", "OUT", "COST"
+    );
+    for child in children {
+        let session = &child.session;
+        println!(
+            "{:<12} {:<28} {:<10} {:>7} {:>7} {:>9.4}  {}",
+            child.status.as_str(),
+            session.id,
+            session.agent_id.as_deref().unwrap_or("-"),
+            session.tokens.input,
+            session.tokens.output,
+            session.cost,
+            session.title.as_deref().unwrap_or("(untitled)"),
+        );
+    }
+    let total: f64 = children.iter().map(|child| child.session.cost).sum();
+    let tokens: u64 =
+        children.iter().map(|child| child.session.tokens.input + child.session.tokens.output).sum();
+    println!("\n{} subagent(s) · {tokens} tokens · ${total:.4}", children.len());
+    Ok(())
+}

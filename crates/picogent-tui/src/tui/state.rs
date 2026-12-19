@@ -4336,7 +4336,7 @@ impl App {
             return;
         };
         let children =
-            match tokio.block_on(crate::daemon::session_children(&runtime.cwd, &session_id)) {
+            match tokio.block_on(crate::daemon::session_delegations(&runtime.cwd, &session_id)) {
                 Ok(children) => children,
                 Err(error) => {
                     self.push_row(Row::Notice {
@@ -4365,14 +4365,16 @@ impl App {
             }
             let mut lines = vec![format!("{} delegated session(s)", children.len())];
             lines.extend(children.iter().map(|child| {
+                let session = &child.session;
                 format!(
-                    "{} · {} · {} · {} in / {} out · ${:.4}",
-                    single_line_detail(&child.id, 80),
-                    single_line_detail(child.agent_id.as_deref().unwrap_or("unknown agent"), 48),
-                    single_line_detail(child.title.as_deref().unwrap_or("(untitled)"), 120),
-                    child.tokens.input,
-                    child.tokens.output,
-                    child.cost,
+                    "{} · {} · {} · {} · {} in / {} out · ${:.4}",
+                    child.status.as_str(),
+                    single_line_detail(&session.id, 80),
+                    single_line_detail(session.agent_id.as_deref().unwrap_or("unknown agent"), 48),
+                    single_line_detail(session.title.as_deref().unwrap_or("(untitled)"), 120),
+                    session.tokens.input,
+                    session.tokens.output,
+                    session.cost,
                 )
             }));
             lines.push(
@@ -4382,7 +4384,7 @@ impl App {
             self.push_row(Row::Notice { text: lines.join("\n") });
             return;
         }
-        if !children.iter().any(|child| child.id == target_id) {
+        if !children.iter().any(|child| child.session.id == target_id) {
             self.push_row(Row::Notice {
                 text: format!(
                     "session `{}` is not a delegation of this session",

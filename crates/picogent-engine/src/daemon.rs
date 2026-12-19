@@ -83,6 +83,39 @@ pub struct SessionSearchHit {
     pub excerpt: String,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DelegationStatus {
+    Running,
+    Succeeded,
+    Failed,
+    Interrupted,
+    Idle,
+    Unknown,
+}
+
+impl DelegationStatus {
+    #[must_use]
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::Running => "running",
+            Self::Succeeded => "succeeded",
+            Self::Failed => "failed",
+            Self::Interrupted => "interrupted",
+            Self::Idle => "idle",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+/// A child session together with its current or most recent execution state.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DelegationSummary {
+    #[serde(flatten)]
+    pub session: neurust_store::Session,
+    pub status: DelegationStatus,
+}
+
 struct DaemonState {
     identity: Arc<neurust::Identity>,
     owner_uid: Option<u32>,
@@ -3196,6 +3229,26 @@ where
                     Err(error) => ("error", serde_json::json!({"error": error})),
                 }
             }
+            "session.delegations" => {
+                let result = match (request.workspace.as_deref(), request.mode.as_deref()) {
+                    (Some(workspace), Some(mode)) => {
+                        delegations_in_daemon(
+                            &state,
+                            workspace,
+                            mode,
+                            request.session.as_deref().unwrap_or_default(),
+                        )
+                        .await
+                    }
+                    _ => {
+                        Err("session.delegations requires workspace, mode, and session".to_string())
+                    }
+                };
+                match result {
+                    Ok(data) => ("ok", data),
+                    Err(error) => ("error", serde_json::json!({"error": error})),
+                }
+            }
             "session.read" => {
                 let result = match (request.workspace.as_deref(), request.mode.as_deref()) {
                     (Some(workspace), Some(mode)) => {
@@ -5191,6 +5244,62 @@ async fn children_in_daemon(
     serde_json::to_value(children.collect::<Vec<_>>()).map_err(|error| error.to_string())
 }
 
+async fn delegations_in_daemon(
+    state: &DaemonState,
+    workspace: &str,
+    mode: &str,
+    session_id: &str,
+) -> Result<serde_json::Value, String> {
+    let runtime = state.runtime(workspace, mode).await?;
+    let session = session_in_workspace(&runtime, session_id)?;
+    let children = runtime.store.children_of(&session.id).map_err(|error| error.to_string())?;
+    let children =
+        children.into_iter().filter(|child| child.project_id == runtime.project).map(|session| {
+            let status = delegation_status(&runtime, &session.id);
+            DelegationSummary { session, status }
+        });
+    serde_json::to_value(children.collect::<Vec<_>>()).map_err(|error| error.to_string())
+}
+
+fn delegation_status(runtime: &crate::runtime::Runtime, session_id: &str) -> DelegationStatus {
+    if runtime.manager.is_running(session_id) {
+        return DelegationStatus::Running;
+    }
+    let Ok(cursor) = runtime.manager.replay_cursor(session_id) else {
+        return DelegationStatus::Unknown;
+    };
+    let after = cursor.saturating_sub(1000);
+    let Ok(page) = runtime.manager.replay(session_id, after) else {
+        return DelegationStatus::Unknown;
+    };
+    let kinds = page.events.into_iter().map(|event| event.kind).collect::<Vec<_>>();
+    if runtime.manager.is_running(session_id) {
+        DelegationStatus::Running
+    } else {
+        delegation_status_from_event_kinds(false, &kinds)
+    }
+}
+
+fn delegation_status_from_event_kinds(running: bool, kinds: &[String]) -> DelegationStatus {
+    if running {
+        return DelegationStatus::Running;
+    }
+    kinds
+        .iter()
+        .rev()
+        .find_map(|kind| match kind.as_str() {
+            neurust::bus::kind::SESSION_EXECUTION_SUCCEEDED => Some(DelegationStatus::Succeeded),
+            neurust::bus::kind::SESSION_EXECUTION_FAILED => Some(DelegationStatus::Failed),
+            neurust::bus::kind::SESSION_EXECUTION_INTERRUPTED => {
+                Some(DelegationStatus::Interrupted)
+            }
+            neurust::bus::kind::SESSION_EXECUTION_STARTED
+            | neurust::bus::kind::SESSION_EXECUTION_RECOVERED => Some(DelegationStatus::Unknown),
+            _ => None,
+        })
+        .unwrap_or(DelegationStatus::Idle)
+}
+
 async fn prompt_session_in_daemon(
     state: &DaemonState,
     workspace: &str,
@@ -5856,6 +5965,64 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn delegation_status_uses_live_state_and_latest_execution_event() {
+        let succeeded = neurust::bus::kind::SESSION_EXECUTION_SUCCEEDED.to_owned();
+        let failed = neurust::bus::kind::SESSION_EXECUTION_FAILED.to_owned();
+        let interrupted = neurust::bus::kind::SESSION_EXECUTION_INTERRUPTED.to_owned();
+        let started = neurust::bus::kind::SESSION_EXECUTION_STARTED.to_owned();
+
+        assert_eq!(
+            delegation_status_from_event_kinds(true, &[succeeded.clone()]),
+            DelegationStatus::Running
+        );
+        assert_eq!(
+            delegation_status_from_event_kinds(false, &[succeeded.clone(), failed.clone()]),
+            DelegationStatus::Failed
+        );
+        assert_eq!(
+            delegation_status_from_event_kinds(false, &[interrupted]),
+            DelegationStatus::Interrupted
+        );
+        assert_eq!(
+            delegation_status_from_event_kinds(false, &[succeeded, started]),
+            DelegationStatus::Unknown,
+            "a stale success must not hide a later execution with no recorded outcome"
+        );
+        assert_eq!(delegation_status_from_event_kinds(false, &[]), DelegationStatus::Idle);
+    }
+
+    #[test]
+    fn delegation_summary_flattens_session_fields_and_serializes_status_tags() {
+        let summary = DelegationSummary {
+            session: neurust_store::Session {
+                id: "ses_child".into(),
+                parent_id: Some("ses_parent".into()),
+                forked_from: None,
+                project_id: "prj_test".into(),
+                title: Some("inspect".into()),
+                agent_id: Some("general".into()),
+                model_ref: None,
+                permission_mode: neurust::permission::Mode::DenyAll,
+                policy_generation: 0,
+                pinned: false,
+                created_at: 1,
+                updated_at: 2,
+                archived_at: None,
+                tokens: Default::default(),
+                cost: 0.0,
+            },
+            status: DelegationStatus::Succeeded,
+        };
+        let encoded = serde_json::to_value(summary).expect("delegation JSON");
+        assert_eq!(encoded["status"], "succeeded");
+        assert_eq!(encoded["id"], "ses_child");
+        let decoded: DelegationSummary =
+            serde_json::from_value(encoded).expect("delegation JSON round trip");
+        assert_eq!(decoded.session.id, "ses_child");
+        assert_eq!(decoded.status, DelegationStatus::Succeeded);
+    }
 
     #[test]
     fn mcp_status_distinguishes_disabled_connected_failed_and_unavailable_servers() {
@@ -9668,6 +9835,25 @@ pub async fn session_children(
     )
     .await?;
     successful_data(response, "session.children")
+        .and_then(|data| serde_json::from_value(data).map_err(|error| error.to_string()))
+}
+
+pub async fn session_delegations(
+    workspace: &std::path::Path,
+    session_id: &str,
+) -> Result<Vec<DelegationSummary>, String> {
+    let workspace = workspace.to_string_lossy();
+    let response = request(
+        "session.delegations",
+        Some(&workspace),
+        Some("terminal"),
+        None,
+        Some(session_id),
+        None,
+        serde_json::Value::Null,
+    )
+    .await?;
+    successful_data(response, "session.delegations")
         .and_then(|data| serde_json::from_value(data).map_err(|error| error.to_string()))
 }
 
