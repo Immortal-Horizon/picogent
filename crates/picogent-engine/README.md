@@ -106,7 +106,9 @@ Installed bundles remain disabled until explicitly enabled. Enable and disable
 changes are applied when the workspace configuration is reloaded. User-scoped
 bundles are the default; `--local` selects the current workspace's
 `.picogent/extensions` store. Bundled agents, skills, commands, and command
-tools are prefixed with the bundle ID to avoid collisions.
+tools are prefixed with the bundle ID to avoid collisions. Git source URLs and
+their exact commit pins are retained in store metadata and shown by `list` and
+`show`; removing the bundle removes that provenance record too.
 Run `picogent config --reload` to activate changes in the current workspace.
 
 The bundle root contains `picogent-extension.toml`. Resource paths are relative

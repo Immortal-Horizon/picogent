@@ -284,10 +284,13 @@ pub fn dispatch(args: Cli) -> Result<(), String> {
                 extensions::install_local(&path, &store)?
             };
             println!(
-                "installed extension {} v{} at {} (not activated)",
+                "installed extension {} v{} at {}{} (not activated)",
                 installed.id,
                 installed.version,
-                installed.path.display()
+                installed.path.display(),
+                installed.source.as_ref().map_or_else(String::new, |source| {
+                    format!(" from {} @ {}", source.url, source.commit)
+                })
             );
             return Ok(());
         }
@@ -308,10 +311,13 @@ pub fn dispatch(args: Cli) -> Result<(), String> {
                             .join(",")
                     };
                     println!(
-                        "{}\tv{}\t{state} [{resources}]\t{}",
+                        "{}\tv{}\t{state} [{resources}]\t{}{}",
                         item.id,
                         item.version,
-                        item.path.display()
+                        item.path.display(),
+                        item.source.as_ref().map_or_else(String::new, |source| {
+                            format!("\tgit {} @ {}", source.url, source.commit)
+                        })
                     );
                 }
             }

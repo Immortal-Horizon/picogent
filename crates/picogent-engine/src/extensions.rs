@@ -21,6 +21,7 @@ const MAX_TOTAL_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_ARCHIVE_ENTRIES: usize = 1024;
 const MAX_ARCHIVE_PATH_BYTES: usize = 1024;
 const MAX_RESOURCE_SELECTION_BYTES: usize = 4096;
+const MAX_SOURCE_RECORD_BYTES: usize = 4096;
 const RESOURCE_KINDS: [&str; 4] = ["agents", "skills", "commands", "command_tools"];
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
@@ -51,6 +52,20 @@ impl ExtensionResourceKind {
 struct ResourceSelection {
     version: u8,
     resources: Vec<ExtensionResourceKind>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExtensionSource {
+    pub url: String,
+    pub commit: String,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct StoredExtensionSource {
+    version: u8,
+    source: ExtensionSource,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
@@ -191,6 +206,7 @@ pub struct InstalledExtension {
     pub path: PathBuf,
     pub enabled: bool,
     pub enabled_resources: Vec<ExtensionResourceKind>,
+    pub source: Option<ExtensionSource>,
 }
 
 /// Install a validated local bundle into Picogent's per-user extension store.
@@ -229,6 +245,7 @@ pub fn install_local(source: &Path, store: &Path) -> Result<InstalledExtension, 
     }
     validate_directory(staging.path())?;
     let version = bundle.manifest.version;
+    clear_source_record(store, &bundle.manifest.id)?;
     fs::rename(staging.path(), &destination).map_err(|error| {
         format!("cannot publish extension install {}: {error}", destination.display())
     })?;
@@ -238,6 +255,7 @@ pub fn install_local(source: &Path, store: &Path) -> Result<InstalledExtension, 
         path: destination,
         enabled: false,
         enabled_resources: Vec::new(),
+        source: None,
     })
 }
 
@@ -275,7 +293,20 @@ pub fn install_git(source: &str, commit: &str, store: &Path) -> Result<Installed
     fs::create_dir(&bundle_root)
         .map_err(|error| format!("cannot create Git bundle staging directory: {error}"))?;
     extract_git_archive(&tar, &bundle_root)?;
-    install_local(&bundle_root, store)
+    let mut installed = install_local(&bundle_root, store)?;
+    let source_record =
+        ExtensionSource { url: source.to_owned(), commit: commit.to_ascii_lowercase() };
+    if let Err(error) = write_source_record(store, &installed.id, &source_record) {
+        let cleanup = remove_installed(store, &installed.id);
+        return match cleanup {
+            Ok(()) => Err(error),
+            Err(cleanup_error) => {
+                Err(format!("{error}; additionally, could not roll back install: {cleanup_error}"))
+            }
+        };
+    }
+    installed.source = Some(source_record);
+    Ok(installed)
 }
 
 fn validate_git_commit(commit: &str) -> Result<(), String> {
@@ -288,6 +319,9 @@ fn validate_git_commit(commit: &str) -> Result<(), String> {
 }
 
 fn validate_git_source(source: &str) -> Result<(), String> {
+    if source.bytes().any(|byte| byte.is_ascii_control()) {
+        return Err("Git source must not contain control characters".to_owned());
+    }
     if let Some(scp_source) = source.strip_prefix("git@") {
         let Some((host, path)) = scp_source.split_once(':') else {
             return Err("Git source must be an HTTPS, SSH, or Git remote URL".to_owned());
@@ -545,6 +579,7 @@ pub fn list_installed(store: &Path) -> Result<Vec<InstalledExtension>, String> {
             path: entry.path(),
             enabled: !enabled_resources.is_empty(),
             enabled_resources,
+            source: read_source_record(store, &bundle.manifest.id)?,
         });
     }
     installed.sort_by(|left, right| left.id.cmp(&right.id));
@@ -587,6 +622,14 @@ pub fn inspect_installed(store: &Path, id: &str) -> Result<String, String> {
         safe_extension_text(&manifest.id),
         safe_extension_text(&manifest.version)
     );
+    if let Some(source) = &installed.source {
+        let _ = writeln!(
+            output,
+            "source: {}\ncommit: {}",
+            safe_extension_text(&source.url),
+            safe_extension_text(&source.commit)
+        );
+    }
     let _ = writeln!(output, "{}", safe_extension_text(&manifest.description));
     let _ = writeln!(output, "Enabled resources: {resources}");
     let _ = writeln!(output, "\nDeclared resources:");
@@ -980,6 +1023,100 @@ fn resource_selection_path(store: &Path, id: &str) -> PathBuf {
     store.join(".enabled_resources").join(format!("{id}.toml"))
 }
 
+fn source_record_path(store: &Path, id: &str) -> PathBuf {
+    store.join(".sources").join(format!("{id}.toml"))
+}
+
+fn source_record_directory(store: &Path, create: bool) -> Result<Option<PathBuf>, String> {
+    let directory = store.join(".sources");
+    match fs::symlink_metadata(&directory) {
+        Ok(metadata) if metadata.file_type().is_dir() => Ok(Some(directory)),
+        Ok(_) => Err(format!("unsafe extension source record directory: {}", directory.display())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound && !create => Ok(None),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            fs::create_dir(&directory).map_err(|error| {
+                format!(
+                    "cannot create extension source record directory {}: {error}",
+                    directory.display()
+                )
+            })?;
+            Ok(Some(directory))
+        }
+        Err(error) => Err(format!(
+            "cannot inspect extension source record directory {}: {error}",
+            directory.display()
+        )),
+    }
+}
+
+fn read_source_record(store: &Path, id: &str) -> Result<Option<ExtensionSource>, String> {
+    let Some(_) = source_record_directory(store, false)? else { return Ok(None) };
+    let path = source_record_path(store, id);
+    let metadata = match fs::symlink_metadata(&path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(format!("cannot inspect extension source record `{id}`: {error}"));
+        }
+    };
+    if !metadata.file_type().is_file() || metadata.len() > MAX_SOURCE_RECORD_BYTES as u64 {
+        return Err(format!("invalid extension source record: {}", path.display()));
+    }
+    let text = read_bounded_text(&path, MAX_SOURCE_RECORD_BYTES)?;
+    let record: StoredExtensionSource = toml::from_str(&text)
+        .map_err(|error| format!("invalid extension source record `{id}`: {error}"))?;
+    if record.version != 1 {
+        return Err(format!("unsupported extension source record version for `{id}`"));
+    }
+    validate_git_source(&record.source.url)?;
+    validate_git_commit(&record.source.commit)?;
+    Ok(Some(record.source))
+}
+
+fn write_source_record(store: &Path, id: &str, source: &ExtensionSource) -> Result<(), String> {
+    validate_id(id)?;
+    validate_git_source(&source.url)?;
+    validate_git_commit(&source.commit)?;
+    let directory = source_record_directory(store, true)?.expect("created source record directory");
+    let path = source_record_path(store, id);
+    match fs::symlink_metadata(&path) {
+        Ok(_) => return Err(format!("extension source record already exists for `{id}`")),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(format!("cannot inspect extension source record `{id}`: {error}"));
+        }
+    }
+    let text = toml::to_string(&StoredExtensionSource { version: 1, source: source.clone() })
+        .map_err(|error| format!("cannot encode extension source record `{id}`: {error}"))?;
+    if text.len() > MAX_SOURCE_RECORD_BYTES {
+        return Err(format!("extension source record for `{id}` exceeds the size limit"));
+    }
+    let mut temporary = tempfile::Builder::new()
+        .prefix(".picogent-extension-source-")
+        .tempfile_in(&directory)
+        .map_err(|error| format!("cannot stage extension source record `{id}`: {error}"))?;
+    temporary
+        .write_all(text.as_bytes())
+        .and_then(|()| temporary.as_file().sync_all())
+        .map_err(|error| format!("cannot write extension source record `{id}`: {error}"))?;
+    temporary.persist_noclobber(&path).map_err(|error| {
+        format!("cannot publish extension source record `{id}`: {}", error.error)
+    })?;
+    Ok(())
+}
+
+fn clear_source_record(store: &Path, id: &str) -> Result<(), String> {
+    let Some(_) = source_record_directory(store, false)? else { return Ok(()) };
+    let path = source_record_path(store, id);
+    match fs::symlink_metadata(&path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!("cannot inspect extension source record `{id}`: {error}")),
+        Ok(metadata) if metadata.file_type().is_file() => fs::remove_file(&path)
+            .map_err(|error| format!("cannot remove extension source record `{id}`: {error}")),
+        Ok(_) => Err(format!("unsafe extension source record: {}", path.display())),
+    }
+}
+
 fn write_resource_selection(
     store: &Path,
     id: &str,
@@ -1119,6 +1256,7 @@ pub fn remove_installed(store: &Path, id: &str) -> Result<(), String> {
         ));
     }
     clear_resource_selection(store, id)?;
+    clear_source_record(store, id)?;
     let state = store.join(".enabled");
     match fs::symlink_metadata(&state) {
         Ok(metadata) if metadata.file_type().is_dir() => {
@@ -1916,6 +2054,14 @@ destinations = [{ host = "notify.example.test", port = 443 }]
             fs::read_to_string(installed.path.join("agents/reviewer.md")).unwrap(),
             "Review changes carefully."
         );
+        assert_eq!(
+            installed.source,
+            Some(ExtensionSource { url: source_url.clone(), commit: commit.clone() })
+        );
+        assert_eq!(list_installed(&store).unwrap()[0].source, installed.source);
+        let report = inspect_installed(&store, "review-kit").unwrap();
+        assert!(report.contains(&format!("source: {source_url}")));
+        assert!(report.contains(&format!("commit: {commit}")));
         assert!(!installed.enabled);
         assert!(
             install_git(&source_url, &commit, &store).unwrap_err().contains("already installed")
@@ -1925,11 +2071,40 @@ destinations = [{ host = "notify.example.test", port = 443 }]
                 .unwrap_err()
                 .contains("full")
         );
+        remove_installed(&store, "review-kit").unwrap();
+        assert!(!source_record_path(&store, "review-kit").exists());
+    }
+
+    #[test]
+    fn source_record_rejects_symlinks_and_malformed_metadata() {
+        let root = tempfile::tempdir().unwrap();
+        let store = root.path().join("extensions");
+        let directory = store.join(".sources");
+        fs::create_dir_all(&directory).unwrap();
+        fs::write(directory.join("review-kit.toml"), "version = 9\n").unwrap();
+        assert!(
+            read_source_record(&store, "review-kit")
+                .unwrap_err()
+                .contains("invalid extension source record")
+        );
+
+        fs::remove_file(directory.join("review-kit.toml")).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(root.path().join("missing"), directory.join("review-kit.toml"))
+            .unwrap();
+        #[cfg(windows)]
+        fs::create_dir(directory.join("review-kit.toml")).unwrap();
+        assert!(
+            read_source_record(&store, "review-kit")
+                .unwrap_err()
+                .contains("invalid extension source record")
+        );
     }
 
     #[test]
     fn git_extension_source_rejects_embedded_passwords_and_unsupported_protocols() {
         assert!(validate_git_source("https://user:secret@example.com/repo.git").is_err());
+        assert!(validate_git_source("git@example.com:repo\u{1b}[31m.git").is_err());
         assert!(validate_git_source("ext::sh -c echo").is_err());
         assert!(validate_git_source("ssh://git@example.com/repo.git").is_ok());
     }
