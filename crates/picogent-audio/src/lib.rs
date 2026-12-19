@@ -5,7 +5,9 @@ use std::sync::Arc;
 
 mod device;
 
-pub use device::{AudioCapture, AudioPlayback};
+pub use device::{
+    AudioCapture, AudioDeviceProbe, AudioDeviceStatus, AudioPlayback, probe_default_devices,
+};
 
 /// Audio samples normalized to mono, 32-bit floating point values in `[-1, 1]`.
 #[derive(Clone, Debug, PartialEq)]

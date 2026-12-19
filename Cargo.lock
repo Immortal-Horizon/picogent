@@ -5196,6 +5196,7 @@ dependencies = [
  "neurust-store",
  "neurust-tools",
  "picogent-acp",
+ "picogent-audio",
  "picogent-browser",
  "picogent-client",
  "picogent-engine",

@@ -242,7 +242,11 @@ pub fn dispatch(args: Cli) -> Result<(), String> {
                 .pointer("/extensions/picogent/voice")
                 .cloned()
                 .unwrap_or(serde_json::Value::Null);
-            let report = voice_models::status_report(&voice, cfg!(feature = "voice-sherpa"));
+            let mut report = voice_models::status_report(&voice, cfg!(feature = "voice-sherpa"));
+            voice_models::add_audio_device_probe(
+                &mut report,
+                &picogent_audio::probe_default_devices(),
+            );
             match format {
                 cli::VoiceStatusFormat::Json => println!(
                     "{}",

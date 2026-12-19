@@ -11,6 +11,62 @@ use std::time::{Duration, Instant};
 const CAPTURE_CHUNKS: usize = 48;
 const MAX_RECORDING_SECONDS: u64 = 60;
 
+/// Read-only information about the default input or output device.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AudioDeviceStatus {
+    pub available: bool,
+    pub sample_rate: Option<u32>,
+    pub channels: Option<u16>,
+    pub error: Option<String>,
+}
+
+/// Default microphone and speaker capability probe.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AudioDeviceProbe {
+    pub input: AudioDeviceStatus,
+    pub output: AudioDeviceStatus,
+}
+
+/// Checks default device presence and its default format without starting a stream.
+#[must_use]
+pub fn probe_default_devices() -> AudioDeviceProbe {
+    let host = cpal::default_host();
+    AudioDeviceProbe {
+        input: probe_device(host.default_input_device(), true),
+        output: probe_device(host.default_output_device(), false),
+    }
+}
+
+fn probe_device(device: Option<cpal::Device>, input: bool) -> AudioDeviceStatus {
+    let Some(device) = device else {
+        return AudioDeviceStatus {
+            available: false,
+            sample_rate: None,
+            channels: None,
+            error: Some(if input {
+                "no default microphone device is available".into()
+            } else {
+                "no default speaker device is available".into()
+            }),
+        };
+    };
+    let config = if input { device.default_input_config() } else { device.default_output_config() };
+    match config {
+        Ok(config) => AudioDeviceStatus {
+            available: true,
+            sample_rate: Some(config.sample_rate()),
+            channels: Some(config.channels()),
+            error: None,
+        },
+        Err(error) => AudioDeviceStatus {
+            available: false,
+            sample_rate: None,
+            channels: None,
+            error: Some(error.to_string()),
+        },
+    }
+}
+
 /// An active microphone capture. Drain it regularly while recording to avoid
 /// overflowing the bounded callback queue.
 pub struct AudioCapture {

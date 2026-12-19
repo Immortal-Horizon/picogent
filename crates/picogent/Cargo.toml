@@ -32,6 +32,7 @@ picogent-client.workspace = true
 picogent-tui.workspace = true
 picogent-browser = { workspace = true, features = ["servo-engine"] }
 picogent-acp.workspace = true
+picogent-audio.workspace = true
 serde_json.workspace = true
 serde.workspace = true
 reqwest.workspace = true

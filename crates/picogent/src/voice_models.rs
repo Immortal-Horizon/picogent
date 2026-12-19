@@ -111,6 +111,25 @@ pub fn status_report(voice: &serde_json::Value, backend_available: bool) -> serd
     })
 }
 
+pub fn add_audio_device_probe(
+    report: &mut serde_json::Value,
+    probe: &picogent_audio::AudioDeviceProbe,
+) {
+    let to_json = |device: &picogent_audio::AudioDeviceStatus| {
+        serde_json::json!({
+            "available": device.available,
+            "sample_rate": device.sample_rate,
+            "channels": device.channels,
+            "error": device.error,
+        })
+    };
+    report["audio_devices"] = serde_json::json!({
+        "input": to_json(&probe.input),
+        "output": to_json(&probe.output),
+        "probe_scope": "default device presence and format; no stream started",
+    });
+}
+
 fn model_group(
     voice: &serde_json::Value,
     group: &str,
@@ -230,6 +249,29 @@ pub fn status_text(report: &serde_json::Value) -> String {
             }
         }
     }
+    if let Some(devices) = report.get("audio_devices") {
+        for (label, key) in [("Default microphone", "input"), ("Default speaker", "output")] {
+            let device = devices.get(key).unwrap_or(&serde_json::Value::Null);
+            let available =
+                device.get("available").and_then(serde_json::Value::as_bool) == Some(true);
+            let format = device
+                .get("sample_rate")
+                .and_then(serde_json::Value::as_u64)
+                .zip(device.get("channels").and_then(serde_json::Value::as_u64))
+                .map(|(rate, channels)| {
+                    let label = if channels == 1 { "channel" } else { "channels" };
+                    format!(" ({rate} Hz, {channels} {label})")
+                })
+                .unwrap_or_default();
+            output.push_str(&format!(
+                "{label}: {}{format}\n",
+                if available { "available" } else { "unavailable" }
+            ));
+        }
+        output.push_str("Audio probe does not start streams; model inference is not tested.\n");
+    } else {
+        output.push_str("No audio device probe was run; model inference is not tested.\n");
+    }
     if !available {
         output.push_str("Rebuild with `--features voice-sherpa` to enable local inference.\n");
     }
@@ -239,7 +281,7 @@ pub fn status_text(report: &serde_json::Value) -> String {
     }) {
         output.push_str("Use `picogent voice models` to review curated downloads, or `picogent voice setup` to register manual model paths.\n");
     }
-    output.push_str("Model files are not loaded by this check; microphone and speaker devices are not tested.\n");
+    output.push_str("Model files are not loaded by this check.\n");
     output
 }
 
@@ -769,7 +811,38 @@ mod tests {
         let text = status_text(&report);
         assert!(text.contains("--features voice-sherpa"));
         assert!(text.contains("picogent voice setup"));
-        assert!(text.contains("microphone and speaker devices are not tested"));
+        assert!(text.contains("No audio device probe was run"));
+    }
+
+    #[test]
+    fn voice_status_shows_default_audio_device_capabilities_without_claiming_a_stream_test() {
+        let mut report = status_report(&serde_json::Value::Null, true);
+        add_audio_device_probe(
+            &mut report,
+            &picogent_audio::AudioDeviceProbe {
+                input: picogent_audio::AudioDeviceStatus {
+                    available: true,
+                    sample_rate: Some(48_000),
+                    channels: Some(1),
+                    error: None,
+                },
+                output: picogent_audio::AudioDeviceStatus {
+                    available: false,
+                    sample_rate: None,
+                    channels: None,
+                    error: Some("no default speaker device is available".into()),
+                },
+            },
+        );
+        let text = status_text(&report);
+        assert!(text.contains("Default microphone: available (48000 Hz, 1 channel)"));
+        assert!(text.contains("Default speaker: unavailable"));
+        assert!(text.contains("Audio probe does not start streams"));
+        assert_eq!(report["audio_devices"]["input"]["sample_rate"], 48_000);
+        assert_eq!(
+            report["audio_devices"]["output"]["error"],
+            "no default speaker device is available"
+        );
     }
 
     #[test]
