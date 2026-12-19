@@ -433,6 +433,54 @@ async fn a_batch_runs_independent_subagents_concurrently() {
     assert!(result.contains("documentation findings"), "second child result missing: {result}");
 }
 
+/// A workflow runs independent prerequisites together, then passes their
+/// reports into the dependent agent's actual provider request.
+#[tokio::test]
+async fn a_workflow_runs_dependencies_before_the_coordinator_stage() {
+    let dir = tempfile::tempdir().unwrap();
+    let mock = Mock::start_with_parallel_children(|_, index| match index {
+        0 => with_tool_call(
+            "task",
+            &json!({
+                "workflow": [
+                    {"id": "code", "description": "inspect code", "prompt": "inspect code"},
+                    {"id": "tests", "description": "inspect tests", "prompt": "inspect tests"},
+                    {"id": "synthesize", "description": "synthesize findings", "prompt": "combine the reports", "depends_on": ["code", "tests"]}
+                ]
+            }),
+        ),
+        1 => with_text("CODE_REPORT_SENTINEL"),
+        2 => with_text("TEST_REPORT_SENTINEL"),
+        3 => with_text("combined workflow result"),
+        _ => with_text("parent received workflow result"),
+    })
+    .await;
+
+    let (manager, bus, store) = manager(config_for(&mock.url), dir.path());
+    let parent = manager.create(CreateOptions::default()).await.unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        turn(&manager, &bus, &parent.id, "coordinate the review"),
+    )
+    .await
+    .expect("workflow stages should complete");
+
+    assert_eq!(mock.count(), 5, "parent, two prerequisites, coordinator, parent follow-up");
+    let coordinator_request = serde_json::to_string(&mock.request(3)["messages"]).unwrap();
+    assert!(coordinator_request.contains("CODE_REPORT_SENTINEL"));
+    assert!(coordinator_request.contains("TEST_REPORT_SENTINEL"));
+
+    let children = store.children_of(&parent.id).unwrap();
+    assert_eq!(children.len(), 3);
+    let output = tool_outputs(&store, &parent.id)
+        .into_iter()
+        .find(|(name, _, _)| name == "task")
+        .expect("parent did not record workflow output");
+    let result = output.1.expect("workflow task failed");
+    assert!(result.contains("synthesize findings [completed]"));
+    assert!(result.contains("combined workflow result"));
+}
+
 /// A subagent's spend is real spend and has to be attributed to the child, not
 /// folded into the parent. Otherwise a report of "what did this session cost"
 /// would be quietly wrong for exactly the sessions that delegate the most.
@@ -523,11 +571,17 @@ async fn the_offered_task_schema_supports_single_and_parallel_tasks() {
     let schema = &task["input_schema"];
     assert_eq!(schema["oneOf"][0]["required"], json!(["description", "prompt"]));
     assert_eq!(schema["oneOf"][1]["required"], json!(["tasks"]));
+    assert_eq!(schema["oneOf"][2]["required"], json!(["workflow"]));
     assert_eq!(schema["properties"]["tasks"]["minItems"], 2);
     assert_eq!(schema["properties"]["tasks"]["maxItems"], 8);
     assert_eq!(
         schema["properties"]["tasks"]["items"]["required"],
         json!(["description", "prompt"])
+    );
+    assert_eq!(schema["properties"]["workflow"]["maxItems"], 8);
+    assert_eq!(
+        schema["properties"]["workflow"]["items"]["required"],
+        json!(["id", "description", "prompt"])
     );
 }
 
