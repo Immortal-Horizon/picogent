@@ -490,13 +490,18 @@ fn directory_listing(root: &Path, directory: &Path) -> Result<String, String> {
     }
     let listing =
         if files.is_empty() { "(no visible files)".to_string() } else { files.join("\n") };
-    if listing.len() > MAX_DIRECTORY_LISTING_BYTES {
+    let file_word = if files.len() == 1 { "file" } else { "files" };
+    let output = format!(
+        "{} {file_word} visible after Git and Picogent ignore rules:\n{listing}",
+        files.len()
+    );
+    if output.len() > MAX_DIRECTORY_LISTING_BYTES {
         return Err(format!(
             "directory listing exceeds {} KiB; attach a narrower directory",
             MAX_DIRECTORY_LISTING_BYTES / 1024
         ));
     }
-    Ok(listing)
+    Ok(output)
 }
 
 fn parse_line_range(reference: &str) -> Result<FileReference<'_>, String> {
@@ -839,10 +844,19 @@ mod tests {
 
         assert_eq!(names, vec!["src"]);
         assert_eq!(attachments.len(), 1);
-        assert_eq!(attachments[0].data, "src/lib.rs");
+        assert_eq!(
+            attachments[0].data,
+            "1 file visible after Git and Picogent ignore rules:\nsrc/lib.rs"
+        );
         assert!(!attachments[0].data.contains("local.tmp"));
         assert!(!attachments[0].data.contains("private.txt"));
         assert!(!attachments[0].data.contains("secret.txt"));
+
+        let preview = preview_mentions("Review @{src}", workspace.path(), &[])
+            .expect("preview directory context");
+        assert!(preview.contains("1 file visible after Git and Picogent ignore rules"));
+        assert!(preview.contains("src/lib.rs"));
+        assert!(!preview.contains("private.txt"));
     }
 
     #[test]

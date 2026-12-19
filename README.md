@@ -848,9 +848,11 @@ text range with `@{path#L10-L20}`; ranges are one-based, inclusive, and limited
 to 200 lines. Attach a directory with `@{path/}` to include an ignore-aware file
 listing (up to 500 files and 64 KiB). Git ignore rules and `.picogentignore`
 patterns control which paths appear in file selection and directory listings;
-they do not restrict what tools can access. The model can then read selected
-files with its normal tools. The TUI also accepts image files and clipboard
-images when the selected model supports image input.
+`/context preview` labels a directory listing with its visible file count and
+the applied ignore rules. Ignore patterns do not restrict what tools can
+access. The model can then read selected files with its normal tools. The TUI
+also accepts image files and clipboard images when the selected model supports
+image input.
 
 ### Slash commands
 
