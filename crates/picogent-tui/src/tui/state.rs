@@ -2481,7 +2481,7 @@ mod task_run_link_tests {
 
 #[cfg(test)]
 mod coding_task_detail_tests {
-    use super::{coding_task_detail, coding_task_list_text};
+    use super::{coding_task_detail, coding_task_graph_text, coding_task_list_text};
     use picogent_client::coding_tasks::{Task, TaskList, TaskRun, TaskRunOutcome};
 
     #[test]
@@ -2594,6 +2594,83 @@ mod coding_task_detail_tests {
         assert!(text.contains("#1 · ready · inspect [31mparser[0m"));
         assert!(!text.contains('\u{1b}'));
         assert!(!text.contains("inspect\n[31m"));
+    }
+
+    #[test]
+    fn task_graph_groups_parallel_work_and_places_dependents_in_later_stages() {
+        let tasks = TaskList {
+            next_id: 4,
+            tasks: vec![
+                Task {
+                    id: 1,
+                    text: "inspect source".into(),
+                    complete: false,
+                    depends_on: vec![],
+                    last_run: None,
+                },
+                Task {
+                    id: 2,
+                    text: "write tests".into(),
+                    complete: false,
+                    depends_on: vec![1],
+                    last_run: None,
+                },
+                Task {
+                    id: 3,
+                    text: "review docs".into(),
+                    complete: false,
+                    depends_on: vec![],
+                    last_run: None,
+                },
+            ],
+        };
+
+        let graph = coding_task_graph_text(&tasks);
+
+        assert!(graph.contains(
+            "Stage 1 · 2 parallel\n  #1 [ready] inspect source\n  #3 [ready] review docs"
+        ));
+        assert!(graph.contains("Stage 2 · 1 parallel\n  #2 [blocked by #1] write tests\n    ← #1"));
+    }
+
+    #[test]
+    fn task_graph_reports_cycles_and_bounds_large_output() {
+        let cycle = TaskList {
+            next_id: 3,
+            tasks: vec![
+                Task {
+                    id: 1,
+                    text: "first".into(),
+                    complete: false,
+                    depends_on: vec![2],
+                    last_run: None,
+                },
+                Task {
+                    id: 2,
+                    text: "second".into(),
+                    complete: false,
+                    depends_on: vec![1],
+                    last_run: None,
+                },
+            ],
+        };
+        assert!(coding_task_graph_text(&cycle).contains("dependency cycle"));
+
+        let large = TaskList {
+            next_id: 201,
+            tasks: (1..=200)
+                .map(|id| Task {
+                    id,
+                    text: "x".repeat(500),
+                    complete: false,
+                    depends_on: vec![],
+                    last_run: None,
+                })
+                .collect(),
+        };
+        let graph = coding_task_graph_text(&large);
+        assert!(graph.len() <= 16 * 1024 + 64);
+        assert!(graph.ends_with("[graph truncated at 16 KiB]"));
     }
 }
 
@@ -4546,6 +4623,10 @@ impl App {
             self.push_row(Row::Notice { text: coding_task_detail(task, &tasks) });
             return;
         }
+        if action == "graph" {
+            self.push_row(Row::Notice { text: coding_task_graph_text(&tasks) });
+            return;
+        }
         let result = match action {
             "" | "list" => Ok(None),
             "add" => {
@@ -4593,7 +4674,7 @@ impl App {
             },
             _ => {
                 self.push_row(Row::Notice {
-                    text: "usage: /tasks [list|show|add|run|done|reopen|remove]".into(),
+                    text: "usage: /tasks [list|graph|show|add|run|done|reopen|remove]".into(),
                 });
                 return;
             }
@@ -10209,6 +10290,80 @@ fn coding_task_list_text(tasks: &picogent_client::coding_tasks::TaskList) -> Str
     } else {
         format!("session tasks · {} item(s) · {summary}\n{lines}", tasks.tasks.len())
     }
+}
+
+fn coding_task_graph_text(tasks: &picogent_client::coding_tasks::TaskList) -> String {
+    const MAX_GRAPH_BYTES: usize = 16 * 1024;
+    if tasks.tasks.is_empty() {
+        return "session task graph · no items".to_owned();
+    }
+
+    let mut remaining =
+        tasks.tasks.iter().map(|task| task.id).collect::<std::collections::HashSet<_>>();
+    let mut stages = Vec::<Vec<&picogent_client::coding_tasks::Task>>::new();
+    while !remaining.is_empty() {
+        let ready = tasks
+            .tasks
+            .iter()
+            .filter(|task| {
+                remaining.contains(&task.id)
+                    && task.depends_on.iter().all(|dependency| !remaining.contains(dependency))
+            })
+            .collect::<Vec<_>>();
+        if ready.is_empty() {
+            let cycle = remaining.iter().map(|id| format!("#{id}")).collect::<Vec<_>>().join(", ");
+            return format!("cannot render task graph · dependency cycle among {cycle}");
+        }
+        for task in &ready {
+            remaining.remove(&task.id);
+        }
+        stages.push(ready);
+    }
+
+    let mut output = format!("session task graph · {} item(s)", tasks.tasks.len());
+    let mut truncated = false;
+    for (index, stage) in stages.iter().enumerate() {
+        let heading = format!("\n\nStage {} · {} parallel", index + 1, stage.len());
+        if output.len().saturating_add(heading.len()) > MAX_GRAPH_BYTES {
+            truncated = true;
+            break;
+        }
+        output.push_str(&heading);
+        for task in stage {
+            let line = format!(
+                "\n  #{} [{}] {}",
+                task.id,
+                coding_task_state(task, tasks),
+                single_line_detail(&task.text, 180)
+            );
+            if output.len().saturating_add(line.len()) > MAX_GRAPH_BYTES {
+                truncated = true;
+                break;
+            }
+            output.push_str(&line);
+            if !task.depends_on.is_empty() {
+                let edges = task
+                    .depends_on
+                    .iter()
+                    .map(|id| format!("#{id}"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let edge_line = format!("\n    ← {edges}");
+                if output.len().saturating_add(edge_line.len()) > MAX_GRAPH_BYTES {
+                    truncated = true;
+                    break;
+                }
+                output.push_str(&edge_line);
+            }
+        }
+        if truncated {
+            break;
+        }
+    }
+    if truncated {
+        output.push_str("\n\n[graph truncated at 16 KiB]");
+    }
+    output
 }
 
 fn coding_task_run_outcome(outcome: picogent_client::coding_tasks::TaskRunOutcome) -> &'static str {
