@@ -549,7 +549,7 @@ fn the_diff_view_takes_keys_without_typing() {
             }],
         },
     ];
-    app.show_review();
+    app.show_review(&harness.runtime, harness.tokio.handle());
     app.open_review_diff();
     typed(&harness, &mut app, 'q');
     assert_eq!(app.composer, "", "a keystroke reached the composer behind the diff");
