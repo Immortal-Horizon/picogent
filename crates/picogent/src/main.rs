@@ -193,7 +193,20 @@ fn main() {
 
     init_tracing();
 
-    match picogent::dispatch(Cli::parse()) {
+    let parser = std::thread::Builder::new()
+        .name("picogent-cli-parse".into())
+        .stack_size(8 * 1024 * 1024)
+        .spawn(Cli::parse)
+        .unwrap_or_else(|error| {
+            eprintln!("picogent: cannot start CLI parser: {error}");
+            std::process::exit(1);
+        });
+    let cli = parser.join().unwrap_or_else(|_| {
+        eprintln!("picogent: CLI parser thread failed");
+        std::process::exit(1);
+    });
+
+    match picogent::dispatch(cli) {
         Ok(()) => {}
         Err(message) => {
             eprintln!("picogent: {message}");
