@@ -881,6 +881,7 @@ image input.
 | `/implement` | Approve the saved plan and send its incomplete steps to the implementation agent. |
 | `/tasks` | List this session's persistent coding tasks. |
 | `/tasks graph` | Show the dependency graph as parallel stages and prerequisite links. |
+| `/tasks review <id>` | Start the read-only review agent for a successfully run task. |
 | `/tasks add <text>` | Add a task; use `--depends ID,ID` to record prerequisites. |
 | `/tasks run <id>` | Send the selected task to the current agent and link its transcript messages to the task. |
 | `/tasks done <id>` / `/tasks reopen <id>` | Change a task's completion state while respecting prerequisites. |
