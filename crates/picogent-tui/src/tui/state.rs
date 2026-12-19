@@ -279,6 +279,27 @@ fn single_line_detail(text: &str, max_chars: usize) -> String {
     bounded_tool_detail(text).replace(['\r', '\n', '\t'], " ").chars().take(max_chars).collect()
 }
 
+fn delegation_progress_notice(kind: &str, data: &serde_json::Value) -> String {
+    let description =
+        data.get("description").and_then(serde_json::Value::as_str).unwrap_or("delegated task");
+    let child = data
+        .get("child_session_id")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("unknown session");
+    let agent = data.get("agent").and_then(serde_json::Value::as_str).unwrap_or("unknown agent");
+    let phase = if kind == neurust::bus::kind::SESSION_DELEGATION_FINISHED {
+        data.get("outcome").and_then(serde_json::Value::as_str).unwrap_or("finished")
+    } else {
+        "started"
+    };
+    format!(
+        "delegation {phase} · {} · {} · {}",
+        single_line_detail(description, 120),
+        single_line_detail(agent, 48),
+        single_line_detail(child, 80),
+    )
+}
+
 fn search_results_text(hits: &[crate::daemon::SessionSearchHit]) -> String {
     let mut text = format!("{} session message match(es):", hits.len());
     for hit in hits.iter().take(20) {
@@ -3870,6 +3891,11 @@ impl App {
                     picogent_client::coding_tasks::TaskRunOutcome::Interrupted,
                 );
                 self.finish(runtime, "interrupted", false);
+            }
+            kind::SESSION_DELEGATION_STARTED | kind::SESSION_DELEGATION_FINISHED => {
+                self.push_row(Row::Notice {
+                    text: delegation_progress_notice(&event.kind, &event.data),
+                });
             }
             _ => {}
         }
@@ -10563,5 +10589,29 @@ mod voice_speech_tests {
                 bypass,
             ));
         }
+    }
+}
+
+#[cfg(test)]
+mod delegation_progress_tests {
+    use super::delegation_progress_notice;
+
+    #[test]
+    fn delegation_lifecycle_events_produce_visible_progress_notices() {
+        let data = serde_json::json!({
+            "child_session_id": "ses_child",
+            "description": "inspect tests",
+            "agent": "review",
+        });
+        assert_eq!(
+            delegation_progress_notice(neurust::bus::kind::SESSION_DELEGATION_STARTED, &data),
+            "delegation started · inspect tests · review · ses_child"
+        );
+        let mut completed = data;
+        completed["outcome"] = serde_json::Value::String("succeeded".into());
+        assert_eq!(
+            delegation_progress_notice(neurust::bus::kind::SESSION_DELEGATION_FINISHED, &completed),
+            "delegation succeeded · inspect tests · review · ses_child"
+        );
     }
 }

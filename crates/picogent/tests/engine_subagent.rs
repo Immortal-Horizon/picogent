@@ -313,6 +313,18 @@ async fn a_subagent_runs_and_its_answer_reaches_the_parent() {
     assert_eq!(child.forked_from, None, "a subagent is not a fork");
     assert_eq!(child.title.as_deref(), Some("find the failing test"));
 
+    let lifecycle = manager.replay(&parent.id, 0).unwrap().events;
+    let started = lifecycle
+        .iter()
+        .find(|event| event.kind == neurust::bus::kind::SESSION_DELEGATION_STARTED)
+        .expect("parent did not receive a durable delegation-start event");
+    let finished = lifecycle
+        .iter()
+        .find(|event| event.kind == neurust::bus::kind::SESSION_DELEGATION_FINISHED)
+        .expect("parent did not receive a durable delegation-finished event");
+    assert_eq!(started.payload.parse::<Value>().unwrap()["child_session_id"], child.id);
+    assert_eq!(finished.payload.parse::<Value>().unwrap()["outcome"], "succeeded");
+
     // The child answered, and the answer is in the child's transcript.
     let child_text: String = store
         .transcript(&child.id, None, 50)
@@ -382,6 +394,21 @@ async fn a_batch_runs_independent_subagents_concurrently() {
     assert_eq!(mock.count(), 4, "parent, two children, then parent follow-up");
     let children = store.children_of(&parent.id).unwrap();
     assert_eq!(children.len(), 2);
+    let lifecycle = manager.replay(&parent.id, 0).unwrap().events;
+    assert_eq!(
+        lifecycle
+            .iter()
+            .filter(|event| event.kind == neurust::bus::kind::SESSION_DELEGATION_STARTED)
+            .count(),
+        2
+    );
+    assert_eq!(
+        lifecycle
+            .iter()
+            .filter(|event| event.kind == neurust::bus::kind::SESSION_DELEGATION_FINISHED)
+            .count(),
+        2
+    );
     let output = tool_outputs(&store, &parent.id)
         .into_iter()
         .find(|(name, _, _)| name == "task")
@@ -464,7 +491,7 @@ async fn the_task_tool_is_offered_at_the_top_level() {
 /// The schema is the contract with the model, and `description` and `prompt` are
 /// both load-bearing: one names the session, the other is the entire brief.
 #[tokio::test]
-async fn the_offered_task_schema_requires_a_description_and_a_prompt() {
+async fn the_offered_task_schema_supports_single_and_parallel_tasks() {
     let dir = tempfile::tempdir().unwrap();
     let mock = Mock::start().await;
     let (manager, bus, _store) = manager(config_for(&mock.url), dir.path());
@@ -478,7 +505,15 @@ async fn the_offered_task_schema_requires_a_description_and_a_prompt() {
         .find(|tool| tool["name"] == "task")
         .cloned()
         .expect("no task tool");
-    assert_eq!(task["input_schema"]["required"], json!(["description", "prompt"]));
+    let schema = &task["input_schema"];
+    assert_eq!(schema["oneOf"][0]["required"], json!(["description", "prompt"]));
+    assert_eq!(schema["oneOf"][1]["required"], json!(["tasks"]));
+    assert_eq!(schema["properties"]["tasks"]["minItems"], 2);
+    assert_eq!(schema["properties"]["tasks"]["maxItems"], 8);
+    assert_eq!(
+        schema["properties"]["tasks"]["items"]["required"],
+        json!(["description", "prompt"])
+    );
 }
 
 /// The guidance has to say the child cannot see this conversation. Without that
