@@ -32,5 +32,24 @@ and persist it in the calling application. Session handles also expose the
 durable coding task list, per-capability sandbox selections, and the interactive
 shell's host/port allowlist for policy-aware clients.
 
+Use `UserClient` for per-user scheduled tasks. It reads the current task
+generation and recent outcomes as typed status records; `reload_schedules`
+explicitly activates the current `tasks.toml` snapshot, matching the daemon's
+reload policy.
+
+```rust
+use picogent_client::UserClient;
+
+async fn inspect_schedules() -> Result<(), String> {
+    let user = UserClient::new();
+    let status = user.schedule_status().await?;
+    if status.reload_required {
+        let activated = user.reload_schedules().await?;
+        println!("activated generation {}", activated.generation);
+    }
+    Ok(())
+}
+```
+
 The `daemon` module also re-exports the lower-level operations for frontends
 that need less common RPCs or want to manage workspace routing themselves.

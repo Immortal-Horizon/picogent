@@ -9165,7 +9165,8 @@ pub async fn workspace_config_remove(
 }
 
 #[cfg(any(unix, windows))]
-pub async fn schedule_reload() -> Result<(), String> {
+/// Activates the current user's `tasks.toml` and returns the daemon result.
+pub async fn schedule_reload_data() -> Result<serde_json::Value, String> {
     ensure_running().await?;
     let source = read_client_task_config()?;
     let response = request(
@@ -9186,17 +9187,24 @@ pub async fn schedule_reload() -> Result<(), String> {
             .map(str::to_string)
             .unwrap_or_else(|| format!("daemon rejected schedule reload: {}", response.status)));
     }
+    Ok(response.data)
+}
+
+#[cfg(any(unix, windows))]
+pub async fn schedule_reload() -> Result<(), String> {
+    let data = schedule_reload_data().await?;
     println!(
         "activated task configuration generation {} ({} enabled tasks)",
-        response.data["generation"].as_u64().unwrap_or_default(),
-        response.data["enabled_tasks"].as_u64().unwrap_or_default()
+        data["generation"].as_u64().unwrap_or_default(),
+        data["enabled_tasks"].as_u64().unwrap_or_default()
     );
-    print_hardlink_override_warning(&response.data["hardlink_override_tasks"]);
+    print_hardlink_override_warning(&data["hardlink_override_tasks"]);
     Ok(())
 }
 
 #[cfg(any(unix, windows))]
-pub async fn schedule_status() -> Result<(), String> {
+/// Reads active scheduled-task state using the current user's config snapshot.
+pub async fn schedule_status_data() -> Result<serde_json::Value, String> {
     ensure_running().await?;
     let source = read_client_task_config()?;
     let response = request(
@@ -9212,23 +9220,29 @@ pub async fn schedule_status() -> Result<(), String> {
     if response.status != "ok" {
         return Err(format!("daemon rejected schedule status: {}", response.status));
     }
+    Ok(response.data)
+}
+
+#[cfg(any(unix, windows))]
+pub async fn schedule_status() -> Result<(), String> {
+    let data = schedule_status_data().await?;
     println!(
         "task configuration generation {} ({} enabled tasks)",
-        response.data["generation"].as_u64().unwrap_or_default(),
-        response.data["enabled_tasks"].as_u64().unwrap_or_default()
+        data["generation"].as_u64().unwrap_or_default(),
+        data["enabled_tasks"].as_u64().unwrap_or_default()
     );
-    if !response.data["verified_worker_backend_available"].as_bool().unwrap_or(false) {
-        let reason = response.data["worker_backend_error"]
+    if !data["verified_worker_backend_available"].as_bool().unwrap_or(false) {
+        let reason = data["worker_backend_error"]
             .as_str()
             .unwrap_or("required sandbox controls are unavailable");
         println!("warning: scheduled AI execution is unavailable; runs fail closed ({reason})");
     }
-    if response.data["reload_required"].as_bool().unwrap_or(false) {
+    if data["reload_required"].as_bool().unwrap_or(false) {
         println!(
             "tasks.toml has unapplied changes; run `picogent schedule reload` to activate them"
         );
     }
-    if let Some(tasks) = response.data["tasks"].as_array() {
+    if let Some(tasks) = data["tasks"].as_array() {
         for task in tasks {
             let id = task["id"].as_str().unwrap_or("<invalid task>");
             let enabled =
@@ -9249,7 +9263,7 @@ pub async fn schedule_status() -> Result<(), String> {
             }
         }
     }
-    if let Some(runs) = response.data["recent_runs"].as_array() {
+    if let Some(runs) = data["recent_runs"].as_array() {
         for run in runs {
             let task = run["task_id"].as_str().unwrap_or("<unknown>");
             let state = run["state"].as_str().unwrap_or("unknown");
@@ -9264,11 +9278,11 @@ pub async fn schedule_status() -> Result<(), String> {
             }
         }
     }
-    print_hardlink_override_warning(&response.data["hardlink_override_tasks"]);
-    if let Some(error) = response.data["candidate_error"].as_str() {
+    print_hardlink_override_warning(&data["hardlink_override_tasks"]);
+    if let Some(error) = data["candidate_error"].as_str() {
         return Err(format!("task configuration candidate: {error}"));
     }
-    if let Some(error) = response.data["last_error"].as_str() {
+    if let Some(error) = data["last_error"].as_str() {
         return Err(format!("task configuration error: {error}"));
     }
     Ok(())

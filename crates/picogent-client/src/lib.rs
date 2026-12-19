@@ -10,7 +10,11 @@ pub use picogent_engine::{
 
 mod client;
 pub use client::{ClientMode, SessionClient, ShareFormat, WorkspaceClient};
+mod scheduler;
 pub use neurust::session::PromptInput;
+pub use scheduler::{
+    ScheduleReload, ScheduleRunStatus, ScheduleStatus, ScheduleTaskStatus, UserClient,
+};
 
 /// The RPC calls and response types exposed to interactive frontends.
 pub mod daemon {
@@ -33,6 +37,9 @@ pub mod daemon {
         workspace_mcp_status, workspace_mcp_status_for_session, workspace_mcp_tool_egress_set,
         workspace_reload,
     };
+
+    #[cfg(any(unix, windows))]
+    pub use picogent_engine::daemon::{schedule_reload_data, schedule_status_data};
 }
 
 /// Frontend-only workspace state. It does not open the daemon's session store.
