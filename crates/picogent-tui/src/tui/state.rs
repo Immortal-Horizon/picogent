@@ -2308,12 +2308,12 @@ mod task_run_link_tests {
 
 #[cfg(test)]
 mod coding_task_detail_tests {
-    use super::coding_task_detail;
-    use picogent_client::coding_tasks::{Task, TaskRun, TaskRunOutcome};
+    use super::{coding_task_detail, coding_task_list_text};
+    use picogent_client::coding_tasks::{Task, TaskList, TaskRun, TaskRunOutcome};
 
     #[test]
     fn detail_includes_dependencies_and_linked_run_messages() {
-        let text = coding_task_detail(&Task {
+        let task = Task {
             id: 4,
             text: "fix parser".into(),
             complete: false,
@@ -2324,13 +2324,103 @@ mod coding_task_detail_tests {
                 user_message_id: Some("msg_user".into()),
                 assistant_message_ids: vec!["msg_a".into(), "msg_b".into()],
             }),
-        });
+        };
+        let tasks = TaskList {
+            next_id: 5,
+            tasks: vec![
+                Task {
+                    id: 1,
+                    text: "first dependency".into(),
+                    complete: true,
+                    depends_on: vec![],
+                    last_run: None,
+                },
+                Task {
+                    id: 2,
+                    text: "second dependency".into(),
+                    complete: true,
+                    depends_on: vec![],
+                    last_run: None,
+                },
+                task.clone(),
+            ],
+        };
+        let text = coding_task_detail(&task, &tasks);
 
-        assert!(text.contains("task #4 · open"));
+        assert!(text.contains("task #4 · needs review"));
         assert!(text.contains("depends on: 1, 2"));
-        assert!(text.contains("last run: NeedsReview"));
+        assert!(text.contains("last run: needs review"));
         assert!(text.contains("submission: sub_4"));
         assert!(text.contains("assistant messages: msg_a, msg_b"));
+    }
+
+    #[test]
+    fn task_list_summarizes_readiness_and_shows_dependency_state() {
+        let list = TaskList {
+            next_id: 5,
+            tasks: vec![
+                Task {
+                    id: 1,
+                    text: "inspect the parser".into(),
+                    complete: false,
+                    depends_on: vec![],
+                    last_run: None,
+                },
+                Task {
+                    id: 2,
+                    text: "update the tests".into(),
+                    complete: false,
+                    depends_on: vec![1],
+                    last_run: None,
+                },
+                Task {
+                    id: 3,
+                    text: "review the result".into(),
+                    complete: false,
+                    depends_on: vec![],
+                    last_run: Some(TaskRun {
+                        submission_id: "sub_3".into(),
+                        outcome: TaskRunOutcome::Succeeded,
+                        user_message_id: Some("msg_user".into()),
+                        assistant_message_ids: vec!["msg_assistant".into()],
+                    }),
+                },
+                Task {
+                    id: 4,
+                    text: "record follow-up".into(),
+                    complete: true,
+                    depends_on: vec![],
+                    last_run: None,
+                },
+            ],
+        };
+
+        let text = coding_task_list_text(&list);
+        assert!(text.starts_with(
+            "session tasks · 4 item(s) · 1 ready · 1 blocked · 1 needs review · 1 complete"
+        ));
+        assert!(text.contains("#1 · ready · inspect the parser"));
+        assert!(text.contains("#2 · blocked by #1 · update the tests\n    depends on: #1 open"));
+        assert!(text.contains("#3 · review result · review the result\n    last run: succeeded · 1 result message(s) · /tasks show 3"));
+        assert!(text.contains("#4 · complete · record follow-up"));
+    }
+
+    #[test]
+    fn task_list_keeps_model_supplied_task_text_on_one_safe_line() {
+        let list = TaskList {
+            next_id: 2,
+            tasks: vec![Task {
+                id: 1,
+                text: "inspect\n\u{1b}[31mparser\u{1b}[0m".into(),
+                complete: false,
+                depends_on: vec![],
+                last_run: None,
+            }],
+        };
+        let text = coding_task_list_text(&list);
+        assert!(text.contains("#1 · ready · inspect [31mparser[0m"));
+        assert!(!text.contains('\u{1b}'));
+        assert!(!text.contains("inspect\n[31m"));
     }
 }
 
@@ -4280,7 +4370,7 @@ impl App {
                 self.push_row(Row::Notice { text: format!("task {id} does not exist") });
                 return;
             };
-            self.push_row(Row::Notice { text: coding_task_detail(task) });
+            self.push_row(Row::Notice { text: coding_task_detail(task, &tasks) });
             return;
         }
         let result = match action {
@@ -4355,35 +4445,7 @@ impl App {
                         text: "no session tasks · use /tasks add <text>".into(),
                     });
                 } else {
-                    let lines = tasks
-                        .tasks
-                        .iter()
-                        .map(|task| {
-                            let marker = if task.complete { "x" } else { " " };
-                            let dependencies = if task.depends_on.is_empty() {
-                                String::new()
-                            } else {
-                                format!(
-                                    " · depends on {}",
-                                    task.depends_on
-                                        .iter()
-                                        .map(u64::to_string)
-                                        .collect::<Vec<_>>()
-                                        .join(", ")
-                                )
-                            };
-                            let last_run = task.last_run.as_ref().map_or_else(String::new, |run| {
-                                let messages = run.assistant_message_ids.join(", ");
-                                let user_message = run.user_message_id.as_deref().unwrap_or("pending");
-                                format!(" · last run: {:?} · user: {user_message} · result messages: {messages}", run.outcome)
-                            });
-                            format!("  [{}] #{} {}{}{}", marker, task.id, task.text, dependencies, last_run)
-                        })
-                        .collect::<Vec<_>>()
-                        .join("\n");
-                    self.push_row(Row::Notice {
-                        text: format!("session tasks · {} item(s)\n{lines}", tasks.tasks.len()),
-                    });
+                    self.push_row(Row::Notice { text: coding_task_list_text(&tasks) });
                 }
             }
             Err(error) => {
@@ -9697,15 +9759,132 @@ fn coding_task_prompt(id: u64, text: &str) -> String {
     )
 }
 
-fn coding_task_detail(task: &picogent_client::coding_tasks::Task) -> String {
-    let status = if task.complete { "complete" } else { "open" };
+fn coding_task_state(
+    task: &picogent_client::coding_tasks::Task,
+    tasks: &picogent_client::coding_tasks::TaskList,
+) -> String {
+    use picogent_client::coding_tasks::TaskRunOutcome;
+
+    if let Some(run) = &task.last_run {
+        match run.outcome {
+            TaskRunOutcome::Queued => return "queued".into(),
+            TaskRunOutcome::Running => return "running".into(),
+            TaskRunOutcome::NeedsReview => return "needs review".into(),
+            TaskRunOutcome::Failed => return "failed".into(),
+            TaskRunOutcome::Interrupted => return "interrupted".into(),
+            TaskRunOutcome::Succeeded if !task.complete => return "review result".into(),
+            TaskRunOutcome::Succeeded => {}
+        }
+    }
+    if task.complete {
+        return "complete".into();
+    }
+    let blocked = task
+        .depends_on
+        .iter()
+        .filter(|dependency| {
+            tasks
+                .tasks
+                .iter()
+                .find(|candidate| candidate.id == **dependency)
+                .is_none_or(|candidate| !candidate.complete)
+        })
+        .map(|dependency| format!("#{dependency}"))
+        .collect::<Vec<_>>();
+    if blocked.is_empty() { "ready".into() } else { format!("blocked by {}", blocked.join(", ")) }
+}
+
+fn coding_task_list_text(tasks: &picogent_client::coding_tasks::TaskList) -> String {
+    let states = tasks.tasks.iter().map(|task| coding_task_state(task, tasks)).collect::<Vec<_>>();
+    let counts = [
+        ("ready", states.iter().filter(|state| state.as_str() == "ready").count()),
+        ("blocked", states.iter().filter(|state| state.starts_with("blocked by ")).count()),
+        ("running", states.iter().filter(|state| state.as_str() == "running").count()),
+        ("queued", states.iter().filter(|state| state.as_str() == "queued").count()),
+        (
+            "needs review",
+            states
+                .iter()
+                .filter(|state| matches!(state.as_str(), "needs review" | "review result"))
+                .count(),
+        ),
+        ("failed", states.iter().filter(|state| state.as_str() == "failed").count()),
+        ("interrupted", states.iter().filter(|state| state.as_str() == "interrupted").count()),
+        ("complete", states.iter().filter(|state| state.as_str() == "complete").count()),
+    ];
+    let summary = counts
+        .iter()
+        .filter(|(_, count)| *count > 0)
+        .map(|(label, count)| format!("{count} {label}"))
+        .collect::<Vec<_>>()
+        .join(" · ");
+    let lines = tasks
+        .tasks
+        .iter()
+        .map(|task| {
+            let text = single_line_detail(&task.text, 500);
+            let mut line =
+                format!("  #{} · {} · {}", task.id, coding_task_state(task, tasks), text);
+            if !task.depends_on.is_empty() {
+                let dependencies = task
+                    .depends_on
+                    .iter()
+                    .map(|dependency| {
+                        let complete = tasks
+                            .tasks
+                            .iter()
+                            .find(|candidate| candidate.id == *dependency)
+                            .is_some_and(|candidate| candidate.complete);
+                        format!("#{dependency} {}", if complete { "done" } else { "open" })
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let _ = write!(line, "\n    depends on: {dependencies}");
+            }
+            if let Some(run) = &task.last_run {
+                let result_count = run.assistant_message_ids.len();
+                let _ = write!(
+                    line,
+                    "\n    last run: {} · {result_count} result message(s) · /tasks show {}",
+                    coding_task_run_outcome(run.outcome),
+                    task.id
+                );
+            }
+            line
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    if summary.is_empty() {
+        "session tasks · no items\nuse /tasks add <text>".to_string()
+    } else {
+        format!("session tasks · {} item(s) · {summary}\n{lines}", tasks.tasks.len())
+    }
+}
+
+fn coding_task_run_outcome(outcome: picogent_client::coding_tasks::TaskRunOutcome) -> &'static str {
+    use picogent_client::coding_tasks::TaskRunOutcome;
+    match outcome {
+        TaskRunOutcome::Queued => "queued",
+        TaskRunOutcome::Running => "running",
+        TaskRunOutcome::Succeeded => "succeeded",
+        TaskRunOutcome::Failed => "failed",
+        TaskRunOutcome::Interrupted => "interrupted",
+        TaskRunOutcome::NeedsReview => "needs review",
+    }
+}
+
+fn coding_task_detail(
+    task: &picogent_client::coding_tasks::Task,
+    tasks: &picogent_client::coding_tasks::TaskList,
+) -> String {
+    let status = coding_task_state(task, tasks);
     let dependencies = if task.depends_on.is_empty() {
         "none".to_owned()
     } else {
         task.depends_on.iter().map(u64::to_string).collect::<Vec<_>>().join(", ")
     };
-    let mut detail =
-        format!("task #{} · {status}\n{}\ndepends on: {dependencies}", task.id, task.text);
+    let text = single_line_detail(&task.text, 500);
+    let mut detail = format!("task #{} · {status}\n{text}\ndepends on: {dependencies}", task.id);
     if let Some(run) = &task.last_run {
         let user_message = run.user_message_id.as_deref().unwrap_or("pending");
         let assistant_messages = if run.assistant_message_ids.is_empty() {
@@ -9714,8 +9893,11 @@ fn coding_task_detail(task: &picogent_client::coding_tasks::Task) -> String {
             run.assistant_message_ids.join(", ")
         };
         detail.push_str(&format!(
-            "\nlast run: {:?}\nsubmission: {}\nuser message: {}\nassistant messages: {}",
-            run.outcome, run.submission_id, user_message, assistant_messages
+            "\nlast run: {}\nsubmission: {}\nuser message: {}\nassistant messages: {}",
+            coding_task_run_outcome(run.outcome),
+            run.submission_id,
+            user_message,
+            assistant_messages
         ));
     } else {
         detail.push_str("\nlast run: none");
