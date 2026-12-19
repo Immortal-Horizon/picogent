@@ -16,6 +16,25 @@ pub enum ClientMode {
     Bypass,
 }
 
+/// Serialization format for a local session sharing artifact.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ShareFormat {
+    /// A self-contained static page with no scripts or external resources.
+    #[default]
+    Html,
+    /// A deterministic JSON payload.
+    Json,
+}
+
+impl ShareFormat {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Html => "html",
+            Self::Json => "json",
+        }
+    }
+}
+
 impl ClientMode {
     fn as_str(self) -> &'static str {
         match self {
@@ -158,6 +177,15 @@ impl SessionClient {
     /// Exports the complete transcript in `markdown` or `json` format.
     pub async fn export(&self, format: &str) -> Result<String, String> {
         crate::daemon::session_export(&self.workspace, &self.session_id, format).await
+    }
+
+    /// Builds a local HTML or JSON sharing artifact from this session.
+    ///
+    /// Redaction is best effort; callers should show the returned warning and
+    /// ask people to inspect an artifact before sending it to others.
+    pub async fn share(&self, format: ShareFormat, redact: bool) -> Result<String, String> {
+        crate::daemon::session_share(&self.workspace, &self.session_id, format.as_str(), redact)
+            .await
     }
 
     /// Renames this session and returns the daemon's updated session record.
@@ -311,7 +339,7 @@ impl SessionClient {
 
 #[cfg(test)]
 mod tests {
-    use super::{ClientMode, WorkspaceClient};
+    use super::{ClientMode, ShareFormat, WorkspaceClient};
     use std::path::Path;
 
     #[test]
@@ -326,5 +354,12 @@ mod tests {
     #[test]
     fn interactive_is_the_default_mode() {
         assert_eq!(WorkspaceClient::new("project").mode(), ClientMode::Interactive);
+    }
+
+    #[test]
+    fn share_format_defaults_to_static_html() {
+        assert_eq!(ShareFormat::default(), ShareFormat::Html);
+        assert_eq!(ShareFormat::Html.as_str(), "html");
+        assert_eq!(ShareFormat::Json.as_str(), "json");
     }
 }
