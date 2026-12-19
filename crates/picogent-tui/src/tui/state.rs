@@ -328,11 +328,8 @@ fn session_share_target(
     let mut format = "html";
     let mut no_redact = false;
     let mut tokens = argument.split_whitespace().peekable();
-    if let Some(first) = tokens.peek().copied() {
-        if first == "html" || first == "json" {
-            format = if first == "json" { "json" } else { "html" };
-            tokens.next();
-        }
+    if let Some(first) = tokens.next_if(|token| matches!(*token, "html" | "json")) {
+        format = if first == "json" { "json" } else { "html" };
     }
     let path_parts = tokens
         .filter(|token| {
