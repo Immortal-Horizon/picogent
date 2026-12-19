@@ -177,7 +177,7 @@ fn event_loop(
         }
 
         while let Ok(result) = voice_synthesis_rx.try_recv() {
-            app.finish_voice_synthesis(result);
+            app.finish_voice_synthesis(result, tokio);
             dirty = true;
         }
 
@@ -186,7 +186,7 @@ fn event_loop(
             dirty = true;
         }
 
-        dirty |= app.update_voice_playback();
+        dirty |= app.update_voice_playback(tokio);
 
         while let Ok(request) = terminal_command_rx.try_recv() {
             match run_terminal_command(terminal, runtime, &mut app, &mut follow_rx, &request)? {

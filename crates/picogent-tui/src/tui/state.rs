@@ -969,6 +969,9 @@ pub struct App {
     voice_result_tx: Option<tokio::sync::mpsc::UnboundedSender<VoiceTranscriptionResult>>,
     voice_playback: Option<picogent_audio::AudioPlayback>,
     voice_synthesis_tx: Option<tokio::sync::mpsc::UnboundedSender<VoiceSynthesisResult>>,
+    voice_synthesis_in_flight: bool,
+    voice_synthesis_generation: u64,
+    pending_voice_speech: VecDeque<String>,
     voice_transcription_in_flight: bool,
     pending_voice_utterances: VecDeque<(picogent_audio::AudioBuffer, picogent_voice::VoiceMode)>,
     vad_audio_tx: Option<tokio::sync::mpsc::Sender<picogent_audio::AudioBuffer>>,
@@ -1110,12 +1113,56 @@ pub struct VoiceTranscriptionResult {
 pub struct VoiceSynthesisResult {
     pub backends: picogent_voice::VoiceBackends,
     pub result: Result<Option<picogent_audio::AudioBuffer>, picogent_tts::TtsError>,
+    pub generation: u64,
 }
 
 pub enum VoiceVadEvent {
     SpeechActive(bool),
     Utterance(picogent_audio::AudioBuffer),
     Failed(String),
+}
+
+fn split_spoken_response(text: &str) -> Vec<String> {
+    const MAX_CHUNK_CHARS: usize = 240;
+    const MIN_SENTENCE_CHARS: usize = 100;
+
+    let mut chunks = Vec::new();
+    let mut current = String::new();
+    let mut current_chars = 0;
+    for word in text.split_whitespace() {
+        let word_chars = word.chars().count();
+        if !current.is_empty() && current_chars + 1 + word_chars > MAX_CHUNK_CHARS {
+            chunks.push(std::mem::take(&mut current));
+            current_chars = 0;
+        }
+        if current.is_empty() && word_chars > MAX_CHUNK_CHARS {
+            for character in word.chars() {
+                if current_chars == MAX_CHUNK_CHARS {
+                    chunks.push(std::mem::take(&mut current));
+                    current_chars = 0;
+                }
+                current.push(character);
+                current_chars += 1;
+            }
+            continue;
+        }
+        if !current.is_empty() {
+            current.push(' ');
+            current_chars += 1;
+        }
+        current.push_str(word);
+        current_chars += word_chars;
+        if current_chars >= MIN_SENTENCE_CHARS
+            && word.chars().last().is_some_and(|character| ".!?".contains(character))
+        {
+            chunks.push(std::mem::take(&mut current));
+            current_chars = 0;
+        }
+    }
+    if !current.is_empty() {
+        chunks.push(current);
+    }
+    chunks
 }
 
 #[cfg(feature = "voice-sherpa")]
@@ -2175,6 +2222,9 @@ impl App {
             voice_result_tx: None,
             voice_playback: None,
             voice_synthesis_tx: None,
+            voice_synthesis_in_flight: false,
+            voice_synthesis_generation: 0,
+            pending_voice_speech: VecDeque::new(),
             voice_transcription_in_flight: false,
             pending_voice_utterances: VecDeque::new(),
             vad_audio_tx: None,
@@ -2450,7 +2500,8 @@ impl App {
 
     /// Starts or finishes a push-to-talk recording and routes its transcript.
     pub fn toggle_voice_capture(&mut self, tokio: &tokio::runtime::Handle) {
-        if self.voice_playback.take().is_some() {
+        if self.voice_playback.is_some() {
+            self.cancel_voice_speech();
             if self.voice.mode == picogent_voice::VoiceMode::Full
                 && self.voice.activation == picogent_voice::ActivationMode::HandsFree
             {
@@ -2554,8 +2605,17 @@ impl App {
         }
     }
 
-    pub fn finish_voice_synthesis(&mut self, result: VoiceSynthesisResult) {
+    pub fn finish_voice_synthesis(
+        &mut self,
+        result: VoiceSynthesisResult,
+        tokio: &tokio::runtime::Handle,
+    ) {
+        self.voice_synthesis_in_flight = false;
         self.voice_backends = Some(result.backends);
+        if result.generation != self.voice_synthesis_generation {
+            self.start_next_voice_speech(tokio);
+            return;
+        }
         match result.result {
             Ok(Some(audio)) if self.voice.mode.speaks_replies() => {
                 if self.voice.activation == picogent_voice::ActivationMode::HandsFree {
@@ -2568,6 +2628,7 @@ impl App {
                         self.set_status("speaking · Ctrl+G to interrupt");
                     }
                     Err(error) => {
+                        self.pending_voice_speech.clear();
                         self.voice.phase = picogent_voice::VoicePhase::Error(error.to_string());
                         self.set_status(format!("speech playback unavailable: {error}"));
                         if self.voice.activation == picogent_voice::ActivationMode::HandsFree {
@@ -2576,7 +2637,8 @@ impl App {
                     }
                 }
             }
-            Ok(Some(_)) | Ok(None) => {
+            Ok(Some(_)) => {
+                self.pending_voice_speech.clear();
                 self.voice.phase =
                     if self.voice.activation == picogent_voice::ActivationMode::HandsFree {
                         picogent_voice::VoicePhase::Listening
@@ -2584,40 +2646,84 @@ impl App {
                         picogent_voice::VoicePhase::Idle
                     };
             }
+            Ok(None) => self.start_next_voice_speech(tokio),
             Err(error) => {
+                self.pending_voice_speech.clear();
                 self.voice.phase = picogent_voice::VoicePhase::Error(error.to_string());
                 self.set_status(format!("local speech synthesis failed: {error}"));
+                if self.voice.activation == picogent_voice::ActivationMode::HandsFree {
+                    self.start_microphone_capture();
+                }
             }
         }
     }
 
-    pub fn update_voice_playback(&mut self) -> bool {
+    pub fn update_voice_playback(&mut self, tokio: &tokio::runtime::Handle) -> bool {
         if self.voice_playback.as_ref().is_some_and(picogent_audio::AudioPlayback::is_finished) {
             self.voice_playback = None;
-            if self.voice.mode == picogent_voice::VoiceMode::Full
-                && self.voice.activation == picogent_voice::ActivationMode::HandsFree
-            {
-                self.start_microphone_capture();
-            } else {
-                self.voice.phase = picogent_voice::VoicePhase::Idle;
-            }
+            self.start_next_voice_speech(tokio);
             return true;
         }
         false
     }
 
+    fn cancel_voice_speech(&mut self) {
+        self.voice_synthesis_generation = self.voice_synthesis_generation.wrapping_add(1);
+        self.pending_voice_speech.clear();
+        self.voice_playback = None;
+    }
+
     fn start_voice_synthesis(&mut self, text: String, tokio: &tokio::runtime::Handle) {
-        let Some(backends) = self.voice_backends.take() else { return };
-        let Some(sender) = self.voice_synthesis_tx.clone() else {
-            self.voice_backends = Some(backends);
+        let chunks = split_spoken_response(&text);
+        if chunks.is_empty() {
+            return;
+        }
+        if self.voice_synthesis_in_flight || self.voice_playback.is_some() {
+            self.pending_voice_speech.extend(chunks);
+            return;
+        }
+        let mut chunks = chunks.into_iter();
+        let Some(first) = chunks.next() else { return };
+        self.pending_voice_speech.extend(chunks);
+        self.synthesize_voice_chunk(first, tokio);
+    }
+
+    fn start_next_voice_speech(&mut self, tokio: &tokio::runtime::Handle) {
+        if self.voice_playback.is_some() || self.voice_synthesis_in_flight {
+            return;
+        }
+        if let Some(chunk) = self.pending_voice_speech.pop_front() {
+            self.synthesize_voice_chunk(chunk, tokio);
+        } else if self.voice.mode == picogent_voice::VoiceMode::Full
+            && self.voice.activation == picogent_voice::ActivationMode::HandsFree
+        {
+            self.start_microphone_capture();
+        } else {
+            self.voice.phase = picogent_voice::VoicePhase::Idle;
+        }
+    }
+
+    fn synthesize_voice_chunk(&mut self, text: String, tokio: &tokio::runtime::Handle) {
+        let Some(backends) = self.voice_backends.take() else {
+            self.pending_voice_speech.clear();
+            self.voice.phase =
+                picogent_voice::VoicePhase::Error("local TTS backend is not available".into());
+            self.set_status("spoken response paused because the TTS backend is unavailable");
             return;
         };
+        let Some(sender) = self.voice_synthesis_tx.clone() else {
+            self.voice_backends = Some(backends);
+            self.pending_voice_speech.push_front(text);
+            return;
+        };
+        self.voice_synthesis_in_flight = true;
         self.voice.phase = picogent_voice::VoicePhase::Thinking;
+        let generation = self.voice_synthesis_generation;
         tokio.spawn(async move {
             let result = tokio::task::spawn_blocking(move || {
                 let mut backends = backends;
                 let result = backends.synthesize(&text);
-                VoiceSynthesisResult { backends, result }
+                VoiceSynthesisResult { backends, result, generation }
             })
             .await;
             match result {
@@ -4884,20 +4990,20 @@ impl App {
         match command.as_str() {
             "/voice" => match argument {
                 "off" => {
+                    self.cancel_voice_speech();
                     self.voice_capture = None;
-                    self.voice_playback = None;
                     self.voice.set_mode(picogent_voice::VoiceMode::Off);
                     self.set_status("voice input and spoken-response mode off");
                 }
                 "dictation" => {
+                    self.cancel_voice_speech();
                     self.voice_capture = None;
-                    self.voice_playback = None;
                     self.voice.set_mode(picogent_voice::VoiceMode::Dictation);
                     self.set_status("dictation enabled · Ctrl+G starts/stops recording; transcript stays in the composer");
                 }
                 "full" => {
+                    self.cancel_voice_speech();
                     self.voice_capture = None;
-                    self.voice_playback = None;
                     self.voice.set_mode(picogent_voice::VoiceMode::Full);
                     self.voice.activation = picogent_voice::ActivationMode::PushToTalk;
                     self.set_status("voice mode enabled · Ctrl+G starts/stops recording; replies use spoken-response style");
@@ -10100,5 +10206,33 @@ mod model_catalog_tests {
         assert!(model_catalog_matches(&provider, &model, "EXAMPLE vision"));
         assert!(model_catalog_matches(&provider, &model, "tools images reasoning"));
         assert!(!model_catalog_matches(&provider, &model, "audio"));
+    }
+}
+
+#[cfg(test)]
+mod voice_speech_tests {
+    use super::split_spoken_response;
+
+    #[test]
+    fn spoken_replies_split_on_sentences_and_stay_bounded() {
+        let first = format!("{}first sentence.", "steady words ".repeat(9));
+        let second = format!("{}second sentence.", "clear words ".repeat(9));
+        let text = format!("{first} {second}");
+        let chunks = split_spoken_response(&text);
+
+        assert_eq!(chunks.len(), 2);
+        assert!(chunks[0].ends_with("first sentence."));
+        assert!(chunks.iter().all(|chunk| chunk.chars().count() <= 240));
+        assert_eq!(chunks.join(" "), text.split_whitespace().collect::<Vec<_>>().join(" "));
+    }
+
+    #[test]
+    fn spoken_replies_split_long_words_without_exceeding_the_chunk_limit() {
+        let chunks = split_spoken_response(&"x".repeat(500));
+
+        assert_eq!(
+            chunks.iter().map(|chunk| chunk.chars().count()).collect::<Vec<_>>(),
+            [240, 240, 20]
+        );
     }
 }
