@@ -35,6 +35,7 @@ pub fn workspace_files(root: &Path) -> Vec<String> {
         .git_ignore(true)
         .git_exclude(true)
         .parents(true)
+        .add_custom_ignore_filename(".picogentignore")
         .build()
         .filter_map(Result::ok)
         .filter(|entry| entry.file_type().is_some_and(|kind| kind.is_file()))
@@ -815,8 +816,17 @@ mod tests {
         std::fs::create_dir_all(workspace.path().join("src")).expect("create src");
         std::fs::write(workspace.path().join("src/lib.rs"), "source").expect("source");
         std::fs::write(workspace.path().join("src/local.tmp"), "ignored").expect("ignored");
+        std::fs::write(workspace.path().join("src/private.txt"), "private")
+            .expect("Picogent-ignored file");
         std::fs::write(workspace.path().join(".gitignore"), "src/local.tmp\n")
             .expect("ignore file");
+        std::fs::write(workspace.path().join(".picogentignore"), "src/private.txt\n")
+            .expect("Picogent ignore file");
+
+        let visible_files = workspace_files(workspace.path());
+        assert!(visible_files.contains(&"src/lib.rs".to_owned()));
+        assert!(!visible_files.contains(&"src/local.tmp".to_owned()));
+        assert!(!visible_files.contains(&"src/private.txt".to_owned()));
 
         let (attachments, names) =
             resolve_mentions("Review @{src}", workspace.path(), &[]).expect("directory context");
@@ -825,6 +835,7 @@ mod tests {
         assert_eq!(attachments.len(), 1);
         assert_eq!(attachments[0].data, "src/lib.rs");
         assert!(!attachments[0].data.contains("local.tmp"));
+        assert!(!attachments[0].data.contains("private.txt"));
     }
 
     #[test]
