@@ -84,6 +84,20 @@ impl Mock {
     where
         F: Fn(&Value, usize) -> String + Send + Sync + 'static,
     {
+        Mock::start_with_gate(handler, None).await
+    }
+
+    async fn start_with_parallel_children<F>(handler: F) -> Mock
+    where
+        F: Fn(&Value, usize) -> String + Send + Sync + 'static,
+    {
+        Mock::start_with_gate(handler, Some(Arc::new(tokio::sync::Barrier::new(2)))).await
+    }
+
+    async fn start_with_gate<F>(handler: F, child_gate: Option<Arc<tokio::sync::Barrier>>) -> Mock
+    where
+        F: Fn(&Value, usize) -> String + Send + Sync + 'static,
+    {
         let requests = Arc::new(Mutex::new(Vec::new()));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
@@ -94,6 +108,7 @@ impl Mock {
                 let Ok((mut socket, _)) = listener.accept().await else { break };
                 let sink = Arc::clone(&sink);
                 let handler = Arc::clone(&handler);
+                let child_gate = child_gate.clone();
                 tokio::spawn(async move {
                     use tokio::io::AsyncWriteExt;
                     let Some(body) = read_request(&mut socket).await else {
@@ -105,6 +120,11 @@ impl Mock {
                         guard.push(request.clone());
                         guard.len() - 1
                     };
+                    if matches!(index, 1 | 2) {
+                        if let Some(gate) = child_gate {
+                            gate.wait().await;
+                        }
+                    }
                     let payload = handler(&request, index);
                     let response = format!(
                         "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\n\r\n{}",
@@ -327,6 +347,48 @@ async fn a_subagent_runs_and_its_answer_reaches_the_parent() {
         rendered.contains("the sandbox containment test skips without Docker"),
         "the model was never shown the subagent's answer: {rendered}"
     );
+}
+
+/// Both child turns must reach the provider before either can finish. This
+/// catches a regression where the batch API quietly becomes a serial loop.
+#[tokio::test]
+async fn a_batch_runs_independent_subagents_concurrently() {
+    let dir = tempfile::tempdir().unwrap();
+    let mock = Mock::start_with_parallel_children(|_, index| match index {
+        0 => with_tool_call(
+            "task",
+            &json!({
+                "tasks": [
+                    {"description": "inspect tests", "prompt": "inspect tests"},
+                    {"description": "inspect docs", "prompt": "inspect docs"}
+                ]
+            }),
+        ),
+        1 => with_text("test findings"),
+        2 => with_text("documentation findings"),
+        _ => with_text("combined findings"),
+    })
+    .await;
+
+    let (manager, bus, store) = manager(config_for(&mock.url), dir.path());
+    let parent = manager.create(CreateOptions::default()).await.unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        turn(&manager, &bus, &parent.id, "inspect these independently"),
+    )
+    .await
+    .expect("both delegated turns must reach the provider concurrently");
+
+    assert_eq!(mock.count(), 4, "parent, two children, then parent follow-up");
+    let children = store.children_of(&parent.id).unwrap();
+    assert_eq!(children.len(), 2);
+    let output = tool_outputs(&store, &parent.id)
+        .into_iter()
+        .find(|(name, _, _)| name == "task")
+        .expect("parent did not record the task result");
+    let result = output.1.expect("batch task failed");
+    assert!(result.contains("test findings"), "first child result missing: {result}");
+    assert!(result.contains("documentation findings"), "second child result missing: {result}");
 }
 
 /// A subagent's spend is real spend and has to be attributed to the child, not
