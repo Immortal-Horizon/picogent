@@ -120,10 +120,10 @@ impl Mock {
                         guard.push(request.clone());
                         guard.len() - 1
                     };
-                    if matches!(index, 1 | 2) {
-                        if let Some(gate) = child_gate {
-                            gate.wait().await;
-                        }
+                    if matches!(index, 1 | 2)
+                        && let Some(gate) = child_gate
+                    {
+                        gate.wait().await;
                     }
                     let payload = handler(&request, index);
                     let response = format!(
