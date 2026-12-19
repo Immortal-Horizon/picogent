@@ -3286,6 +3286,33 @@ where
                     Err(error) => ("error", serde_json::json!({"error": error})),
                 }
             }
+            "session.share" => {
+                let result = match (
+                    request.workspace.as_deref(),
+                    request.mode.as_deref(),
+                    request.session.as_deref(),
+                ) {
+                    (Some(workspace), Some(mode), Some(session_id)) => {
+                        let format = request
+                            .data
+                            .get("format")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or("html");
+                        let redact = request
+                            .data
+                            .get("redact")
+                            .and_then(serde_json::Value::as_bool)
+                            .unwrap_or(true);
+                        session_share_in_daemon(&state, workspace, mode, session_id, format, redact)
+                            .await
+                    }
+                    _ => Err("session.share requires workspace, mode, and session".to_owned()),
+                };
+                match result {
+                    Ok(content) => ("ok", serde_json::Value::String(content)),
+                    Err(error) => ("error", serde_json::json!({"error": error})),
+                }
+            }
             "session.inbox" => {
                 let result = match (
                     request.workspace.as_deref(),
@@ -4531,6 +4558,25 @@ async fn session_export_in_daemon(
     session_in_workspace(&runtime, session_id)?;
     let data = crate::commands::sessions::session_data(&runtime, session_id)?;
     crate::commands::sessions::render_export(&data, format)
+}
+
+async fn session_share_in_daemon(
+    state: &DaemonState,
+    workspace: &str,
+    mode: &str,
+    session_id: &str,
+    format: &str,
+    redact: bool,
+) -> Result<String, String> {
+    let format = match format {
+        "html" => crate::cli::ShareFormat::Html,
+        "json" => crate::cli::ShareFormat::Json,
+        _ => return Err("session share format must be `html` or `json`".to_owned()),
+    };
+    let runtime = state.runtime(workspace, mode).await?;
+    session_in_workspace(&runtime, session_id)?;
+    let data = crate::commands::sessions::session_data(&runtime, session_id)?;
+    crate::commands::sessions::render_share(&data, format, redact)
 }
 
 async fn session_inbox_in_daemon(
@@ -9682,6 +9728,29 @@ pub async fn session_export(
     data.as_str()
         .map(str::to_owned)
         .ok_or_else(|| "daemon returned an invalid session export".to_owned())
+}
+
+/// Creates a local sharing artifact from a workspace-scoped session.
+pub async fn session_share(
+    workspace: &std::path::Path,
+    id: &str,
+    format: &str,
+    redact: bool,
+) -> Result<String, String> {
+    let response = request(
+        "session.share",
+        Some(&workspace.to_string_lossy()),
+        Some("terminal"),
+        None,
+        Some(id),
+        None,
+        serde_json::json!({"format": format, "redact": redact}),
+    )
+    .await?;
+    let data = successful_data(response, "session.share")?;
+    data.as_str()
+        .map(str::to_owned)
+        .ok_or_else(|| "daemon returned an invalid session share artifact".to_owned())
 }
 
 /// Reads pending prompts for one workspace-scoped session through the daemon.

@@ -35,6 +35,7 @@ serde.workspace = true
 serde-saphyr.workspace = true
 serde_json.workspace = true
 reqwest.workspace = true
+regex.workspace = true
 sha2.workspace = true
 tempfile.workspace = true
 tar.workspace = true

@@ -170,6 +170,7 @@ accepted by every command.
 | `picogent search <TEXT>` | Search message text and tool output across this project's sessions. |
 | `picogent session <ID>` | Print one session's transcript. |
 | `picogent export <ID>` | Export a session transcript as Markdown or JSON to stdout; use `--output <PATH>` to save it. |
+| `picogent share <ID>` | Write a local HTML sharing artifact; use `--format json`, `--output <PATH>`, or `--no-redact` to change the output. |
 | `picogent replay <ID>` | Print the durable event log. |
 | `picogent fork <ID>` | Copy a session at a message boundary. |
 | `picogent revert <ID>` | Truncate a transcript from a message. |
@@ -860,6 +861,7 @@ when the selected model supports image input.
 | `/search <text>` | Search message text and tool output across workspace sessions. Open a result through `/sessions` by filtering on its session ID. |
 | `/check <command>` | Run a workspace check through the current session's shell permission and sandbox policy. |
 | `/export [markdown|json] [path]` | Export the complete current session transcript; defaults to a Markdown file in the workspace. |
+| `/share [json] [--no-redact] [path]` | Write a local HTML or JSON share artifact with best-effort secret redaction by default. Inspect it before sending; detection is not exhaustive. |
 | `/copy` | Copy the latest assistant response to the system clipboard. |
 | `/rename` | Rename this session. |
 | `/fork` | Copy this session and switch to the copy. |

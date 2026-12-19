@@ -58,6 +58,9 @@ pub async fn run(runtime: &Runtime, args: Cli) -> Result<(), String> {
         Commands::Export { id, format, output } => {
             sessions::export(runtime, &id, format, output.as_deref())
         }
+        Commands::Share { id, format, output, no_redact } => {
+            sessions::share(runtime, &id, format, output.as_deref(), !no_redact)
+        }
         Commands::Replay { id, after, format } => sessions::replay(runtime, &id, after, format),
         Commands::Fork { id, at } => ops::fork(runtime, &id, at.as_deref()).await,
         Commands::Revert { id, from } => ops::revert(runtime, &id, from.as_deref()).await,

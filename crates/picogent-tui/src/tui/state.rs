@@ -320,6 +320,40 @@ fn session_export_target(
     Ok((format, if path.is_absolute() { path } else { workspace.join(path) }))
 }
 
+fn session_share_target(
+    argument: &str,
+    session_id: &str,
+    workspace: &std::path::Path,
+) -> Result<(&'static str, std::path::PathBuf, bool), String> {
+    let mut format = "html";
+    let mut no_redact = false;
+    let mut tokens = argument.split_whitespace().peekable();
+    if let Some(first) = tokens.peek().copied() {
+        if first == "html" || first == "json" {
+            format = if first == "json" { "json" } else { "html" };
+            tokens.next();
+        }
+    }
+    let path_parts = tokens
+        .filter(|token| {
+            if *token == "--no-redact" {
+                no_redact = true;
+                false
+            } else {
+                true
+            }
+        })
+        .collect::<Vec<_>>();
+    let path_text = path_parts.join(" ");
+    let path = if path_text.is_empty() {
+        std::path::PathBuf::from(format!("session-{session_id}-share.{format}"))
+    } else {
+        std::path::PathBuf::from(path_text)
+    };
+    let path = if path.is_absolute() { path } else { workspace.join(path) };
+    Ok((format, path, no_redact))
+}
+
 fn collect_review_turns(rows: &[Row]) -> Vec<ReviewTurn> {
     use std::collections::BTreeMap;
 
@@ -1601,6 +1635,8 @@ struct CheckDiagnostic {
 pub struct ExportResult {
     pub session_id: String,
     pub output_path: std::path::PathBuf,
+    pub share: bool,
+    pub redacted: bool,
     pub result: Result<String, String>,
 }
 
@@ -2235,7 +2271,7 @@ mod coding_task_detail_tests {
 
 #[cfg(test)]
 mod session_export_target_tests {
-    use super::session_export_target;
+    use super::{session_export_target, session_share_target};
     use std::path::Path;
 
     #[test]
@@ -2261,6 +2297,24 @@ mod session_export_target_tests {
             )
             .unwrap(),
             ("json", std::env::temp_dir().join("session export.json"))
+        );
+    }
+
+    #[test]
+    fn share_target_defaults_to_html_and_accepts_json_redaction_flag_and_path() {
+        let workspace = Path::new("workspace");
+        assert_eq!(
+            session_share_target("", "ses_1", workspace).unwrap(),
+            ("html", workspace.join("session-ses_1-share.html"), false)
+        );
+        assert_eq!(
+            session_share_target("json --no-redact reports/share.json", "ses_1", workspace)
+                .unwrap(),
+            ("json", workspace.join("reports/share.json"), true)
+        );
+        assert_eq!(
+            session_share_target("my html notes.html", "ses_1", workspace).unwrap(),
+            ("html", workspace.join("my html notes.html"), false)
         );
     }
 }
@@ -3038,12 +3092,26 @@ impl App {
                 Ok(()) => {
                     self.push_row(Row::Notice {
                         text: format!(
-                            "exported session {} to {}",
+                            "{} session {} to {}",
+                            if result.share { "shared" } else { "exported" },
                             single_line_detail(&result.session_id, 80),
                             single_line_detail(&result.output_path.display().to_string(), 256)
                         ),
                     });
-                    self.set_status("session export written".to_owned());
+                    self.set_status(if result.share {
+                        "session share artifact written; inspect it before sending".to_owned()
+                    } else {
+                        "session export written".to_owned()
+                    });
+                    if result.share {
+                        self.push_row(Row::Notice {
+                            text: if result.redacted {
+                                "secret detection is best effort; inspect the share artifact before sending it".into()
+                            } else {
+                                "secret redaction was disabled; inspect the share artifact carefully before sending it".into()
+                            },
+                        });
+                    }
                 }
                 Err(error) => self.push_row(Row::Notice {
                     text: format!(
@@ -3087,7 +3155,50 @@ impl App {
         tokio.spawn(async move {
             let result =
                 crate::daemon::session_export(&workspace, &requested_session, format).await;
-            let _ = sender.send(ExportResult { session_id, output_path, result });
+            let _ = sender.send(ExportResult {
+                session_id,
+                output_path,
+                share: false,
+                redacted: false,
+                result,
+            });
+        });
+    }
+
+    fn start_share(&mut self, runtime: &UiRuntime, tokio: &tokio::runtime::Handle, argument: &str) {
+        let Some(session_id) = self.session_id.clone() else {
+            self.push_row(Row::Notice { text: "open a session first".into() });
+            return;
+        };
+        let Some(sender) = self.export_tx.clone() else {
+            self.push_row(Row::Notice { text: "share channel is unavailable".into() });
+            return;
+        };
+        let (format, output_path, no_redact) =
+            match session_share_target(argument, &session_id, &runtime.cwd) {
+                Ok(target) => target,
+                Err(error) => {
+                    self.push_row(Row::Notice { text: error });
+                    return;
+                }
+            };
+        let workspace = runtime.cwd.clone();
+        let requested_session = session_id.clone();
+        self.set_status(format!(
+            "preparing share for session {}…",
+            single_line_detail(&session_id, 80)
+        ));
+        tokio.spawn(async move {
+            let result =
+                crate::daemon::session_share(&workspace, &requested_session, format, !no_redact)
+                    .await;
+            let _ = sender.send(ExportResult {
+                session_id,
+                output_path,
+                share: true,
+                redacted: !no_redact,
+                result,
+            });
         });
     }
 
@@ -5200,6 +5311,7 @@ impl App {
             "/delegations" => self.delegations(runtime, tokio, argument),
             "/check" => self.start_check(runtime, tokio, argument),
             "/export" => self.start_export(runtime, tokio, argument),
+            "/share" => self.start_share(runtime, tokio, argument),
             "/copy" => self.copy_last_assistant(),
             "/shell-egress" | "/session-egress" => {
                 let Some(session_id) = self.session_id.clone() else {

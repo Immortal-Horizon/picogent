@@ -654,6 +654,30 @@ pub fn dispatch(args: Cli) -> Result<(), String> {
         let session = tokio.block_on(daemon::session(&cwd, id))?;
         return commands::sessions::show_data(&session, *format);
     }
+    if let Some(cli::Commands::Share { id, format, output, no_redact }) = &args.command {
+        let format_name = match format {
+            cli::ShareFormat::Html => "html",
+            cli::ShareFormat::Json => "json",
+        };
+        let content = tokio.block_on(daemon::session_share(&cwd, id, format_name, !no_redact))?;
+        let output =
+            output.clone().unwrap_or_else(|| cwd.join(format!("session-{id}-share.{format_name}")));
+        let output = if output.is_absolute() { output } else { cwd.join(output) };
+        std::fs::write(&output, content).map_err(|error| {
+            format!("could not write session share to {}: {error}", output.display())
+        })?;
+        println!("session share written to {}", output.display());
+        if *no_redact {
+            eprintln!(
+                "warning: secret redaction was disabled; inspect the artifact carefully before sharing"
+            );
+        } else {
+            eprintln!(
+                "warning: secret detection is best effort; inspect the artifact before sharing"
+            );
+        }
+        return Ok(());
+    }
     if let Some(cli::Commands::Replay { id, after, format }) = &args.command {
         let page = tokio.block_on(daemon::replay(&cwd, id, *after))?;
         return commands::sessions::replay_data(id, *after, &page, *format);

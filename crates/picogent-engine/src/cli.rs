@@ -109,6 +109,19 @@ pub enum Commands {
         #[arg(short, long)]
         output: Option<PathBuf>,
     },
+    /// Create a local, redacted-first share artifact for a session
+    Share {
+        id: String,
+        /// Output format: html | json
+        #[arg(long, value_enum, default_value_t = ShareFormat::Html)]
+        format: ShareFormat,
+        /// Write the artifact to this path instead of the default filename
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        /// Include transcript text without best-effort secret redaction
+        #[arg(long)]
+        no_redact: bool,
+    },
     /// Fork a session at a message boundary and print the new session's id
     Fork {
         /// Session to fork
@@ -891,6 +904,12 @@ pub enum ExportFormat {
     Markdown,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum ShareFormat {
+    Html,
+    Json,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1243,6 +1262,22 @@ mod tests {
             file.command,
             Some(Commands::Export { output: Some(path), .. })
                 if path.as_path() == std::path::Path::new("session.json")
+        ));
+    }
+
+    #[test]
+    fn session_share_defaults_to_html_and_accepts_explicit_json_and_no_redaction() {
+        let html = Cli::try_parse_from(["picogent", "share", "ses_1"]).unwrap();
+        assert!(matches!(
+            html.command,
+            Some(Commands::Share { format: ShareFormat::Html, no_redact: false, .. })
+        ));
+        let json =
+            Cli::try_parse_from(["picogent", "share", "ses_1", "--format", "json", "--no-redact"])
+                .unwrap();
+        assert!(matches!(
+            json.command,
+            Some(Commands::Share { format: ShareFormat::Json, no_redact: true, .. })
         ));
     }
 

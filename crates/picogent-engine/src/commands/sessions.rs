@@ -1,10 +1,12 @@
 //! `picogent sessions` and `picogent session <id>`.
 
-use crate::cli::{ExportFormat, Format};
+use crate::cli::{ExportFormat, Format, ShareFormat};
 use crate::commands::{age, session_json};
 use crate::runtime::Runtime;
+use regex::Regex;
 use serde_json::json;
 use std::path::Path;
+use std::sync::LazyLock;
 
 pub fn list(
     runtime: &Runtime,
@@ -199,11 +201,208 @@ pub fn export(
     Ok(())
 }
 
+pub fn share(
+    runtime: &Runtime,
+    id: &str,
+    format: ShareFormat,
+    output: Option<&Path>,
+    redact: bool,
+) -> Result<(), String> {
+    let content = render_share(&session_data(runtime, id)?, format, redact)?;
+    if let Some(path) = output {
+        std::fs::write(path, content).map_err(|error| {
+            format!("could not write session share to {}: {error}", path.display())
+        })?;
+    } else {
+        print!("{content}");
+    }
+    Ok(())
+}
+
 pub fn render_export(data: &serde_json::Value, format: ExportFormat) -> Result<String, String> {
     match format {
         ExportFormat::Json => serde_json::to_string_pretty(data).map_err(|error| error.to_string()),
         ExportFormat::Markdown => render_markdown(data),
     }
+}
+
+/// Renders a local sharing artifact with a deliberately small public payload.
+/// System instructions, reasoning, session IDs, timestamps, and usage metadata
+/// are omitted. Secret detection is best effort and cannot guarantee that all
+/// sensitive content is removed.
+pub fn render_share(
+    data: &serde_json::Value,
+    format: ShareFormat,
+    redact: bool,
+) -> Result<String, String> {
+    let session = data.get("session").ok_or("session share has no session")?;
+    let title = session
+        .get("title")
+        .and_then(serde_json::Value::as_str)
+        .filter(|title| !title.trim().is_empty())
+        .unwrap_or("Shared session");
+    let messages = data
+        .get("messages")
+        .and_then(serde_json::Value::as_array)
+        .ok_or("session share has no messages")?;
+
+    let mut redacted_values = 0usize;
+    let title = if redact {
+        let (title, count) = redact_share_text(title);
+        redacted_values += count;
+        title
+    } else {
+        title.to_owned()
+    };
+    let mut shared_messages = Vec::new();
+    for entry in messages {
+        let role = entry.get("role").and_then(serde_json::Value::as_str).unwrap_or("");
+        if role != "user" && role != "assistant" {
+            continue;
+        }
+        let Some(parts) = entry.get("parts").and_then(serde_json::Value::as_array) else {
+            continue;
+        };
+        let mut content = String::new();
+        for part in parts {
+            match part.get("kind").and_then(serde_json::Value::as_str).unwrap_or("") {
+                "text" => {
+                    if let Some(text) = part.get("text").and_then(serde_json::Value::as_str)
+                        && !text.trim().is_empty()
+                    {
+                        content.push_str(text);
+                        content.push_str("\n\n");
+                    }
+                }
+                "tool" => {
+                    let name =
+                        part.get("tool_name").and_then(serde_json::Value::as_str).unwrap_or("tool");
+                    content.push_str(&format!("Tool: {name}\n"));
+                    for (label, field) in [
+                        ("Input", "tool_input"),
+                        ("Output", "tool_output"),
+                        ("Error", "tool_error"),
+                    ] {
+                        if let Some(value) = part.get(field).and_then(serde_json::Value::as_str)
+                            && !value.trim().is_empty()
+                        {
+                            content.push_str(&format!("{label}:\n{value}\n"));
+                        }
+                    }
+                    content.push('\n');
+                }
+                _ => {}
+            }
+        }
+        let content = content.trim().to_owned();
+        if content.is_empty() {
+            continue;
+        }
+        let content = if redact {
+            let (value, count) = redact_share_text(&content);
+            redacted_values += count;
+            value
+        } else {
+            content
+        };
+        shared_messages.push(json!({"role": role, "content": content}));
+    }
+
+    let warning = if redact {
+        format!(
+            "Best-effort redaction masked {redacted_values} recognized secret pattern(s). Inspect this file before sharing; detection is not exhaustive."
+        )
+    } else {
+        "Secret redaction was disabled. Inspect this file carefully before sharing.".to_owned()
+    };
+    let payload = json!({
+        "title": title,
+        "warning": warning,
+        "messages": shared_messages,
+    });
+    match format {
+        ShareFormat::Json => {
+            serde_json::to_string_pretty(&payload).map_err(|error| error.to_string())
+        }
+        ShareFormat::Html => render_share_html(&payload),
+    }
+}
+
+static SHARE_SECRET_PATTERNS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
+    [
+        r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----",
+        r"\bgh[pousr]_[A-Za-z0-9]{20,}\b",
+        r"\bgithub_pat_[A-Za-z0-9_]{20,}\b",
+        r"\bsk-[A-Za-z0-9_-]{16,}\b",
+        r"\b(?:AKIA|ASIA)[A-Z0-9]{16}\b",
+        r"\bxox[abposr]-[A-Za-z0-9-]{10,}\b",
+        r"\bAIza[0-9A-Za-z_-]{35}\b",
+        r"\bgl(?:pat|dt|rt|ptt|soat)-[0-9A-Za-z_-]{20,}\b",
+        r"\b(?:sk|rk)_(?:live|test)_[0-9A-Za-z]{16,}\b",
+        r"\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b",
+        r"\bnpm_[A-Za-z0-9]{36}\b",
+        r"\bhf_[A-Za-z0-9]{30,}\b",
+        r"\bSK[0-9a-fA-F]{32}\b",
+        r"\bSG\.[A-Za-z0-9_-]{22}\.[A-Za-z0-9_-]{43}\b",
+        r"\bBearer\s+[A-Za-z0-9._~+/=-]{16,}",
+        r#"(?i)\b(?:[A-Z0-9_.-]*(?:TOKEN|API_KEY|SECRET|PASSWORD|PASSWD|CREDENTIALS?)[A-Z0-9_.-]*\s*[:=]\s*["']?)[^\s,"'}\]]+"#,
+        r"(?i)\b(AccountKey\s*=\s*)[A-Za-z0-9+/]{40,}={0,2}",
+        r"(?i)://[^\s/:@]*:[^\s/@]+@",
+    ]
+    .into_iter()
+    .map(|pattern| Regex::new(pattern).expect("static secret redaction regex is valid"))
+    .collect()
+});
+
+fn redact_share_text(text: &str) -> (String, usize) {
+    let mut result = text.to_owned();
+    let mut count = 0usize;
+    for pattern in SHARE_SECRET_PATTERNS.iter() {
+        count += pattern.find_iter(&result).count();
+        result = pattern.replace_all(&result, "[REDACTED]").into_owned();
+    }
+    (result, count)
+}
+
+fn render_share_html(payload: &serde_json::Value) -> Result<String, String> {
+    let title = payload
+        .get("title")
+        .and_then(serde_json::Value::as_str)
+        .ok_or("session share has no title")?;
+    let warning = payload
+        .get("warning")
+        .and_then(serde_json::Value::as_str)
+        .ok_or("session share has no warning")?;
+    let messages = payload
+        .get("messages")
+        .and_then(serde_json::Value::as_array)
+        .ok_or("session share has no messages")?;
+    let mut html = format!(
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'\"><title>{}</title><style>body{{margin:0;background:#f4f3ef;color:#242321;font:16px/1.55 system-ui,sans-serif}}main{{max-width:52rem;margin:3rem auto;padding:0 1.25rem}}h1{{font-size:1.8rem;line-height:1.2}}.warning{{border-left:3px solid #a45d12;background:#fff8ed;padding:.8rem 1rem}}article{{margin:1.2rem 0;padding:1rem 1.2rem;background:#fff;border:1px solid #dedbd5;border-radius:5px}}h2{{font-size:.9rem;text-transform:capitalize;color:#57534e}}pre{{white-space:pre-wrap;overflow-wrap:anywhere;font:inherit;margin:0}}</style></head><body><main><h1>{}</h1><p class=\"warning\">{}</p>",
+        escape_html(title),
+        escape_html(title),
+        escape_html(warning)
+    );
+    for message in messages {
+        let role = message.get("role").and_then(serde_json::Value::as_str).unwrap_or("message");
+        let content = message.get("content").and_then(serde_json::Value::as_str).unwrap_or("");
+        html.push_str(&format!(
+            "<article><h2>{}</h2><pre>{}</pre></article>",
+            escape_html(role),
+            escape_html(content)
+        ));
+    }
+    html.push_str("</main></body></html>");
+    Ok(html)
+}
+
+fn escape_html(value: &str) -> String {
+    value
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
 }
 
 fn render_markdown(data: &serde_json::Value) -> Result<String, String> {
@@ -391,5 +590,55 @@ mod export_tests {
         assert!(markdown.starts_with("# Export me"));
         let json = render_export(&data, ExportFormat::Json).expect("render JSON");
         assert_eq!(serde_json::from_str::<serde_json::Value>(&json).unwrap(), data);
+    }
+
+    #[test]
+    fn share_redacts_common_credentials_and_excludes_private_harness_data() {
+        let data = json!({
+            "session": {"id": "secret-session-id", "title": "Build sk-abcdefghijklmnopqrstuvwxyz123456", "created": 123},
+            "messages": [
+                {"role": "system", "parts": [{"kind": "text", "text": "private instructions"}]},
+                {"role": "assistant", "parts": [{"kind": "reasoning", "text": "private reasoning"}]},
+                {"role": "user", "parts": [{"kind": "text", "text": "Use sk-abcdefghijklmnopqrstuvwxyz123456"}]},
+                {"role": "assistant", "parts": [{"kind": "tool", "tool_name": "shell", "tool_output": "TOKEN=super-secret-value"}]}
+            ]
+        });
+
+        let share = render_share(&data, ShareFormat::Json, true).expect("render share JSON");
+        let payload: serde_json::Value = serde_json::from_str(&share).expect("valid JSON");
+        let serialized = payload.to_string();
+        assert!(!serialized.contains("secret-session-id"));
+        assert!(!serialized.contains("private instructions"));
+        assert!(!serialized.contains("private reasoning"));
+        assert!(!serialized.contains("sk-abcdefghijklmnopqrstuvwxyz123456"));
+        assert!(!serialized.contains("super-secret-value"));
+        assert!(serialized.contains("[REDACTED]"));
+        assert!(payload["warning"].as_str().unwrap().contains("Best-effort"));
+    }
+
+    #[test]
+    fn share_html_escapes_content_and_has_no_active_or_remote_resources() {
+        let data = json!({
+            "session": {"title": "<script>alert(1)</script>"},
+            "messages": [{"role": "assistant", "parts": [{"kind": "text", "text": "<img src=x onerror=alert(1)>"}]}]
+        });
+        let html = render_share(&data, ShareFormat::Html, true).expect("render share HTML");
+        assert!(html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
+        assert!(html.contains("&lt;img src=x onerror=alert(1)&gt;"));
+        assert!(html.contains("default-src 'none'"));
+        assert!(!html.contains("<script>"));
+        assert!(!html.contains("<img"));
+        assert!(!html.contains("https://"));
+    }
+
+    #[test]
+    fn share_can_disable_redaction_but_discloses_that_choice() {
+        let data = json!({
+            "session": {"title": "Example"},
+            "messages": [{"role": "user", "parts": [{"kind": "text", "text": "token sk-abcdefghijklmnopqrstuvwxyz123456"}]}]
+        });
+        let share = render_share(&data, ShareFormat::Json, false).expect("render unredacted share");
+        assert!(share.contains("sk-abcdefghijklmnopqrstuvwxyz123456"));
+        assert!(share.contains("redaction was disabled"));
     }
 }

@@ -5285,6 +5285,7 @@ dependencies = [
  "picogent-sandbox-bsd",
  "picogent-sandbox-linux",
  "picogent-sandbox-windows",
+ "regex",
  "reqwest",
  "serde",
  "serde-saphyr",
