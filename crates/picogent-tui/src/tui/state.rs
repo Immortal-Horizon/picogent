@@ -378,6 +378,62 @@ fn usage_count(row: &serde_json::Value, key: &str) -> u64 {
     row.get(key).and_then(serde_json::Value::as_u64).unwrap_or_default()
 }
 
+#[derive(Default)]
+struct ContextBreakdown {
+    user: u64,
+    assistant: u64,
+    system: u64,
+    tools: u64,
+    overhead: u64,
+}
+
+impl ContextBreakdown {
+    fn from_history(history: &[neurust::model::MessageWithParts]) -> Self {
+        let mut breakdown = Self::default();
+        for entry in history {
+            for part in &entry.parts {
+                match part.kind {
+                    PartKind::Text | PartKind::Reasoning => {
+                        let tokens = neurust::util::estimate_tokens(
+                            part.text.as_deref().unwrap_or_default(),
+                        ) as u64;
+                        match entry.message.role {
+                            Role::User => breakdown.user = breakdown.user.saturating_add(tokens),
+                            Role::Assistant => {
+                                breakdown.assistant = breakdown.assistant.saturating_add(tokens)
+                            }
+                            Role::System => {
+                                breakdown.system = breakdown.system.saturating_add(tokens)
+                            }
+                        }
+                    }
+                    PartKind::Tool => {
+                        let output = neurust::util::estimate_tokens(
+                            part.tool_output.as_deref().unwrap_or_default(),
+                        ) as u64;
+                        let error = neurust::util::estimate_tokens(
+                            part.tool_error.as_deref().unwrap_or_default(),
+                        ) as u64;
+                        breakdown.tools = breakdown
+                            .tools
+                            .saturating_add(output.saturating_add(error).saturating_add(8));
+                    }
+                }
+            }
+            breakdown.overhead = breakdown.overhead.saturating_add(4);
+        }
+        breakdown
+    }
+
+    fn total(&self) -> u64 {
+        self.user
+            .saturating_add(self.assistant)
+            .saturating_add(self.system)
+            .saturating_add(self.tools)
+            .saturating_add(self.overhead)
+    }
+}
+
 fn format_usage_report(report: &serde_json::Value) -> Option<String> {
     let input = report.get("input")?.as_u64()?;
     let output = report.get("output")?.as_u64()?;
@@ -430,7 +486,7 @@ fn format_usage_report(report: &serde_json::Value) -> Option<String> {
 
 #[cfg(test)]
 mod usage_format_tests {
-    use super::format_usage_report;
+    use super::{ContextBreakdown, TranscriptEntry, format_usage_report};
 
     #[test]
     fn usage_report_includes_token_categories_model_and_recent_day_breakdowns() {
@@ -459,6 +515,38 @@ mod usage_format_tests {
         assert!(text.contains("provider/model-a · 3 calls"));
         assert!(text.contains("2026-12-15"));
         assert!(format_usage_report(&serde_json::json!({"input": 1})).is_none());
+    }
+
+    #[test]
+    fn context_breakdown_matches_neurust_transcript_estimator() {
+        let entries: Vec<TranscriptEntry> = serde_json::from_value(serde_json::json!([
+            {
+                "message": {"id": "user-1", "session_id": "session-1", "role": "user", "created_at": 1},
+                "parts": [{"id": "part-1", "message_id": "user-1", "session_id": "session-1", "ordinal": 0, "kind": "text", "text": "Please inspect this file", "created_at": 1}]
+            },
+            {
+                "message": {"id": "assistant-1", "session_id": "session-1", "role": "assistant", "created_at": 2},
+                "parts": [{"id": "part-2", "message_id": "assistant-1", "session_id": "session-1", "ordinal": 0, "kind": "text", "text": "I will inspect it now.", "created_at": 2}]
+            },
+            {
+                "message": {"id": "tool-1", "session_id": "session-1", "role": "user", "created_at": 3},
+                "parts": [{"id": "part-3", "message_id": "tool-1", "session_id": "session-1", "ordinal": 0, "kind": "tool", "tool_output": "The file is 12 lines.", "created_at": 3}]
+            }
+        ]))
+        .unwrap();
+        let history: Vec<_> = entries
+            .into_iter()
+            .map(|entry| neurust::model::MessageWithParts {
+                message: entry.message,
+                parts: entry.parts,
+            })
+            .collect();
+        let breakdown = ContextBreakdown::from_history(&history);
+
+        assert!(breakdown.user > 0);
+        assert!(breakdown.assistant > 0);
+        assert!(breakdown.tools > 8);
+        assert_eq!(breakdown.total(), neurust::session::history::estimate_tokens(&history));
     }
 }
 
@@ -8848,30 +8936,84 @@ impl App {
         Ok(McpStdioAdd { server, command, cwd, local })
     }
 
-    /// `/context` — how much of the model's context window this session is using.
-    ///
-    /// The number the model cannot see and compaction is decided by. `/stats` is
-    /// about money over 30 days; this is about the next request.
+    /// `/context` — a bounded estimate of transcript text relative to the model limit.
     fn context(&mut self, runtime: &UiRuntime) {
-        let Some(limit) = self.context_limit(Some(runtime)) else {
-            self.push_row(Row::Notice {
-                text: "the current model's context size is not in the catalog".into(),
-            });
+        let Some(session_id) = self.open_session().map(|session| session.id.clone()) else {
+            self.push_row(Row::Notice { text: "open a session to inspect its context".into() });
             return;
         };
-        let used = self.spent.tokens;
-        if used == 0 {
+        let transcript = match self.tokio.block_on(crate::daemon::session_transcript(
+            &runtime.cwd,
+            &session_id,
+            TRANSCRIPT_LIMIT,
+        )) {
+            Ok(transcript) => transcript,
+            Err(error) => {
+                self.push_row(Row::Notice { text: format!("could not inspect context: {error}") });
+                return;
+            }
+        };
+        let entries: Vec<TranscriptEntry> =
+            match serde_json::from_value(transcript.get("messages").cloned().unwrap_or_default()) {
+                Ok(entries) => entries,
+                Err(error) => {
+                    self.push_row(Row::Notice {
+                        text: format!("daemon returned an invalid transcript: {error}"),
+                    });
+                    return;
+                }
+            };
+        if entries.is_empty() {
             self.push_row(Row::Notice { text: "nothing has been sent yet".into() });
             return;
         }
-        let percent = (used as f64 / limit as f64 * 100.0).clamp(0.0, 100.0);
-        let mut text = format!(
-            "{used} of {limit} tokens ({percent:.0}%) — {} left",
-            limit.saturating_sub(used)
+
+        let history: Vec<_> = entries
+            .into_iter()
+            .map(|entry| neurust::model::MessageWithParts {
+                message: entry.message,
+                parts: entry.parts,
+            })
+            .collect();
+        let total_messages = transcript
+            .get("message_count")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(history.len() as u64);
+        let omitted = total_messages.saturating_sub(history.len() as u64);
+        let breakdown = ContextBreakdown::from_history(&history);
+        let used = breakdown.total();
+        let limit = self.context_limit(Some(runtime));
+        let mut text = match limit {
+            Some(limit) => {
+                let percent = (used as f64 / limit as f64 * 100.0).clamp(0.0, 100.0);
+                format!("~{used} of {limit} context tokens ({percent:.0}%)")
+            }
+            None => {
+                format!("~{used} transcript tokens · current model limit is not in the catalog")
+            }
+        };
+        write!(
+            text,
+            "\nuser {} · assistant {} · tools {} · system {} · message overhead {}",
+            breakdown.user,
+            breakdown.assistant,
+            breakdown.tools,
+            breakdown.system,
+            breakdown.overhead
+        )
+        .ok();
+        text.push_str(
+            "\nrough transcript estimate; excludes provider-added instructions, tool schemas, and image payloads",
         );
-        if used as f64 >= limit as f64 * 0.8 {
-            // Said out loud because it is the thing the user would otherwise have
-            // to compute from two numbers to notice.
+        if omitted > 0 {
+            write!(
+                text,
+                "\nshowing the most recent {} of {total_messages} messages",
+                history.len()
+            )
+            .ok();
+        }
+        if limit.is_some_and(|limit| used as f64 >= limit as f64 * 0.8) {
             text.push_str("\n/compact to summarise the transcript");
         }
         self.push_row(Row::Notice { text });

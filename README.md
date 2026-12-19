@@ -867,7 +867,7 @@ when the selected model supports image input.
 | `/undo` | Take back the last revert. |
 | `/delete` | Delete this session, after asking. |
 | `/compact` | Summarise the transcript now. |
-| `/context` | Show how much of the context window is used. |
+| `/context` | Estimate recent transcript tokens, show a content breakdown, and compare with the model's catalog context limit. |
 | `/plan <task>` | Ask the read-only planning agent for a checklist and save it with this session. |
 | `/implement` | Approve the saved plan and send its incomplete steps to the implementation agent. |
 | `/tasks` | List this session's persistent coding tasks. |

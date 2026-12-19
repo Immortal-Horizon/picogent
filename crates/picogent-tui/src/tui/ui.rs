@@ -2098,7 +2098,7 @@ pub fn palette_entries() -> Vec<(&'static str, &'static str)> {
         ("/undo", "take back the last revert"),
         ("/delete", "delete this session, after asking"),
         ("/compact", "summarise the transcript now"),
-        ("/context", "show context-window usage or preview @{workspace-path} files"),
+        ("/context", "estimate transcript context usage or preview @{workspace-path} files"),
         ("/agents", "list agents, or /agents <name> to switch"),
         ("/model", "switch models or manage saved /model profile aliases"),
         ("/models", "search catalog; refresh it or list configured local models"),
