@@ -1284,6 +1284,20 @@ fn split_spoken_response(text: &str) -> Vec<String> {
     chunks
 }
 
+fn voice_transcript_auto_submission_allowed(
+    current_mode: picogent_voice::VoiceMode,
+    captured_mode: picogent_voice::VoiceMode,
+    permission_prompt_open: bool,
+    question_open: bool,
+    session_bypasses_permissions: bool,
+) -> bool {
+    current_mode == captured_mode
+        && captured_mode.speaks_replies()
+        && !permission_prompt_open
+        && !question_open
+        && !session_bypasses_permissions
+}
+
 #[cfg(feature = "voice-sherpa")]
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -2733,11 +2747,13 @@ impl App {
                 let bypass = self.open_session().is_some_and(|session| {
                     session.permission_mode == neurust::permission::Mode::Bypass
                 });
-                let can_auto_submit = self.voice.mode == result.mode
-                    && result.mode.speaks_replies()
-                    && self.ask.is_none()
-                    && self.question.is_none()
-                    && !bypass;
+                let can_auto_submit = voice_transcript_auto_submission_allowed(
+                    self.voice.mode,
+                    result.mode,
+                    self.ask.is_some(),
+                    self.question.is_some(),
+                    bypass,
+                );
                 if can_auto_submit {
                     self.voice.phase = picogent_voice::VoicePhase::Thinking;
                     self.submit(runtime, tokio);
@@ -10495,7 +10511,8 @@ mod model_catalog_tests {
 
 #[cfg(test)]
 mod voice_speech_tests {
-    use super::split_spoken_response;
+    use super::{split_spoken_response, voice_transcript_auto_submission_allowed};
+    use picogent_voice::VoiceMode;
 
     #[test]
     fn spoken_replies_split_on_sentences_and_stay_bounded() {
@@ -10518,5 +10535,31 @@ mod voice_speech_tests {
             chunks.iter().map(|chunk| chunk.chars().count()).collect::<Vec<_>>(),
             [240, 240, 20]
         );
+    }
+
+    #[test]
+    fn full_voice_auto_submits_only_when_the_session_can_accept_it() {
+        assert!(voice_transcript_auto_submission_allowed(
+            VoiceMode::Full,
+            VoiceMode::Full,
+            false,
+            false,
+            false,
+        ));
+        for (current, captured, permission_prompt, question, bypass) in [
+            (VoiceMode::Full, VoiceMode::Full, true, false, false),
+            (VoiceMode::Full, VoiceMode::Full, false, true, false),
+            (VoiceMode::Full, VoiceMode::Full, false, false, true),
+            (VoiceMode::Dictation, VoiceMode::Full, false, false, false),
+            (VoiceMode::Full, VoiceMode::Dictation, false, false, false),
+        ] {
+            assert!(!voice_transcript_auto_submission_allowed(
+                current,
+                captured,
+                permission_prompt,
+                question,
+                bypass,
+            ));
+        }
     }
 }
