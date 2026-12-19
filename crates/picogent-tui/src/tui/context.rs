@@ -10,6 +10,7 @@ pub const MAX_TEXT_FILE_BYTES: u64 = 512 * 1024;
 pub const MAX_IMAGE_BYTES: usize = 12 * 1024 * 1024;
 pub const MAX_PDF_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_DOCX_BYTES: usize = 8 * 1024 * 1024;
+pub const MAX_OFFICE_BYTES: usize = MAX_DOCX_BYTES;
 pub const MAX_ATTACHMENTS: usize = 8;
 pub const MAX_TOTAL_ATTACHMENT_BYTES: usize = 24 * 1024 * 1024;
 pub const MAX_DIRECTORY_FILES: usize = 500;
@@ -119,12 +120,20 @@ pub fn resolve_mentions(
         if !canonical_path.is_file() {
             return Err(format!("`@{{{reference}}}` is not a file or directory"));
         }
-        let is_docx = canonical_path
-            .extension()
-            .is_some_and(|extension| extension.eq_ignore_ascii_case("docx"));
+        let office_format = canonical_path.extension().and_then(|extension| {
+            if extension.eq_ignore_ascii_case("docx") {
+                Some(OfficeFormat::Docx)
+            } else if extension.eq_ignore_ascii_case("pptx") {
+                Some(OfficeFormat::Pptx)
+            } else if extension.eq_ignore_ascii_case("xlsx") {
+                Some(OfficeFormat::Xlsx)
+            } else {
+                None
+            }
+        });
         let bytes = read_bounded(
             &canonical_path,
-            if is_docx { MAX_DOCX_BYTES } else { MAX_RAW_ATTACHMENT_BYTES },
+            if office_format.is_some() { MAX_OFFICE_BYTES } else { MAX_RAW_ATTACHMENT_BYTES },
             reference,
         )?;
         if let Some(mime) = image_mime(&bytes) {
@@ -154,11 +163,13 @@ pub fn resolve_mentions(
                 data: body,
                 name: Some(reference.to_string()),
             });
-        } else if is_docx {
+        } else if let Some(format) = office_format {
             if line_range.is_some() {
-                return Err(format!("line ranges are not supported for DOCX `@{{{reference}}}`"));
+                return Err(format!(
+                    "line ranges are not supported for Office document `@{{{reference}}}`"
+                ));
             }
-            let body = extract_docx_text(&bytes)
+            let body = extract_office_text(&bytes, format)
                 .map_err(|error| format!("could not extract `@{{{reference}}}`: {error}"))?;
             attachments.push(Attachment {
                 kind: AttachmentKind::File,
@@ -235,6 +246,400 @@ fn extract_docx_text(bytes: &[u8]) -> Result<String, String> {
         return Err("DOCX document XML exceeds the 16 MiB decompression limit".to_owned());
     }
     parse_docx_document(&xml)
+}
+
+#[derive(Clone, Copy)]
+enum OfficeFormat {
+    Docx,
+    Pptx,
+    Xlsx,
+}
+
+fn extract_office_text(bytes: &[u8], format: OfficeFormat) -> Result<String, String> {
+    match format {
+        OfficeFormat::Docx => extract_docx_text(bytes),
+        OfficeFormat::Pptx => extract_pptx_text(bytes),
+        OfficeFormat::Xlsx => extract_xlsx_text(bytes),
+    }
+}
+
+fn office_archive<'a>(
+    bytes: &'a [u8],
+    label: &str,
+) -> Result<zip::ZipArchive<Cursor<&'a [u8]>>, String> {
+    if bytes.len() > MAX_OFFICE_BYTES {
+        return Err(format!("{label} exceeds the 8 MiB input limit"));
+    }
+    let archive = zip::ZipArchive::new(Cursor::new(bytes))
+        .map_err(|_| format!("{label} is not a valid ZIP archive"))?;
+    if archive.len() > MAX_DOCX_ZIP_ENTRIES {
+        return Err(format!("{label} contains more than {MAX_DOCX_ZIP_ENTRIES} ZIP entries"));
+    }
+    Ok(archive)
+}
+
+fn read_office_entry(
+    archive: &mut zip::ZipArchive<Cursor<&[u8]>>,
+    name: &str,
+    label: &str,
+) -> Result<Vec<u8>, String> {
+    let mut entry = archive.by_name(name).map_err(|_| format!("{label} is missing {name}"))?;
+    if entry.encrypted() {
+        return Err(format!("encrypted {label} files are not supported"));
+    }
+    if entry.size() > MAX_DOCX_XML_BYTES as u64 {
+        return Err(format!("{label} XML exceeds the 16 MiB decompression limit"));
+    }
+    let mut xml = Vec::with_capacity(entry.size() as usize);
+    entry
+        .by_ref()
+        .take(MAX_DOCX_XML_BYTES as u64 + 1)
+        .read_to_end(&mut xml)
+        .map_err(|_| format!("{label} XML could not be decompressed"))?;
+    if xml.len() > MAX_DOCX_XML_BYTES {
+        return Err(format!("{label} XML exceeds the 16 MiB decompression limit"));
+    }
+    Ok(xml)
+}
+
+fn office_entry_exists(
+    archive: &mut zip::ZipArchive<Cursor<&[u8]>>,
+    expected: &str,
+    label: &str,
+) -> Result<bool, String> {
+    let mut found = false;
+    for index in 0..archive.len() {
+        let entry = archive
+            .by_index(index)
+            .map_err(|_| format!("{label} contains an invalid ZIP entry"))?;
+        let name =
+            entry.name().map_err(|_| format!("{label} contains an invalid ZIP entry name"))?;
+        if name == expected {
+            if found {
+                return Err(format!("{label} contains duplicate {expected} entries"));
+            }
+            found = true;
+        }
+    }
+    Ok(found)
+}
+
+fn extract_pptx_text(bytes: &[u8]) -> Result<String, String> {
+    let mut archive = office_archive(bytes, "PPTX")?;
+    let mut slides = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for index in 0..archive.len() {
+        let entry =
+            archive.by_index(index).map_err(|_| "PPTX contains an invalid ZIP entry".to_owned())?;
+        let name = entry
+            .name()
+            .map_err(|_| "PPTX contains an invalid ZIP entry name".to_owned())?
+            .into_owned();
+        if let Some(number) =
+            name.strip_prefix("ppt/slides/slide").and_then(|tail| tail.strip_suffix(".xml"))
+            && !number.is_empty()
+            && number.bytes().all(|byte| byte.is_ascii_digit())
+        {
+            if !seen.insert(name.clone()) {
+                return Err(format!("PPTX contains duplicate {name} entries"));
+            }
+            slides.push((number.parse::<u32>().unwrap_or(u32::MAX), name));
+        }
+    }
+    slides.sort_by_key(|(number, name)| (*number, name.clone()));
+    if slides.is_empty() {
+        return Err("PPTX contains no slide XML".to_owned());
+    }
+    let mut output = String::new();
+    for (number, name) in slides {
+        let xml = read_office_entry(&mut archive, &name, "PPTX")?;
+        let text = parse_pptx_slide(&xml)?;
+        if !text.trim().is_empty() {
+            append_docx_text(&mut output, &format!("[Slide {number}]\n{text}\n"))?;
+        }
+    }
+    if output.trim().is_empty() {
+        return Err("PPTX contains no extractable slide text".to_owned());
+    }
+    Ok(output.trim().to_owned())
+}
+
+fn parse_pptx_slide(xml: &[u8]) -> Result<String, String> {
+    use quick_xml::events::Event;
+    let mut reader = quick_xml::Reader::from_reader(xml);
+    reader.config_mut().trim_text(false);
+    let mut output = String::new();
+    let mut stack = Vec::<(String, bool)>::new();
+    let mut events = 0;
+    loop {
+        events += 1;
+        if events > MAX_DOCX_XML_EVENTS {
+            return Err("PPTX slide XML exceeds the event limit".to_owned());
+        }
+        match reader.read_event() {
+            Ok(Event::Start(start)) => {
+                if stack.len() >= MAX_DOCX_XML_DEPTH {
+                    return Err("PPTX slide XML is nested too deeply".to_owned());
+                }
+                let name = start.local_name().as_ref().to_owned();
+                let in_text = name == "t" || stack.last().is_some_and(|(_, active)| *active);
+                stack.push((name, in_text));
+            }
+            Ok(Event::End(end)) => {
+                let name = end.local_name().as_ref().to_owned();
+                let Some((opened, _)) = stack.pop() else {
+                    return Err("PPTX slide XML has mismatched elements".to_owned());
+                };
+                if opened != name {
+                    return Err("PPTX slide XML has mismatched elements".to_owned());
+                }
+                if name == "p" {
+                    append_docx_text(&mut output, "\n")?;
+                }
+            }
+            Ok(Event::Text(text)) if stack.last().is_some_and(|(_, active)| *active) => {
+                let text = text.xml_content(quick_xml::XmlVersion::Implicit1_0);
+                append_docx_text(&mut output, &text)?;
+            }
+            Ok(Event::GeneralRef(reference)) if stack.last().is_some_and(|(_, active)| *active) => {
+                let value = xml_reference(&reference)?;
+                append_docx_text(&mut output, &value)?;
+            }
+            Ok(Event::DocType(_)) => {
+                return Err("PPTX slide XML may not define entities".to_owned());
+            }
+            Ok(Event::Eof) => break,
+            Ok(_) => {}
+            Err(_) => return Err("PPTX slide XML is malformed".to_owned()),
+        }
+    }
+    if !stack.is_empty() {
+        return Err("PPTX slide XML has unclosed elements".to_owned());
+    }
+    Ok(output.trim().to_owned())
+}
+
+fn extract_xlsx_text(bytes: &[u8]) -> Result<String, String> {
+    let mut archive = office_archive(bytes, "XLSX")?;
+    let mut names = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for index in 0..archive.len() {
+        let entry =
+            archive.by_index(index).map_err(|_| "XLSX contains an invalid ZIP entry".to_owned())?;
+        let name = entry
+            .name()
+            .map_err(|_| "XLSX contains an invalid ZIP entry name".to_owned())?
+            .into_owned();
+        if let Some(tail) =
+            name.strip_prefix("xl/worksheets/sheet").and_then(|tail| tail.strip_suffix(".xml"))
+            && !tail.is_empty()
+            && tail.bytes().all(|byte| byte.is_ascii_digit())
+        {
+            if !seen.insert(name.clone()) {
+                return Err(format!("XLSX contains duplicate {name} entries"));
+            }
+            names.push((tail.parse::<u32>().unwrap_or(u32::MAX), name));
+        }
+    }
+    names.sort_by_key(|(number, name)| (*number, name.clone()));
+    if names.is_empty() {
+        return Err("XLSX contains no worksheet XML".to_owned());
+    }
+    let shared = if office_entry_exists(&mut archive, "xl/sharedStrings.xml", "XLSX")? {
+        let xml = read_office_entry(&mut archive, "xl/sharedStrings.xml", "XLSX")?;
+        parse_shared_strings(&xml)?
+    } else {
+        Vec::new()
+    };
+    let mut output = String::new();
+    for (number, name) in names {
+        let xml = read_office_entry(&mut archive, &name, "XLSX")?;
+        let rows = parse_xlsx_sheet(&xml, &shared)?;
+        append_docx_text(&mut output, &format!("[Sheet {number}]\n{rows}\n"))?;
+    }
+    if output.trim().is_empty() {
+        return Err("XLSX contains no extractable worksheet text".to_owned());
+    }
+    Ok(output.trim().to_owned())
+}
+
+fn parse_shared_strings(xml: &[u8]) -> Result<Vec<String>, String> {
+    let mut reader = quick_xml::Reader::from_reader(xml);
+    reader.config_mut().trim_text(false);
+    let mut strings = Vec::new();
+    let mut total_text = 0usize;
+    let mut current = String::new();
+    let mut in_string = false;
+    let mut in_text = false;
+    let mut depth = 0usize;
+    let mut events = 0usize;
+    loop {
+        use quick_xml::events::Event;
+        events += 1;
+        if events > MAX_DOCX_XML_EVENTS {
+            return Err("XLSX shared strings exceed the event limit".to_owned());
+        }
+        match reader.read_event() {
+            Ok(Event::Start(start)) => {
+                depth += 1;
+                if depth > MAX_DOCX_XML_DEPTH {
+                    return Err("XLSX shared strings are nested too deeply".to_owned());
+                }
+                match start.local_name().as_ref() {
+                    "si" => {
+                        in_string = true;
+                        current.clear();
+                    }
+                    "t" if in_string => in_text = true,
+                    _ => {}
+                }
+            }
+            Ok(Event::Text(text)) if in_text => {
+                let text = text.xml_content(quick_xml::XmlVersion::Implicit1_0);
+                append_docx_text(&mut current, &text)?;
+            }
+            Ok(Event::GeneralRef(reference)) if in_text => {
+                let value = xml_reference(&reference)?;
+                append_docx_text(&mut current, &value)?;
+            }
+            Ok(Event::End(end)) => {
+                depth = depth.saturating_sub(1);
+                match end.local_name().as_ref() {
+                    "t" => in_text = false,
+                    "si" if in_string => {
+                        total_text = total_text.saturating_add(current.len());
+                        if total_text > MAX_DOCX_TEXT_BYTES {
+                            return Err("extracted XLSX text exceeds the 512 KiB limit".to_owned());
+                        }
+                        strings.push(std::mem::take(&mut current));
+                        in_string = false;
+                    }
+                    _ => {}
+                }
+            }
+            Ok(Event::DocType(_)) => {
+                return Err("XLSX shared strings may not define entities".to_owned());
+            }
+            Ok(Event::Eof) => break,
+            Ok(_) => {}
+            Err(_) => return Err("XLSX shared strings XML is malformed".to_owned()),
+        }
+    }
+    Ok(strings)
+}
+
+fn parse_xlsx_sheet(xml: &[u8], shared: &[String]) -> Result<String, String> {
+    use quick_xml::events::Event;
+    let mut reader = quick_xml::Reader::from_reader(xml);
+    reader.config_mut().trim_text(false);
+    let mut output = String::new();
+    let mut cell_type = String::new();
+    let mut value = String::new();
+    let mut in_cell = false;
+    let mut in_value = false;
+    let mut depth = 0usize;
+    let mut stack = Vec::<String>::new();
+    let mut events = 0usize;
+    loop {
+        events += 1;
+        if events > MAX_DOCX_XML_EVENTS {
+            return Err("XLSX worksheet exceeds the event limit".to_owned());
+        }
+        match reader.read_event() {
+            Ok(Event::Start(start)) => {
+                depth += 1;
+                if depth > MAX_DOCX_XML_DEPTH {
+                    return Err("XLSX worksheet is nested too deeply".to_owned());
+                }
+                let name = start.local_name().as_ref().to_owned();
+                stack.push(name.clone());
+                match name.as_str() {
+                    "c" => {
+                        in_cell = true;
+                        value.clear();
+                        cell_type.clear();
+                        for attribute in start.attributes().with_checks(true) {
+                            let attribute = attribute
+                                .map_err(|_| "XLSX worksheet has invalid attributes".to_owned())?;
+                            if attribute.key.local_name().as_ref() == "t" {
+                                cell_type = attribute
+                                    .normalized_value(quick_xml::XmlVersion::Implicit1_0)
+                                    .map_err(|_| "XLSX worksheet has invalid cell type".to_owned())?
+                                    .into_owned();
+                            }
+                        }
+                    }
+                    "v" | "t" if in_cell => in_value = true,
+                    _ => {}
+                }
+            }
+            Ok(Event::Text(text)) if in_value => {
+                let text = text.xml_content(quick_xml::XmlVersion::Implicit1_0);
+                append_docx_text(&mut value, &text)?;
+            }
+            Ok(Event::GeneralRef(reference)) if in_value => {
+                let text = xml_reference(&reference)?;
+                append_docx_text(&mut value, &text)?;
+            }
+            Ok(Event::End(end)) => {
+                depth = depth.saturating_sub(1);
+                let name = end.local_name().as_ref().to_owned();
+                let Some(opened) = stack.pop() else {
+                    return Err("XLSX worksheet has mismatched elements".to_owned());
+                };
+                if opened != name {
+                    return Err("XLSX worksheet has mismatched elements".to_owned());
+                }
+                match name.as_str() {
+                    "v" | "t" => in_value = false,
+                    "c" if in_cell => {
+                        let cell_value = if cell_type == "s" {
+                            value
+                                .parse::<usize>()
+                                .ok()
+                                .and_then(|index| shared.get(index))
+                                .cloned()
+                                .unwrap_or_default()
+                        } else {
+                            value.clone()
+                        };
+                        append_docx_text(&mut output, &cell_value)?;
+                        append_docx_text(&mut output, "\t")?;
+                        in_cell = false;
+                    }
+                    "row" => append_docx_text(&mut output, "\n")?,
+                    _ => {}
+                }
+            }
+            Ok(Event::DocType(_)) => {
+                return Err("XLSX worksheet may not define entities".to_owned());
+            }
+            Ok(Event::Eof) => break,
+            Ok(_) => {}
+            Err(_) => return Err("XLSX worksheet XML is malformed".to_owned()),
+        }
+    }
+    if !stack.is_empty() {
+        return Err("XLSX worksheet has unclosed elements".to_owned());
+    }
+    Ok(output.trim().to_owned())
+}
+
+fn xml_reference(reference: &quick_xml::events::BytesRef<'_>) -> Result<String, String> {
+    if let Some(character) = reference
+        .resolve_char_ref()
+        .map_err(|_| "Office XML contains an invalid character reference".to_owned())?
+    {
+        return Ok(character.to_string());
+    }
+    match reference.as_ref() {
+        "amp" => Ok("&".to_owned()),
+        "lt" => Ok("<".to_owned()),
+        "gt" => Ok(">".to_owned()),
+        "quot" => Ok("\"".to_owned()),
+        "apos" => Ok("'".to_owned()),
+        _ => Err("Office XML contains an unsupported XML entity".to_owned()),
+    }
 }
 
 fn parse_docx_document(xml: &[u8]) -> Result<String, String> {
@@ -617,6 +1022,18 @@ mod tests {
         writer.finish().expect("finish DOCX archive").into_inner()
     }
 
+    fn office_zip(files: &[(&str, &str)]) -> Vec<u8> {
+        use std::io::Write;
+        use zip::write::SimpleFileOptions;
+
+        let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        for (name, contents) in files {
+            writer.start_file(*name, SimpleFileOptions::default()).expect("start Office part");
+            writer.write_all(contents.as_bytes()).expect("write Office part");
+        }
+        writer.finish().expect("finish Office archive").into_inner()
+    }
+
     fn pdf_with_pages(texts: &[&str]) -> Vec<u8> {
         use lopdf::content::{Content, Operation};
         use lopdf::{Document, Object, Stream, dictionary};
@@ -773,6 +1190,77 @@ mod tests {
             )))
             .is_err()
         );
+    }
+
+    #[test]
+    fn pptx_mentions_extract_slide_text_in_numeric_order() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let pptx = office_zip(&[
+            (
+                "ppt/slides/slide2.xml",
+                r#"<p:sld xmlns:p="p" xmlns:a="a"><a:p><a:r><a:t>Second</a:t></a:r></a:p></p:sld>"#,
+            ),
+            (
+                "ppt/slides/slide1.xml",
+                r#"<p:sld xmlns:p="p" xmlns:a="a"><a:p><a:r><a:t>First</a:t></a:r></a:p></p:sld>"#,
+            ),
+        ]);
+        std::fs::write(workspace.path().join("deck.pptx"), pptx).expect("write PPTX");
+
+        let (attachments, _) = resolve_mentions("Summarize @{deck.pptx}", workspace.path(), &[])
+            .expect("extract PPTX");
+
+        assert!(
+            attachments[0].data.find("[Slide 1]").expect("first")
+                < attachments[0].data.find("[Slide 2]").expect("second")
+        );
+        assert!(attachments[0].data.contains("First"));
+        assert!(attachments[0].data.contains("Second"));
+    }
+
+    #[test]
+    fn xlsx_mentions_resolve_shared_and_inline_strings() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let xlsx = office_zip(&[
+            (
+                "xl/sharedStrings.xml",
+                r#"<sst><si><t>Name</t></si><si><r><t>Ada</t></r></si></sst>"#,
+            ),
+            (
+                "xl/worksheets/sheet1.xml",
+                r#"<worksheet><sheetData><row><c t="s"><v>0</v></c><c t="s"><v>1</v></c></row><row><c t="inlineStr"><is><t>Engineer</t></is></c></row></sheetData></worksheet>"#,
+            ),
+        ]);
+        std::fs::write(workspace.path().join("staff.xlsx"), xlsx).expect("write XLSX");
+
+        let (attachments, _) = resolve_mentions("Summarize @{staff.xlsx}", workspace.path(), &[])
+            .expect("extract XLSX");
+
+        assert!(attachments[0].data.contains("[Sheet 1]"));
+        assert!(attachments[0].data.contains("Name\tAda\t"));
+        assert!(attachments[0].data.contains("Engineer"));
+    }
+
+    #[test]
+    fn office_extractors_reject_dtds_and_line_ranges() {
+        let pptx = office_zip(&[(
+            "ppt/slides/slide1.xml",
+            "<!DOCTYPE x [<!ENTITY leak 'x'>]><s><p><t>&leak;</t></p></s>",
+        )]);
+        assert!(extract_pptx_text(&pptx).is_err());
+        let xlsx = office_zip(&[(
+            "xl/worksheets/sheet1.xml",
+            "<!DOCTYPE x><worksheet><sheetData/></worksheet>",
+        )]);
+        assert!(extract_xlsx_text(&xlsx).is_err());
+
+        let workspace = tempfile::tempdir().expect("workspace");
+        std::fs::write(
+            workspace.path().join("deck.pptx"),
+            office_zip(&[("ppt/slides/slide1.xml", "<s/>")]),
+        )
+        .expect("write PPTX");
+        assert!(resolve_mentions("@{deck.pptx#L1}", workspace.path(), &[]).is_err());
     }
 
     #[test]
