@@ -1563,6 +1563,8 @@ enum AgentCommand {
         subagent: bool,
         local: bool,
         disabled_tools: Vec<String>,
+        allowed_rules: Vec<(String, String)>,
+        denied_rules: Vec<(String, String)>,
     },
     Update {
         id: String,
@@ -1573,11 +1575,68 @@ enum AgentCommand {
         local: bool,
         disabled_tools: Vec<String>,
         enabled_tools: Vec<String>,
+        allowed_rules: Vec<(String, String)>,
+        denied_rules: Vec<(String, String)>,
+        removed_rules: Vec<(String, String)>,
     },
     Delete {
         id: String,
         local: bool,
     },
+}
+
+fn take_agent_rule(fields: &[String], index: &mut usize) -> Result<(String, String), String> {
+    let action = fields
+        .get(index.saturating_add(1))
+        .filter(|value| !value.is_empty())
+        .ok_or("missing action after agent permission option")?
+        .clone();
+    let resource = fields
+        .get(index.saturating_add(2))
+        .filter(|value| !value.is_empty())
+        .ok_or("missing resource after agent permission action")?
+        .clone();
+    *index = index.saturating_add(2);
+    Ok((action, resource))
+}
+
+fn updated_agent_permissions(
+    existing: serde_json::Value,
+    allowed: &[(String, String)],
+    denied: &[(String, String)],
+    removed: &[(String, String)],
+) -> Result<serde_json::Value, String> {
+    let rules = match existing {
+        serde_json::Value::Null => Vec::new(),
+        serde_json::Value::Array(rules) => rules,
+        _ => return Err("agent permissions are not a rule list; edit the config manually".into()),
+    };
+    let changed = allowed
+        .iter()
+        .chain(denied.iter())
+        .chain(removed.iter())
+        .cloned()
+        .collect::<std::collections::HashSet<_>>();
+    let mut output = Vec::new();
+    for rule in rules {
+        let pair = rule
+            .get("action")
+            .and_then(serde_json::Value::as_str)
+            .zip(rule.get("resource").and_then(serde_json::Value::as_str));
+        if pair.is_some_and(|(action, resource)| {
+            changed.contains(&(action.to_owned(), resource.to_owned()))
+        }) {
+            continue;
+        }
+        output.push(rule);
+    }
+    output.extend(allowed.iter().map(|(action, resource)| {
+        serde_json::json!({"action": action, "resource": resource, "effect": "allow"})
+    }));
+    output.extend(denied.iter().map(|(action, resource)| {
+        serde_json::json!({"action": action, "resource": resource, "effect": "deny"})
+    }));
+    Ok(serde_json::Value::Array(output))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -7554,6 +7613,15 @@ impl App {
             return;
         }
 
+        let profiles = match tokio.block_on(crate::daemon::configured_agents(&runtime.cwd)) {
+            Ok(profiles) => profiles,
+            Err(error) => {
+                self.push_row(Row::Notice {
+                    text: format!("could not read agent policies: {error}"),
+                });
+                return;
+            }
+        };
         let mut text = format!("{} agent(s) available", agents.len());
         for agent in &agents {
             let marker = if Some(&agent.id) == current.as_ref() { "*" } else { " " };
@@ -7564,11 +7632,53 @@ impl App {
                 agent.tools.iter().filter(|(_, on)| !**on).map(|(name, _)| name.as_str()).collect();
             let tools =
                 if off.is_empty() { String::new() } else { format!(" — no {}", off.join(", ")) };
+            let rules = profiles
+                .iter()
+                .find(|profile| {
+                    profile.get("id").and_then(serde_json::Value::as_str) == Some(&agent.id)
+                })
+                .and_then(|profile| profile.get("permissions"))
+                .and_then(serde_json::Value::as_array)
+                .map(|rules| {
+                    let shown = rules
+                        .iter()
+                        .take(4)
+                        .map(|rule| {
+                            single_line_detail(
+                                &format!(
+                                    "{} {} {}",
+                                    rule.get("effect")
+                                        .and_then(serde_json::Value::as_str)
+                                        .unwrap_or("ask"),
+                                    rule.get("action")
+                                        .and_then(serde_json::Value::as_str)
+                                        .unwrap_or("*"),
+                                    rule.get("resource")
+                                        .and_then(serde_json::Value::as_str)
+                                        .unwrap_or("*"),
+                                ),
+                                120,
+                            )
+                        })
+                        .collect::<Vec<_>>();
+                    let extra = rules.len().saturating_sub(shown.len());
+                    if extra == 0 {
+                        shown.join("; ")
+                    } else {
+                        format!("{}; +{extra} more", shown.join("; "))
+                    }
+                })
+                .filter(|rules| !rules.is_empty());
             let kind = if agent.selectable { "" } else { " (subagent)" };
             write!(text, "\n{marker} {}{kind}{tools}", agent.name).ok();
+            if let Some(rules) = rules {
+                write!(text, " — rules: {rules}").ok();
+            }
         }
         text.push_str("\n/agents <name> to switch");
-        text.push_str("\n/agents create|update|delete ... to manage user profiles");
+        text.push_str(
+            "\n/agents create|update|delete ... to manage user profiles and scoped permissions",
+        );
         self.push_row(Row::Notice { text });
     }
 
@@ -8924,7 +9034,7 @@ impl App {
         match fields[0].as_str() {
             "create" => {
                 if fields.len() < 4 {
-                    return Err("usage: /agents create <id> --system <prompt> [--description <text>] [--model <provider/model>] [--subagent] [--disable-tool <tool>]... [--local]".into());
+                    return Err("usage: /agents create <id> --system <prompt> [--description <text>] [--model <provider/model>] [--subagent] [--disable-tool <tool>]... [--allow <action> <resource>]... [--deny <action> <resource>]... [--local]".into());
                 }
                 let id = fields.get(1).cloned().ok_or("agent id is required")?;
                 let mut system = None;
@@ -8933,6 +9043,8 @@ impl App {
                 let mut local = false;
                 let mut subagent = false;
                 let mut disabled_tools = Vec::new();
+                let mut allowed_rules = Vec::new();
+                let mut denied_rules = Vec::new();
                 let mut index = 2;
                 while index < fields.len() {
                     match fields[index].as_str() {
@@ -8957,6 +9069,8 @@ impl App {
                                     .ok_or("missing tool after --disable-tool")?,
                             );
                         }
+                        "--allow" => allowed_rules.push(take_agent_rule(&fields, &mut index)?),
+                        "--deny" => denied_rules.push(take_agent_rule(&fields, &mut index)?),
                         "--subagent" if !subagent => subagent = true,
                         "--local" if !local => local = true,
                         _ => return Err("invalid or repeated /agents create option".into()),
@@ -8971,11 +9085,13 @@ impl App {
                     subagent,
                     local,
                     disabled_tools,
+                    allowed_rules,
+                    denied_rules,
                 })
             }
             "update" => {
                 if fields.len() < 4 {
-                    return Err("usage: /agents update <id> [--system <prompt>] [--description <text>] [--model <provider/model>] [--mode primary|subagent] [--enable-tool <tool>]... [--disable-tool <tool>]... [--local]".into());
+                    return Err("usage: /agents update <id> [--system <prompt>] [--description <text>] [--model <provider/model>] [--mode primary|subagent] [--enable-tool <tool>]... [--disable-tool <tool>]... [--allow <action> <resource>]... [--deny <action> <resource>]... [--remove-rule <action> <resource>]... [--local]".into());
                 }
                 let id = fields.get(1).cloned().ok_or("agent id is required")?;
                 let mut system = None;
@@ -8985,6 +9101,9 @@ impl App {
                 let mut local = false;
                 let mut disabled_tools = Vec::new();
                 let mut enabled_tools = Vec::new();
+                let mut allowed_rules = Vec::new();
+                let mut denied_rules = Vec::new();
+                let mut removed_rules = Vec::new();
                 let mut index = 2;
                 while index < fields.len() {
                     match fields[index].as_str() {
@@ -9027,6 +9146,11 @@ impl App {
                                     .ok_or("missing tool after --enable-tool")?,
                             );
                         }
+                        "--allow" => allowed_rules.push(take_agent_rule(&fields, &mut index)?),
+                        "--deny" => denied_rules.push(take_agent_rule(&fields, &mut index)?),
+                        "--remove-rule" => {
+                            removed_rules.push(take_agent_rule(&fields, &mut index)?)
+                        }
                         "--local" if !local => local = true,
                         _ => return Err("invalid or repeated /agents update option".into()),
                     }
@@ -9038,6 +9162,9 @@ impl App {
                     && mode.is_none()
                     && disabled_tools.is_empty()
                     && enabled_tools.is_empty()
+                    && allowed_rules.is_empty()
+                    && denied_rules.is_empty()
+                    && removed_rules.is_empty()
                 {
                     return Err("provide at least one /agents update field".into());
                 }
@@ -9050,6 +9177,9 @@ impl App {
                     local,
                     disabled_tools,
                     enabled_tools,
+                    allowed_rules,
+                    denied_rules,
+                    removed_rules,
                 })
             }
             "delete" => {
@@ -9092,6 +9222,10 @@ impl App {
             AgentCommand::List | AgentCommand::Select(_) => unreachable!(),
         };
         let existing = configured.iter().find(|agent| agent["id"].as_str() == Some(id));
+        let existing_permissions = existing
+            .and_then(|agent| agent.get("permissions"))
+            .cloned()
+            .unwrap_or(serde_json::Value::Null);
         match command {
             AgentCommand::Create { .. } if existing.is_some() => {
                 self.push_row(Row::Notice { text: format!("agent `{id}` already exists") });
@@ -9129,6 +9263,8 @@ impl App {
                 subagent,
                 local,
                 disabled_tools,
+                allowed_rules,
+                denied_rules,
             } => {
                 let mut profile = serde_json::json!({"system": system, "mode": if subagent { "subagent" } else { "primary" }});
                 if let Some(value) = description {
@@ -9143,6 +9279,17 @@ impl App {
                         .map(|tool| (tool, serde_json::Value::Bool(false)))
                         .collect::<serde_json::Map<_, _>>()
                         .into();
+                }
+                if !allowed_rules.is_empty() || !denied_rules.is_empty() {
+                    match updated_agent_permissions(
+                        serde_json::Value::Null,
+                        &allowed_rules,
+                        &denied_rules,
+                        &[],
+                    ) {
+                        Ok(permissions) => profile["permissions"] = permissions,
+                        Err(error) => return self.push_row(Row::Notice { text: error }),
+                    }
                 }
                 tokio
                     .block_on(crate::daemon::workspace_config_set_many(
@@ -9165,6 +9312,9 @@ impl App {
                 local,
                 disabled_tools,
                 enabled_tools,
+                allowed_rules,
+                denied_rules,
+                removed_rules,
             } => {
                 let mut seen = std::collections::HashSet::new();
                 let mut updates = Vec::new();
@@ -9188,6 +9338,22 @@ impl App {
                             });
                         }
                         updates.push((format!("agent.{id}.tools.{tool}"), enabled.into()));
+                    }
+                }
+                if !allowed_rules.is_empty()
+                    || !denied_rules.is_empty()
+                    || !removed_rules.is_empty()
+                {
+                    match updated_agent_permissions(
+                        existing_permissions,
+                        &allowed_rules,
+                        &denied_rules,
+                        &removed_rules,
+                    ) {
+                        Ok(permissions) => {
+                            updates.push((format!("agent.{id}.permissions"), permissions));
+                        }
+                        Err(error) => return self.push_row(Row::Notice { text: error }),
                     }
                 }
                 tokio
@@ -9293,6 +9459,40 @@ impl App {
             if !seen.insert(tool.as_str()) {
                 return Err(format!(
                     "tool `{tool}` was listed more than once or both enabled and disabled"
+                ));
+            }
+        }
+        let (allowed, denied, removed) = match command {
+            AgentCommand::Create { allowed_rules, denied_rules, .. } => {
+                (allowed_rules.as_slice(), denied_rules.as_slice(), &[][..])
+            }
+            AgentCommand::Update { allowed_rules, denied_rules, removed_rules, .. } => {
+                (allowed_rules.as_slice(), denied_rules.as_slice(), removed_rules.as_slice())
+            }
+            AgentCommand::Delete { .. } => (&[][..], &[][..], &[][..]),
+            AgentCommand::List | AgentCommand::Select(_) => return Ok(()),
+        };
+        let mut seen_rules = std::collections::HashSet::new();
+        for (action, resource) in allowed.iter().chain(denied.iter()).chain(removed.iter()) {
+            if action.is_empty()
+                || action.len() > 128
+                || !action
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || b"_*.:-".contains(&byte))
+            {
+                return Err(format!("invalid permission action `{action}`"));
+            }
+            if resource.is_empty()
+                || resource.len() > 2048
+                || resource.chars().any(char::is_control)
+            {
+                return Err(
+                    "permission resource must be non-empty, control-free, and at most 2 KiB".into(),
+                );
+            }
+            if !seen_rules.insert((action, resource)) {
+                return Err(format!(
+                    "permission rule `{action}` / `{resource}` was repeated or has conflicting edits"
                 ));
             }
         }
@@ -10647,8 +10847,18 @@ mod mcp_status_tests {
 
     #[test]
     fn agent_command_parser_supports_profile_lifecycle_and_quoted_values() {
-        let AgentCommand::Create { id, system, description, model, subagent, local, disabled_tools } =
-            App::parse_agent_command("create reviewer --system 'Review all changes' --description 'Code reviewer' --model local/qwen --subagent --disable-tool shell --local").unwrap()
+        let AgentCommand::Create {
+            id,
+            system,
+            description,
+            model,
+            subagent,
+            local,
+            disabled_tools,
+            allowed_rules,
+            denied_rules,
+            ..
+        } = App::parse_agent_command("create reviewer --system 'Review all changes' --description 'Code reviewer' --model local/qwen --subagent --disable-tool shell --allow read 'src/**' --deny shell '*' --local").unwrap()
         else { panic!("expected create command"); };
         assert_eq!(id, "reviewer");
         assert_eq!(system, "Review all changes");
@@ -10656,15 +10866,27 @@ mod mcp_status_tests {
         assert_eq!(model.as_deref(), Some("local/qwen"));
         assert!(subagent && local);
         assert_eq!(disabled_tools, ["shell"]);
+        assert_eq!(allowed_rules, [("read".into(), "src/**".into())]);
+        assert_eq!(denied_rules, [("shell".into(), "*".into())]);
 
-        let AgentCommand::Update { id, mode, enabled_tools, .. } =
-            App::parse_agent_command("update reviewer --mode primary --enable-tool read").unwrap()
+        let AgentCommand::Update {
+            id,
+            mode,
+            enabled_tools,
+            allowed_rules,
+            denied_rules,
+            removed_rules,
+            ..
+        } = App::parse_agent_command("update reviewer --mode primary --enable-tool read --allow write 'src/*.rs' --deny shell '*' --remove-rule read '*'").unwrap()
         else {
             panic!("expected update command");
         };
         assert_eq!(id, "reviewer");
         assert_eq!(mode.as_deref(), Some("primary"));
         assert_eq!(enabled_tools, ["read"]);
+        assert_eq!(allowed_rules, [("write".into(), "src/*.rs".into())]);
+        assert_eq!(denied_rules, [("shell".into(), "*".into())]);
+        assert_eq!(removed_rules, [("read".into(), "*".into())]);
         assert!(matches!(
             App::parse_agent_command("delete reviewer --local").unwrap(),
             AgentCommand::Delete { local: true, .. }
@@ -10703,6 +10925,46 @@ mod mcp_status_tests {
         )
         .unwrap();
         assert!(App::validate_agent_command(&valid).is_ok());
+        let invalid_action =
+            App::parse_agent_command("create reviewer --system prompt --deny 'bad action' '*'")
+                .unwrap();
+        assert!(App::validate_agent_command(&invalid_action).is_err());
+        let conflicting_rules =
+            App::parse_agent_command("update reviewer --allow read src --deny read src").unwrap();
+        assert!(App::validate_agent_command(&conflicting_rules).is_err());
+    }
+
+    #[test]
+    fn agent_permission_updates_preserve_unrelated_rules_and_replace_exact_rules() {
+        let existing = serde_json::json!([
+            {"action": "read", "resource": "*", "effect": "allow"},
+            {"action": "shell", "resource": "*", "effect": "deny"},
+            {"action": "write", "resource": "private/**", "effect": "deny"}
+        ]);
+        let updated = super::updated_agent_permissions(
+            existing,
+            &[("write".into(), "src/**".into())],
+            &[("shell".into(), "*".into())],
+            &[("write".into(), "private/**".into())],
+        )
+        .expect("valid rules update");
+        assert_eq!(
+            updated,
+            serde_json::json!([
+                {"action": "read", "resource": "*", "effect": "allow"},
+                {"action": "write", "resource": "src/**", "effect": "allow"},
+                {"action": "shell", "resource": "*", "effect": "deny"}
+            ])
+        );
+        let profile: neurust::config::AgentConfig =
+            serde_json::from_value(serde_json::json!({"permissions": updated}))
+                .expect("Neurust accepts the generated permission list");
+        let rules = profile.permissions.expect("permission rules retained");
+        assert!(rules.rules().iter().any(|rule| {
+            rule.action == "write"
+                && rule.resource == "src/**"
+                && rule.effect == neurust::config::Effect::Allow
+        }));
     }
 
     #[test]

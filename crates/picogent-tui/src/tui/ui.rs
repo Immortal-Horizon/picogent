@@ -2100,7 +2100,7 @@ pub fn palette_entries() -> Vec<(&'static str, &'static str)> {
         ("/delete", "delete this session, after asking"),
         ("/compact", "summarise the transcript now"),
         ("/context", "estimate transcript context usage or preview @{workspace-path} files"),
-        ("/agents", "list agents, or /agents <name> to switch"),
+        ("/agents", "list and switch agents; create profiles and edit scoped permission rules"),
         ("/model", "switch models or manage saved /model profile aliases"),
         ("/models", "search catalog; refresh it or list configured local models"),
         ("/queue", "what is waiting to be said"),
