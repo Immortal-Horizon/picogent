@@ -21,6 +21,8 @@ struct TranscriptEntry {
 /// A window, not the whole history. When it truncates, `load_current` says so on
 /// screen rather than leaving a short transcript to be read as a whole one.
 pub const TRANSCRIPT_LIMIT: usize = 500;
+const REVIEW_PAGE_SIZE: usize = 500;
+const REVIEW_HISTORY_MESSAGE_LIMIT: usize = 20_000;
 
 /// One renderable line of the transcript.
 ///
@@ -459,6 +461,95 @@ fn collect_review_turns(rows: &[Row]) -> Vec<ReviewTurn> {
     turns
 }
 
+fn review_rows_from_transcript(value: &serde_json::Value) -> Result<Vec<Row>, String> {
+    let entries: Vec<TranscriptEntry> = serde_json::from_value(
+        value.get("messages").cloned().ok_or("transcript page has no messages")?,
+    )
+    .map_err(|error| format!("could not decode transcript page: {error}"))?;
+    let mut rows = Vec::new();
+    for entry in entries {
+        match entry.message.role {
+            Role::User => {
+                let text = entry
+                    .parts
+                    .iter()
+                    .filter(|part| part.kind == PartKind::Text)
+                    .filter_map(|part| part.text.as_deref())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                rows.push(Row::User { id: entry.message.id, text });
+            }
+            _ => {
+                for part in entry.parts.into_iter().filter(|part| part.kind == PartKind::Tool) {
+                    let status = status_text(part.tool_status);
+                    let detail = part
+                        .tool_output
+                        .as_deref()
+                        .or(part.tool_error.as_deref())
+                        .unwrap_or_default();
+                    rows.push(Row::Tool {
+                        id: part.tool_call_id.unwrap_or(part.id),
+                        name: part.tool_name.unwrap_or_else(|| "tool".into()),
+                        failed: part.tool_error.is_some(),
+                        status,
+                        detail: bounded_tool_detail(detail),
+                        diff: None,
+                        diff_path: None,
+                        diff_before: None,
+                        diff_after: None,
+                        review_changes: tool_review_changes(part.tool_metadata.as_ref()),
+                    });
+                }
+            }
+        }
+    }
+    Ok(rows)
+}
+
+fn load_review_turns(
+    workspace: &std::path::Path,
+    session_id: &str,
+    tokio: &tokio::runtime::Handle,
+) -> Result<(Vec<ReviewTurn>, bool), String> {
+    let message_count = tokio
+        .block_on(crate::daemon::session_transcript_page(workspace, session_id, 0, 1))?
+        .get("message_count")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or_default()
+        .min(usize::MAX as u64) as usize;
+    let start_offset = message_count.saturating_sub(REVIEW_HISTORY_MESSAGE_LIMIT);
+    let scanned_count = message_count.saturating_sub(start_offset);
+    let first = tokio.block_on(crate::daemon::session_transcript_page(
+        workspace,
+        session_id,
+        start_offset,
+        REVIEW_PAGE_SIZE,
+    ))?;
+    let mut rows = review_rows_from_transcript(&first)?;
+    let mut page_offset = rows_message_count(&first);
+    while page_offset < scanned_count {
+        let page = tokio.block_on(crate::daemon::session_transcript_page(
+            workspace,
+            session_id,
+            start_offset.saturating_add(page_offset),
+            REVIEW_PAGE_SIZE.min(scanned_count - page_offset),
+        ))?;
+        let page_rows = review_rows_from_transcript(&page)?;
+        let page_count =
+            page.get("messages").and_then(serde_json::Value::as_array).map_or(0, Vec::len);
+        if page_count == 0 {
+            break;
+        }
+        rows.extend(page_rows);
+        page_offset = page_offset.saturating_add(page_count);
+    }
+    Ok((collect_review_turns(&rows), start_offset > 0))
+}
+
+fn rows_message_count(page: &serde_json::Value) -> usize {
+    page.get("messages").and_then(serde_json::Value::as_array).map_or(0, Vec::len)
+}
+
 fn usage_count(row: &serde_json::Value, key: &str) -> u64 {
     row.get(key).and_then(serde_json::Value::as_u64).unwrap_or_default()
 }
@@ -640,7 +731,7 @@ mod review_tests {
     use super::{
         MAX_REVIEW_TOOL_DETAIL_CHARS, ReviewChange, ReviewOverlay, Row, bounded_tool_detail,
         collect_review_turns, parse_check_diagnostics, review_restore_input, review_restore_scope,
-        tool_review_changes,
+        review_rows_from_transcript, tool_review_changes,
     };
     fn changed(path: &str, before: &str, after: &str, failed: bool) -> Row {
         Row::Tool {
@@ -699,6 +790,29 @@ mod review_tests {
         assert_eq!(failed.name, "edit");
         assert_eq!(failed.status, "failed");
         assert_eq!(failed.detail, "edit conflict");
+    }
+
+    #[test]
+    fn paged_transcript_rows_recover_file_changes_for_review() {
+        let page = serde_json::json!({
+            "messages": [
+                {
+                    "message": {"id": "user-1", "session_id": "session-1", "role": "user", "created_at": 1},
+                    "parts": [{"id": "part-1", "message_id": "user-1", "session_id": "session-1", "ordinal": 0, "kind": "text", "text": "Add a file", "created_at": 1}]
+                },
+                {
+                    "message": {"id": "assistant-1", "session_id": "session-1", "role": "assistant", "created_at": 2},
+                    "parts": [{"id": "part-2", "message_id": "assistant-1", "session_id": "session-1", "ordinal": 0, "kind": "tool", "tool_call_id": "call-1", "tool_name": "write", "tool_status": "completed", "tool_metadata": {"path": "notes.txt", "kind": "add", "after": "hello"}, "created_at": 2}]
+                }
+            ]
+        });
+
+        let rows = review_rows_from_transcript(&page).expect("transcript page decodes");
+        let turns = collect_review_turns(&rows);
+        assert_eq!(turns.len(), 1);
+        assert_eq!(turns[0].prompt, "Add a file");
+        assert_eq!(turns[0].changes[0].path, "notes.txt");
+        assert_eq!(turns[0].changes[0].after.as_deref(), Some("hello"));
     }
 
     #[test]
@@ -5688,7 +5802,7 @@ impl App {
             "/review" if argument.eq_ignore_ascii_case("agent") => {
                 self.start_review_agent(runtime, tokio)
             }
-            "/review" => self.show_review(),
+            "/review" => self.show_review(runtime, tokio),
             "/reload" => self.reload(runtime, tokio),
             "/agents" => self.agents(runtime, tokio, argument),
             "/model" => self.model(runtime, tokio, argument),
@@ -5948,8 +6062,28 @@ impl App {
         })));
     }
 
-    pub fn show_review(&mut self) {
-        let turns = collect_review_turns(&self.rows);
+    pub fn show_review(&mut self, runtime: &UiRuntime, tokio: &tokio::runtime::Handle) {
+        let turns = match self.session_id.as_deref() {
+            Some(session_id) => match load_review_turns(&runtime.cwd, session_id, tokio) {
+                Ok((turns, truncated)) => {
+                    if truncated {
+                        self.push_row(Row::Notice {
+                            text: format!(
+                                "review loaded the newest {REVIEW_HISTORY_MESSAGE_LIMIT} messages; older history was omitted"
+                            ),
+                        });
+                    }
+                    turns
+                }
+                Err(error) => {
+                    self.push_row(Row::Notice {
+                        text: format!("could not load review history: {error}"),
+                    });
+                    return;
+                }
+            },
+            None => collect_review_turns(&self.rows),
+        };
         if turns.is_empty() {
             self.set_status(
                 "this transcript has no file changes or tool calls to review".to_string(),
@@ -5967,12 +6101,21 @@ impl App {
             });
             return;
         };
-        let changed_paths = collect_review_turns(&self.rows)
+        let (turns, truncated) = match load_review_turns(&runtime.cwd, &parent_id, tokio) {
+            Ok(result) => result,
+            Err(error) => {
+                self.push_row(Row::Notice {
+                    text: format!("could not load review history: {error}"),
+                });
+                return;
+            }
+        };
+        let changed_paths = turns
             .into_iter()
             .flat_map(|turn| turn.changes.into_iter().map(|change| change.path))
             .collect::<std::collections::BTreeSet<_>>();
         let paths = if changed_paths.is_empty() {
-            "No file changes were captured in the visible transcript window.".to_owned()
+            "No file changes were captured in the reviewed transcript history.".to_owned()
         } else {
             format!(
                 "Changed paths observed in the parent transcript:\n{}",
@@ -5983,6 +6126,13 @@ impl App {
                     .collect::<Vec<_>>()
                     .join("\n")
             )
+        };
+        let paths = if truncated {
+            format!(
+                "{paths}\n\nNote: only the newest {REVIEW_HISTORY_MESSAGE_LIMIT} messages were scanned."
+            )
+        } else {
+            paths
         };
         let session = match tokio.block_on(crate::daemon::create_session(
             &runtime.cwd,

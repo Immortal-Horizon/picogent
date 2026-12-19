@@ -3306,6 +3306,11 @@ where
                             mode,
                             id,
                             request.limit.unwrap_or(500).min(1000),
+                            request.data.get("offset").and_then(serde_json::Value::as_u64).map(
+                                |offset| {
+                                    offset.min(i64::MAX as u64).min(usize::MAX as u64) as usize
+                                },
+                            ),
                         )
                         .await
                     }
@@ -4576,11 +4581,19 @@ async fn session_transcript_in_daemon(
     mode: &str,
     session_id: &str,
     limit: usize,
+    offset: Option<usize>,
 ) -> Result<serde_json::Value, String> {
     let runtime = state.runtime(workspace, mode).await?;
     let session = session_in_workspace(&runtime, session_id)?;
-    let history =
-        runtime.store.messages_with_parts(session_id, limit).map_err(|err| err.to_string())?;
+    let history = match offset {
+        Some(offset) => runtime
+            .store
+            .messages_page_with_parts(session_id, offset, limit)
+            .map_err(|err| err.to_string())?,
+        None => {
+            runtime.store.messages_with_parts(session_id, limit).map_err(|err| err.to_string())?
+        }
+    };
     let (message_count, part_count) =
         runtime.store.transcript_counts(session_id).map_err(|err| err.to_string())?;
     let messages: Vec<_> = history
@@ -9903,6 +9916,36 @@ pub async fn session_transcript(
             .map(str::to_string)
             .unwrap_or_else(|| {
                 format!("daemon rejected session.transcript: {}", response.status)
+            }));
+    }
+    Ok(response.data)
+}
+
+/// Reads one oldest-first page of a workspace-scoped session transcript.
+pub async fn session_transcript_page(
+    workspace: &std::path::Path,
+    id: &str,
+    offset: usize,
+    limit: usize,
+) -> Result<serde_json::Value, String> {
+    let response = request(
+        "session.transcript",
+        Some(&workspace.to_string_lossy()),
+        Some("terminal"),
+        Some(limit.min(1000)),
+        Some(id),
+        None,
+        serde_json::json!({"offset": offset}),
+    )
+    .await?;
+    if response.protocol != PROTOCOL_VERSION || response.status != "ok" {
+        return Err(response
+            .data
+            .get("error")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                format!("daemon rejected session transcript page: {}", response.status)
             }));
     }
     Ok(response.data)
