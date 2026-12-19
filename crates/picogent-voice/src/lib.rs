@@ -80,11 +80,12 @@ pub struct VoiceState {
 pub struct VoiceBackends {
     pub recognizer: Box<dyn SpeechRecognizer>,
     pub synthesizer: Option<Box<dyn SpeechSynthesizer>>,
+    pub vad: Option<Box<dyn picogent_vad::VoiceActivityDetector>>,
 }
 
 impl VoiceBackends {
     pub fn new(recognizer: impl SpeechRecognizer + 'static) -> Self {
-        Self { recognizer: Box::new(recognizer), synthesizer: None }
+        Self { recognizer: Box::new(recognizer), synthesizer: None, vad: None }
     }
 
     #[must_use]
@@ -94,8 +95,19 @@ impl VoiceBackends {
     }
 
     #[must_use]
+    pub fn with_vad(mut self, vad: impl picogent_vad::VoiceActivityDetector + 'static) -> Self {
+        self.vad = Some(Box::new(vad));
+        self
+    }
+
+    #[must_use]
     pub fn can_speak(&self) -> bool {
         self.synthesizer.is_some()
+    }
+
+    #[must_use]
+    pub fn can_detect_speech(&self) -> bool {
+        self.vad.is_some()
     }
 
     pub fn transcribe(
@@ -165,6 +177,16 @@ mod tests {
         state.set_mode(VoiceMode::Full);
         assert_eq!(state.response_style(), ResponseStyle::Spoken);
         state.phase = VoicePhase::Listening;
+        assert_eq!(state.status_text().as_deref(), Some("voice · listening"));
+    }
+
+    #[test]
+    fn hands_free_activation_remains_explicit_and_visible() {
+        let mut state = VoiceState::default();
+        state.set_mode(VoiceMode::Full);
+        state.activation = ActivationMode::HandsFree;
+        state.phase = VoicePhase::Listening;
+        assert_eq!(state.response_style(), ResponseStyle::Spoken);
         assert_eq!(state.status_text().as_deref(), Some("voice · listening"));
     }
 

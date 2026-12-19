@@ -35,6 +35,8 @@ picogent-stt = { path = "crates/picogent-stt", version = "2.0.0" }
 picogent-tts = { path = "crates/picogent-tts", version = "2.0.0" }
 picogent-stt-sherpa = { path = "crates/picogent-stt-sherpa", version = "2.0.0" }
 picogent-tts-sherpa = { path = "crates/picogent-tts-sherpa", version = "2.0.0" }
+picogent-vad = { path = "crates/picogent-vad", version = "2.0.0" }
+picogent-vad-sherpa = { path = "crates/picogent-vad-sherpa", version = "2.0.0" }
 
 fs2 = "0.4"
 clap = { version = "4", features = ["derive", "wrap_help"] }

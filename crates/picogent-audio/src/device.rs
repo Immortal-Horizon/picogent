@@ -66,20 +66,46 @@ impl AudioCapture {
     /// Returns an error if the callback queue overflowed, the device failed, or
     /// the recording exceeded the 60-second bound.
     pub fn drain(&mut self) -> Result<(), AudioError> {
+        let _ = self.read_pending_audio(true)?;
+        Ok(())
+    }
+
+    /// Moves newly captured samples into a short buffer without retaining a
+    /// complete recording.
+    pub fn take_pending_audio(&mut self) -> Result<Option<AudioBuffer>, AudioError> {
+        self.read_pending_audio(false)
+    }
+
+    fn read_pending_audio(
+        &mut self,
+        keep_history: bool,
+    ) -> Result<Option<AudioBuffer>, AudioError> {
         if self.overflowed.load(Ordering::Relaxed) {
             return Err(AudioError::CaptureOverflowed);
         }
         if self.callback_failed.load(Ordering::Relaxed) {
             return Err(AudioError::StreamFailed);
         }
+        let mut pending = Vec::new();
         while let Ok(chunk) = self.chunks.try_recv() {
             let limit = self.sample_rate as usize * MAX_RECORDING_SECONDS as usize;
-            if self.samples.len().saturating_add(chunk.len()) > limit {
+            let retained = if keep_history { self.samples.len() } else { pending.len() };
+            if retained.saturating_add(chunk.len()) > limit {
                 return Err(AudioError::RecordingTooLong);
             }
-            self.samples.extend_from_slice(&chunk);
+            if keep_history {
+                self.samples.extend_from_slice(&chunk);
+            } else {
+                pending.extend_from_slice(&chunk);
+            }
         }
-        Ok(())
+        if keep_history {
+            return Ok(None);
+        }
+        if pending.is_empty() {
+            return Ok(None);
+        }
+        AudioBuffer::new(self.sample_rate, Arc::<[f32]>::from(pending)).map(Some)
     }
 
     /// Stops capture and returns the completed audio.

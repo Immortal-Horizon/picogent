@@ -6,7 +6,7 @@
 use crate::runtime::UiRuntime;
 use crate::tui::state::{
     App, CheckResult, Confirm, ExportResult, MessageMenu, ModeKind, ReviewRestoreResult, Row,
-    TerminalCommandRequest, VoiceSynthesisResult, VoiceTranscriptionResult,
+    TerminalCommandRequest, VoiceSynthesisResult, VoiceTranscriptionResult, VoiceVadEvent,
 };
 use crate::tui::ui;
 use crossterm::event::{
@@ -84,6 +84,8 @@ fn event_loop(
     let (voice_synthesis_tx, mut voice_synthesis_rx) =
         tokio::sync::mpsc::unbounded_channel::<VoiceSynthesisResult>();
     app.set_voice_synthesis_sender(voice_synthesis_tx);
+    let (vad_event_tx, mut vad_event_rx) = tokio::sync::mpsc::channel::<VoiceVadEvent>(16);
+    app.set_vad_event_sender(vad_event_tx);
     let (follow_tx, mut follow_rx) = tokio::sync::mpsc::unbounded_channel();
     let mut followed_session: Option<String> = None;
     let mut follow_task: Option<tokio::task::JoinHandle<()>> = None;
@@ -176,6 +178,11 @@ fn event_loop(
 
         while let Ok(result) = voice_synthesis_rx.try_recv() {
             app.finish_voice_synthesis(result);
+            dirty = true;
+        }
+
+        while let Ok(event) = vad_event_rx.try_recv() {
+            app.handle_vad_event(tokio, event);
             dirty = true;
         }
 

@@ -5407,6 +5407,8 @@ dependencies = [
  "picogent-stt-sherpa",
  "picogent-tts",
  "picogent-tts-sherpa",
+ "picogent-vad",
+ "picogent-vad-sherpa",
  "picogent-voice",
  "png 0.17.16",
  "quick-xml",
@@ -5425,12 +5427,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "picogent-vad"
+version = "2.0.0"
+dependencies = [
+ "picogent-audio",
+]
+
+[[package]]
+name = "picogent-vad-sherpa"
+version = "2.0.0"
+dependencies = [
+ "picogent-audio",
+ "picogent-vad",
+ "sherpa-onnx",
+]
+
+[[package]]
 name = "picogent-voice"
 version = "2.0.0"
 dependencies = [
  "picogent-audio",
  "picogent-stt",
  "picogent-tts",
+ "picogent-vad",
 ]
 
 [[package]]

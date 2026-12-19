@@ -22,6 +22,8 @@ picogent-tts.workspace = true
 picogent-voice = { path = "../picogent-voice" }
 picogent-stt-sherpa = { workspace = true, optional = true, default-features = false }
 picogent-tts-sherpa = { workspace = true, optional = true, default-features = false }
+picogent-vad = { workspace = true }
+picogent-vad-sherpa = { workspace = true, optional = true, default-features = false }
 png.workspace = true
 quick-xml.workspace = true
 ratatui = { version = "0.26", features = ["all-widgets"] }
@@ -44,8 +46,10 @@ default = []
 voice-sherpa = [
     "dep:picogent-stt-sherpa",
     "dep:picogent-tts-sherpa",
+    "dep:picogent-vad-sherpa",
     "picogent-stt-sherpa/sherpa",
     "picogent-tts-sherpa/sherpa",
+    "picogent-vad-sherpa/sherpa",
 ]
 
 [lints]

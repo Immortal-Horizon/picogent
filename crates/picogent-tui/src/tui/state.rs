@@ -5,7 +5,7 @@ use crate::runtime::UiRuntime;
 use neurust::bus::{Event, kind};
 use neurust::session::{Attachment, AttachmentKind, PromptInput};
 use neurust_store::{PartKind, Role};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt::Write;
 
 const MAX_REVIEW_TOOL_DETAIL_CHARS: usize = 4_096;
@@ -969,6 +969,11 @@ pub struct App {
     voice_result_tx: Option<tokio::sync::mpsc::UnboundedSender<VoiceTranscriptionResult>>,
     voice_playback: Option<picogent_audio::AudioPlayback>,
     voice_synthesis_tx: Option<tokio::sync::mpsc::UnboundedSender<VoiceSynthesisResult>>,
+    voice_transcription_in_flight: bool,
+    pending_voice_utterances: VecDeque<(picogent_audio::AudioBuffer, picogent_voice::VoiceMode)>,
+    vad_audio_tx: Option<tokio::sync::mpsc::Sender<picogent_audio::AudioBuffer>>,
+    vad_event_tx: Option<tokio::sync::mpsc::Sender<VoiceVadEvent>>,
+    vad_worker_started: bool,
     /// Byte offset of the composer caret; kept on a UTF-8 boundary.
     pub composer_cursor: usize,
     pub prompt_history: Vec<String>,
@@ -1107,6 +1112,12 @@ pub struct VoiceSynthesisResult {
     pub result: Result<Option<picogent_audio::AudioBuffer>, picogent_tts::TtsError>,
 }
 
+pub enum VoiceVadEvent {
+    SpeechActive(bool),
+    Utterance(picogent_audio::AudioBuffer),
+    Failed(String),
+}
+
 #[cfg(feature = "voice-sherpa")]
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1114,6 +1125,8 @@ struct VoiceModelSettings {
     stt: SttModelSettings,
     #[serde(default)]
     tts: Option<TtsModelSettings>,
+    #[serde(default)]
+    vad: Option<VadModelSettings>,
 }
 
 #[cfg(feature = "voice-sherpa")]
@@ -1135,6 +1148,13 @@ struct TtsModelSettings {
     tokens: std::path::PathBuf,
     #[serde(default)]
     lexicon: Option<std::path::PathBuf>,
+}
+
+#[cfg(feature = "voice-sherpa")]
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct VadModelSettings {
+    model: std::path::PathBuf,
 }
 
 #[cfg(feature = "voice-sherpa")]
@@ -2155,6 +2175,11 @@ impl App {
             voice_result_tx: None,
             voice_playback: None,
             voice_synthesis_tx: None,
+            voice_transcription_in_flight: false,
+            pending_voice_utterances: VecDeque::new(),
+            vad_audio_tx: None,
+            vad_event_tx: None,
+            vad_worker_started: false,
             composer_cursor: 0,
             prompt_history: Vec::new(),
             prompt_history_index: None,
@@ -2246,6 +2271,13 @@ impl App {
                 .map_err(|error| error.to_string())?;
             backends = backends.with_synthesizer(synthesizer);
         }
+        if let Some(vad) = settings.vad {
+            let files = picogent_vad_sherpa::SileroVadFiles::new(vad.model)
+                .map_err(|error| error.to_string())?;
+            let detector = picogent_vad_sherpa::SherpaSileroVad::new(&files)
+                .map_err(|error| error.to_string())?;
+            backends = backends.with_vad(detector);
+        }
         self.voice_backends = Some(backends);
         Ok(())
     }
@@ -2264,10 +2296,78 @@ impl App {
         self.voice_synthesis_tx = Some(sender);
     }
 
+    pub fn set_vad_event_sender(&mut self, sender: tokio::sync::mpsc::Sender<VoiceVadEvent>) {
+        self.vad_event_tx = Some(sender);
+    }
+
+    pub fn start_vad_worker(&mut self, tokio: &tokio::runtime::Handle) {
+        if self.vad_audio_tx.is_some() {
+            return;
+        }
+        let Some(detector) = self.voice_backends.as_mut().and_then(|backends| backends.vad.take())
+        else {
+            return;
+        };
+        let Some(events) = self.vad_event_tx.clone() else { return };
+        let (audio_tx, mut audio_rx) = tokio::sync::mpsc::channel(16);
+        self.vad_audio_tx = Some(audio_tx);
+        self.vad_worker_started = true;
+        tokio.spawn_blocking(move || {
+            let mut detector = detector;
+            let mut was_speech_active = false;
+            while let Some(audio) = audio_rx.blocking_recv() {
+                let output = match detector.accept(&audio) {
+                    Ok(output) => output,
+                    Err(error) => {
+                        let _ = events.blocking_send(VoiceVadEvent::Failed(error.to_string()));
+                        break;
+                    }
+                };
+                if output.speech_active != was_speech_active {
+                    was_speech_active = output.speech_active;
+                    if events.blocking_send(VoiceVadEvent::SpeechActive(was_speech_active)).is_err()
+                    {
+                        break;
+                    }
+                }
+                for segment in output.completed_segments {
+                    if events.blocking_send(VoiceVadEvent::Utterance(segment)).is_err() {
+                        return;
+                    }
+                }
+            }
+        });
+    }
+
     pub fn drain_voice_capture(&mut self) -> bool {
+        let hands_free = self.voice.mode == picogent_voice::VoiceMode::Full
+            && self.voice.activation == picogent_voice::ActivationMode::HandsFree
+            && self.voice_playback.is_none();
         let Some(capture) = self.voice_capture.as_mut() else { return false };
-        match capture.drain() {
-            Ok(()) => false,
+        let drained =
+            if hands_free { capture.take_pending_audio() } else { capture.drain().map(|()| None) };
+        match drained {
+            Ok(Some(audio)) => {
+                let Some(sender) = self.vad_audio_tx.as_ref() else {
+                    self.voice_capture = None;
+                    self.voice.phase =
+                        picogent_voice::VoicePhase::Error("VAD worker is unavailable".into());
+                    self.set_status("hands-free voice needs a configured local VAD model");
+                    return true;
+                };
+                if sender.try_send(audio).is_err() {
+                    self.voice_capture = None;
+                    self.voice.phase =
+                        picogent_voice::VoicePhase::Error("VAD worker queue is full".into());
+                    self.set_status(
+                        "hands-free capture stopped because speech processing fell behind",
+                    );
+                    true
+                } else {
+                    false
+                }
+            }
+            Ok(None) => false,
             Err(error) => {
                 self.voice_capture = None;
                 self.voice.phase = picogent_voice::VoicePhase::Error(error.to_string());
@@ -2277,52 +2377,51 @@ impl App {
         }
     }
 
-    /// Starts or finishes a push-to-talk recording and routes its transcript.
-    pub fn toggle_voice_capture(&mut self, tokio: &tokio::runtime::Handle) {
-        if self.voice_playback.take().is_some() {
-            self.voice.phase = picogent_voice::VoicePhase::Idle;
-            self.set_status("speech playback interrupted");
-            return;
-        }
-        if self.voice_capture.is_none() {
-            if !self.voice.mode.enabled() {
-                self.set_status("voice input is off · use /voice dictation or /voice full");
-                return;
+    pub fn handle_vad_event(&mut self, tokio: &tokio::runtime::Handle, event: VoiceVadEvent) {
+        match event {
+            VoiceVadEvent::SpeechActive(true) => {
+                self.voice.phase = picogent_voice::VoicePhase::Listening;
             }
-            match picogent_audio::AudioCapture::start_default() {
-                Ok(capture) => {
-                    self.voice_capture = Some(capture);
+            VoiceVadEvent::SpeechActive(false) => {
+                if self.voice.mode == picogent_voice::VoiceMode::Full
+                    && self.voice.activation == picogent_voice::ActivationMode::HandsFree
+                {
                     self.voice.phase = picogent_voice::VoicePhase::Listening;
                 }
-                Err(error) => {
-                    self.voice.phase = picogent_voice::VoicePhase::Error(error.to_string());
-                    self.set_status(format!("voice capture unavailable: {error}"));
-                }
+            }
+            VoiceVadEvent::Utterance(audio) => {
+                self.voice.phase = picogent_voice::VoicePhase::Transcribing;
+                self.start_voice_transcription(audio, self.voice.mode, tokio);
+            }
+            VoiceVadEvent::Failed(error) => {
+                self.voice_capture = None;
+                self.voice.phase = picogent_voice::VoicePhase::Error(error.clone());
+                self.set_status(format!("hands-free speech detection failed: {error}"));
+            }
+        }
+    }
+
+    fn start_voice_transcription(
+        &mut self,
+        audio: picogent_audio::AudioBuffer,
+        mode: picogent_voice::VoiceMode,
+        tokio: &tokio::runtime::Handle,
+    ) {
+        if self.voice_transcription_in_flight {
+            if self.pending_voice_utterances.len() < 8 {
+                self.pending_voice_utterances.push_back((audio, mode));
+            } else {
+                self.voice.phase = picogent_voice::VoicePhase::Error(
+                    "too many speech segments are waiting to transcribe".into(),
+                );
+                self.set_status("speech segment queue is full · pause and try again");
             }
             return;
         }
-
-        let Some(capture) = self.voice_capture.take() else { return };
-        self.voice.phase = picogent_voice::VoicePhase::Transcribing;
-        let audio = match capture.finish() {
-            Ok(audio) => audio,
-            Err(error) => {
-                self.voice.phase = picogent_voice::VoicePhase::Error(error.to_string());
-                self.set_status(format!("voice capture failed: {error}"));
-                return;
-            }
-        };
         let Some(backends) = self.voice_backends.take() else {
             self.voice.phase =
                 picogent_voice::VoicePhase::Error("local STT model is not configured".into());
-            #[cfg(feature = "voice-sherpa")]
-            self.set_status(
-                "voice input needs a configured local STT model · run `picogent voice setup`",
-            );
-            #[cfg(not(feature = "voice-sherpa"))]
-            self.set_status(
-                "voice backend support is not built · rebuild with `--features voice-sherpa`",
-            );
+            self.set_status("voice input needs a configured local STT model");
             return;
         };
         let Some(sender) = self.voice_result_tx.clone() else {
@@ -2332,8 +2431,7 @@ impl App {
             self.set_status("voice transcription worker is unavailable");
             return;
         };
-        let mode = self.voice.mode;
-        self.set_status("transcribing locally…");
+        self.voice_transcription_in_flight = true;
         tokio.spawn(async move {
             let result = tokio::task::spawn_blocking(move || {
                 let mut backends = backends;
@@ -2350,24 +2448,100 @@ impl App {
         });
     }
 
+    /// Starts or finishes a push-to-talk recording and routes its transcript.
+    pub fn toggle_voice_capture(&mut self, tokio: &tokio::runtime::Handle) {
+        if self.voice_playback.take().is_some() {
+            if self.voice.mode == picogent_voice::VoiceMode::Full
+                && self.voice.activation == picogent_voice::ActivationMode::HandsFree
+            {
+                self.start_microphone_capture();
+            } else {
+                self.voice.phase = picogent_voice::VoicePhase::Idle;
+            }
+            self.set_status("speech playback interrupted");
+            return;
+        }
+        if self.voice.mode == picogent_voice::VoiceMode::Full
+            && self.voice.activation == picogent_voice::ActivationMode::HandsFree
+            && self.voice_capture.is_some()
+        {
+            self.voice_capture = None;
+            self.voice.phase = picogent_voice::VoicePhase::Idle;
+            self.set_status("hands-free microphone paused · Ctrl+G to resume");
+            return;
+        }
+        if self.voice_capture.is_none() {
+            if !self.voice.mode.enabled() {
+                self.set_status("voice input is off · use /voice dictation or /voice full");
+                return;
+            }
+            self.start_microphone_capture();
+            return;
+        }
+
+        let Some(capture) = self.voice_capture.take() else { return };
+        self.voice.phase = picogent_voice::VoicePhase::Transcribing;
+        let audio = match capture.finish() {
+            Ok(audio) => audio,
+            Err(error) => {
+                self.voice.phase = picogent_voice::VoicePhase::Error(error.to_string());
+                self.set_status(format!("voice capture failed: {error}"));
+                return;
+            }
+        };
+        self.set_status("transcribing locally…");
+        self.start_voice_transcription(audio, self.voice.mode, tokio);
+    }
+
+    fn start_microphone_capture(&mut self) {
+        match picogent_audio::AudioCapture::start_default() {
+            Ok(capture) => {
+                self.voice_capture = Some(capture);
+                self.voice.phase = picogent_voice::VoicePhase::Listening;
+            }
+            Err(error) => {
+                self.voice.phase = picogent_voice::VoicePhase::Error(error.to_string());
+                self.set_status(format!("voice capture unavailable: {error}"));
+            }
+        }
+    }
+
     pub fn finish_voice_transcription(
         &mut self,
         runtime: &UiRuntime,
         tokio: &tokio::runtime::Handle,
         result: VoiceTranscriptionResult,
     ) {
+        self.voice_transcription_in_flight = false;
         self.voice_backends = Some(result.backends);
         match result.result {
             Ok(transcript) if !transcript.text.trim().is_empty() => {
                 self.voice.phase = picogent_voice::VoicePhase::Idle;
                 self.insert_composer(transcript.text.trim());
-                if result.mode.speaks_replies() && self.voice.mode == result.mode {
+                let bypass = self.open_session().is_some_and(|session| {
+                    session.permission_mode == neurust::permission::Mode::Bypass
+                });
+                let can_auto_submit = self.voice.mode == result.mode
+                    && result.mode.speaks_replies()
+                    && self.ask.is_none()
+                    && self.question.is_none()
+                    && !bypass;
+                if can_auto_submit {
                     self.voice.phase = picogent_voice::VoicePhase::Thinking;
                     self.submit(runtime, tokio);
+                } else if self.voice.mode == picogent_voice::VoiceMode::Full
+                    && (self.ask.is_some() || self.question.is_some() || bypass)
+                {
+                    self.set_status("transcript added to composer · automatic submission paused by session state");
                 }
             }
             Ok(_) => {
-                self.voice.phase = picogent_voice::VoicePhase::Idle;
+                self.voice.phase =
+                    if self.voice.activation == picogent_voice::ActivationMode::HandsFree {
+                        picogent_voice::VoicePhase::Listening
+                    } else {
+                        picogent_voice::VoicePhase::Idle
+                    };
                 self.set_status("no speech was recognized; try again");
             }
             Err(error) => {
@@ -2375,12 +2549,18 @@ impl App {
                 self.set_status(format!("local transcription failed: {error}"));
             }
         }
+        if let Some((audio, mode)) = self.pending_voice_utterances.pop_front() {
+            self.start_voice_transcription(audio, mode, tokio);
+        }
     }
 
     pub fn finish_voice_synthesis(&mut self, result: VoiceSynthesisResult) {
         self.voice_backends = Some(result.backends);
         match result.result {
             Ok(Some(audio)) if self.voice.mode.speaks_replies() => {
+                if self.voice.activation == picogent_voice::ActivationMode::HandsFree {
+                    self.voice_capture = None;
+                }
                 match picogent_audio::AudioPlayback::start_default(&audio) {
                     Ok(playback) => {
                         self.voice_playback = Some(playback);
@@ -2390,10 +2570,20 @@ impl App {
                     Err(error) => {
                         self.voice.phase = picogent_voice::VoicePhase::Error(error.to_string());
                         self.set_status(format!("speech playback unavailable: {error}"));
+                        if self.voice.activation == picogent_voice::ActivationMode::HandsFree {
+                            self.start_microphone_capture();
+                        }
                     }
                 }
             }
-            Ok(Some(_)) | Ok(None) => self.voice.phase = picogent_voice::VoicePhase::Idle,
+            Ok(Some(_)) | Ok(None) => {
+                self.voice.phase =
+                    if self.voice.activation == picogent_voice::ActivationMode::HandsFree {
+                        picogent_voice::VoicePhase::Listening
+                    } else {
+                        picogent_voice::VoicePhase::Idle
+                    };
+            }
             Err(error) => {
                 self.voice.phase = picogent_voice::VoicePhase::Error(error.to_string());
                 self.set_status(format!("local speech synthesis failed: {error}"));
@@ -2404,7 +2594,13 @@ impl App {
     pub fn update_voice_playback(&mut self) -> bool {
         if self.voice_playback.as_ref().is_some_and(picogent_audio::AudioPlayback::is_finished) {
             self.voice_playback = None;
-            self.voice.phase = picogent_voice::VoicePhase::Idle;
+            if self.voice.mode == picogent_voice::VoiceMode::Full
+                && self.voice.activation == picogent_voice::ActivationMode::HandsFree
+            {
+                self.start_microphone_capture();
+            } else {
+                self.voice.phase = picogent_voice::VoicePhase::Idle;
+            }
             return true;
         }
         false
@@ -4689,29 +4885,76 @@ impl App {
             "/voice" => match argument {
                 "off" => {
                     self.voice_capture = None;
+                    self.voice_playback = None;
                     self.voice.set_mode(picogent_voice::VoiceMode::Off);
                     self.set_status("voice input and spoken-response mode off");
                 }
                 "dictation" => {
+                    self.voice_capture = None;
+                    self.voice_playback = None;
                     self.voice.set_mode(picogent_voice::VoiceMode::Dictation);
                     self.set_status("dictation enabled · Ctrl+G starts/stops recording; transcript stays in the composer");
                 }
                 "full" => {
+                    self.voice_capture = None;
+                    self.voice_playback = None;
                     self.voice.set_mode(picogent_voice::VoiceMode::Full);
+                    self.voice.activation = picogent_voice::ActivationMode::PushToTalk;
                     self.set_status("voice mode enabled · Ctrl+G starts/stops recording; replies use spoken-response style");
+                }
+                "hands-free" | "hands_free" => {
+                    if self.voice.mode != picogent_voice::VoiceMode::Full {
+                        self.voice.set_mode(picogent_voice::VoiceMode::Full);
+                    }
+                    if !self
+                        .voice_backends
+                        .as_ref()
+                        .is_some_and(picogent_voice::VoiceBackends::can_detect_speech)
+                        && !self.vad_worker_started
+                    {
+                        self.push_row(Row::Notice {
+                            text: "hands-free mode needs a configured local VAD model; register one with `picogent voice setup --vad-model PATH`".into(),
+                        });
+                    } else if !self
+                        .voice_backends
+                        .as_ref()
+                        .is_some_and(|backends| backends.can_speak())
+                    {
+                        self.push_row(Row::Notice {
+                            text: "hands-free voice requires both VAD and TTS models; voice mode was not started".into(),
+                        });
+                    } else {
+                        self.voice.activation = picogent_voice::ActivationMode::HandsFree;
+                        self.start_vad_worker(&self.tokio.clone());
+                        self.start_microphone_capture();
+                        self.set_status(
+                            "hands-free voice active · Ctrl+G pauses or resumes microphone",
+                        );
+                    }
                 }
                 "status" | "" => {
                     let configured = self.voice_backends.is_some();
+                    let vad = self.vad_worker_started
+                        || self
+                            .voice_backends
+                            .as_ref()
+                            .is_some_and(picogent_voice::VoiceBackends::can_detect_speech);
+                    let tts = self
+                        .voice_backends
+                        .as_ref()
+                        .is_some_and(picogent_voice::VoiceBackends::can_speak);
                     self.push_row(Row::Notice {
                         text: format!(
-                            "{} · local speech models {} · use /voice off|dictation|full",
+                            "{} · local STT {} · TTS {} · VAD {} · use /voice off|dictation|full|hands-free",
                             self.voice.status_text().unwrap_or_else(|| "voice off".into()),
                             if configured { "configured" } else { "not configured" },
+                            if tts { "configured" } else { "not configured" },
+                            if vad { "configured" } else { "not configured" },
                         ),
                     });
                 }
                 _ => self.push_row(Row::Notice {
-                    text: "usage: /voice off|dictation|full|status".into(),
+                    text: "usage: /voice off|dictation|full|hands-free|status".into(),
                 }),
             },
             "/new" => self.new_session(runtime, tokio),

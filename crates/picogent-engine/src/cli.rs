@@ -577,6 +577,8 @@ pub struct VoiceSetupArgs {
     pub tts_tokens: Option<PathBuf>,
     #[arg(long, requires = "tts_model")]
     pub tts_lexicon: Option<PathBuf>,
+    #[arg(long, requires = "stt_encoder")]
+    pub vad_model: Option<PathBuf>,
 }
 
 #[derive(clap::ValueEnum, Debug, Clone, Copy)]
@@ -949,6 +951,8 @@ mod tests {
             "voice.onnx",
             "--tts-tokens",
             "tts-tokens.txt",
+            "--vad-model",
+            "vad.onnx",
         ])
         .unwrap();
         assert!(matches!(cli.command,
@@ -958,6 +962,7 @@ mod tests {
                     && setup.stt_tokens == Some(PathBuf::from("tokens.txt"))
                     && setup.tts_model == Some(PathBuf::from("voice.onnx"))
                     && setup.tts_tokens == Some(PathBuf::from("tts-tokens.txt"))
+                    && setup.vad_model == Some(PathBuf::from("vad.onnx"))
         ));
         assert!(
             Cli::try_parse_from(["picogent", "voice", "setup", "--stt-encoder", "encoder.onnx"])

@@ -167,9 +167,20 @@ pub fn dispatch(args: Cli) -> Result<(), String> {
                     ));
                 }
             }
+            if let Some(path) = &setup.vad_model {
+                let canonical = canonical_model_file(path)?;
+                let bytes = std::fs::metadata(&canonical)
+                    .map_err(|error| format!("cannot inspect {}: {error}", canonical.display()))?
+                    .len();
+                println!("VAD model: {} ({bytes} bytes)", canonical.display());
+                updates.push((
+                    "extensions.picogent.voice.vad.model".into(),
+                    serde_json::Value::String(canonical.display().to_string()),
+                ));
+            }
             if updates.is_empty() {
                 println!(
-                    "No model paths supplied. Pass --stt-encoder, --stt-decoder, and --stt-tokens; optional VITS paths use --tts-model and --tts-tokens."
+                    "No model paths supplied. Pass --stt-encoder, --stt-decoder, and --stt-tokens; optional VITS paths use --tts-model and --tts-tokens, and Silero VAD uses --vad-model."
                 );
                 println!(
                     "No model downloads are performed by this command. Review each model's license before using it."
