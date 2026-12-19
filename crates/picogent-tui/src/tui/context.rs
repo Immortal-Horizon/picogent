@@ -36,6 +36,7 @@ pub fn workspace_files(root: &Path) -> Vec<String> {
         .git_exclude(true)
         .parents(true)
         .add_custom_ignore_filename(".picogentignore")
+        .filter_entry(|entry| entry.file_name() != std::ffi::OsStr::new(".picogentignore"))
         .build()
         .filter_map(Result::ok)
         .filter(|entry| entry.file_type().is_some_and(|kind| kind.is_file()))
@@ -813,20 +814,25 @@ mod tests {
     fn directory_mentions_attach_an_ignore_aware_bounded_file_listing() {
         let workspace = tempfile::tempdir().expect("workspace");
         std::fs::create_dir(workspace.path().join(".git")).expect("create repository marker");
-        std::fs::create_dir_all(workspace.path().join("src")).expect("create src");
+        std::fs::create_dir_all(workspace.path().join("src/nested")).expect("create src");
         std::fs::write(workspace.path().join("src/lib.rs"), "source").expect("source");
         std::fs::write(workspace.path().join("src/local.tmp"), "ignored").expect("ignored");
         std::fs::write(workspace.path().join("src/private.txt"), "private")
             .expect("Picogent-ignored file");
+        std::fs::write(workspace.path().join("src/nested/secret.txt"), "nested private")
+            .expect("nested Picogent-ignored file");
         std::fs::write(workspace.path().join(".gitignore"), "src/local.tmp\n")
             .expect("ignore file");
         std::fs::write(workspace.path().join(".picogentignore"), "src/private.txt\n")
             .expect("Picogent ignore file");
+        std::fs::write(workspace.path().join("src/nested/.picogentignore"), "secret.txt\n")
+            .expect("nested Picogent ignore file");
 
         let visible_files = workspace_files(workspace.path());
         assert!(visible_files.contains(&"src/lib.rs".to_owned()));
         assert!(!visible_files.contains(&"src/local.tmp".to_owned()));
         assert!(!visible_files.contains(&"src/private.txt".to_owned()));
+        assert!(!visible_files.contains(&"src/nested/secret.txt".to_owned()));
 
         let (attachments, names) =
             resolve_mentions("Review @{src}", workspace.path(), &[]).expect("directory context");
@@ -836,6 +842,7 @@ mod tests {
         assert_eq!(attachments[0].data, "src/lib.rs");
         assert!(!attachments[0].data.contains("local.tmp"));
         assert!(!attachments[0].data.contains("private.txt"));
+        assert!(!attachments[0].data.contains("secret.txt"));
     }
 
     #[test]
