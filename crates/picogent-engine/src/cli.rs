@@ -573,7 +573,18 @@ pub enum VoiceCommands {
     /// List curated local model downloads with size and license information
     Models {},
     /// Show configured local speech model paths
-    Status {},
+    Status {
+        /// Display a machine-readable status object
+        #[arg(long, value_enum, default_value_t = VoiceStatusFormat::Table)]
+        format: VoiceStatusFormat,
+    },
+}
+
+#[derive(clap::ValueEnum, Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum VoiceStatusFormat {
+    #[default]
+    Table,
+    Json,
 }
 
 #[derive(clap::Args, Debug, Clone)]
@@ -1046,6 +1057,24 @@ mod tests {
                     && setup.yes
         ));
         assert!(Cli::try_parse_from(["picogent", "voice", "models"]).is_ok());
+    }
+
+    #[test]
+    fn voice_status_defaults_to_readable_output_and_accepts_json() {
+        assert!(matches!(
+            Cli::try_parse_from(["picogent", "voice", "status"]).unwrap().command,
+            Some(Commands::Voice {
+                command: VoiceCommands::Status { format: VoiceStatusFormat::Table }
+            })
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["picogent", "voice", "status", "--format", "json"])
+                .unwrap()
+                .command,
+            Some(Commands::Voice {
+                command: VoiceCommands::Status { format: VoiceStatusFormat::Json }
+            })
+        ));
     }
 
     #[test]

@@ -79,6 +79,170 @@ pub fn catalog_text() -> String {
     )
 }
 
+pub fn status_report(voice: &serde_json::Value, backend_available: bool) -> serde_json::Value {
+    let stt = model_group(
+        voice,
+        "stt",
+        &["encoder", "decoder", "tokens"],
+        &["encoder", "decoder", "tokens"],
+        &[],
+    );
+    let tts = model_group(
+        voice,
+        "tts",
+        &["model", "tokens"],
+        &["model", "tokens"],
+        &["lexicon", "dict_dir"],
+    );
+    let vad = model_group(voice, "vad", &["model"], &["model"], &[]);
+    serde_json::json!({
+        "backend": {
+            "name": "Sherpa-ONNX",
+            "available": backend_available,
+            "build_hint": if backend_available { serde_json::Value::Null } else {
+                serde_json::Value::String("rebuild Picogent with --features voice-sherpa".into())
+            },
+        },
+        "stt": stt,
+        "tts": tts,
+        "vad": vad,
+        "configuration": voice,
+        "note": "File presence is checked; model compatibility, inference, microphone access, and speaker output are not tested by this command.",
+    })
+}
+
+fn model_group(
+    voice: &serde_json::Value,
+    group: &str,
+    required: &[&str],
+    files: &[&str],
+    directories: &[&str],
+) -> serde_json::Value {
+    let mut assets = Vec::new();
+    for name in files {
+        assets.push(inspect_asset(voice, group, name, false));
+    }
+    for name in directories {
+        assets.push(inspect_asset(voice, group, name, true));
+    }
+
+    let config = voice.get(group);
+    let configured_required = required
+        .iter()
+        .filter(|name| {
+            config.and_then(|value| value.get(**name)).and_then(|value| value.as_str()).is_some()
+        })
+        .count();
+    let configured_any =
+        assets.iter().any(|asset| asset.get("path").and_then(serde_json::Value::as_str).is_some());
+    let missing_or_invalid = assets.iter().any(|asset| {
+        matches!(
+            asset.get("status").and_then(serde_json::Value::as_str),
+            Some("missing" | "wrong_type")
+        )
+    });
+    let state = if !configured_any {
+        "not_configured"
+    } else if configured_required != required.len() {
+        "incomplete"
+    } else if missing_or_invalid {
+        "missing_files"
+    } else {
+        "files_present"
+    };
+
+    serde_json::json!({
+        "status": state,
+        "assets": assets,
+    })
+}
+
+fn inspect_asset(
+    voice: &serde_json::Value,
+    group: &str,
+    name: &str,
+    directory: bool,
+) -> serde_json::Value {
+    let path =
+        voice.get(group).and_then(|value| value.get(name)).and_then(serde_json::Value::as_str);
+    let Some(path) = path else {
+        return serde_json::json!({"name": name, "status": "not_configured"});
+    };
+    let path_buf = PathBuf::from(path);
+    match std::fs::metadata(&path_buf) {
+        Ok(metadata) if directory && metadata.is_dir() => {
+            serde_json::json!({"name": name, "path": path, "status": "present"})
+        }
+        Ok(metadata) if !directory && metadata.is_file() => {
+            serde_json::json!({"name": name, "path": path, "status": "present", "bytes": metadata.len()})
+        }
+        Ok(_) => serde_json::json!({"name": name, "path": path, "status": "wrong_type"}),
+        Err(_) => serde_json::json!({"name": name, "path": path, "status": "missing"}),
+    }
+}
+
+pub fn status_text(report: &serde_json::Value) -> String {
+    let backend = report.get("backend").unwrap_or(&serde_json::Value::Null);
+    let backend_name =
+        backend.get("name").and_then(serde_json::Value::as_str).unwrap_or("voice backend");
+    let available = backend.get("available").and_then(serde_json::Value::as_bool) == Some(true);
+    let mut output = format!(
+        "Voice local inference: {}\n",
+        if available {
+            format!("{backend_name} build enabled")
+        } else {
+            format!("{backend_name} backend not enabled")
+        }
+    );
+    for (label, key) in [("STT", "stt"), ("TTS", "tts"), ("VAD", "vad")] {
+        let group = report.get(key).unwrap_or(&serde_json::Value::Null);
+        let state = group.get("status").and_then(serde_json::Value::as_str).unwrap_or("unknown");
+        let detail = match key {
+            "stt" => report
+                .pointer("/configuration/stt/language")
+                .and_then(serde_json::Value::as_str)
+                .map(|language| format!(" ({language})"))
+                .unwrap_or_default(),
+            "tts" => report
+                .pointer("/configuration/tts/speaker_id")
+                .and_then(serde_json::Value::as_i64)
+                .map(|speaker| format!(" (speaker {speaker})"))
+                .unwrap_or_default(),
+            _ => String::new(),
+        };
+        output.push_str(&format!("{label}{detail}: {}\n", state.replace('_', " ")));
+        if let Some(assets) = group.get("assets").and_then(serde_json::Value::as_array) {
+            for asset in assets {
+                let name = asset.get("name").and_then(serde_json::Value::as_str).unwrap_or("asset");
+                let status =
+                    asset.get("status").and_then(serde_json::Value::as_str).unwrap_or("unknown");
+                let path = asset.get("path").and_then(serde_json::Value::as_str);
+                let detail = match (status, path) {
+                    ("present", Some(path)) => asset
+                        .get("bytes")
+                        .and_then(serde_json::Value::as_u64)
+                        .map_or_else(|| path.to_owned(), |bytes| format!("{path} ({bytes} bytes)")),
+                    ("missing", Some(path)) => format!("missing: {path}"),
+                    ("wrong_type", Some(path)) => format!("wrong file type: {path}"),
+                    _ => status.replace('_', " "),
+                };
+                output.push_str(&format!("  {name}: {detail}\n"));
+            }
+        }
+    }
+    if !available {
+        output.push_str("Rebuild with `--features voice-sherpa` to enable local inference.\n");
+    }
+    if ["stt", "tts", "vad"].iter().any(|key| {
+        report.get(key).and_then(|group| group.get("status")).and_then(serde_json::Value::as_str)
+            == Some("not_configured")
+    }) {
+        output.push_str("Use `picogent voice models` to review curated downloads, or `picogent voice setup` to register manual model paths.\n");
+    }
+    output.push_str("Model files are not loaded by this check; microphone and speaker devices are not tested.\n");
+    output
+}
+
 pub async fn install(
     requested: &[VoiceDownloadModelArg],
     accept_license: bool,
@@ -593,5 +757,63 @@ mod tests {
         ] {
             assert!(safe_ljspeech_archive_path(path).is_err());
         }
+    }
+
+    #[test]
+    fn voice_status_reports_unavailable_backend_and_unconfigured_models() {
+        let report = status_report(&serde_json::Value::Null, false);
+        assert_eq!(report["backend"]["available"], false);
+        assert_eq!(report["stt"]["status"], "not_configured");
+        assert_eq!(report["tts"]["status"], "not_configured");
+        assert_eq!(report["vad"]["status"], "not_configured");
+        let text = status_text(&report);
+        assert!(text.contains("--features voice-sherpa"));
+        assert!(text.contains("picogent voice setup"));
+        assert!(text.contains("microphone and speaker devices are not tested"));
+    }
+
+    #[test]
+    fn voice_status_checks_required_files_and_reports_sizes() {
+        let directory = tempfile::tempdir().unwrap();
+        let encoder = directory.path().join("encoder.onnx");
+        let decoder = directory.path().join("decoder.onnx");
+        let tokens = directory.path().join("tokens.txt");
+        std::fs::write(&encoder, b"encoder").unwrap();
+        std::fs::write(&decoder, b"decoder").unwrap();
+        std::fs::write(&tokens, b"tokens").unwrap();
+        let voice = serde_json::json!({
+            "stt": {
+                "encoder": encoder,
+                "decoder": decoder,
+                "tokens": tokens,
+                "language": "en"
+            }
+        });
+
+        let report = status_report(&voice, true);
+        assert_eq!(report["backend"]["available"], true);
+        assert_eq!(report["stt"]["status"], "files_present");
+        assert_eq!(report["stt"]["assets"][0]["bytes"], 7);
+        assert_eq!(report["configuration"]["stt"]["language"], "en");
+        assert_eq!(report["tts"]["status"], "not_configured");
+        assert!(status_text(&report).contains("STT (en): files present"));
+    }
+
+    #[test]
+    fn voice_status_distinguishes_incomplete_configuration_from_missing_files() {
+        let directory = tempfile::tempdir().unwrap();
+        let encoder = directory.path().join("encoder.onnx");
+        std::fs::write(&encoder, b"encoder").unwrap();
+        let incomplete = serde_json::json!({"stt": {"encoder": encoder}});
+        assert_eq!(status_report(&incomplete, true)["stt"]["status"], "incomplete");
+
+        let missing = serde_json::json!({
+            "stt": {
+                "encoder": encoder,
+                "decoder": directory.path().join("missing-decoder.onnx"),
+                "tokens": directory.path().join("missing-tokens.txt"),
+            }
+        });
+        assert_eq!(status_report(&missing, true)["stt"]["status"], "missing_files");
     }
 }

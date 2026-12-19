@@ -171,6 +171,9 @@ accepted by every command.
 | `picogent session <ID>` | Print one session's transcript. |
 | `picogent export <ID>` | Export a session transcript as Markdown or JSON to stdout; use `--output <PATH>` to save it. |
 | `picogent share <ID>` | Write a local HTML sharing artifact; use `--format json`, `--output <PATH>`, or `--no-redact` to change the output. |
+| `picogent voice models` | Review curated local speech models, their sizes, and license notes. |
+| `picogent voice setup` | Download curated models or register manually installed speech model paths. |
+| `picogent voice status` | Check local inference build support and configured model files; add `--format json` for structured output. |
 | `picogent replay <ID>` | Print the durable event log. |
 | `picogent fork <ID>` | Copy a session at a message boundary. |
 | `picogent revert <ID>` | Truncate a transcript from a message. |

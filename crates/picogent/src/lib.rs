@@ -235,17 +235,21 @@ pub fn dispatch(args: Cli) -> Result<(), String> {
             println!("{}", voice_models::catalog_text());
             return Ok(());
         }
-        Some(cli::Commands::Voice { command: cli::VoiceCommands::Status {} }) => {
+        Some(cli::Commands::Voice { command: cli::VoiceCommands::Status { format } }) => {
             let snapshot = tokio.block_on(daemon::workspace_config_snapshot(&args.cwd()?))?;
             let voice = snapshot
                 .tree
                 .pointer("/extensions/picogent/voice")
                 .cloned()
                 .unwrap_or(serde_json::Value::Null);
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&voice).map_err(|error| error.to_string())?
-            );
+            let report = voice_models::status_report(&voice, cfg!(feature = "voice-sherpa"));
+            match format {
+                cli::VoiceStatusFormat::Json => println!(
+                    "{}",
+                    serde_json::to_string_pretty(&report).map_err(|error| error.to_string())?
+                ),
+                cli::VoiceStatusFormat::Table => print!("{}", voice_models::status_text(&report)),
+            }
             return Ok(());
         }
         Some(cli::Commands::Extensions { command: cli::ExtensionCommands::Validate { path } }) => {
