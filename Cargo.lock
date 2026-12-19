@@ -5201,6 +5201,7 @@ dependencies = [
  "picogent-tui",
  "png 0.17.16",
  "ratatui",
+ "reqwest",
  "serde",
  "serde_json",
  "sha2 0.10.9",

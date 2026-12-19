@@ -557,12 +557,20 @@ pub enum ExtensionCommands {
 pub enum VoiceCommands {
     /// Register manually installed local speech model files
     Setup(Box<VoiceSetupArgs>),
+    /// List curated local model downloads with size and license information
+    Models {},
     /// Show configured local speech model paths
     Status {},
 }
 
 #[derive(clap::Args, Debug, Clone)]
 pub struct VoiceSetupArgs {
+    /// Download a curated local model after reviewing its size and license
+    #[arg(long, value_enum, value_delimiter = ',')]
+    pub download: Vec<VoiceDownloadModelArg>,
+    /// Confirm the displayed model license notices without an interactive prompt
+    #[arg(long, requires = "download")]
+    pub yes: bool,
     #[arg(long, requires_all = ["stt_decoder", "stt_tokens"])]
     pub stt_encoder: Option<PathBuf>,
     #[arg(long, requires = "stt_encoder")]
@@ -577,8 +585,14 @@ pub struct VoiceSetupArgs {
     pub tts_tokens: Option<PathBuf>,
     #[arg(long, requires = "tts_model")]
     pub tts_lexicon: Option<PathBuf>,
-    #[arg(long, requires = "stt_encoder")]
+    #[arg(long)]
     pub vad_model: Option<PathBuf>,
+}
+
+#[derive(clap::ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VoiceDownloadModelArg {
+    WhisperTinyEn,
+    SileroVad,
 }
 
 #[derive(clap::ValueEnum, Debug, Clone, Copy)]
@@ -968,6 +982,28 @@ mod tests {
             Cli::try_parse_from(["picogent", "voice", "setup", "--stt-encoder", "encoder.onnx"])
                 .is_err()
         );
+        assert!(
+            Cli::try_parse_from(["picogent", "voice", "setup", "--vad-model", "vad.onnx"]).is_ok()
+        );
+    }
+
+    #[test]
+    fn voice_model_setup_accepts_curated_downloads_and_explicit_acknowledgement() {
+        let cli = Cli::try_parse_from([
+            "picogent",
+            "voice",
+            "setup",
+            "--download",
+            "whisper-tiny-en,silero-vad",
+            "--yes",
+        ])
+        .unwrap();
+        assert!(matches!(cli.command,
+            Some(Commands::Voice { command: VoiceCommands::Setup(setup) })
+                if setup.download == vec![VoiceDownloadModelArg::WhisperTinyEn, VoiceDownloadModelArg::SileroVad]
+                    && setup.yes
+        ));
+        assert!(Cli::try_parse_from(["picogent", "voice", "models"]).is_ok());
     }
 
     #[test]

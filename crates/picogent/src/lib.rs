@@ -9,6 +9,7 @@ pub use picogent_tui::tui;
 
 #[cfg(any(target_os = "linux", windows))]
 pub mod browser_worker;
+mod voice_models;
 
 use clap::CommandFactory;
 use picogent_engine::cli::Cli;
@@ -121,6 +122,21 @@ pub fn dispatch(args: Cli) -> Result<(), String> {
         Some(cli::Commands::Voice { command: cli::VoiceCommands::Setup(setup) }) => {
             let workspace = args.cwd()?;
             let mut updates = Vec::new();
+            if setup.download.contains(&cli::VoiceDownloadModelArg::WhisperTinyEn)
+                && (setup.stt_encoder.is_some()
+                    || setup.stt_decoder.is_some()
+                    || setup.stt_tokens.is_some())
+            {
+                return Err("choose either a curated Whisper download or manual STT paths".into());
+            }
+            if setup.download.contains(&cli::VoiceDownloadModelArg::SileroVad)
+                && setup.vad_model.is_some()
+            {
+                return Err("choose either a curated Silero VAD download or --vad-model".into());
+            }
+            if !setup.download.is_empty() {
+                updates.extend(tokio.block_on(voice_models::install(&setup.download, setup.yes))?);
+            }
             let stt_paths =
                 [setup.stt_encoder.as_ref(), setup.stt_decoder.as_ref(), setup.stt_tokens.as_ref()];
             if stt_paths.iter().any(Option::is_some) {
@@ -199,6 +215,10 @@ pub fn dispatch(args: Cli) -> Result<(), String> {
                     eprintln!("warning: {warning}");
                 }
             }
+            return Ok(());
+        }
+        Some(cli::Commands::Voice { command: cli::VoiceCommands::Models {} }) => {
+            println!("{}", voice_models::catalog_text());
             return Ok(());
         }
         Some(cli::Commands::Voice { command: cli::VoiceCommands::Status {} }) => {
