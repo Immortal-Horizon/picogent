@@ -2945,6 +2945,35 @@ where
                     Err(error) => ("error", serde_json::json!({"error": error})),
                 }
             }
+            "session.prompt_layers.get"
+            | "session.prompt_layers.set"
+            | "session.prompt_layers.reset" => {
+                let result = match (
+                    request.workspace.as_deref(),
+                    request.mode.as_deref(),
+                    request.session.as_deref(),
+                ) {
+                    (Some(workspace), Some(mode), Some(session_id)) => {
+                        session_prompt_layers_in_daemon(
+                            &state,
+                            workspace,
+                            mode,
+                            session_id,
+                            (request.operation == "session.prompt_layers.set")
+                                .then_some(request.data),
+                            request.operation == "session.prompt_layers.reset",
+                        )
+                        .await
+                    }
+                    _ => {
+                        Err(format!("{} requires workspace, mode, and session", request.operation))
+                    }
+                };
+                match result {
+                    Ok(data) => ("ok", data),
+                    Err(error) => ("error", serde_json::json!({"error": error})),
+                }
+            }
             "session.tasks.get" | "session.tasks.set" => {
                 let result = match (
                     request.workspace.as_deref(),
@@ -4419,6 +4448,35 @@ async fn session_plan_in_daemon(
         }
         None => Ok(serde_json::Value::Null),
     }
+}
+
+async fn session_prompt_layers_in_daemon(
+    state: &DaemonState,
+    workspace: &str,
+    mode: &str,
+    session_id: &str,
+    update: Option<serde_json::Value>,
+    reset: bool,
+) -> Result<serde_json::Value, String> {
+    let runtime = state.runtime(workspace, mode).await?;
+    session_in_workspace(&runtime, session_id)?;
+    if reset {
+        runtime
+            .manager
+            .clear_session_prompt_layers(session_id)
+            .await
+            .map_err(|error| error.to_string())?;
+    } else if let Some(data) = update {
+        let layers: neurust::prompt::PromptLayers = serde_json::from_value(data)
+            .map_err(|error| format!("invalid session prompt layers: {error}"))?;
+        layers.validate().map_err(|error| error.to_string())?;
+        runtime
+            .manager
+            .set_session_prompt_layers(session_id, layers)
+            .await
+            .map_err(|error| error.to_string())?;
+    }
+    Ok(crate::prompt_layers::view(&runtime.manager.session_prompt_layers(session_id)))
 }
 
 async fn session_tasks_in_daemon(
@@ -10676,6 +10734,66 @@ pub async fn set_session_plan(
     )
     .await?;
     successful_data(response, "session.plan.set").map(|_| ())
+}
+
+/// Read the prompt overlays captured for future turns of one session.
+pub async fn session_prompt_layers(
+    workspace: &std::path::Path,
+    mode: &str,
+    session_id: &str,
+) -> Result<neurust::prompt::PromptLayers, String> {
+    let response = request(
+        "session.prompt_layers.get",
+        Some(&workspace.to_string_lossy()),
+        Some(mode),
+        None,
+        Some(session_id),
+        None,
+        serde_json::Value::Null,
+    )
+    .await?;
+    let value = successful_data(response, "session.prompt_layers.get")?;
+    serde_json::from_value(value).map_err(|error| format!("invalid session prompt layers: {error}"))
+}
+
+/// Replace one session's prompt overlays for future turns.
+pub async fn set_session_prompt_layers(
+    workspace: &std::path::Path,
+    mode: &str,
+    session_id: &str,
+    layers: &neurust::prompt::PromptLayers,
+) -> Result<(), String> {
+    layers.validate().map_err(|error| error.to_string())?;
+    let response = request(
+        "session.prompt_layers.set",
+        Some(&workspace.to_string_lossy()),
+        Some(mode),
+        None,
+        Some(session_id),
+        None,
+        serde_json::to_value(layers).map_err(|error| error.to_string())?,
+    )
+    .await?;
+    successful_data(response, "session.prompt_layers.set").map(|_| ())
+}
+
+/// Clear one session's prompt overlays and return it to workspace layers.
+pub async fn reset_session_prompt_layers(
+    workspace: &std::path::Path,
+    mode: &str,
+    session_id: &str,
+) -> Result<(), String> {
+    let response = request(
+        "session.prompt_layers.reset",
+        Some(&workspace.to_string_lossy()),
+        Some(mode),
+        None,
+        Some(session_id),
+        None,
+        serde_json::Value::Null,
+    )
+    .await?;
+    successful_data(response, "session.prompt_layers.reset").map(|_| ())
 }
 
 /// Read durable coding tasks attached to a session.
