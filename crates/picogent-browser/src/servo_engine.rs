@@ -659,6 +659,49 @@ mod tests {
     }
 
     #[test]
+    fn raw_request_does_not_follow_redirects() {
+        use std::io::{Read as _, Write as _};
+        use std::net::TcpListener;
+
+        let destination = TcpListener::bind(("127.0.0.1", 0)).expect("bind redirect target");
+        let destination_address = destination.local_addr().expect("redirect target address");
+        destination.set_nonblocking(true).expect("set redirect target nonblocking");
+
+        let source = TcpListener::bind(("127.0.0.1", 0)).expect("bind redirect source");
+        let source_address = source.local_addr().expect("redirect source address");
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = source.accept().expect("accept raw request");
+            let mut request = [0; 1024];
+            let _ = stream.read(&mut request).expect("read raw request");
+            let response = format!(
+                "HTTP/1.1 302 Found\r\nLocation: http://{destination_address}/next\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            stream.write_all(response.as_bytes()).expect("write redirect response");
+        });
+
+        let mut broker =
+            DirectResourceBroker::new(crate::NetworkScope::PrivateOnly, Duration::from_secs(2))
+                .expect("private direct broker");
+        let response = broker
+            .fetch(ResourceRequest {
+                url: format!("http://{source_address}/start"),
+                method: "GET".into(),
+                headers: Vec::new(),
+                body: Vec::new(),
+                redirect_index: 0,
+            })
+            .expect("receive redirect without following it");
+        server.join().expect("redirect source server");
+
+        assert_eq!(response.status, 302);
+        let redirected = destination.accept();
+        assert!(matches!(
+            redirected,
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock
+        ));
+    }
+
+    #[test]
     fn get_renders_a_page_using_only_brokered_get_or_head_requests() {
         #[derive(Clone, Default)]
         struct PageBroker(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
