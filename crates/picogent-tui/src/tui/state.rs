@@ -9373,15 +9373,16 @@ impl App {
             Some(fields) => fields,
             None => {
                 self.push_row(Row::Notice {
-                    text: "usage: /prompts [edit|show|set system <text>|set tool <id> <text>|reset system|reset tool <id>] [--local]".into(),
+                    text: "usage: /prompts [edit|show|set system <text>|set tool <id> <text>|reset system|reset tool <id>] [--local|--session]".into(),
                 });
                 return;
             }
         };
-        let (local, fields) = match fields.last().map(String::as_str) {
-            Some("--local") => (true, &fields[..fields.len() - 1]),
-            _ => (false, fields.as_slice()),
-        };
+        let scope = fields.last().map(String::as_str);
+        let session_scope = scope == Some("--session");
+        let local = scope == Some("--local");
+        let fields =
+            if local || session_scope { &fields[..fields.len() - 1] } else { fields.as_slice() };
         let fields = fields.iter().map(String::as_str).collect::<Vec<_>>();
         let area = if local {
             crate::config_model::ConfigArea::Project
@@ -9389,8 +9390,15 @@ impl App {
             crate::config_model::ConfigArea::Global
         };
         match fields.as_slice() {
-            [] | ["edit"] => self.begin_prompts(runtime, tokio),
-            ["show"] => match tokio.block_on(crate::daemon::workspace_prompt_layers(&runtime.cwd)) {
+            [] | ["edit"] if !session_scope => self.begin_prompts(runtime, tokio),
+            [] | ["edit"] => self.push_row(Row::Notice {
+                text: "the full-screen editor edits user/workspace layers; use set/reset with --session for this session".into(),
+            }),
+            ["show"] => match if session_scope {
+                self.session_prompt_layers(runtime, tokio)
+            } else {
+                tokio.block_on(crate::daemon::workspace_prompt_layers(&runtime.cwd))
+            } {
                 Ok(data) => {
                     let effective = data.get("effective").unwrap_or(&data);
                     let system = effective["system_overlay"].as_str().unwrap_or_default();
@@ -9412,17 +9420,32 @@ impl App {
                 Err(error) => self.push_row(Row::Notice { text: error }),
             },
             ["set", "system", text] if !text.is_empty() => {
-                self.update_prompt_overlay(runtime, tokio, area, None, text)
+                if session_scope {
+                    self.update_session_prompt_overlay(runtime, tokio, None, text)
+                } else {
+                    self.update_prompt_overlay(runtime, tokio, area, None, text)
+                }
             }
             ["set", "tool", tool, text] if !tool.is_empty() && !text.is_empty() => {
-                self.update_prompt_overlay(runtime, tokio, area, Some(tool), text)
+                if session_scope {
+                    self.update_session_prompt_overlay(runtime, tokio, Some(tool), text)
+                } else {
+                    self.update_prompt_overlay(runtime, tokio, area, Some(tool), text)
+                }
+            }
+            ["reset", "system"] if session_scope => {
+                self.reset_session_prompt_overlay(runtime, tokio, None)
             }
             ["reset", "system"] => self.reset_prompt_overlay(runtime, tokio, area, None),
             ["reset", "tool", tool] if !tool.is_empty() => {
-                self.reset_prompt_overlay(runtime, tokio, area, Some(tool))
+                if session_scope {
+                    self.reset_session_prompt_overlay(runtime, tokio, Some(tool))
+                } else {
+                    self.reset_prompt_overlay(runtime, tokio, area, Some(tool))
+                }
             }
             _ => self.push_row(Row::Notice {
-                text: "usage: /prompts [edit|show|set system <text>|set tool <id> <text>|reset system|reset tool <id>] [--local]".into(),
+                text: "usage: /prompts [edit|show|set system <text>|set tool <id> <text>|reset system|reset tool <id>] [--local|--session]".into(),
             }),
         }
     }
@@ -9614,6 +9637,125 @@ impl App {
             Ok(_) => self.push_row(Row::Notice {
                 text: format!(
                     "reset {} prompt overlay; it applies to future turns",
+                    if tool.is_some() { "tool" } else { "system" }
+                ),
+            }),
+            Err(error) => self.push_row(Row::Notice { text: error }),
+        }
+    }
+
+    fn session_prompt_layers(
+        &self,
+        runtime: &UiRuntime,
+        tokio: &tokio::runtime::Handle,
+    ) -> Result<serde_json::Value, String> {
+        let session_id = self
+            .session_id
+            .as_deref()
+            .ok_or_else(|| "open a session before using --session prompt overlays".to_owned())?;
+        let layers = tokio.block_on(crate::daemon::session_prompt_layers(
+            &runtime.cwd,
+            "terminal",
+            session_id,
+        ))?;
+        Ok(serde_json::to_value(layers).map_err(|error| error.to_string())?)
+    }
+
+    fn update_session_prompt_overlay(
+        &mut self,
+        runtime: &UiRuntime,
+        tokio: &tokio::runtime::Handle,
+        tool: Option<&str>,
+        text: &str,
+    ) {
+        let Some(session_id) = self.session_id.as_deref() else {
+            self.push_row(Row::Notice {
+                text: "open a session before using --session prompt overlays".into(),
+            });
+            return;
+        };
+        if text.len() > neurust::prompt::PromptLayers::MAX_OVERLAY_BYTES {
+            self.push_row(Row::Notice { text: "prompt overlay exceeds the 64 KiB limit".into() });
+            return;
+        }
+        let mut layers = match tokio.block_on(crate::daemon::session_prompt_layers(
+            &runtime.cwd,
+            "terminal",
+            session_id,
+        )) {
+            Ok(layers) => layers,
+            Err(error) => {
+                self.push_row(Row::Notice { text: error });
+                return;
+            }
+        };
+        if let Some(tool) = tool {
+            layers.tool_overlays.insert(tool.to_owned(), text.to_owned());
+        } else {
+            layers.system_overlay = text.to_owned();
+        }
+        match tokio.block_on(crate::daemon::set_session_prompt_layers(
+            &runtime.cwd,
+            "terminal",
+            session_id,
+            &layers,
+        )) {
+            Ok(()) => self.push_row(Row::Notice {
+                text: format!(
+                    "saved session {} prompt overlay; it applies to future turns",
+                    if tool.is_some() { "tool" } else { "system" }
+                ),
+            }),
+            Err(error) => self.push_row(Row::Notice { text: error }),
+        }
+    }
+
+    fn reset_session_prompt_overlay(
+        &mut self,
+        runtime: &UiRuntime,
+        tokio: &tokio::runtime::Handle,
+        tool: Option<&str>,
+    ) {
+        let Some(session_id) = self.session_id.as_deref() else {
+            self.push_row(Row::Notice {
+                text: "open a session before using --session prompt overlays".into(),
+            });
+            return;
+        };
+        let mut layers = match tokio.block_on(crate::daemon::session_prompt_layers(
+            &runtime.cwd,
+            "terminal",
+            session_id,
+        )) {
+            Ok(layers) => layers,
+            Err(error) => {
+                self.push_row(Row::Notice { text: error });
+                return;
+            }
+        };
+        if let Some(tool) = tool {
+            layers.tool_overlays.remove(tool);
+        } else {
+            layers.system_overlay.clear();
+        }
+        let result = if layers.system_overlay.is_empty() && layers.tool_overlays.is_empty() {
+            tokio.block_on(crate::daemon::reset_session_prompt_layers(
+                &runtime.cwd,
+                "terminal",
+                session_id,
+            ))
+        } else {
+            tokio.block_on(crate::daemon::set_session_prompt_layers(
+                &runtime.cwd,
+                "terminal",
+                session_id,
+                &layers,
+            ))
+        };
+        match result {
+            Ok(()) => self.push_row(Row::Notice {
+                text: format!(
+                    "reset session {} prompt overlay; it applies to future turns",
                     if tool.is_some() { "tool" } else { "system" }
                 ),
             }),
