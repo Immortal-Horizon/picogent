@@ -70,16 +70,37 @@ pub async fn query_server(
     query_server_with_timeouts(executable, args, query, REQUEST_TIMEOUT, SHUTDOWN_TIMEOUT).await
 }
 
-/// Extracts the first actionable workspace edit from a rename or code-action
-/// response. The edit remains JSON until the guarded host path applies it.
-pub fn workspace_edit_from_result(operation: Operation, result: &Value) -> Option<Value> {
+/// Extracts a selected workspace edit from a rename or code-action response.
+/// Code actions must be selected explicitly when the server returns more than
+/// one actionable edit. The edit remains JSON until the guarded host path
+/// applies it.
+pub fn workspace_edit_from_result(
+    operation: Operation,
+    result: &Value,
+    action_index: Option<u64>,
+) -> (Option<Value>, usize) {
     match operation {
-        Operation::Rename => result.is_object().then(|| result.clone()),
-        Operation::CodeActions => result
-            .as_array()?
-            .iter()
-            .find_map(|action| action.get("edit").filter(|value| value.is_object()).cloned()),
-        _ => None,
+        Operation::Rename => {
+            (result.is_object().then(|| result.clone()), if result.is_object() { 1 } else { 0 })
+        }
+        Operation::CodeActions => {
+            let Some(actions) = result.as_array() else { return (None, 0) };
+            let edits = actions
+                .iter()
+                .filter_map(|action| action.get("edit").filter(|value| value.is_object()))
+                .collect::<Vec<_>>();
+            let selected = match (action_index, edits.len()) {
+                (Some(index), _) => actions
+                    .get(index as usize)
+                    .and_then(|action| action.get("edit"))
+                    .filter(|value| value.is_object())
+                    .cloned(),
+                (None, 1) => edits.first().cloned().cloned(),
+                _ => None,
+            };
+            (selected, edits.len())
+        }
+        _ => (None, 0),
     }
 }
 
@@ -99,6 +120,15 @@ pub fn apply_workspace_edit(workspace: &Path, edit: &Value) -> Result<Vec<PathBu
     let workspace = workspace
         .canonicalize()
         .map_err(|error| format!("cannot resolve LSP edit workspace: {error}"))?;
+    if !workspace.is_dir() {
+        return Err("LSP edit workspace is not a directory".into());
+    }
+    struct PreparedEdit {
+        path: PathBuf,
+        original: String,
+        updated: String,
+    }
+    let mut prepared = Vec::with_capacity(changes.len());
     let mut applied = Vec::new();
     let mut total_edits = 0usize;
     let mut total_bytes = 0usize;
@@ -112,6 +142,12 @@ pub fn apply_workspace_edit(workspace: &Path, edit: &Value) -> Result<Vec<PathBu
         if !path.starts_with(&workspace) || !path.is_file() {
             return Err("LSP workspace edit target is outside the workspace".into());
         }
+        let metadata = std::fs::metadata(&path).map_err(|error| {
+            format!("cannot inspect LSP edit target {}: {error}", path.display())
+        })?;
+        if metadata.len() > MAX_BYTES as u64 {
+            return Err("LSP workspace edit target exceeds the 8 MiB limit".into());
+        }
         let entries = edits.as_array().ok_or_else(|| "LSP file edits must be arrays".to_owned())?;
         total_edits = total_edits.saturating_add(entries.len());
         if total_edits > MAX_EDITS {
@@ -119,6 +155,10 @@ pub fn apply_workspace_edit(workspace: &Path, edit: &Value) -> Result<Vec<PathBu
         }
         let original = std::fs::read_to_string(&path)
             .map_err(|error| format!("cannot read LSP edit target {}: {error}", path.display()))?;
+        total_bytes = total_bytes.saturating_add(original.len());
+        if total_bytes > MAX_BYTES {
+            return Err("LSP workspace edit exceeds the 8 MiB limit".into());
+        }
         let mut replacements = Vec::with_capacity(entries.len());
         for entry in entries {
             let range =
@@ -136,7 +176,12 @@ pub fn apply_workspace_edit(workspace: &Path, edit: &Value) -> Result<Vec<PathBu
             replacements.push((start, end, text.to_owned()));
         }
         replacements.sort_by(|left, right| right.0.cmp(&left.0).then(right.1.cmp(&left.1)));
-        let mut updated = original;
+        for pair in replacements.windows(2) {
+            if pair[1].1 > pair[0].0 {
+                return Err("LSP workspace edit contains overlapping text ranges".into());
+            }
+        }
+        let mut updated = original.clone();
         for (start, end, text) in replacements {
             updated.replace_range(start..end, &text);
         }
@@ -144,9 +189,78 @@ pub fn apply_workspace_edit(workspace: &Path, edit: &Value) -> Result<Vec<PathBu
         if total_bytes > MAX_BYTES {
             return Err("LSP workspace edit exceeds the 8 MiB limit".into());
         }
-        std::fs::write(&path, updated)
-            .map_err(|error| format!("cannot write LSP edit target {}: {error}", path.display()))?;
-        applied.push(path);
+        prepared.push(PreparedEdit { path, original, updated });
+    }
+    let rollback_written = |written: &PreparedEdit| -> Result<(), String> {
+        let current_path = written.path.canonicalize().map_err(|error| error.to_string())?;
+        if current_path != written.path || !current_path.starts_with(&workspace) {
+            return Err("target changed outside the workspace during rollback".to_owned());
+        }
+        let current = std::fs::read_to_string(&current_path).map_err(|error| error.to_string())?;
+        if current != written.updated {
+            return Err("target changed during rollback".to_owned());
+        }
+        std::fs::write(&current_path, &written.original).map_err(|error| error.to_string())
+    };
+    for edit in &prepared {
+        let current_path = edit.path.canonicalize().map_err(|error| {
+            format!("cannot revalidate LSP edit target {}: {error}", edit.path.display())
+        })?;
+        if current_path != edit.path || !current_path.starts_with(&workspace) {
+            return Err("LSP edit target changed outside the workspace before writing".into());
+        }
+        let current = std::fs::read_to_string(&current_path).map_err(|error| {
+            format!("cannot re-read LSP edit target {}: {error}", edit.path.display())
+        })?;
+        if current != edit.original {
+            return Err(format!("LSP edit target changed while preparing {}", edit.path.display()));
+        }
+    }
+    for edit in &prepared {
+        let current_path = edit.path.canonicalize().map_err(|error| {
+            format!("cannot revalidate LSP edit target {}: {error}", edit.path.display())
+        })?;
+        if current_path != edit.path || !current_path.starts_with(&workspace) {
+            return Err("LSP edit target changed outside the workspace before writing".into());
+        }
+        let current = std::fs::read_to_string(&current_path).map_err(|error| {
+            format!("cannot re-read LSP edit target {}: {error}", edit.path.display())
+        })?;
+        if current != edit.original {
+            let mut rollback_errors = Vec::new();
+            for written in &prepared[..applied.len()] {
+                if let Err(rollback) = rollback_written(written) {
+                    rollback_errors.push(format!("{}: {rollback}", written.path.display()));
+                }
+            }
+            let suffix = if rollback_errors.is_empty() {
+                String::new()
+            } else {
+                format!("; rollback failed for {}", rollback_errors.join(", "))
+            };
+            return Err(format!(
+                "LSP edit target changed before writing {}{suffix}",
+                edit.path.display()
+            ));
+        }
+        if let Err(error) = std::fs::write(&current_path, &edit.updated) {
+            let mut rollback_errors = Vec::new();
+            for written in &prepared[..applied.len()] {
+                if let Err(rollback) = rollback_written(written) {
+                    rollback_errors.push(format!("{}: {rollback}", written.path.display()));
+                }
+            }
+            let suffix = if rollback_errors.is_empty() {
+                String::new()
+            } else {
+                format!("; rollback failed for {}", rollback_errors.join(", "))
+            };
+            return Err(format!(
+                "cannot write LSP edit target {}: {error}{suffix}",
+                edit.path.display()
+            ));
+        }
+        applied.push(current_path);
     }
     Ok(applied)
 }
@@ -156,12 +270,14 @@ fn position_to_byte(text: &str, value: Option<&Value>) -> Result<usize, String> 
     let line = position
         .get("line")
         .and_then(Value::as_u64)
-        .ok_or_else(|| "LSP text edit line is invalid".to_owned())? as usize;
+        .ok_or_else(|| "LSP text edit line is invalid".to_owned())?;
+    let line = usize::try_from(line).map_err(|_| "LSP text edit line is too large".to_owned())?;
     let character = position
         .get("character")
         .and_then(Value::as_u64)
-        .ok_or_else(|| "LSP text edit character is invalid".to_owned())?
-        as usize;
+        .ok_or_else(|| "LSP text edit character is invalid".to_owned())?;
+    let character = usize::try_from(character)
+        .map_err(|_| "LSP text edit character is too large".to_owned())?;
     let mut offset = 0usize;
     for (index, line_text) in text.split_inclusive('\n').enumerate() {
         if index == line {
@@ -235,6 +351,9 @@ async fn query_server_with_timeouts(
 
     let mut child = Command::new(executable)
         .args(args)
+        // Keep provider credentials and other daemon environment state out of
+        // language-server processes that inspect untrusted workspace content.
+        .env_clear()
         .current_dir(&canonical_workspace)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
@@ -373,12 +492,17 @@ impl PersistentServer {
         let root_uri = Url::from_directory_path(&workspace)
             .map_err(|()| "cannot convert language-server workspace to a file URI".to_owned())?
             .to_string();
-        let mut child = Command::new(executable)
+        let mut command = Command::new(executable);
+        command
             .args(args)
+            // Language servers process untrusted workspace content. Do not
+            // hand them provider keys or other daemon environment state.
+            .env_clear()
             .current_dir(&workspace)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        let mut child = command
             .kill_on_drop(true)
             .spawn()
             .map_err(|error| format!("cannot start configured language server: {error}"))?;
@@ -866,6 +990,58 @@ mod tests {
             }]}
         });
         assert!(apply_workspace_edit(workspace.path(), &edit).is_err());
+    }
+
+    #[test]
+    fn rejects_overlapping_workspace_edits_without_modifying_the_file() {
+        let workspace = tempfile::tempdir().expect("temporary workspace");
+        let document = workspace.path().join("main.rs");
+        let original = "abcdef\n";
+        std::fs::write(&document, original).expect("write test document");
+        let uri = Url::from_file_path(&document).expect("file URI").to_string();
+        let edit = serde_json::json!({
+            "changes": {uri: [
+                {"range": {"start": {"line": 0, "character": 1}, "end": {"line": 0, "character": 4}}, "newText": "x"},
+                {"range": {"start": {"line": 0, "character": 3}, "end": {"line": 0, "character": 5}}, "newText": "y"}
+            ]}
+        });
+        assert!(apply_workspace_edit(workspace.path(), &edit).is_err());
+        assert_eq!(std::fs::read_to_string(&document).unwrap(), original);
+    }
+
+    #[test]
+    fn validates_all_workspace_edit_files_before_writing_any() {
+        let workspace = tempfile::tempdir().expect("temporary workspace");
+        let first = workspace.path().join("first.rs");
+        let second = workspace.path().join("second.rs");
+        std::fs::write(&first, "first\n").expect("write first document");
+        std::fs::write(&second, "second\n").expect("write second document");
+        let first_uri = Url::from_file_path(&first).expect("first URI").to_string();
+        let second_uri = Url::from_file_path(&second).expect("second URI").to_string();
+        let edit = serde_json::json!({
+            "changes": {
+                first_uri: [{"range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 5}}, "newText": "changed"}],
+                second_uri: [{"range": {"start": {"line": 99, "character": 0}, "end": {"line": 99, "character": 1}}, "newText": "blocked"}]
+            }
+        });
+        assert!(apply_workspace_edit(workspace.path(), &edit).is_err());
+        assert_eq!(std::fs::read_to_string(&first).unwrap(), "first\n");
+        assert_eq!(std::fs::read_to_string(&second).unwrap(), "second\n");
+    }
+
+    #[test]
+    fn code_action_workspace_edits_require_selection_when_ambiguous() {
+        let result = serde_json::json!([
+            {"title": "command only", "command": {"title": "run", "command": "test"}},
+            {"title": "one", "edit": {"changes": {}}},
+            {"title": "two", "edit": {"changes": {}}}
+        ]);
+        let (edit, count) = workspace_edit_from_result(Operation::CodeActions, &result, None);
+        assert!(edit.is_none());
+        assert_eq!(count, 2);
+        let (edit, count) = workspace_edit_from_result(Operation::CodeActions, &result, Some(1));
+        assert!(edit.is_some());
+        assert_eq!(count, 2);
     }
 
     #[tokio::test]

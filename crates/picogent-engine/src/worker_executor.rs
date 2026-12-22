@@ -205,6 +205,12 @@ impl LinuxSandboxExecutor {
         first_error.map_or(Ok(()), Err)
     }
 
+    pub(crate) async fn reset_lsp_workers(&self) -> Result<(), String> {
+        self.stop_lsp_workers(None).await?;
+        self.lsp_workers.lock().await.clear();
+        Ok(())
+    }
+
     async fn bubblewrap(&self) -> Result<&VerifiedBubblewrap, String> {
         self.bubblewrap.get_or_try_init(VerifiedBubblewrap::discover_and_verify).await
     }
@@ -448,12 +454,42 @@ impl LinuxSandboxExecutor {
             .workspace_root
             .canonicalize()
             .map_err(|error| format!("cannot resolve LSP workspace: {error}"))?;
-        let key = format!("{}|{}", workspace.display(), request.tool.id);
+        let profile = serde_json::json!({
+            "tool": request.tool.config.clone(),
+            "capabilities": request.capabilities.clone(),
+            "executables": pinned_executables.clone(),
+        });
+        let profile = serde_json::to_string(&profile)
+            .map_err(|error| format!("cannot fingerprint LSP worker profile: {error}"))?;
+        let key = format!("{}|{}|{profile}", workspace.display(), request.tool.id);
         let caller_session_id = request.session_id.clone();
         let lease_session_id = format!("lsp:{}:{}", workspace.display(), request.tool.id);
         let mut worker_request = request.clone();
         worker_request.session_id = lease_session_id.clone();
         let mut workers = self.lsp_workers.lock().await;
+        let stale_keys =
+            workers.keys().filter(|existing| existing.as_str() != key).cloned().collect::<Vec<_>>();
+        for stale_key in stale_keys {
+            let mut stop = None;
+            let mut remove = false;
+            if let Some(worker) = workers.get_mut(&stale_key) {
+                worker.sessions.remove(&caller_session_id);
+                worker.health.sessions = worker.sessions.iter().cloned().collect();
+                worker.health.sessions.sort();
+                if worker.sessions.is_empty() {
+                    stop = worker.lease.take();
+                    remove = true;
+                }
+            }
+            if let Some(mut lease) = stop
+                && let Err(error) = lease.stop().await
+            {
+                tracing::warn!(target: "picogent::lsp", %error, "failed to stop superseded LSP worker");
+            }
+            if remove {
+                workers.remove(&stale_key);
+            }
+        }
         let entry = workers.entry(key).or_insert_with(|| PersistentLspWorker {
             lease: None,
             health: LspServerHealth {
@@ -586,7 +622,19 @@ impl LinuxSandboxExecutor {
             .metadata
             .get("workspace_edit")
             .filter(|value| !value.is_null())
-            .ok_or_else(|| "the language server returned no applicable workspace edit".to_owned())?
+            .ok_or_else(|| {
+                if output
+                    .metadata
+                    .get("workspace_edit_count")
+                    .and_then(Value::as_u64)
+                    .is_some_and(|count| count > 1)
+                {
+                    "the language server returned multiple workspace edits; provide action_index"
+                        .to_owned()
+                } else {
+                    "the language server returned no applicable workspace edit".to_owned()
+                }
+            })?
             .clone();
         let approvals = crate::checkpoints::WriteApprovals {
             hardlink_paths: capabilities

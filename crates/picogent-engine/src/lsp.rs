@@ -184,7 +184,8 @@ impl Tool for LspTool {
                 "line": {"type": "integer", "minimum": 0},
                 "character": {"type": "integer", "minimum": 0},
                 "new_name": {"type": "string", "minLength": 1, "maxLength": 256},
-                "apply": {"type": "boolean", "description": "For rename or code_actions, create a checkpoint and apply the first returned workspace edit."}
+                "apply": {"type": "boolean", "description": "For rename or code_actions, create a checkpoint and apply a returned workspace edit."},
+                "action_index": {"type": "integer", "minimum": 0, "maximum": 255, "description": "For code_actions, select the returned action to apply."}
             },
             "required": ["operation", "path"],
             "additionalProperties": false
@@ -217,6 +218,9 @@ impl Tool for LspTool {
                 resources
                     .push(context.workspace_root.join(relative).to_string_lossy().into_owned());
             }
+        }
+        if input.get("apply").and_then(Value::as_bool).unwrap_or(false) {
+            resources.push(context.workspace_root.to_string_lossy().into_owned());
         }
         resources
     }
@@ -282,7 +286,10 @@ impl Tool for LspTool {
 fn validate_input(input: &Value) -> std::result::Result<(), String> {
     let object = input.as_object().ok_or("LSP input must be an object")?;
     if object.keys().any(|key| {
-        !matches!(key.as_str(), "operation" | "path" | "line" | "character" | "new_name" | "apply")
+        !matches!(
+            key.as_str(),
+            "operation" | "path" | "line" | "character" | "new_name" | "apply" | "action_index"
+        )
     }) {
         return Err("LSP input contains an unsupported field".into());
     }
@@ -314,6 +321,15 @@ fn validate_input(input: &Value) -> std::result::Result<(), String> {
         && !matches!(operation, "rename" | "code_actions")
     {
         return Err("apply is only valid for rename or code_actions".into());
+    }
+    if let Some(action_index) = input.get("action_index")
+        && (operation != "code_actions"
+            || action_index.as_u64().is_none()
+            || action_index.as_u64().is_some_and(|index| index > 255))
+    {
+        return Err(
+            "action_index is only valid for code_actions and must be between 0 and 255".into()
+        );
     }
     Ok(())
 }
@@ -505,7 +521,9 @@ async fn run_request(
             "LSP result exceeds the 256 KiB output limit".into(),
         ));
     }
-    let workspace_edit = crate::lsp_protocol::workspace_edit_from_result(operation, &result);
+    let action_index = request.input.get("action_index").and_then(Value::as_u64);
+    let (workspace_edit, workspace_edit_count) =
+        crate::lsp_protocol::workspace_edit_from_result(operation, &result, action_index);
     let capabilities =
         server.as_ref().map(|server| server.capabilities().clone()).unwrap_or(Value::Null);
     Ok(ToolOutput {
@@ -515,6 +533,7 @@ async fn run_request(
             "server": config.name,
             "operation": request.input["operation"],
             "workspace_edit": workspace_edit,
+            "workspace_edit_count": workspace_edit_count,
             "capabilities": capabilities,
             "checkpoint_required": request.input.get("apply").and_then(Value::as_bool).unwrap_or(false),
         }),

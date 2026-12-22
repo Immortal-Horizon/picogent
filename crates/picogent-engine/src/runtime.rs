@@ -848,6 +848,7 @@ impl Runtime {
     pub(crate) async fn shutdown_sandbox_services(&self) -> Result<(), String> {
         #[cfg(target_os = "linux")]
         {
+            self.mcp_executor.reset_lsp_workers().await?;
             self.mcp_executor.shutdown_containers().await
         }
         #[cfg(not(target_os = "linux"))]
@@ -1007,6 +1008,8 @@ impl Runtime {
             ..Default::default()
         };
         let replacement_tools = reconnected.tools().to_vec();
+        #[cfg(target_os = "linux")]
+        self.mcp_executor.reset_lsp_workers().await?;
         self.tools.register(ToolEdit::Apply(Arc::new(move |set| {
             replace_mcp_tools(set, &replacement_tools);
         })));
