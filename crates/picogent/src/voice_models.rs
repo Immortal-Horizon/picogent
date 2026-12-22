@@ -130,6 +130,50 @@ pub fn add_audio_device_probe(
     });
 }
 
+/// Explicitly opens the default microphone and speaker for a short bounded
+/// diagnostic. This is separate from the read-only device probe and is only
+/// called by `voice status --verify`.
+pub fn verify_audio_devices() -> serde_json::Value {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    let capture = match picogent_audio::AudioCapture::start_default() {
+        Ok(capture) => {
+            std::thread::sleep(Duration::from_millis(100));
+            match capture.finish() {
+                Ok(audio) => serde_json::json!({
+                    "status": "passed",
+                    "sample_rate": audio.sample_rate(),
+                    "duration_seconds": audio.duration_seconds(),
+                }),
+                Err(error) => serde_json::json!({ "status": "failed", "error": error.to_string() }),
+            }
+        }
+        Err(error) => serde_json::json!({ "status": "failed", "error": error.to_string() }),
+    };
+
+    let playback =
+        match picogent_audio::AudioBuffer::new(16_000, Arc::<[f32]>::from(vec![0.0; 1_600]))
+            .and_then(|audio| {
+                picogent_audio::AudioPlayback::start_default(&audio)
+                    .map(|playback| (audio, playback))
+            }) {
+            Ok((audio, mut playback)) => {
+                std::thread::sleep(Duration::from_millis(150));
+                let finished = playback.is_finished();
+                playback.stop();
+                serde_json::json!({
+                    "status": "passed",
+                    "sample_rate": audio.sample_rate(),
+                    "duration_seconds": audio.duration_seconds(),
+                    "completed": finished,
+                })
+            }
+            Err(error) => serde_json::json!({ "status": "failed", "error": error.to_string() }),
+        };
+    serde_json::json!({ "microphone": capture, "speaker": playback })
+}
+
 fn model_group(
     voice: &serde_json::Value,
     group: &str,
@@ -268,7 +312,11 @@ pub fn status_text(report: &serde_json::Value) -> String {
                 if available { "available" } else { "unavailable" }
             ));
         }
-        output.push_str("Audio probe does not start streams; model inference is not tested.\n");
+        output.push_str(if report.get("verification").is_some() {
+            "Audio probe does not start streams; model verification ran below.\n"
+        } else {
+            "Audio probe does not start streams; model inference is not tested.\n"
+        });
     } else {
         output.push_str("No audio device probe was run; model inference is not tested.\n");
     }
@@ -281,7 +329,42 @@ pub fn status_text(report: &serde_json::Value) -> String {
     }) {
         output.push_str("Use `picogent voice models` to review curated downloads, or `picogent voice setup` to register manual model paths.\n");
     }
-    output.push_str("Model files are not loaded by this check.\n");
+    if let Some(verification) = report.get("verification") {
+        output.push_str("Verification:\n");
+        if let Some(status) = verification.get("status").and_then(serde_json::Value::as_str) {
+            output.push_str(&format!("  overall: {}\n", status.replace('_', " ")));
+        }
+        for (label, key) in [("STT", "stt"), ("TTS", "tts"), ("VAD", "vad")] {
+            let entry = verification.get(key).unwrap_or(&serde_json::Value::Null);
+            let status = entry
+                .get("status")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("unknown")
+                .replace('_', " ");
+            let detail = entry.get("error").and_then(serde_json::Value::as_str);
+            output.push_str(&format!("  {label}: {status}"));
+            if let Some(detail) = detail {
+                output.push_str(&format!(" · {detail}"));
+            }
+            output.push('\n');
+        }
+    } else {
+        output.push_str("Model files are not loaded by this check.\n");
+    }
+    if let Some(audio) = report.get("audio_verification") {
+        output.push_str("Audio verification:\n");
+        for (label, key) in [("microphone", "microphone"), ("speaker", "speaker")] {
+            let entry = audio.get(key).unwrap_or(&serde_json::Value::Null);
+            let status =
+                entry.get("status").and_then(serde_json::Value::as_str).unwrap_or("unknown");
+            let detail = entry.get("error").and_then(serde_json::Value::as_str);
+            output.push_str(&format!("  {label}: {status}"));
+            if let Some(detail) = detail {
+                output.push_str(&format!(" · {detail}"));
+            }
+            output.push('\n');
+        }
+    }
     output
 }
 
@@ -888,5 +971,25 @@ mod tests {
             }
         });
         assert_eq!(status_report(&missing, true)["stt"]["status"], "missing_files");
+    }
+
+    #[test]
+    fn voice_status_renders_explicit_verification_results() {
+        let mut report = status_report(&serde_json::Value::Null, false);
+        report["verification"] = serde_json::json!({
+            "status": "backend_unavailable",
+            "stt": {"status": "not_configured"},
+            "tts": {"status": "load_failed", "error": "bad model"},
+            "vad": {"status": "passed"}
+        });
+        report["audio_verification"] = serde_json::json!({
+            "microphone": {"status": "failed", "error": "no device"},
+            "speaker": {"status": "passed"}
+        });
+        let text = status_text(&report);
+        assert!(text.contains("Verification:"));
+        assert!(text.contains("TTS: load failed · bad model"));
+        assert!(text.contains("Audio verification:"));
+        assert!(text.contains("microphone: failed · no device"));
     }
 }

@@ -235,7 +235,7 @@ pub fn dispatch(args: Cli) -> Result<(), String> {
             println!("{}", voice_models::catalog_text());
             return Ok(());
         }
-        Some(cli::Commands::Voice { command: cli::VoiceCommands::Status { format } }) => {
+        Some(cli::Commands::Voice { command: cli::VoiceCommands::Status { format, verify } }) => {
             let snapshot = tokio.block_on(daemon::workspace_config_snapshot(&args.cwd()?))?;
             let voice = snapshot
                 .tree
@@ -247,6 +247,10 @@ pub fn dispatch(args: Cli) -> Result<(), String> {
                 &mut report,
                 &picogent_audio::probe_default_devices(),
             );
+            if *verify {
+                report["verification"] = picogent_tui::verify_voice_models(&voice);
+                report["audio_verification"] = voice_models::verify_audio_devices();
+            }
             match format {
                 cli::VoiceStatusFormat::Json => println!(
                     "{}",

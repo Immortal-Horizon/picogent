@@ -580,6 +580,9 @@ pub enum VoiceCommands {
         /// Display a machine-readable status object
         #[arg(long, value_enum, default_value_t = VoiceStatusFormat::Table)]
         format: VoiceStatusFormat,
+        /// Load configured models and run bounded hardware-free smoke checks
+        #[arg(long)]
+        verify: bool,
     },
 }
 
@@ -1067,7 +1070,7 @@ mod tests {
         assert!(matches!(
             Cli::try_parse_from(["picogent", "voice", "status"]).unwrap().command,
             Some(Commands::Voice {
-                command: VoiceCommands::Status { format: VoiceStatusFormat::Table }
+                command: VoiceCommands::Status { format: VoiceStatusFormat::Table, .. }
             })
         ));
         assert!(matches!(
@@ -1075,7 +1078,7 @@ mod tests {
                 .unwrap()
                 .command,
             Some(Commands::Voice {
-                command: VoiceCommands::Status { format: VoiceStatusFormat::Json }
+                command: VoiceCommands::Status { format: VoiceStatusFormat::Json, .. }
             })
         ));
     }
