@@ -1925,14 +1925,10 @@ fn draw_permission(
     palette: &Palette,
 ) {
     let capability = permission_capability(ask);
-    let sandbox = ask
-        .metadata
-        .as_ref()
+    let sandbox = permission_boundary_metadata(ask)
         .and_then(|metadata| metadata.get("sandbox_mode"))
         .and_then(serde_json::Value::as_str);
-    let network = ask
-        .metadata
-        .as_ref()
+    let network = permission_boundary_metadata(ask)
         .and_then(|metadata| metadata.get("network_scope"))
         .and_then(serde_json::Value::as_str);
     let policy_line = permission_policy_line(ask, capability.as_deref(), sandbox, network);
@@ -2011,16 +2007,24 @@ fn permission_policy_line(
     if let Some(network) = &network {
         line.push_str(&format!(" · network {network}"));
     }
-    if capability == "shell"
-        && let Some(policy) = &ask.policy
-        && !policy.shell_egress.is_empty()
-    {
-        let destinations = policy
-            .shell_egress
-            .iter()
-            .map(|destination| format!("{}:{}", destination.host, destination.port))
-            .collect::<Vec<_>>()
-            .join(", ");
+    let destinations = permission_metadata_destinations(ask).or_else(|| {
+        if capability != "shell" {
+            return None;
+        }
+        ask.policy.as_ref().and_then(|policy| {
+            (!policy.shell_egress.is_empty()).then(|| {
+                policy
+                    .shell_egress
+                    .iter()
+                    .map(|destination| {
+                        format_destination(&destination.host, destination.port.into())
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            })
+        })
+    });
+    if let Some(destinations) = destinations {
         line.push_str(&format!(" · egress {destinations}"));
     }
     if !has_boundary {
@@ -2029,9 +2033,69 @@ fn permission_policy_line(
     line
 }
 
+fn permission_metadata_destinations(ask: &crate::tui::state::Ask) -> Option<String> {
+    let metadata = permission_boundary_metadata(ask)?;
+    let mut destinations = Vec::new();
+    for key in ["session_egress_allowlist", "declared_network"] {
+        let Some(value) = metadata.get(key) else { continue };
+        if key == "declared_network" {
+            if let Some(items) = value.get("destinations").and_then(serde_json::Value::as_array) {
+                for item in items {
+                    if let (Some(host), Some(port)) = (
+                        item.get("host").and_then(serde_json::Value::as_str),
+                        item.get("port").and_then(serde_json::Value::as_u64),
+                    ) {
+                        destinations.push(format_destination(host, port));
+                    }
+                }
+            }
+            continue;
+        }
+        if let Some(items) = value.as_array() {
+            for item in items {
+                if let (Some(host), Some(port)) = (
+                    item.get("host").and_then(serde_json::Value::as_str),
+                    item.get("port").and_then(serde_json::Value::as_u64),
+                ) {
+                    destinations.push(format_destination(host, port));
+                }
+            }
+        }
+    }
+    if let Some(grants) = metadata.get("task_egress_grants").and_then(serde_json::Value::as_array) {
+        for grant in grants {
+            let Some(host) = grant.get("host").and_then(serde_json::Value::as_str) else {
+                continue;
+            };
+            if let Some(ports) = grant.get("ports").and_then(serde_json::Value::as_array) {
+                for port in ports.iter().filter_map(serde_json::Value::as_u64) {
+                    destinations.push(format_destination(host, port));
+                }
+            }
+        }
+    }
+    destinations.sort();
+    destinations.dedup();
+    (!destinations.is_empty()).then(|| destinations.join(", "))
+}
+
+fn permission_boundary_metadata(ask: &crate::tui::state::Ask) -> Option<&serde_json::Value> {
+    ask.metadata.as_ref().filter(|metadata| {
+        metadata.get("schema").and_then(serde_json::Value::as_str)
+            == Some(neurust::permission::PERMISSION_REQUEST_METADATA_SCHEMA)
+    })
+}
+
+fn format_destination(host: &str, port: u64) -> String {
+    if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
 fn permission_capability(ask: &crate::tui::state::Ask) -> Option<String> {
-    ask.metadata
-        .as_ref()
+    permission_boundary_metadata(ask)
         .and_then(|metadata| metadata.get("capability"))
         .and_then(serde_json::Value::as_str)
         .map(str::to_owned)
@@ -2764,5 +2828,53 @@ mod permission_policy_tests {
             permission_policy_line(&ask, Some("shell"), None, None),
             "  policy:    shell · sandbox minimal · egress example.test:443"
         );
+    }
+
+    #[test]
+    fn permission_popup_prefers_authoritative_boundary_metadata() {
+        let ask = Ask {
+            id: "ask".into(),
+            action: "shell".into(),
+            resources: vec!["git status".into()],
+            message: None,
+            source: None,
+            metadata: Some(serde_json::json!({
+                "schema": neurust::permission::PERMISSION_REQUEST_METADATA_SCHEMA,
+                "capability": "shell",
+                "sandbox_mode": "secure",
+                "network_scope": "brokered_destinations",
+                "session_egress_allowlist": [{"host": "example.test", "port": 443}],
+                "policy_generation": 7
+            })),
+            policy: None,
+        };
+        assert_eq!(
+            permission_policy_line(
+                &ask,
+                Some("shell"),
+                Some("secure"),
+                Some("brokered_destinations")
+            ),
+            "  policy:    shell · sandbox secure · network brokered_destinations · egress example.test:443"
+        );
+    }
+
+    #[test]
+    fn permission_popup_ignores_unversioned_boundary_metadata() {
+        let ask = Ask {
+            id: "ask".into(),
+            action: "shell".into(),
+            resources: vec!["echo hi".into()],
+            message: None,
+            source: None,
+            metadata: Some(serde_json::json!({
+                "capability": "browser",
+                "sandbox_mode": "off",
+                "network_scope": "unrestricted"
+            })),
+            policy: None,
+        };
+        assert!(super::permission_boundary_metadata(&ask).is_none());
+        assert_eq!(super::permission_capability(&ask).as_deref(), Some("shell"));
     }
 }
