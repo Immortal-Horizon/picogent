@@ -59,7 +59,7 @@ pub async fn report(config: &Config) -> Value {
                 entry["status"] = Value::String(
                     if provider.disabled {
                         "disabled"
-                    } else if endpoint.as_deref() == Some("invalid") {
+                    } else if endpoint == Some("invalid") {
                         "error"
                     } else if !credential_present {
                         "warning"
