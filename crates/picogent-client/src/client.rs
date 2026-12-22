@@ -111,6 +111,34 @@ impl WorkspaceClient {
             session_id: session_id.into(),
         }
     }
+
+    /// Verifies and resumes a daemon-owned session in this workspace.
+    ///
+    /// The transcript read is bounded to one message; it verifies workspace
+    /// ownership without loading the session's full history into the client.
+    pub async fn resume_session(
+        &self,
+        session_id: impl Into<String>,
+    ) -> Result<SessionClient, String> {
+        let session_id = session_id.into();
+        let transcript = crate::daemon::session_transcript(&self.workspace, &session_id, 1).await?;
+        validate_resume_transcript(&transcript, &session_id)?;
+        Ok(self.attach_session(session_id))
+    }
+}
+
+fn validate_resume_transcript(
+    transcript: &serde_json::Value,
+    expected_session_id: &str,
+) -> Result<(), String> {
+    let stored_id = transcript
+        .pointer("/session/id")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| "daemon transcript omitted its session identifier".to_owned())?;
+    if stored_id != expected_session_id {
+        return Err("daemon returned a transcript for a different session".to_owned());
+    }
+    Ok(())
 }
 
 /// A handle to a daemon-owned session.
@@ -339,7 +367,8 @@ impl SessionClient {
 
 #[cfg(test)]
 mod tests {
-    use super::{ClientMode, ShareFormat, WorkspaceClient};
+    use super::{ClientMode, ShareFormat, WorkspaceClient, validate_resume_transcript};
+    use serde_json::json;
     use std::path::Path;
 
     #[test]
@@ -361,5 +390,14 @@ mod tests {
         assert_eq!(ShareFormat::default(), ShareFormat::Html);
         assert_eq!(ShareFormat::Html.as_str(), "html");
         assert_eq!(ShareFormat::Json.as_str(), "json");
+    }
+
+    #[test]
+    fn resume_rejects_missing_or_mismatched_session_identity() {
+        assert!(validate_resume_transcript(&json!({"session": {"id": "ses_1"}}), "ses_1").is_ok());
+        assert!(
+            validate_resume_transcript(&json!({"session": {"id": "ses_other"}}), "ses_1").is_err()
+        );
+        assert!(validate_resume_transcript(&json!({"session": {}}), "ses_1").is_err());
     }
 }

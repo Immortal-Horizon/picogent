@@ -27,7 +27,9 @@ async fn example() -> Result<(), String> {
 `interrupt` cancels current work and `close` releases active resources but keeps
 the transcript available for later resume. Session handles also support
 rename, fork, model/agent selection, transcript reads and export, and explicit
-deletion. For a retry after a lost connection, set a stable ID on `PromptInput`
+deletion. `WorkspaceClient::resume_session` verifies that a session belongs to
+the workspace before returning a handle. For a retry after a lost connection,
+set a stable ID on `PromptInput`
 and persist it in the calling application. Session handles also expose the
 durable coding task list, per-capability sandbox selections, and the interactive
 shell's host/port allowlist for policy-aware clients.
@@ -53,3 +55,5 @@ async fn inspect_schedules() -> Result<(), String> {
 
 The `daemon` module also re-exports the lower-level operations for frontends
 that need less common RPCs or want to manage workspace routing themselves.
+The language-neutral framing and operation contract, plus a small Python wire
+client fixture, live in [`protocol/daemon/v1.md`](../../protocol/daemon/v1.md).
