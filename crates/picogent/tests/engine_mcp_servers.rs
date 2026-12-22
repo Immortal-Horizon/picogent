@@ -67,6 +67,71 @@ fn context() -> ToolContext {
     }
 }
 
+fn probe_through_worker_socks_proxy(host: &str, port: u16) -> Result<(), String> {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+
+    let proxy = std::env::var("ALL_PROXY")
+        .or_else(|_| std::env::var("all_proxy"))
+        .map_err(|_| "worker did not provide an ALL_PROXY endpoint".to_owned())?;
+    let endpoint = proxy
+        .strip_prefix("socks5h://")
+        .ok_or_else(|| format!("unsupported worker proxy endpoint {proxy}"))?;
+    let (_, proxy_port) = endpoint
+        .rsplit_once(':')
+        .ok_or_else(|| format!("invalid worker proxy endpoint {proxy}"))?;
+    let mut stream = TcpStream::connect((
+        "127.0.0.1",
+        proxy_port.parse::<u16>().map_err(|_| format!("invalid worker proxy port {proxy_port}"))?,
+    ))
+    .map_err(|error| format!("cannot connect to worker SOCKS proxy: {error}"))?;
+    stream
+        .write_all(&[5, 1, 0])
+        .map_err(|error| format!("cannot write SOCKS greeting: {error}"))?;
+    let mut greeting = [0_u8; 2];
+    stream
+        .read_exact(&mut greeting)
+        .map_err(|error| format!("cannot read SOCKS greeting: {error}"))?;
+    if greeting != [5, 0] {
+        return Err(format!("worker SOCKS proxy rejected no-auth negotiation: {greeting:?}"));
+    }
+
+    let host = host.as_bytes();
+    if host.len() > u8::MAX as usize {
+        return Err("probe host is too long".to_owned());
+    }
+    let mut request = vec![5, 1, 0, 3, host.len() as u8];
+    request.extend_from_slice(host);
+    request.extend_from_slice(&port.to_be_bytes());
+    stream
+        .write_all(&request)
+        .map_err(|error| format!("cannot write SOCKS connect request: {error}"))?;
+    let mut response = [0_u8; 4];
+    stream
+        .read_exact(&mut response)
+        .map_err(|error| format!("cannot read SOCKS connect response: {error}"))?;
+    if response[1] != 0 {
+        return Err(format!("worker SOCKS proxy denied destination with code {}", response[1]));
+    }
+    let address_bytes = match response[3] {
+        1 => 4,
+        3 => {
+            let mut length = [0_u8; 1];
+            stream
+                .read_exact(&mut length)
+                .map_err(|error| format!("cannot read SOCKS domain length: {error}"))?;
+            usize::from(length[0])
+        }
+        4 => 16,
+        kind => return Err(format!("worker SOCKS proxy returned unknown address type {kind}")),
+    };
+    let mut discard = vec![0_u8; address_bytes + 2];
+    stream
+        .read_exact(&mut discard)
+        .map_err(|error| format!("cannot read SOCKS connect address: {error}"))?;
+    Ok(())
+}
+
 /// The server itself.
 ///
 /// Ignored by default; the other tests re-exec the binary to reach it. It opens
@@ -114,9 +179,31 @@ fn mcp_fixture_server() {
                 }],
             }),
             "tools/call" => {
-                let text =
-                    frame.pointer("/params/arguments/text").and_then(Value::as_str).unwrap_or("");
-                json!({"content": [{"type": "text", "text": text}], "isError": false})
+                if frame.pointer("/params/name").and_then(Value::as_str) == Some("network_probe") {
+                    let host = frame
+                        .pointer("/params/arguments/host")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    let port = frame
+                        .pointer("/params/arguments/port")
+                        .and_then(Value::as_u64)
+                        .and_then(|port| u16::try_from(port).ok())
+                        .unwrap_or_default();
+                    match probe_through_worker_socks_proxy(host, port) {
+                        Ok(()) => {
+                            json!({"content": [{"type": "text", "text": "connected"}], "isError": false})
+                        }
+                        Err(error) => {
+                            json!({"content": [{"type": "text", "text": error}], "isError": true})
+                        }
+                    }
+                } else {
+                    let text = frame
+                        .pointer("/params/arguments/text")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    json!({"content": [{"type": "text", "text": text}], "isError": false})
+                }
             }
             other => json!({"error": {"code": -32601, "message": format!("no method {other}")}}),
         };
@@ -322,6 +409,150 @@ async fn sandbox_worker_launches_and_reuses_an_external_mcp_child() {
     let transcript = std::fs::read_to_string(transcript).expect("fixture transcript");
     assert!(transcript.contains(r#""method":"initialize""#));
     assert!(transcript.contains(r#""method":"tools/list""#));
+}
+
+/// An MCP child that uses its worker proxy must not reach a destination after
+/// the daemon has advanced the active execution fence. The stale request is
+/// rejected by the real egress broker before the local target accepts a TCP
+/// connection.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn expired_mcp_egress_grant_is_rejected_before_target_connection() {
+    let transcript_dir = tempfile::tempdir().expect("fixture transcript directory");
+    let transcript = transcript_dir.path().join("expired-grant-transcript.jsonl");
+    let target_listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        .await
+        .expect("target listener binds");
+    let target_port = target_listener.local_addr().expect("target address").port();
+    let target_probe = tokio::spawn(async move {
+        tokio::time::timeout(Duration::from_millis(750), target_listener.accept()).await
+    });
+
+    let broker_dir = tempfile::tempdir().expect("broker directory");
+    let broker_path = broker_dir.path().join("broker.sock");
+    let broker_listener = tokio::net::UnixListener::bind(&broker_path).expect("broker binds");
+    let policy = neurust::permission::ToolAccessPolicy {
+        egress: vec![neurust::permission::EgressGrant {
+            tool: "mcp__fixture__network_probe".to_owned(),
+            host: "127.0.0.1".to_owned(),
+            ports: vec![target_port],
+        }],
+        ..Default::default()
+    };
+    let active_execution = "execution-expired".to_owned();
+    let broker = tokio::spawn(async move {
+        let (stream, _) = broker_listener.accept().await.expect("worker connects to broker");
+        picogent_engine::egress_broker::serve_connection(
+            stream,
+            picogent_engine::egress_broker::ExecutionGrant {
+                execution_id: &active_execution,
+                fence_generation: 9,
+                tool: "mcp__fixture__network_probe",
+                policy: &policy,
+            },
+        )
+        .await
+        .expect_err("stale fence must be rejected by the daemon broker")
+    });
+
+    let worker_executable = std::path::PathBuf::from(env!("CARGO_BIN_EXE_picogent"));
+    let mut child = Command::new(&worker_executable)
+        .arg("__mcp_worker")
+        .env("PICOGENT_WORKER_BROKER_SOCKET", &broker_path)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("Picogent MCP worker should start");
+    let mut stdin = child.stdin.take().expect("worker stdin");
+    let mut stdout = child.stdout.take().expect("worker stdout");
+    let server = McpServerSpec {
+        server_id: "fixture".to_owned(),
+        command: fixture_command(),
+        cwd: None,
+        environment: HashMap::from([(
+            "PICOGENT_MCP_FIXTURE_TRANSCRIPT".to_owned(),
+            transcript.to_string_lossy().into_owned(),
+        )]),
+        workspace: neurust::tool::worker::WorkspaceAccess::None,
+        memory_bytes: 64 * 1024 * 1024,
+        process_count: 4,
+        timeout_ms: 10_000,
+    };
+    let initialize = McpWorkerRequest {
+        protocol: PROTOCOL_VERSION,
+        request_id: 1,
+        method: "initialize".to_owned(),
+        params: Some(json!({})),
+        server: server.clone(),
+        call: McpCallScope {
+            session_id: "session-1".to_owned(),
+            execution_id: active_execution.clone(),
+            fence_generation: 1,
+            call_id: "call-initialize".to_owned(),
+            tool: "mcp__fixture__initialize".to_owned(),
+            egress: Vec::new(),
+            timeout_ms: 5_000,
+            output_bytes: 64 * 1024,
+        },
+    };
+    write_mcp_request(&mut stdin, &initialize).await.expect("write initialize request");
+    let initialized =
+        tokio::time::timeout(Duration::from_secs(10), read_mcp_response(&mut stdout, &initialize))
+            .await
+            .expect("initialize response timeout")
+            .expect("initialize response");
+    assert!(matches!(initialized.outcome, McpWorkerOutcome::Completed { .. }));
+
+    let probe = McpWorkerRequest {
+        protocol: PROTOCOL_VERSION,
+        request_id: 2,
+        method: "tools/call".to_owned(),
+        params: Some(json!({
+            "name": "network_probe",
+            "arguments": {"host": "127.0.0.1", "port": target_port},
+        })),
+        server,
+        call: McpCallScope {
+            session_id: "session-1".to_owned(),
+            execution_id: active_execution,
+            fence_generation: 8,
+            call_id: "call-expired".to_owned(),
+            tool: "mcp__fixture__network_probe".to_owned(),
+            egress: vec![neurust::tool::NetworkDestination {
+                host: "127.0.0.1".to_owned(),
+                port: target_port,
+            }],
+            timeout_ms: 5_000,
+            output_bytes: 64 * 1024,
+        },
+    };
+    write_mcp_request(&mut stdin, &probe).await.expect("write stale probe request");
+    let response =
+        tokio::time::timeout(Duration::from_secs(10), read_mcp_response(&mut stdout, &probe))
+            .await
+            .expect("stale probe response timeout")
+            .expect("stale probe response");
+    let McpWorkerOutcome::Completed { result } = response.outcome else {
+        panic!("stale proxy denial must be returned as an MCP tool error");
+    };
+    assert_eq!(result["isError"], true);
+    let error_text = result["content"][0]["text"].as_str().unwrap_or_default();
+    assert!(
+        error_text.contains("broker") || error_text.contains("denied"),
+        "unexpected stale-grant error: {error_text}"
+    );
+
+    stdin.shutdown().await.expect("close worker stdin");
+    let status = tokio::time::timeout(Duration::from_secs(10), child.wait())
+        .await
+        .expect("worker shutdown timeout")
+        .expect("worker status");
+    assert!(status.success(), "worker exited unsuccessfully: {status}");
+    let broker_error = broker.await.expect("broker task completes");
+    assert!(broker_error.contains("active execution fence"));
+    assert!(target_probe.await.expect("target probe task completes").is_err());
 }
 
 /// A command that does not exist must fail at spawn with a message that says
