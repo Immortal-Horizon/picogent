@@ -3079,6 +3079,48 @@ mod tests {
     }
 
     #[test]
+    fn extension_name_collisions_are_reported_before_snapshot_activation() {
+        let root = tempfile::tempdir().unwrap();
+        let config_dir = root.path().join("config");
+        let data_dir = root.path().join("data");
+        let workspace = root.path().join("workspace");
+        std::fs::create_dir_all(&config_dir).unwrap();
+        std::fs::create_dir_all(&workspace).unwrap();
+        let identity = neurust::identity::Identity::new(
+            "picogent",
+            env!("CARGO_PKG_VERSION"),
+            neurust::identity::Paths {
+                home: root.path().to_path_buf(),
+                config_dir,
+                data_dir: data_dir.clone(),
+                state_dir: root.path().join("state"),
+                cache_dir: root.path().join("cache"),
+                database: data_dir.join("picogent.db"),
+            },
+        );
+        let store = data_dir.join("extensions");
+        for (id, member) in [("review", "agents/a__b.md"), ("review__a", "agents/b.md")] {
+            let source = root.path().join(format!("source-{id}"));
+            let member_path = source.join(member);
+            std::fs::create_dir_all(member_path.parent().unwrap()).unwrap();
+            std::fs::write(
+                source.join(crate::extensions::MANIFEST_FILE),
+                format!(
+                    "id = '{id}'\nversion = '1'\ndescription = 'Review helper'\nagents = ['{member}']\n"
+                ),
+            )
+            .unwrap();
+            std::fs::write(&member_path, "Review carefully.").unwrap();
+            crate::extensions::install_local(&source, &store).unwrap();
+            crate::extensions::enable_installed(&store, id).unwrap();
+        }
+
+        let error = ConfigWalk::client_snapshot(&identity, &workspace).unwrap_err();
+        assert!(error.contains("duplicate user config asset path"), "{error}");
+        assert!(error.contains("review__a__b.md"), "{error}");
+    }
+
+    #[test]
     fn extension_skill_metadata_names_keep_the_bundle_prefix_in_toml_and_yaml() {
         let cases = [
             (
