@@ -15,6 +15,7 @@ pub const MAX_ATTACHMENTS: usize = 8;
 pub const MAX_TOTAL_ATTACHMENT_BYTES: usize = 24 * 1024 * 1024;
 pub const MAX_DIRECTORY_FILES: usize = 500;
 pub const MAX_DIRECTORY_LISTING_BYTES: usize = 64 * 1024;
+pub const MAX_CONTEXT_DIAGNOSTIC_ENTRIES: usize = 2_000;
 const MAX_PDF_PAGES: usize = 200;
 const MAX_PDF_PAGE_DECOMPRESSED_BYTES: usize = 1024 * 1024;
 const MAX_PDF_DOCUMENT_DECOMPRESSED_BYTES: usize = 8 * 1024 * 1024;
@@ -28,6 +29,20 @@ const MAX_RAW_ATTACHMENT_BYTES: usize = MAX_IMAGE_BYTES;
 const MAX_PREVIEW_CHARS: usize = 8 * 1024;
 const MAX_PREVIEW_CHARS_PER_ATTACHMENT: usize = 2 * 1024;
 type FileReference<'a> = (&'a str, Option<(usize, usize)>);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ContextIgnoreReason {
+    pub path: String,
+    pub source: String,
+    pub pattern: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WorkspaceContextReport {
+    pub visible_files: Vec<String>,
+    pub ignored_files: Vec<ContextIgnoreReason>,
+    pub capped: bool,
+}
 
 /// Finds visible workspace files while respecting ignore files.
 pub fn workspace_files(root: &Path) -> Vec<String> {
@@ -46,6 +61,77 @@ pub fn workspace_files(root: &Path) -> Vec<String> {
         .collect::<Vec<_>>();
     files.sort_by_key(|path| path.to_ascii_lowercase());
     files
+}
+
+/// Returns visible files and bounded reasons for files omitted by Git or
+/// Picogent ignore files. The diagnostic scan is separate from normal context
+/// selection so it never changes what tools can read or write.
+pub fn workspace_context_report(root: &Path) -> Result<WorkspaceContextReport, String> {
+    let visible_files = workspace_files(root);
+    let mut report = WorkspaceContextReport { visible_files, ..Default::default() };
+    let candidates = ignore::WalkBuilder::new(root)
+        .hidden(false)
+        .standard_filters(false)
+        .filter_entry(|entry| entry.file_name() != std::ffi::OsStr::new(".picogentignore"))
+        .build();
+    for entry in candidates {
+        let entry =
+            entry.map_err(|error| format!("could not inspect workspace context: {error}"))?;
+        if report.ignored_files.len() >= MAX_CONTEXT_DIAGNOSTIC_ENTRIES {
+            report.capped = true;
+            break;
+        }
+        let Some(kind) = entry.file_type() else { continue };
+        if !kind.is_file() {
+            continue;
+        }
+        let path = entry.path();
+        let Some(relative) = path.strip_prefix(root).ok() else { continue };
+        if relative == Path::new(".picogentignore") {
+            continue;
+        }
+        if let Some(reason) = ignore_reason(root, path) {
+            let relative = relative.to_string_lossy().replace('\\', "/");
+            report.visible_files.retain(|item| item != &relative);
+            report.ignored_files.push(reason);
+        }
+    }
+    report.ignored_files.sort_by(|left, right| left.path.cmp(&right.path));
+    Ok(report)
+}
+
+fn ignore_reason(root: &Path, path: &Path) -> Option<ContextIgnoreReason> {
+    let mut directory = path.parent()?;
+    loop {
+        for filename in [".picogentignore", ".gitignore"] {
+            let ignore_path = directory.join(filename);
+            if !ignore_path.is_file() {
+                continue;
+            }
+            let mut builder = ignore::gitignore::GitignoreBuilder::new(directory);
+            if builder.add(&ignore_path).is_some() {
+                continue;
+            }
+            let Ok(matcher) = builder.build() else { continue };
+            let matched = matcher.matched(path.strip_prefix(directory).unwrap_or(path), false);
+            if let ignore::Match::Ignore(pattern) = matched {
+                return Some(ContextIgnoreReason {
+                    path: path.strip_prefix(root).ok()?.to_string_lossy().replace('\\', "/"),
+                    source: ignore_path
+                        .strip_prefix(root)
+                        .unwrap_or(&ignore_path)
+                        .to_string_lossy()
+                        .replace('\\', "/"),
+                    pattern: pattern.original().to_owned(),
+                });
+            }
+        }
+        if directory == root || !directory.starts_with(root) {
+            break;
+        }
+        directory = directory.parent()?;
+    }
+    None
 }
 
 /// Resolves `@{path}` and `@{path#L10-L20}` references into durable attachments.
@@ -1361,6 +1447,30 @@ mod tests {
                 .unwrap_err()
                 .contains("narrower directory")
         );
+    }
+
+    #[test]
+    fn context_report_explains_picogent_and_git_ignore_matches() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        std::fs::create_dir_all(workspace.path().join("src/nested")).expect("create tree");
+        std::fs::write(workspace.path().join("src/lib.rs"), "pub fn run() {}").unwrap();
+        std::fs::write(workspace.path().join("src/private.txt"), "secret").unwrap();
+        std::fs::write(workspace.path().join("src/nested/generated.rs"), "generated").unwrap();
+        std::fs::write(workspace.path().join(".picogentignore"), "src/private.txt\n").unwrap();
+        std::fs::write(workspace.path().join("src/nested/.gitignore"), "generated.rs\n").unwrap();
+
+        let report = workspace_context_report(workspace.path()).expect("context report");
+        assert!(report.visible_files.iter().any(|path| path == "src/lib.rs"));
+        assert!(report.ignored_files.iter().any(|entry| {
+            entry.path == "src/private.txt"
+                && entry.source == ".picogentignore"
+                && entry.pattern == "src/private.txt"
+        }));
+        assert!(report.ignored_files.iter().any(|entry| {
+            entry.path == "src/nested/generated.rs"
+                && entry.source == "src/nested/.gitignore"
+                && entry.pattern == "generated.rs"
+        }));
     }
 
     #[test]
