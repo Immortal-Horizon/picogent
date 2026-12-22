@@ -166,7 +166,7 @@ impl Tool for LspTool {
 
     fn description(&self) -> &'static str {
         intern(format!(
-            "Query the installed {} language server for read-only diagnostics, definitions, references, hover, or symbols.",
+            "Query the installed {} language server for diagnostics, navigation, symbols, rename edits, or code actions.",
             self.config.name
         ))
     }
@@ -179,10 +179,11 @@ impl Tool for LspTool {
         json!({
             "type": "object",
             "properties": {
-                "operation": {"type": "string", "enum": ["diagnostics", "definition", "references", "hover", "symbols"]},
+                "operation": {"type": "string", "enum": ["diagnostics", "definition", "references", "hover", "symbols", "rename", "code_actions"]},
                 "path": {"type": "string", "description": "Workspace-relative source file path."},
                 "line": {"type": "integer", "minimum": 0},
-                "character": {"type": "integer", "minimum": 0}
+                "character": {"type": "integer", "minimum": 0},
+                "new_name": {"type": "string", "minLength": 1, "maxLength": 256}
             },
             "required": ["operation", "path"],
             "additionalProperties": false
@@ -252,8 +253,9 @@ impl Tool for LspTool {
 
 fn validate_input(input: &Value) -> std::result::Result<(), String> {
     let object = input.as_object().ok_or("LSP input must be an object")?;
-    if object.keys().any(|key| !matches!(key.as_str(), "operation" | "path" | "line" | "character"))
-    {
+    if object.keys().any(|key| {
+        !matches!(key.as_str(), "operation" | "path" | "line" | "character" | "new_name")
+    }) {
         return Err("LSP input contains an unsupported field".into());
     }
     let operation =
@@ -261,7 +263,8 @@ fn validate_input(input: &Value) -> std::result::Result<(), String> {
     crate::lsp_protocol::Operation::parse(operation)?;
     let path = input.get("path").and_then(Value::as_str).ok_or("LSP path is required")?;
     safe_relative(path)?;
-    let needs_position = matches!(operation, "definition" | "references" | "hover");
+    let needs_position =
+        matches!(operation, "definition" | "references" | "hover" | "rename" | "code_actions");
     if needs_position
         && (input.get("line").and_then(Value::as_u64).is_none()
             || input.get("character").and_then(Value::as_u64).is_none())
@@ -270,6 +273,14 @@ fn validate_input(input: &Value) -> std::result::Result<(), String> {
     }
     if !needs_position && (input.get("line").is_some() || input.get("character").is_some()) {
         return Err("line and character are only valid for position-based LSP operations".into());
+    }
+    if operation == "rename" {
+        let new_name = input.get("new_name").and_then(Value::as_str).unwrap_or_default();
+        if new_name.is_empty() || new_name.len() > 256 || new_name.contains('\0') {
+            return Err("rename requires a nonempty new_name of at most 256 bytes".into());
+        }
+    } else if input.get("new_name").is_some() {
+        return Err("new_name is only valid for rename".into());
     }
     Ok(())
 }
@@ -409,6 +420,7 @@ async fn run_request(
         .map(u64::try_into)
         .transpose()
         .map_err(|_| fail_setup("LSP character is too large".into()))?;
+    let new_name = request.input.get("new_name").and_then(Value::as_str);
     let result = crate::lsp_protocol::query_server(
         &config.executable,
         &config.args,
@@ -419,6 +431,7 @@ async fn run_request(
             operation,
             line,
             character,
+            new_name,
             initialization_options: &Value::Null,
         },
     )

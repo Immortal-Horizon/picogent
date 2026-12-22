@@ -24,6 +24,8 @@ pub enum Operation {
     References,
     Hover,
     Symbols,
+    Rename,
+    CodeActions,
 }
 
 /// Inputs for one read-only request to a configured language server.
@@ -34,6 +36,7 @@ pub struct Query<'a> {
     pub operation: Operation,
     pub line: Option<u32>,
     pub character: Option<u32>,
+    pub new_name: Option<&'a str>,
     pub initialization_options: &'a Value,
 }
 
@@ -45,8 +48,10 @@ impl Operation {
             "references" => Ok(Self::References),
             "hover" => Ok(Self::Hover),
             "symbols" => Ok(Self::Symbols),
+            "rename" => Ok(Self::Rename),
+            "code_actions" => Ok(Self::CodeActions),
             _ => {
-                Err("operation must be diagnostics, definition, references, hover, or symbols"
+                Err("operation must be diagnostics, definition, references, hover, symbols, rename, or code_actions"
                     .into())
             }
         }
@@ -78,6 +83,7 @@ async fn query_server_with_timeouts(
         operation,
         line,
         character,
+        new_name,
         initialization_options,
     } = query;
     if !executable.is_absolute() || !workspace.is_absolute() || !document.is_absolute() {
@@ -138,6 +144,8 @@ async fn query_server_with_timeouts(
                         "references": {"dynamicRegistration": false},
                         "hover": {"dynamicRegistration": false, "contentFormat": ["markdown", "plaintext"]},
                         "documentSymbol": {"dynamicRegistration": false, "hierarchicalDocumentSymbolSupport": true},
+                        "rename": {"dynamicRegistration": false, "prepareSupport": false},
+                        "codeAction": {"dynamicRegistration": false, "codeActionLiteralSupport": {"codeActionKind": {"valueSet": ["quickfix", "refactor", "source"]}}},
                         "publishDiagnostics": {"relatedInformation": true},
                         "diagnostic": {"dynamicRegistration": false, "relatedDocumentSupport": false}
                     },
@@ -163,7 +171,7 @@ async fn query_server_with_timeouts(
         let text_document = serde_json::json!({"textDocument": {"uri": document_uri}});
         let params = match operation {
             Operation::Diagnostics => text_document,
-            Operation::Definition | Operation::Hover | Operation::References => {
+            Operation::Definition | Operation::Hover | Operation::References | Operation::Rename | Operation::CodeActions => {
                 let (Some(line), Some(character)) = (line, character) else {
                     return Err("this LSP operation requires a zero-based line and UTF-16 character".into());
                 };
@@ -173,6 +181,19 @@ async fn query_server_with_timeouts(
                 });
                 if operation == Operation::References {
                     params["context"] = serde_json::json!({"includeDeclaration": true});
+                }
+                if operation == Operation::Rename {
+                    let Some(new_name) = new_name.filter(|name| !name.is_empty()) else {
+                        return Err("rename requires a nonempty new_name".into());
+                    };
+                    params["newName"] = Value::String(new_name.to_owned());
+                }
+                if operation == Operation::CodeActions {
+                    params["range"] = serde_json::json!({
+                        "start": {"line": line, "character": character},
+                        "end": {"line": line, "character": character}
+                    });
+                    params["context"] = serde_json::json!({"diagnostics": []});
                 }
                 params
             }
@@ -184,6 +205,8 @@ async fn query_server_with_timeouts(
             Operation::References => "textDocument/references",
             Operation::Hover => "textDocument/hover",
             Operation::Symbols => "textDocument/documentSymbol",
+            Operation::Rename => "textDocument/rename",
+            Operation::CodeActions => "textDocument/codeAction",
         };
         match rpc.request(method, params).await {
             Err(error) if operation == Operation::Diagnostics && error.contains("-32601") => {
@@ -507,6 +530,7 @@ mod tests {
                 operation: Operation::Definition,
                 line: Some(0),
                 character: Some(3),
+                new_name: None,
                 initialization_options: &Value::Null,
             },
         )
@@ -526,6 +550,7 @@ mod tests {
                 operation: Operation::Diagnostics,
                 line: None,
                 character: None,
+                new_name: None,
                 initialization_options: &Value::Null,
             },
         )
@@ -552,6 +577,7 @@ mod tests {
                 operation: Operation::Definition,
                 line: Some(0),
                 character: Some(3),
+                new_name: None,
                 initialization_options: &Value::Null,
             },
             Duration::from_millis(100),
