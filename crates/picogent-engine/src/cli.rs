@@ -1707,6 +1707,18 @@ mod tests {
     }
 
     #[test]
+    fn provider_health_command_parses_json_output() {
+        assert!(matches!(
+            Cli::try_parse_from(["picogent", "provider", "health", "--format", "json"])
+                .unwrap()
+                .command,
+            Some(Commands::Provider {
+                command: ProviderCommands::Health { format: DoctorFormat::Json }
+            })
+        ));
+    }
+
+    #[test]
     fn provider_login_parses_scope_and_authorization_mode() {
         assert!(matches!(
             Cli::try_parse_from([
