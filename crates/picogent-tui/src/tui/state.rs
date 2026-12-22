@@ -4641,6 +4641,13 @@ impl App {
                 return;
             }
         };
+        if action == "dashboard" {
+            let children = tokio
+                .block_on(crate::daemon::session_delegations(&runtime.cwd, &session_id))
+                .unwrap_or_default();
+            self.push_row(Row::Notice { text: task_delegation_dashboard_text(&tasks, &children) });
+            return;
+        }
         if action == "run" {
             if self.running() {
                 self.push_row(Row::Notice {
@@ -4784,7 +4791,7 @@ impl App {
             },
             _ => {
                 self.push_row(Row::Notice {
-                    text: "usage: /tasks [list|graph|show|add|run|review|done|reopen|remove]"
+                    text: "usage: /tasks [list|graph|dashboard|show|add|run|review|done|reopen|remove]"
                         .into(),
                 });
                 return;
@@ -4839,11 +4846,21 @@ impl App {
                     return;
                 }
             };
+        if child_id == "dashboard" {
+            let tasks = tokio
+                .block_on(crate::daemon::session_tasks(&runtime.cwd, "terminal", &session_id))
+                .unwrap_or_default();
+            self.push_row(Row::Notice { text: task_delegation_dashboard_text(&tasks, &children) });
+            return;
+        }
         let stop = child_id.strip_prefix("stop ").map(str::trim);
-        let target_id = stop.unwrap_or(child_id).trim();
+        let inspect = child_id.strip_prefix("inspect ").map(str::trim);
+        let collect = child_id.strip_prefix("collect ").map(str::trim);
+        let target_id = stop.or(inspect).or(collect).unwrap_or(child_id).trim();
         if child_id == "stop" || stop.is_some_and(str::is_empty) {
             self.push_row(Row::Notice {
-                text: "usage: /delegations stop <child-session-id>".into(),
+                text: "usage: /delegations [dashboard|inspect|collect|stop] <child-session-id>"
+                    .into(),
             });
             return;
         }
@@ -4912,7 +4929,8 @@ impl App {
                     .unwrap_or_else(|| "no assistant result is available yet".into());
                 self.push_row(Row::Notice {
                     text: format!(
-                        "latest result from {}:\n{result}",
+                        "{} result from {}:\n{result}",
+                        if collect.is_some() { "collected" } else { "latest" },
                         single_line_detail(target_id, 80)
                     ),
                 });
@@ -10694,6 +10712,22 @@ mod session_policy_tests {
 }
 
 #[cfg(test)]
+mod task_dashboard_tests {
+    use super::task_delegation_dashboard_text;
+
+    #[test]
+    fn dashboard_keeps_empty_task_and_delegation_states_explicit() {
+        let text = task_delegation_dashboard_text(
+            &picogent_client::coding_tasks::TaskList::default(),
+            &[],
+        );
+        assert!(text.contains("session tasks · no items"));
+        assert!(text.contains("session task graph · no items"));
+        assert!(text.contains("delegations · no child sessions"));
+    }
+}
+
+#[cfg(test)]
 mod sandbox_mode_command_tests {
     use super::{
         browser_network_scope_notice, parse_browser_network_scope, parse_sandbox_mode_selection,
@@ -11077,6 +11111,35 @@ fn coding_task_graph_text(tasks: &picogent_client::coding_tasks::TaskList) -> St
         output.push_str("\n\n[graph truncated at 16 KiB]");
     }
     output
+}
+
+fn task_delegation_dashboard_text(
+    tasks: &picogent_client::coding_tasks::TaskList,
+    children: &[picogent_client::daemon::DelegationSummary],
+) -> String {
+    let mut sections = vec![coding_task_list_text(tasks), coding_task_graph_text(tasks)];
+    if children.is_empty() {
+        sections.push("delegations · no child sessions".to_owned());
+    } else {
+        let mut lines = vec![format!("delegations · {} child session(s)", children.len())];
+        for child in children {
+            let session = &child.session;
+            let title = session.title.as_deref().unwrap_or("(untitled)");
+            lines.push(format!(
+                "  {} · {} · {} · {}",
+                child.status.as_str(),
+                single_line_detail(&session.id, 80),
+                single_line_detail(session.agent_id.as_deref().unwrap_or("unknown agent"), 48),
+                single_line_detail(title, 120),
+            ));
+        }
+        lines.push(
+            "  use /delegations inspect <id>, /delegations collect <id>, or /delegations stop <id>"
+                .to_owned(),
+        );
+        sections.push(lines.join("\n"));
+    }
+    sections.join("\n\n")
 }
 
 fn coding_task_run_outcome(outcome: picogent_client::coding_tasks::TaskRunOutcome) -> &'static str {
