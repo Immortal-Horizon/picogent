@@ -579,6 +579,8 @@ impl LinuxSandboxExecutor {
                     if let Some(capabilities) = output.metadata.get("capabilities") {
                         entry.health.capabilities = capabilities.clone();
                     }
+                    let mut output = output;
+                    attach_verified_controls(&mut output, lease.attestation());
                     self.apply_lsp_edit_if_requested(context, request, output, capabilities).await
                 }
                 WorkerOutcome::Failed { kind, message } => {
@@ -798,6 +800,7 @@ impl LinuxSandboxExecutor {
         let mut lease = tokio::time::timeout_at(deadline, backend.launch(spec))
             .await
             .map_err(|_| "sandbox worker timed out during startup".to_owned())??;
+        let verified_attestation = lease.attestation().clone();
         let backend_id = backend.backend_id();
         let call_requirements = SandboxCallRequirements::for_worker(&request, broker_egress);
         let verify_call = move |attestation: &SandboxCallAttestation| {
@@ -831,7 +834,10 @@ impl LinuxSandboxExecutor {
             }
         };
         let output = match response.outcome {
-            WorkerOutcome::Completed { output } => Ok(output),
+            WorkerOutcome::Completed { mut output } => {
+                attach_verified_controls(&mut output, &verified_attestation);
+                Ok(output)
+            }
             WorkerOutcome::Failed { kind, message } => Err(format!("{kind:?}: {message}")),
         }?;
         let Some(formatter_config) = formatter_config else { return Ok(output) };
@@ -1107,13 +1113,16 @@ impl LinuxSandboxExecutor {
         let mut process = tokio::time::timeout_at(deadline, spawn_gated(plan, cgroup))
             .await
             .map_err(|_| "formatter worker startup timed out".to_owned())??;
-        if let Err(error) = attest_linux_worker(&request, limits, &[]) {
-            return Err(append_cleanup_failure(
-                error,
-                process.terminate_and_reap().await,
-                "formatter worker cleanup failed after attestation rejection",
-            ));
-        }
+        let attestation = match attest_linux_worker(&request, limits, &[]) {
+            Ok(attestation) => attestation,
+            Err(error) => {
+                return Err(append_cleanup_failure(
+                    error,
+                    process.terminate_and_reap().await,
+                    "formatter worker cleanup failed after attestation rejection",
+                ));
+            }
+        };
         let stdin = process
             .take_stdin()
             .ok_or_else(|| "formatter worker stdin was not created".to_owned())?;
@@ -1159,7 +1168,10 @@ impl LinuxSandboxExecutor {
             return Err(format!("formatter worker exited with status {status}"));
         }
         match response.outcome {
-            WorkerOutcome::Completed { output } => Ok(output),
+            WorkerOutcome::Completed { mut output } => {
+                attach_verified_controls(&mut output, &attestation);
+                Ok(output)
+            }
             WorkerOutcome::Failed { kind, message } => Err(format!("{kind:?}: {message}")),
         }
     }
@@ -1257,21 +1269,24 @@ impl LinuxSandboxExecutor {
             request.fence_generation,
             broker_stop,
         ));
-        if let Err(error) = attest_linux_worker(&request, limits, &broker_egress) {
-            let _ = stop_broker.send(());
-            let error = append_cleanup_failure(
-                error,
-                process.terminate_and_reap().await,
-                "sandbox shell-job cleanup failed after attestation rejection",
-            );
-            let broker_cleanup =
-                broker_task.await.map_err(|error| error.to_string()).and_then(|result| result);
-            return Err(append_cleanup_failure(
-                error,
-                broker_cleanup,
-                "shell-job broker cleanup failed after attestation rejection",
-            ));
-        }
+        let attestation = match attest_linux_worker(&request, limits, &broker_egress) {
+            Ok(attestation) => attestation,
+            Err(error) => {
+                let _ = stop_broker.send(());
+                let error = append_cleanup_failure(
+                    error,
+                    process.terminate_and_reap().await,
+                    "sandbox shell-job cleanup failed after attestation rejection",
+                );
+                let broker_cleanup =
+                    broker_task.await.map_err(|error| error.to_string()).and_then(|result| result);
+                return Err(append_cleanup_failure(
+                    error,
+                    broker_cleanup,
+                    "shell-job broker cleanup failed after attestation rejection",
+                ));
+            }
+        };
         let mut stdin = process
             .take_stdin()
             .ok_or_else(|| "sandbox shell-job stdin was not created".to_owned())?;
@@ -1309,13 +1324,15 @@ impl LinuxSandboxExecutor {
                 Box::new(process),
             )
             .await?;
-        Ok(ToolOutput {
+        let mut output = ToolOutput {
             text: format!(
                 "Started in the background as `{}`.\n\n`{command}` has NOT finished. Its output is being written as it happens. Read it with `shell` using id `{}`.",
                 job.id, job.id
             ),
             ..ToolOutput::default()
-        })
+        };
+        attach_verified_controls(&mut output, &attestation);
+        Ok(output)
     }
 }
 
@@ -1326,13 +1343,23 @@ fn attest_linux_worker(
     request: &WorkerRequest,
     limits: WorkerLimits,
     broker_egress: &[NetworkDestination],
-) -> Result<(), String> {
+) -> Result<SandboxAttestation, String> {
     let unavailable = linux_browser_unavailable_controls(request)?;
     let attestation = linux_lifetime_attestation(&request.capabilities, limits, &unavailable);
     let mut requirements = SandboxRequirements::for_worker(request);
     requirements.allowed_unavailable_controls = unavailable;
     requirements.verify(&attestation)?;
-    attest_linux_call(request, broker_egress)
+    attest_linux_call(request, broker_egress)?;
+    Ok(attestation)
+}
+
+fn attach_verified_controls(output: &mut ToolOutput, attestation: &SandboxAttestation) {
+    let mut metadata = match std::mem::replace(&mut output.metadata, Value::Null) {
+        Value::Object(metadata) => metadata,
+        _ => serde_json::Map::new(),
+    };
+    metadata.insert("verified_controls".to_owned(), attestation.verified_controls_snapshot());
+    output.metadata = Value::Object(metadata);
 }
 
 fn linux_lifetime_attestation(

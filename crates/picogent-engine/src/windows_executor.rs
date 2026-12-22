@@ -229,6 +229,7 @@ impl ToolExecutor for WindowsSandboxExecutor {
             let backend = WindowsSandboxBackend { worker_executable: executable };
             let mut lease =
                 backend.launch(spec).await.map_err(|error| Error::tool(tool.name(), error))?;
+            let verified_attestation = lease.attestation().clone();
             let destinations = request.capabilities.egress.clone();
             let mut call_requirements =
                 SandboxCallRequirements::for_worker(&request, destinations.clone());
@@ -274,13 +275,25 @@ impl ToolExecutor for WindowsSandboxExecutor {
                 }
             };
             match response.outcome {
-                WorkerOutcome::Completed { output } => Ok(output),
+                WorkerOutcome::Completed { mut output } => {
+                    attach_verified_controls(&mut output, &verified_attestation);
+                    Ok(output)
+                }
                 WorkerOutcome::Failed { kind, message } => {
                     Err(Error::tool(tool.name(), format!("{kind:?}: {message}")))
                 }
             }
         })
     }
+}
+
+fn attach_verified_controls(output: &mut ToolOutput, attestation: &SandboxAttestation) {
+    let mut metadata = match std::mem::replace(&mut output.metadata, Value::Null) {
+        Value::Object(metadata) => metadata,
+        _ => serde_json::Map::new(),
+    };
+    metadata.insert("verified_controls".to_owned(), attestation.verified_controls_snapshot());
+    output.metadata = Value::Object(metadata);
 }
 
 impl SandboxBackend for WindowsSandboxBackend {

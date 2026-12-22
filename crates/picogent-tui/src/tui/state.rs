@@ -277,6 +277,50 @@ fn bounded_tool_detail(text: &str) -> String {
     detail
 }
 
+/// Render the backend's post-launch controls separately from the permission
+/// boundary shown before admission. Only the versioned snapshot is trusted;
+/// arbitrary tool metadata must not be able to impersonate an attestation.
+fn verified_controls_detail(metadata: Option<&serde_json::Value>) -> Option<String> {
+    let snapshot = metadata?.get("verified_controls")?;
+    if snapshot.get("schema").and_then(serde_json::Value::as_str)
+        != Some(neurust::sandbox::VERIFIED_CONTROLS_METADATA_SCHEMA)
+    {
+        return None;
+    }
+    let status = snapshot.get("status").and_then(serde_json::Value::as_str)?;
+    let backend = snapshot.get("backend_id").and_then(serde_json::Value::as_str)?;
+    let controls = snapshot
+        .get("controls")
+        .and_then(serde_json::Value::as_array)
+        .map(|items| {
+            items.iter().filter_map(serde_json::Value::as_str).collect::<Vec<_>>().join(", ")
+        })
+        .filter(|value| !value.is_empty());
+    let unavailable = snapshot
+        .get("unavailable_controls")
+        .and_then(serde_json::Value::as_array)
+        .map(|items| {
+            items.iter().filter_map(serde_json::Value::as_str).collect::<Vec<_>>().join(", ")
+        })
+        .filter(|value| !value.is_empty());
+    let mut line = format!("verified controls: {status} · {backend}");
+    if let Some(controls) = controls {
+        line.push_str(&format!(" · {controls}"));
+    }
+    if let Some(unavailable) = unavailable {
+        line.push_str(&format!(" · unavailable: {unavailable}"));
+    }
+    Some(line)
+}
+
+fn tool_detail_with_attestation(detail: &str, metadata: Option<&serde_json::Value>) -> String {
+    match verified_controls_detail(metadata) {
+        Some(attestation) if detail.is_empty() => bounded_tool_detail(&attestation),
+        Some(attestation) => bounded_tool_detail(&format!("{detail}\n{attestation}")),
+        None => bounded_tool_detail(detail),
+    }
+}
+
 fn single_line_detail(text: &str, max_chars: usize) -> String {
     bounded_tool_detail(text).replace(['\r', '\n', '\t'], " ").chars().take(max_chars).collect()
 }
@@ -731,7 +775,7 @@ mod review_tests {
     use super::{
         MAX_REVIEW_TOOL_DETAIL_CHARS, ReviewChange, ReviewOverlay, Row, bounded_tool_detail,
         collect_review_turns, parse_check_diagnostics, review_restore_input, review_restore_scope,
-        review_rows_from_transcript, tool_review_changes,
+        review_rows_from_transcript, tool_detail_with_attestation, tool_review_changes,
     };
     fn changed(path: &str, before: &str, after: &str, failed: bool) -> Row {
         Row::Tool {
@@ -822,6 +866,41 @@ mod review_tests {
         assert!(detail.starts_with("pass[31m\n"));
         assert!(detail.ends_with("… tool output truncated in review"));
         assert!(detail.chars().count() <= MAX_REVIEW_TOOL_DETAIL_CHARS + 40);
+    }
+
+    #[test]
+    fn tool_detail_shows_verified_controls_separately_from_requested_boundary() {
+        let metadata = serde_json::json!({
+            "schema": neurust::permission::PERMISSION_REQUEST_METADATA_SCHEMA,
+            "sandbox_mode": "secure",
+            "verified_controls": {
+                "schema": neurust::sandbox::VERIFIED_CONTROLS_METADATA_SCHEMA,
+                "status": "degraded",
+                "backend_id": "linux.cgroup-v2-worker",
+                "controls": ["workspace_boundary", "timeout"],
+                "unavailable_controls": ["process_limit"]
+            }
+        });
+        let detail = tool_detail_with_attestation("worker completed", Some(&metadata));
+        assert!(detail.contains("worker completed"));
+        assert!(detail.contains("verified controls: degraded"));
+        assert!(detail.contains("linux.cgroup-v2-worker"));
+        assert!(detail.contains("unavailable: process_limit"));
+        assert!(!detail.contains("sandbox_mode"));
+    }
+
+    #[test]
+    fn tool_detail_ignores_unversioned_verified_controls_metadata() {
+        let metadata = serde_json::json!({
+            "verified_controls": {
+                "status": "verified",
+                "backend_id": "spoofed"
+            }
+        });
+        assert_eq!(
+            tool_detail_with_attestation("worker completed", Some(&metadata)),
+            "worker completed"
+        );
     }
 
     #[test]
@@ -4196,7 +4275,10 @@ impl App {
                             id: key,
                             name: part.tool_name.clone().unwrap_or_else(|| "tool".into()),
                             status: status_text(part.tool_status),
-                            detail: bounded_tool_detail(&detail),
+                            detail: tool_detail_with_attestation(
+                                &detail,
+                                part.tool_metadata.as_ref(),
+                            ),
                             failed,
                             diff: source.as_ref().map(|(before, after)| {
                                 self.settings.diff_view.render(before, after, 80)
@@ -5185,7 +5267,7 @@ impl App {
         failed: bool,
         metadata: Option<&serde_json::Value>,
     ) {
-        let detail = bounded_tool_detail(detail);
+        let detail = tool_detail_with_attestation(detail, metadata);
         let key = format!("tool:{id}");
         let source = tool_diff_source(metadata);
         let rendered = source
