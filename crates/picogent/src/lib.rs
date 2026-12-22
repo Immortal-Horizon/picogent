@@ -303,6 +303,39 @@ pub fn dispatch(args: Cli) -> Result<(), String> {
             );
             return Ok(());
         }
+        Some(cli::Commands::Extensions {
+            command: cli::ExtensionCommands::Check { id, commit, local },
+        }) => {
+            let store = extension_store(&args.cwd()?, *local)?;
+            let check = extensions::check_git_update(&store, id, commit)?;
+            let state = if check.changed { "update available" } else { "already current" };
+            println!(
+                "{}: {state} ({} v{} -> {} v{}, source {})",
+                check.id,
+                check.current_commit,
+                check.current_version,
+                check.candidate_commit,
+                check.candidate_version,
+                check.source
+            );
+            return Ok(());
+        }
+        Some(cli::Commands::Extensions {
+            command: cli::ExtensionCommands::Update { id, commit, local },
+        }) => {
+            let store = extension_store(&args.cwd()?, *local)?;
+            let updated = extensions::update_git(&store, id, commit)?;
+            println!(
+                "updated extension {} to v{} at {}{} (activation state preserved)",
+                updated.id,
+                updated.version,
+                updated.path.display(),
+                updated.source.as_ref().map_or_else(String::new, |source| {
+                    format!(" from {} @ {}", source.url, source.commit)
+                })
+            );
+            return Ok(());
+        }
         Some(cli::Commands::Extensions { command: cli::ExtensionCommands::List { local } }) => {
             let installed = extensions::list_installed(&extension_store(&args.cwd()?, *local)?)?;
             if installed.is_empty() {

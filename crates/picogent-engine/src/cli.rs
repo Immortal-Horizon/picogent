@@ -541,6 +541,26 @@ pub enum ExtensionCommands {
         #[arg(long)]
         local: bool,
     },
+    /// Validate a new full Git commit without changing the installed bundle
+    Check {
+        id: String,
+        /// Candidate full Git commit ID (40 or 64 hexadecimal characters)
+        #[arg(long)]
+        commit: String,
+        /// Inspect the extension installed in the selected workspace store
+        #[arg(long)]
+        local: bool,
+    },
+    /// Replace an installed Git bundle with a new full pinned commit
+    Update {
+        id: String,
+        /// New full Git commit ID (40 or 64 hexadecimal characters)
+        #[arg(long)]
+        commit: String,
+        /// Update the extension installed in the selected workspace store
+        #[arg(long)]
+        local: bool,
+    },
     /// List valid bundles in the per-user extension store
     List {
         /// Show extensions installed in the selected workspace
@@ -1494,6 +1514,34 @@ mod tests {
                     ..
                 }
             })
+        ));
+        let check_commit = "a".repeat(40);
+        assert!(matches!(
+            Cli::try_parse_from([
+                "picogent",
+                "extensions",
+                "check",
+                "review-kit",
+                "--commit",
+                &check_commit,
+            ])
+            .unwrap()
+            .command,
+            Some(Commands::Extensions { command: ExtensionCommands::Check { .. } })
+        ));
+        let update_commit = "b".repeat(40);
+        assert!(matches!(
+            Cli::try_parse_from([
+                "picogent",
+                "extensions",
+                "update",
+                "review-kit",
+                "--commit",
+                &update_commit,
+            ])
+            .unwrap()
+            .command,
+            Some(Commands::Extensions { command: ExtensionCommands::Update { .. } })
         ));
         assert!(matches!(
             Cli::try_parse_from(["picogent", "config", "--reload"]).unwrap().command,

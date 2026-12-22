@@ -209,6 +209,18 @@ pub struct InstalledExtension {
     pub source: Option<ExtensionSource>,
 }
 
+/// Result of validating a candidate commit against an installed Git bundle.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExtensionUpdateCheck {
+    pub id: String,
+    pub source: String,
+    pub current_commit: String,
+    pub candidate_commit: String,
+    pub current_version: String,
+    pub candidate_version: String,
+    pub changed: bool,
+}
+
 /// Install a validated local bundle into Picogent's per-user extension store.
 /// Existing IDs are left untouched; upgrades must be an explicit future action.
 pub fn install_local(source: &Path, store: &Path) -> Result<InstalledExtension, String> {
@@ -223,27 +235,7 @@ pub fn install_local(source: &Path, store: &Path) -> Result<InstalledExtension, 
         ));
     }
 
-    let staging = tempfile::Builder::new()
-        .prefix(".picogent-extension-install-")
-        .tempdir_in(store)
-        .map_err(|error| format!("cannot create extension install staging directory: {error}"))?;
-    let mut members = vec![PathBuf::from(MANIFEST_FILE)];
-    members.extend(bundle.manifest.agents.iter().cloned());
-    members.extend(bundle.manifest.skills.iter().cloned());
-    members.extend(bundle.manifest.commands.iter().cloned());
-    members.extend(bundle.manifest.command_tools.iter().cloned());
-    for member in members {
-        let source_path = bundle.root.join(&member);
-        let target_path = staging.path().join(&member);
-        let parent = target_path.parent().expect("validated bundle member has parent");
-        fs::create_dir_all(parent).map_err(|error| {
-            format!("cannot create extension install directory {}: {error}", parent.display())
-        })?;
-        fs::copy(&source_path, &target_path).map_err(|error| {
-            format!("cannot copy extension member {}: {error}", member.display())
-        })?;
-    }
-    validate_directory(staging.path())?;
+    let staging = stage_bundle(&bundle, store)?;
     let version = bundle.manifest.version;
     clear_source_record(store, &bundle.manifest.id)?;
     fs::rename(staging.path(), &destination).map_err(|error| {
@@ -269,7 +261,134 @@ pub fn install_git(source: &str, commit: &str, store: &Path) -> Result<Installed
         .prefix("picogent-extension-git-")
         .tempdir()
         .map_err(|error| format!("cannot create Git extension staging directory: {error}"))?;
-    let repository = staging.path().join("repository");
+    let bundle = fetch_git_bundle(source, commit, staging.path())?;
+    let mut installed = install_local(&bundle.root, store)?;
+    let source_record =
+        ExtensionSource { url: source.to_owned(), commit: commit.to_ascii_lowercase() };
+    if let Err(error) = write_source_record(store, &installed.id, &source_record) {
+        let cleanup = remove_installed(store, &installed.id);
+        return match cleanup {
+            Ok(()) => Err(error),
+            Err(cleanup_error) => {
+                Err(format!("{error}; additionally, could not roll back install: {cleanup_error}"))
+            }
+        };
+    }
+    installed.source = Some(source_record);
+    Ok(installed)
+}
+
+/// Validate a new pinned commit without changing the installed bundle.
+pub fn check_git_update(
+    store: &Path,
+    id: &str,
+    candidate_commit: &str,
+) -> Result<ExtensionUpdateCheck, String> {
+    validate_id(id)?;
+    validate_git_commit(candidate_commit)?;
+    let installed = list_installed(store)?
+        .into_iter()
+        .find(|extension| extension.id == id)
+        .ok_or_else(|| format!("extension `{id}` is not installed in this store"))?;
+    let source = installed
+        .source
+        .clone()
+        .ok_or_else(|| format!("extension `{id}` is not installed from a pinned Git source"))?;
+    let staging = tempfile::Builder::new()
+        .prefix("picogent-extension-check-")
+        .tempdir()
+        .map_err(|error| format!("cannot create Git extension check staging directory: {error}"))?;
+    let bundle = fetch_git_bundle(&source.url, candidate_commit, staging.path())?;
+    if bundle.manifest.id != id {
+        return Err(format!(
+            "candidate commit declares extension `{}`, expected `{id}`",
+            bundle.manifest.id
+        ));
+    }
+    Ok(ExtensionUpdateCheck {
+        id: id.to_owned(),
+        source: source.url,
+        current_commit: source.commit.clone(),
+        candidate_commit: candidate_commit.to_ascii_lowercase(),
+        current_version: installed.version,
+        candidate_version: bundle.manifest.version,
+        changed: !source.commit.eq_ignore_ascii_case(candidate_commit),
+    })
+}
+
+/// Replace an installed Git bundle with an explicitly pinned, validated commit.
+/// Existing resource activation and command grants remain in place. Any failure
+/// after the old directory is moved is rolled back before the error is returned.
+pub fn update_git(
+    store: &Path,
+    id: &str,
+    candidate_commit: &str,
+) -> Result<InstalledExtension, String> {
+    let check = check_git_update(store, id, candidate_commit)?;
+    if !check.changed {
+        return Err(format!("extension `{id}` is already pinned to {candidate_commit}"));
+    }
+    let installed = list_installed(store)?
+        .into_iter()
+        .find(|extension| extension.id == id)
+        .ok_or_else(|| format!("extension `{id}` is not installed in this store"))?;
+    let source = installed
+        .source
+        .clone()
+        .ok_or_else(|| format!("extension `{id}` is not installed from a pinned Git source"))?;
+    let staging = tempfile::Builder::new().prefix("picogent-extension-update-").tempdir().map_err(
+        |error| format!("cannot create Git extension update staging directory: {error}"),
+    )?;
+    let bundle = fetch_git_bundle(&source.url, candidate_commit, staging.path())?;
+    if bundle.manifest.id != id {
+        return Err(format!(
+            "candidate commit declares extension `{}`, expected `{id}`",
+            bundle.manifest.id
+        ));
+    }
+    let published = stage_bundle(&bundle, store)?;
+    let target = store.join(id);
+    let backup = tempfile::Builder::new()
+        .prefix(".picogent-extension-backup-")
+        .tempdir_in(store)
+        .map_err(|error| format!("cannot create extension rollback directory: {error}"))?
+        .keep();
+    fs::rename(&target, &backup)
+        .map_err(|error| format!("cannot stage installed extension `{id}` for update: {error}"))?;
+    let publish_result = fs::rename(published.path(), &target);
+    if let Err(error) = publish_result {
+        let _ = fs::rename(&backup, &target);
+        return Err(format!("cannot publish extension update `{id}`: {error}"));
+    }
+
+    let new_source =
+        ExtensionSource { url: source.url.clone(), commit: candidate_commit.to_ascii_lowercase() };
+    let provenance_result =
+        clear_source_record(store, id).and_then(|()| write_source_record(store, id, &new_source));
+    if let Err(error) = provenance_result {
+        let _ = fs::remove_dir_all(&target);
+        let _ = fs::rename(&backup, &target);
+        let _ = clear_source_record(store, id);
+        let _ = write_source_record(store, id, &source);
+        return Err(format!("cannot activate extension update `{id}` provenance: {error}"));
+    }
+    fs::remove_dir_all(&backup).map_err(|error| {
+        format!("extension `{id}` updated, but rollback cleanup failed: {error}")
+    })?;
+    list_installed(store)?
+        .into_iter()
+        .find(|extension| extension.id == id)
+        .ok_or_else(|| format!("updated extension `{id}` disappeared from the store"))
+}
+
+fn fetch_git_bundle(
+    source: &str,
+    commit: &str,
+    staging_root: &Path,
+) -> Result<ValidatedBundle, String> {
+    validate_git_commit(commit)?;
+    validate_git_source(source)?;
+    let repository = staging_root.join("repository");
     run_git(None, &["init", "--quiet"], Some(&repository), "initialize repository")?;
     run_git(Some(&repository), &["remote", "add", "origin", source], None, "add remote")?;
     run_git(
@@ -289,24 +408,36 @@ pub fn install_git(source: &str, commit: &str, store: &Path) -> Result<Installed
         return Err("Git server returned a different commit than the requested pin".to_owned());
     }
     let tar = git_archive(&repository, commit)?;
-    let bundle_root = staging.path().join("bundle");
+    let bundle_root = staging_root.join("bundle");
     fs::create_dir(&bundle_root)
         .map_err(|error| format!("cannot create Git bundle staging directory: {error}"))?;
     extract_git_archive(&tar, &bundle_root)?;
-    let mut installed = install_local(&bundle_root, store)?;
-    let source_record =
-        ExtensionSource { url: source.to_owned(), commit: commit.to_ascii_lowercase() };
-    if let Err(error) = write_source_record(store, &installed.id, &source_record) {
-        let cleanup = remove_installed(store, &installed.id);
-        return match cleanup {
-            Ok(()) => Err(error),
-            Err(cleanup_error) => {
-                Err(format!("{error}; additionally, could not roll back install: {cleanup_error}"))
-            }
-        };
+    validate_directory(&bundle_root)
+}
+
+fn stage_bundle(bundle: &ValidatedBundle, store: &Path) -> Result<tempfile::TempDir, String> {
+    let staging = tempfile::Builder::new()
+        .prefix(".picogent-extension-install-")
+        .tempdir_in(store)
+        .map_err(|error| format!("cannot create extension install staging directory: {error}"))?;
+    let mut members = vec![PathBuf::from(MANIFEST_FILE)];
+    members.extend(bundle.manifest.agents.iter().cloned());
+    members.extend(bundle.manifest.skills.iter().cloned());
+    members.extend(bundle.manifest.commands.iter().cloned());
+    members.extend(bundle.manifest.command_tools.iter().cloned());
+    for member in members {
+        let source_path = bundle.root.join(&member);
+        let target_path = staging.path().join(&member);
+        let parent = target_path.parent().expect("validated bundle member has parent");
+        fs::create_dir_all(parent).map_err(|error| {
+            format!("cannot create extension install directory {}: {error}", parent.display())
+        })?;
+        fs::copy(&source_path, &target_path).map_err(|error| {
+            format!("cannot copy extension member {}: {error}", member.display())
+        })?;
     }
-    installed.source = Some(source_record);
-    Ok(installed)
+    validate_directory(staging.path())?;
+    Ok(staging)
 }
 
 fn validate_git_commit(commit: &str) -> Result<(), String> {
@@ -2073,6 +2204,73 @@ destinations = [{ host = "notify.example.test", port = 443 }]
         );
         remove_installed(&store, "review-kit").unwrap();
         assert!(!source_record_path(&store, "review-kit").exists());
+    }
+
+    #[test]
+    fn checks_and_updates_a_pinned_git_bundle_while_preserving_activation() {
+        use std::process::Command;
+
+        if Command::new("git").arg("--version").output().is_err() {
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("source-repository");
+        bundle(
+            &source,
+            "id = 'review-kit'\nversion = '1.0.0'\ndescription = 'Review helpers'\nagents = ['agents/reviewer.md']\n",
+        );
+        let git = |args: &[&str]| {
+            let status = Command::new("git").arg("-C").arg(&source).args(args).status().unwrap();
+            assert!(status.success(), "git {args:?} failed");
+        };
+        let status = Command::new("git").args(["init", "--quiet"]).arg(&source).status().unwrap();
+        assert!(status.success());
+        git(&["config", "user.name", "Picogent tests"]);
+        git(&["config", "user.email", "picogent@example.invalid"]);
+        git(&["add", "."]);
+        git(&["commit", "--quiet", "-m", "initial"]);
+        fs::write(
+            source.join("picogent-extension.toml"),
+            "id = 'review-kit'\nversion = '1.1.0'\ndescription = 'Review helpers'\nagents = ['agents/reviewer.md']\n",
+        )
+        .unwrap();
+        fs::write(source.join("agents/reviewer.md"), "The updated review guidance.").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "--quiet", "-m", "update"]);
+        let commit = Command::new("git")
+            .arg("-C")
+            .arg(&source)
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .unwrap();
+        assert!(commit.status.success());
+        let commit = String::from_utf8(commit.stdout).unwrap().trim().to_owned();
+        let source_url = url::Url::from_file_path(&source).unwrap().to_string();
+        let store = root.path().join("extensions");
+        install_git(&source_url, &"0".repeat(40), &store).unwrap_err();
+        let initial = Command::new("git")
+            .arg("-C")
+            .arg(&source)
+            .args(["rev-list", "--max-parents=0", "HEAD"])
+            .output()
+            .unwrap();
+        let initial = String::from_utf8(initial.stdout).unwrap().trim().to_owned();
+        install_git(&source_url, &initial, &store).unwrap();
+        enable_installed(&store, "review-kit").unwrap();
+
+        let check = check_git_update(&store, "review-kit", &commit).unwrap();
+        assert!(check.changed);
+        assert_eq!(check.current_version, "1.0.0");
+        assert_eq!(check.candidate_version, "1.1.0");
+
+        let updated = update_git(&store, "review-kit", &commit).unwrap();
+        assert_eq!(updated.version, "1.1.0");
+        assert!(updated.enabled);
+        assert_eq!(
+            fs::read_to_string(updated.path.join("agents/reviewer.md")).unwrap(),
+            "The updated review guidance."
+        );
+        assert_eq!(updated.source.unwrap().commit, commit);
     }
 
     #[test]
