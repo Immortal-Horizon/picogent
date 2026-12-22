@@ -2503,6 +2503,23 @@ where
                     Err(error) => ("error", serde_json::json!({"error": error})),
                 }
             }
+            "project.manifest" => {
+                let result = request
+                    .workspace
+                    .as_deref()
+                    .ok_or_else(|| "project.manifest requires workspace".to_owned())
+                    .and_then(|workspace| {
+                        crate::project_init::scan_manifest(std::path::Path::new(workspace))
+                    })
+                    .and_then(|manifest| {
+                        serde_json::to_value(manifest)
+                            .map_err(|error| format!("cannot encode project manifest: {error}"))
+                    });
+                match result {
+                    Ok(data) => ("ok", data),
+                    Err(error) => ("error", serde_json::json!({"error": error})),
+                }
+            }
             "workspace.revoke" => match request.workspace.as_deref() {
                 Some(workspace) => match state.revoke_workspace(workspace).await {
                     Ok(()) => (
@@ -9835,6 +9852,21 @@ pub async fn project_init_draft(workspace: &std::path::Path) -> Result<String, S
         .and_then(serde_json::Value::as_str)
         .map(str::to_owned)
         .ok_or_else(|| "daemon returned an invalid project instruction draft".to_owned())
+}
+
+/// Read the deterministic, bounded project manifest through the daemon.
+pub async fn project_manifest(workspace: &std::path::Path) -> Result<serde_json::Value, String> {
+    let response = request(
+        "project.manifest",
+        Some(&workspace.to_string_lossy()),
+        Some("deny"),
+        None,
+        None,
+        None,
+        serde_json::Value::Null,
+    )
+    .await?;
+    successful_data(response, "project.manifest")
 }
 
 /// Stop workspace-owned workers and fence future calls until explicit restore.

@@ -15,10 +15,15 @@ const MAX_MANIFEST_BYTES: usize = 24 * 1024;
 /// A deterministic, bounded summary of a workspace used by project tooling.
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize)]
 pub struct ProjectManifest {
+    pub schema: String,
+    pub workspace: String,
     pub files: Vec<String>,
     pub languages: Vec<String>,
     pub instruction_files: Vec<String>,
     pub project_files: Vec<String>,
+    pub build_entry_points: Vec<String>,
+    pub test_entry_points: Vec<String>,
+    pub ignored_roots: Vec<String>,
     pub capped: bool,
 }
 
@@ -77,11 +82,45 @@ pub fn scan_manifest(root: &Path) -> Result<ProjectManifest, String> {
         .filter(|name| root.join(name).is_file())
         .map(|name| (*name).to_owned())
         .collect();
+    let build_entry_points = [
+        ("Cargo.toml", "cargo build"),
+        ("package.json", "npm run build"),
+        ("pyproject.toml", "python -m build"),
+        ("go.mod", "go build ./..."),
+        ("Makefile", "make"),
+        ("justfile", "just build"),
+    ]
+    .iter()
+    .filter(|(file, _)| root.join(file).is_file())
+    .map(|(_, command)| (*command).to_owned())
+    .collect::<Vec<_>>();
+    let test_entry_points = [
+        ("Cargo.toml", "cargo test"),
+        ("package.json", "npm test"),
+        ("pyproject.toml", "pytest"),
+        ("go.mod", "go test ./..."),
+        ("Makefile", "make test"),
+        ("justfile", "just test"),
+    ]
+    .iter()
+    .filter(|(file, _)| root.join(file).is_file())
+    .map(|(_, command)| (*command).to_owned())
+    .collect::<Vec<_>>();
+    let ignored_roots = [".git", "target", "node_modules", "dist", "build", "vendor", ".venv"]
+        .iter()
+        .filter(|name| root.join(name).is_dir())
+        .map(|name| (*name).to_owned())
+        .collect::<Vec<_>>();
     Ok(ProjectManifest {
+        schema: "picogent.project-manifest.v1".to_owned(),
+        workspace: root.to_string_lossy().replace('\\', "/"),
         files,
         languages: languages.into_iter().collect(),
         instruction_files,
         project_files,
+        build_entry_points,
+        test_entry_points,
+        ignored_roots,
         capped,
     })
 }
@@ -304,9 +343,12 @@ mod tests {
         std::fs::write(root.path().join("src.rs"), "fn main() {}\n").unwrap();
         std::fs::write(root.path().join("AGENTS.md"), "rules\n").unwrap();
         let manifest = scan_manifest(root.path()).unwrap();
+        assert_eq!(manifest.schema, "picogent.project-manifest.v1");
         assert_eq!(manifest.languages, vec!["markdown", "rust"]);
         assert_eq!(manifest.instruction_files, vec!["AGENTS.md"]);
         assert_eq!(manifest.project_files, vec!["Cargo.toml"]);
+        assert_eq!(manifest.build_entry_points, vec!["cargo build"]);
+        assert_eq!(manifest.test_entry_points, vec!["cargo test"]);
         assert!(manifest.files.iter().any(|file| file == "src.rs"));
     }
 }

@@ -78,7 +78,12 @@ pub fn dispatch(args: Cli) -> Result<(), String> {
             println!("picogent {} (rust, edition 2024)", env!("CARGO_PKG_VERSION"));
             return Ok(());
         }
-        Some(cli::Commands::Init {}) => return run_project_init(&args, &tokio),
+        Some(cli::Commands::Init { manifest, dry_run, json }) => {
+            return run_project_init(&args, &tokio, *manifest, *dry_run, *json);
+        }
+        Some(cli::Commands::Context { command }) => {
+            return run_context_command(&args, &tokio, command);
+        }
         Some(cli::Commands::Worktree { reference, path, detach }) => {
             return create_worktree(&args.cwd()?, reference, path.as_deref(), *detach);
         }
@@ -1741,10 +1746,33 @@ fn confirm_chatgpt_background_usage() -> Result<bool, String> {
     Ok(matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes"))
 }
 
-fn run_project_init(args: &Cli, tokio: &tokio::runtime::Runtime) -> Result<(), String> {
+fn run_project_init(
+    args: &Cli,
+    tokio: &tokio::runtime::Runtime,
+    manifest_only: bool,
+    dry_run: bool,
+    json: bool,
+) -> Result<(), String> {
     use std::io::{BufRead, Write};
 
     let workspace = args.cwd()?;
+    if manifest_only {
+        if dry_run {
+            return Err("--manifest and --dry-run cannot be combined".into());
+        }
+        tokio.block_on(daemon::ensure_running())?;
+        let manifest = tokio.block_on(daemon::project_manifest(&workspace))?;
+        if json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&manifest)
+                    .map_err(|error| format!("cannot encode project manifest: {error}"))?
+            );
+        } else {
+            print_manifest_report(&manifest);
+        }
+        return Ok(());
+    }
     let target = workspace.join("AGENTS.md");
     if target.exists() {
         return Err(format!(
@@ -1754,6 +1782,14 @@ fn run_project_init(args: &Cli, tokio: &tokio::runtime::Runtime) -> Result<(), S
     }
     tokio.block_on(daemon::ensure_running())?;
     let draft = tokio.block_on(daemon::project_init_draft(&workspace))?;
+    if dry_run {
+        if json {
+            println!("{}", serde_json::json!({"workspace": workspace, "draft": draft}));
+        } else {
+            println!("Project instruction draft for {}:\n{draft}", workspace.display());
+        }
+        return Ok(());
+    }
     println!("Project instruction draft for {}:\n", workspace.display());
     println!("{draft}");
     print!("Create AGENTS.md with this content? [y/N] ");
@@ -1779,6 +1815,73 @@ fn run_project_init(args: &Cli, tokio: &tokio::runtime::Runtime) -> Result<(), S
     }
     println!("Created {}", target.display());
     Ok(())
+}
+
+fn run_context_command(
+    args: &Cli,
+    tokio: &tokio::runtime::Runtime,
+    command: &cli::ContextCommands,
+) -> Result<(), String> {
+    let workspace = args.cwd()?;
+    tokio.block_on(daemon::ensure_running())?;
+    match command {
+        cli::ContextCommands::Manifest { json } => {
+            let manifest = tokio.block_on(daemon::project_manifest(&workspace))?;
+            if *json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&manifest)
+                        .map_err(|error| format!("cannot encode project manifest: {error}"))?
+                );
+            } else {
+                print_manifest_report(&manifest);
+            }
+        }
+        cli::ContextCommands::Instructions => {
+            println!("instruction diagnostics are available in the TUI with /context instructions");
+        }
+        cli::ContextCommands::Ignores => {
+            println!("ignore diagnostics are available in the TUI with /context ignores");
+        }
+    }
+    Ok(())
+}
+
+fn print_manifest_report(manifest: &serde_json::Value) {
+    println!(
+        "project manifest {}\nworkspace: {}\nfiles: {}\nlanguages: {}",
+        manifest["schema"].as_str().unwrap_or("unknown"),
+        manifest["workspace"].as_str().unwrap_or("unknown"),
+        manifest["files"].as_array().map_or(0, Vec::len),
+        manifest["languages"]
+            .as_array()
+            .map(|values| values
+                .iter()
+                .filter_map(serde_json::Value::as_str)
+                .collect::<Vec<_>>()
+                .join(", "))
+            .unwrap_or_else(|| "none".to_owned())
+    );
+    for (label, key) in [
+        ("instructions", "instruction_files"),
+        ("project files", "project_files"),
+        ("build", "build_entry_points"),
+        ("test", "test_entry_points"),
+        ("ignored roots", "ignored_roots"),
+    ] {
+        let values = manifest[key]
+            .as_array()
+            .map(|values| {
+                values.iter().filter_map(serde_json::Value::as_str).collect::<Vec<_>>().join(", ")
+            })
+            .unwrap_or_default();
+        if !values.is_empty() {
+            println!("{label}: {values}");
+        }
+    }
+    if manifest["capped"].as_bool() == Some(true) {
+        println!("warning: scan reached its file limit");
+    }
 }
 
 fn print_mcp_status(status: &serde_json::Value) {

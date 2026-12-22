@@ -6284,9 +6284,10 @@ impl App {
                 self.context_preview(runtime, references);
             }
             "/context" if argument == "ignores" => self.context_ignores(runtime),
+            "/context" if argument == "manifest" => self.context_manifest(runtime),
             "/context" if argument == "instructions" => self.context_instructions(runtime),
             "/context" => self.push_row(Row::Notice {
-                text: "usage: /context [preview [@{workspace-path} ...]|ignores|instructions]"
+                text: "usage: /context [preview [@{workspace-path} ...]|manifest|ignores|instructions]"
                     .into(),
             }),
             "/theme" => {
@@ -10422,6 +10423,57 @@ impl App {
         }
         if report.ignored_files.len() > 30 {
             write!(text, "\n… {} more", report.ignored_files.len() - 30).ok();
+        }
+        self.push_row(Row::Notice { text });
+    }
+
+    fn context_manifest(&mut self, runtime: &UiRuntime) {
+        let manifest = match self
+            .tokio
+            .block_on(picogent_client::daemon::project_manifest(&runtime.cwd))
+        {
+            Ok(manifest) => manifest,
+            Err(error) => {
+                self.push_row(Row::Notice { text: format!("could not inspect manifest: {error}") });
+                return;
+            }
+        };
+        let mut text = format!(
+            "project manifest {} · {} file(s) · languages: {}",
+            manifest["schema"].as_str().unwrap_or("unknown"),
+            manifest["files"].as_array().map_or(0, Vec::len),
+            manifest["languages"]
+                .as_array()
+                .map(|values| values
+                    .iter()
+                    .filter_map(serde_json::Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join(", "))
+                .unwrap_or_else(|| "none".to_owned())
+        );
+        for (label, key) in [
+            ("instructions", "instruction_files"),
+            ("project files", "project_files"),
+            ("build", "build_entry_points"),
+            ("test", "test_entry_points"),
+            ("ignored roots", "ignored_roots"),
+        ] {
+            let values = manifest[key]
+                .as_array()
+                .map(|values| {
+                    values
+                        .iter()
+                        .filter_map(serde_json::Value::as_str)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                })
+                .unwrap_or_default();
+            if !values.is_empty() {
+                write!(text, "\n{label}: {values}").ok();
+            }
+        }
+        if manifest["capped"].as_bool() == Some(true) {
+            text.push_str("\nscan capped at the configured file limit");
         }
         self.push_row(Row::Notice { text });
     }

@@ -19,7 +19,22 @@ pub struct Cli {
 #[derive(Subcommand, Debug, Clone)]
 pub enum Commands {
     /// Analyze the selected project and create an AGENTS.md after confirmation
-    Init {},
+    Init {
+        /// Print the deterministic project manifest instead of generating instructions
+        #[arg(long)]
+        manifest: bool,
+        /// Print the generated draft without writing or asking for confirmation
+        #[arg(long)]
+        dry_run: bool,
+        /// Print machine-readable JSON for the manifest or draft metadata
+        #[arg(long)]
+        json: bool,
+    },
+    /// Inspect bounded project context used by Picogent
+    Context {
+        #[command(subcommand)]
+        command: ContextCommands,
+    },
     /// Run a session, headless
     Run {
         /// Prompt text
@@ -311,6 +326,20 @@ pub enum Commands {
         #[arg(value_enum)]
         shell: CompletionShell,
     },
+}
+
+#[derive(Subcommand, Debug, Clone)]
+pub enum ContextCommands {
+    /// Print the deterministic project manifest
+    Manifest {
+        /// Print JSON instead of the human-readable report
+        #[arg(long)]
+        json: bool,
+    },
+    /// Print the resolved instruction import graph
+    Instructions,
+    /// Print visible and ignored context paths with bounded reasons
+    Ignores,
 }
 
 #[derive(Subcommand, Debug, Clone)]
@@ -740,7 +769,7 @@ impl Cli {
     pub fn front_end(&self) -> FrontEnd {
         match &self.command {
             None | Some(Commands::Tui {}) => FrontEnd::Terminal,
-            Some(Commands::Init {}) => FrontEnd::Terminal,
+            Some(Commands::Init { .. } | Commands::Context { .. }) => FrontEnd::Terminal,
             Some(Commands::Run { auto, yolo, .. }) => {
                 FrontEnd::Headless(permission_mode(*auto, *yolo))
             }
@@ -934,8 +963,24 @@ mod tests {
     #[test]
     fn project_init_is_an_interactive_command() {
         let cli = Cli::try_parse_from(["picogent", "init"]).unwrap();
-        assert!(matches!(cli.command, Some(Commands::Init {})));
+        assert!(matches!(cli.command, Some(Commands::Init { .. })));
         assert_eq!(cli.front_end(), FrontEnd::Terminal);
+    }
+
+    #[test]
+    fn project_context_commands_parse_without_starting_a_ui() {
+        let init = Cli::try_parse_from(["picogent", "init", "--manifest", "--json"]).unwrap();
+        assert!(matches!(
+            init.command,
+            Some(Commands::Init { manifest: true, dry_run: false, json: true })
+        ));
+
+        let context = Cli::try_parse_from(["picogent", "context", "manifest", "--json"]).unwrap();
+        assert!(matches!(
+            context.command,
+            Some(Commands::Context { command: ContextCommands::Manifest { json: true } })
+        ));
+        assert_eq!(context.front_end(), FrontEnd::Terminal);
     }
 
     #[test]
