@@ -1860,6 +1860,8 @@ impl ExtensionResource {
 pub enum ExtensionCommand {
     List(ExtensionListScope),
     Install { source: String, commit: Option<String>, local: bool },
+    Check { id: String, commit: String, local: bool },
+    Update { id: String, commit: String, local: bool },
     Show { id: String, local: bool },
     Permission { id: String, tool: String, grant: bool, local: bool },
     SetResource { id: String, resource: Option<ExtensionResource>, enabled: bool, local: bool },
@@ -1905,6 +1907,22 @@ impl TerminalCommandRequest {
                 if let Some(commit) = commit {
                     args.extend(["--commit", commit.as_str()]);
                 }
+                if *local {
+                    args.push("--local");
+                }
+                args
+            }
+            Self::Extensions(ExtensionCommand::Check { id, commit, local }) => {
+                let mut args =
+                    vec!["extensions", "check", id.as_str(), "--commit", commit.as_str()];
+                if *local {
+                    args.push("--local");
+                }
+                args
+            }
+            Self::Extensions(ExtensionCommand::Update { id, commit, local }) => {
+                let mut args =
+                    vec!["extensions", "update", id.as_str(), "--commit", commit.as_str()];
                 if *local {
                     args.push("--local");
                 }
@@ -1981,6 +1999,14 @@ impl TerminalCommandRequest {
                 } else {
                     format!("install local extension in {scope} scope")
                 }
+            }
+            Self::Extensions(ExtensionCommand::Check { id, local, .. }) => {
+                let scope = if *local { "workspace" } else { "user" };
+                format!("check {scope} extension `{id}` for a pinned update")
+            }
+            Self::Extensions(ExtensionCommand::Update { id, local, .. }) => {
+                let scope = if *local { "workspace" } else { "user" };
+                format!("update {scope} extension `{id}` to a pinned commit")
             }
             Self::Extensions(ExtensionCommand::Show { id, local }) => {
                 let scope = if *local { "workspace" } else { "user" };
@@ -9832,7 +9858,7 @@ impl App {
             Ok(command) => command,
             Err(()) => {
                 self.push_row(Row::Notice {
-                    text: "usage: /extensions [list [--local]|install <directory|archive|git-url> [--commit <full-id>] [--local]|show <id> [--local]|grant|revoke <bundle-id> <tool-id> [--local]|enable|disable <id> [--resource <agents|skills|commands|command-tools|hooks>] [--local]]".into(),
+                    text: "usage: /extensions [list [--local]|install <directory|archive|git-url> [--commit <full-id>] [--local]|check|update <id> --commit <full-id> [--local]|show <id> [--local]|grant|revoke <bundle-id> <tool-id> [--local]|enable|disable <id> [--resource <agents|skills|commands|command-tools|hooks>] [--local]]".into(),
                 });
                 return;
             }
@@ -9884,6 +9910,37 @@ impl App {
                     index += 1;
                 }
                 Ok(ExtensionCommand::Install { source: (*source).to_owned(), commit, local })
+            }
+            [action @ ("check" | "update"), id, rest @ ..] => {
+                if id.is_empty() || id.starts_with('-') {
+                    return Err(());
+                }
+                let mut local = false;
+                let mut commit = None;
+                let mut index = 0;
+                while index < rest.len() {
+                    match rest[index] {
+                        "--local" if !local => local = true,
+                        "--commit" if commit.is_none() && index + 1 < rest.len() => {
+                            index += 1;
+                            let value = rest[index];
+                            if !matches!(value.len(), 40 | 64)
+                                || !value.bytes().all(|byte| byte.is_ascii_hexdigit())
+                            {
+                                return Err(());
+                            }
+                            commit = Some(value.to_owned());
+                        }
+                        _ => return Err(()),
+                    }
+                    index += 1;
+                }
+                let Some(commit) = commit else { return Err(()) };
+                if *action == "check" {
+                    Ok(ExtensionCommand::Check { id: (*id).to_owned(), commit, local })
+                } else {
+                    Ok(ExtensionCommand::Update { id: (*id).to_owned(), commit, local })
+                }
             }
             ["show", id] => Ok(ExtensionCommand::Show { id: (*id).to_owned(), local: false }),
             ["show", id, "--local"] => {
@@ -12540,6 +12597,29 @@ mod mcp_status_tests {
         assert!(!request.description().contains("example.test"));
         assert!(App::parse_extension_command("install ./bundle --commit short").is_err());
         assert!(App::parse_extension_command("install ./bundle --local --local").is_err());
+
+        let check =
+            App::parse_extension_command(&format!("check review-kit --commit {commit} --local"))
+                .unwrap();
+        assert_eq!(
+            check,
+            ExtensionCommand::Check { id: "review-kit".into(), commit: commit.into(), local: true }
+        );
+        assert_eq!(
+            TerminalCommandRequest::Extensions(check).cli_args(),
+            vec!["extensions", "check", "review-kit", "--commit", commit, "--local"]
+        );
+        let update =
+            App::parse_extension_command(&format!("update review-kit --commit {commit}")).unwrap();
+        assert_eq!(
+            update,
+            ExtensionCommand::Update {
+                id: "review-kit".into(),
+                commit: commit.into(),
+                local: false,
+            }
+        );
+        assert!(App::parse_extension_command("update review-kit").is_err());
 
         assert_eq!(
             App::parse_extension_command("").unwrap(),
