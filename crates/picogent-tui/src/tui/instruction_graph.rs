@@ -129,8 +129,10 @@ pub fn inspect(
 ) -> InstructionGraph {
     let workspace_root =
         workspace_root.canonicalize().unwrap_or_else(|_| workspace_root.to_path_buf());
-    let mut roots = vec![workspace_root.clone()];
-    roots.extend(config.dirs.iter().cloned());
+    // Keep the same precedence as the runner: configured asset roots first,
+    // then the session workspace as the closest root.
+    let mut roots = config.dirs.clone();
+    roots.push(workspace_root.clone());
     roots = roots.into_iter().filter_map(|root| root.canonicalize().ok()).fold(
         Vec::new(),
         |mut roots, root| {
@@ -141,17 +143,18 @@ pub fn inspect(
         },
     );
 
-    let mut starts = Vec::new();
+    let mut starts = neurust::instructions::from_config_with_roots(config, &roots)
+        .into_iter()
+        .map(|instruction| instruction.path)
+        .collect::<Vec<_>>();
     for name in neurust::instructions::file_names(identity) {
         let path = workspace_root.join(name);
-        if path.is_file() {
+        let is_regular_file = std::fs::symlink_metadata(&path)
+            .map(|metadata| !metadata.file_type().is_symlink() && metadata.is_file())
+            .unwrap_or(false);
+        if is_regular_file {
             starts.push(path);
             break;
-        }
-    }
-    for instruction in neurust::instructions::from_config(config) {
-        if !starts.contains(&instruction.path) {
-            starts.push(instruction.path);
         }
     }
 
@@ -220,6 +223,7 @@ impl Scanner {
         let Ok(content) = String::from_utf8(bytes) else {
             return VisitResult::InvalidUtf8;
         };
+        let content = neurust::util::bom::split(content.trim()).text;
 
         let label = self.label(&canonical);
         let node_index = self.graph.nodes.len();
@@ -414,5 +418,35 @@ mod tests {
 
         assert!(graph.diagnostics.iter().any(|item| item.status == ImportStatus::TooLarge));
         assert!(graph.diagnostics.iter().any(|item| item.status == ImportStatus::InvalidUtf8));
+    }
+
+    #[test]
+    fn graph_matches_configured_before_convention_order_and_bom_imports() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        std::fs::write(
+            workspace.path().join("AGENTS.md"),
+            "convention\n<!-- instruction: import child.md -->",
+        )
+        .unwrap();
+        std::fs::write(workspace.path().join("child.md"), "child").unwrap();
+        std::fs::write(workspace.path().join("configured.md"), "configured").unwrap();
+
+        let mut config = config();
+        config.instructions.push("configured.md".to_owned());
+        let graph = inspect(workspace.path(), &identity(), &config);
+
+        assert_eq!(
+            graph.nodes.iter().map(|node| node.path.as_str()).collect::<Vec<_>>(),
+            vec!["configured.md", "AGENTS.md", "child.md"]
+        );
+
+        std::fs::write(
+            workspace.path().join("AGENTS.md"),
+            "\u{feff}<!-- instruction: import child.md -->",
+        )
+        .unwrap();
+        let graph = inspect(workspace.path(), &identity(), &config);
+        assert_eq!(graph.nodes.len(), 3);
+        assert!(graph.diagnostics.is_empty());
     }
 }

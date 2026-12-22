@@ -10229,7 +10229,7 @@ impl App {
             "instruction graph: {} files, {} diagnostics{}",
             graph.nodes.len(),
             graph.diagnostics.len(),
-            if graph.capped { " (diagnostics capped)" } else { "" }
+            if graph.capped { " (output capped)" } else { "" }
         );
         for node in graph.nodes.iter().take(80) {
             write!(text, "\n- {} (depth {})", node.path, node.depth).ok();
