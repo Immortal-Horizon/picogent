@@ -120,8 +120,7 @@ pub async fn serve() -> Result<(), String> {
                                     .title(session.title)
                                 })
                                 .collect();
-                            let next_cursor =
-                                has_more.then(|| (offset + SESSION_LIST_PAGE_SIZE).to_string());
+                            let next_cursor = next_session_list_cursor(offset, has_more);
                             responder.respond(
                                 ListSessionsResponse::new(infos).next_cursor(next_cursor),
                             )
@@ -550,6 +549,11 @@ fn parse_session_list_cursor(cursor: Option<&str>) -> Result<usize, String> {
         return Err("Picogent ACP session list cursor is out of bounds".into());
     }
     Ok(offset)
+}
+
+fn next_session_list_cursor(offset: usize, has_more: bool) -> Option<String> {
+    let next = offset.checked_add(SESSION_LIST_PAGE_SIZE)?;
+    (has_more && next <= SESSION_LIST_MAX_OFFSET).then(|| next.to_string())
 }
 
 fn acp_mode_from_persisted(mode: &str) -> Option<&'static str> {
@@ -1135,8 +1139,9 @@ mod tests {
     use super::{
         acp_mode_from_persisted, acp_mode_id, acp_mode_state, acp_permission_mode,
         agent_capabilities, bounded_acp_text, daemon_permission_choice, is_terminal_event,
-        loaded_session_updates, negotiate_protocol_version, parse_session_list_cursor,
-        prompt_input, question_form_request, tool_call_result_update, tool_call_started_update,
+        loaded_session_updates, negotiate_protocol_version, next_session_list_cursor,
+        parse_session_list_cursor, prompt_input, question_form_request, tool_call_result_update,
+        tool_call_started_update,
     };
     use agent_client_protocol::schema::ProtocolVersion;
     use agent_client_protocol::v1::schema::{
@@ -1175,6 +1180,9 @@ mod tests {
         assert!(parse_session_list_cursor(Some("not-a-cursor")).is_err());
         assert!(parse_session_list_cursor(Some("101")).is_err());
         assert!(parse_session_list_cursor(Some("1000001")).is_err());
+        assert_eq!(next_session_list_cursor(0, true), Some("100".into()));
+        assert_eq!(next_session_list_cursor(1_000_000, true), None);
+        assert_eq!(next_session_list_cursor(999_900, false), None);
     }
 
     #[test]
