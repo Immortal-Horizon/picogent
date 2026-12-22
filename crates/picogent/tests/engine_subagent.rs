@@ -12,6 +12,7 @@ use neurust::config::Config;
 use neurust::permission::{Mode, Permissions};
 use neurust::provider::registry::Registry;
 use neurust::session::subagent::MAX_SUBAGENT_DEPTH;
+use neurust::session::subagent::{SubagentHost, SubagentSpec};
 use neurust::session::{CreateOptions, PromptInput, SessionManager};
 use serde_json::{Value, json};
 use std::fmt::Write;
@@ -374,6 +375,114 @@ async fn a_subagent_runs_and_its_answer_reaches_the_parent() {
         rendered.contains("the sandbox containment test skips without Docker"),
         "the model was never shown the subagent's answer: {rendered}"
     );
+}
+
+/// Detached dispatch durably claims the child before returning its ID. The
+/// caller can then inspect and collect the result after the child finishes.
+#[tokio::test]
+async fn detached_delegation_returns_a_durable_id_and_collectable_result() {
+    let dir = tempfile::tempdir().unwrap();
+    let mock = Mock::start_with(|_, _| with_text("background result")).await;
+    let (manager, _bus, store) = manager(config_for(&mock.url), dir.path());
+    let parent = manager.create(CreateOptions::default()).await.unwrap();
+    let host = SubagentHost::new(manager.services_snapshot(), parent.id.clone(), 0, Vec::new());
+
+    let child_id = host
+        .dispatch(SubagentSpec {
+            description: "run in the background".into(),
+            prompt: "return a short result".into(),
+            agent: None,
+        })
+        .await
+        .expect("dispatch returns without awaiting the child turn");
+    assert_eq!(
+        store.execution_claim_attempt(&child_id).unwrap(),
+        Some(1),
+        "a restart can discover the dispatched child before its actor starts"
+    );
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let status = host.inspect_child(&child_id, false).unwrap();
+            if status["status"] != "running" && status["status"] != "queued" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("detached child should finish");
+    let collected =
+        host.inspect_child(&child_id, true).expect("completed child result is collectable");
+    assert_eq!(collected["status"], "succeeded");
+    assert_eq!(collected["result"], "background result");
+    assert_eq!(mock.count(), 1);
+    assert!(host.inspect_child("ses_unrelated", false).is_err());
+}
+
+#[tokio::test]
+async fn interrupting_the_parent_cancels_detached_children_and_prevents_recovery() {
+    use tokio::io::AsyncWriteExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let (request_seen_tx, request_seen_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        let Ok((mut socket, _)) = listener.accept().await else { return };
+        let Some(_request) = read_request(&mut socket).await else { return };
+        let _ = request_seen_tx.send(());
+        let _ = release_rx.await;
+        let payload = with_text("cancelled child answer");
+        let response = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\n\r\n{}",
+            payload.len(),
+            payload
+        );
+        let _ = socket.write_all(response.as_bytes()).await;
+        let _ = socket.flush().await;
+    });
+
+    let (manager, bus, store) = manager(config_for(&url), dir.path());
+    let parent = manager.create(CreateOptions::default()).await.unwrap();
+    let host = SubagentHost::new(manager.services_snapshot(), parent.id.clone(), 0, Vec::new());
+    let child_id = host
+        .dispatch(SubagentSpec {
+            description: "wait for cancellation".into(),
+            prompt: "do not return before the provider responds".into(),
+            agent: None,
+        })
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), request_seen_rx)
+        .await
+        .expect("child did not reach the provider")
+        .expect("provider task stopped before request");
+
+    manager.interrupt(&parent.id).await.unwrap();
+    assert_eq!(host.inspect_child(&child_id, false).unwrap()["status"], "interrupted");
+    let recovered = manager.recover().await.unwrap();
+    assert!(
+        recovered.iter().all(|entry| entry.session != child_id),
+        "a child cancelled with its parent must not be recovered"
+    );
+
+    let mut events = bus.subscribe();
+    let _ = release_tx.send(());
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Ok(event) = events.recv().await
+                && event.kind == neurust::bus::kind::SESSION_DELEGATION_FINISHED
+                && event.data["child_session_id"] == child_id
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("detached child should stop and publish its final lifecycle event");
+    assert_eq!(store.execution_claim_attempt(&child_id).unwrap(), None);
 }
 
 /// Both child turns must reach the provider before either can finish. This
