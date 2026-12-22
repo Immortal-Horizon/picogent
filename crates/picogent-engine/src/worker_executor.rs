@@ -32,8 +32,9 @@ use neurust::tool::{
     ApprovedExternalPath, NetworkDestination, Tool, ToolContext, ToolExecutionCapabilities,
     ToolExecutor, ToolOutput,
 };
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -44,6 +45,25 @@ use tokio::task::JoinSet;
 pub(crate) struct LinuxSandboxExecutor {
     bubblewrap: tokio::sync::OnceCell<VerifiedBubblewrap>,
     containers: Arc<crate::container_sandbox::ContainerRegistry>,
+    lsp_workers: Arc<tokio::sync::Mutex<HashMap<String, PersistentLspWorker>>>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) struct LspServerHealth {
+    pub session_id: String,
+    pub workspace: String,
+    pub server: String,
+    pub state: String,
+    pub requests: u64,
+    pub failures: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+}
+
+struct PersistentLspWorker {
+    lease: Option<SandboxWorkerLease>,
+    health: LspServerHealth,
 }
 
 /// Picogent's Linux backend binds the generic SDK lease to the daemon-owned
@@ -136,7 +156,48 @@ impl LinuxSandboxExecutor {
         Self {
             bubblewrap: tokio::sync::OnceCell::new(),
             containers: Arc::new(crate::container_sandbox::ContainerRegistry::default()),
+            lsp_workers: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
         }
+    }
+
+    pub(crate) async fn lsp_health(
+        &self,
+        workspace: Option<&Path>,
+        session_id: Option<&str>,
+    ) -> Vec<LspServerHealth> {
+        let workers = self.lsp_workers.lock().await;
+        workers
+            .values()
+            .filter(|worker| {
+                workspace
+                    .is_none_or(|workspace| worker.health.workspace == workspace.to_string_lossy())
+                    && session_id.is_none_or(|session| worker.health.session_id == session)
+            })
+            .map(|worker| worker.health.clone())
+            .collect()
+    }
+
+    async fn stop_lsp_workers(&self, session_id: Option<&str>) -> Result<(), String> {
+        let mut workers = self.lsp_workers.lock().await;
+        let keys = workers
+            .iter()
+            .filter(|(_, worker)| {
+                session_id.is_none_or(|session| worker.health.session_id == session)
+            })
+            .map(|(key, _)| key.clone())
+            .collect::<Vec<_>>();
+        let mut first_error = None;
+        for key in keys {
+            if let Some(worker) = workers.get_mut(&key) {
+                if let Some(mut lease) = worker.lease.take() {
+                    if let Err(error) = lease.stop().await {
+                        first_error.get_or_insert(error);
+                    }
+                }
+                worker.health.state = "stopped".to_owned();
+            }
+        }
+        first_error.map_or(Ok(()), Err)
     }
 
     async fn bubblewrap(&self) -> Result<&VerifiedBubblewrap, String> {
@@ -370,6 +431,180 @@ impl LinuxSandboxExecutor {
         status.success().then(|| String::from_utf8_lossy(&output).into_owned())
     }
 
+    async fn execute_persistent_lsp(
+        &self,
+        tool_name: &str,
+        context: &ToolContext,
+        request: WorkerRequest,
+        pinned_executables: Vec<PathBuf>,
+        capabilities: &ToolExecutionCapabilities,
+    ) -> Result<ToolOutput, String> {
+        let workspace = context
+            .workspace_root
+            .canonicalize()
+            .map_err(|error| format!("cannot resolve LSP workspace: {error}"))?;
+        let key = format!("{}|{}|{}", request.session_id, workspace.display(), request.tool.id);
+        let mut workers = self.lsp_workers.lock().await;
+        let entry = workers.entry(key).or_insert_with(|| PersistentLspWorker {
+            lease: None,
+            health: LspServerHealth {
+                session_id: request.session_id.clone(),
+                workspace: workspace.to_string_lossy().into_owned(),
+                server: request
+                    .tool
+                    .config
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or(tool_name)
+                    .to_owned(),
+                state: "starting".to_owned(),
+                requests: 0,
+                failures: 0,
+                last_error: None,
+            },
+        });
+        if entry.lease.is_none() {
+            entry.health.state = "starting".to_owned();
+            entry.health.last_error = None;
+            let limits = WorkerLimits {
+                memory_bytes: request.capabilities.memory_bytes,
+                process_count: request.capabilities.process_count,
+                timeout: Duration::from_millis(request.capabilities.timeout_ms),
+                output_bytes: request.capabilities.output_bytes as usize,
+            }
+            .validate()?;
+            let spec = SandboxLaunchSpec {
+                kind: SandboxWorkerKind::Tool {
+                    session_id: request.session_id.clone(),
+                    worker: request.tool.clone(),
+                },
+                capabilities: request.capabilities.clone(),
+                executable: std::env::current_exe()
+                    .map_err(|error| format!("cannot resolve Picogent executable: {error}"))?,
+                arguments: vec![worker_entrypoint(&request.tool.id).to_owned()],
+                environment: Vec::new(),
+                executable_paths: pinned_executables,
+                working_directory: None,
+                allowed_unavailable_controls: linux_browser_unavailable_controls(&request)?,
+            };
+            let backend = LinuxSandboxBackend { executor: self, tool: tool_name.to_owned() };
+            let deadline = tokio::time::Instant::now() + limits.timeout;
+            match tokio::time::timeout_at(deadline, backend.launch(spec)).await {
+                Ok(Ok(lease)) => {
+                    entry.lease = Some(lease);
+                    entry.health.state = "ready".to_owned();
+                }
+                Ok(Err(error)) => {
+                    entry.health.state = "failed".to_owned();
+                    entry.health.failures += 1;
+                    entry.health.last_error = Some(error.clone());
+                    return Err(error);
+                }
+                Err(_) => {
+                    let error = "persistent LSP worker timed out during startup".to_owned();
+                    entry.health.state = "failed".to_owned();
+                    entry.health.failures += 1;
+                    entry.health.last_error = Some(error.clone());
+                    return Err(error);
+                }
+            }
+        }
+        let lease = entry.lease.as_mut().expect("persistent LSP lease established");
+        let call_requirements = SandboxCallRequirements::for_worker(&request, Vec::new());
+        let backend_id = "linux.cgroup-v2-worker";
+        let verify_call = move |attestation: &SandboxCallAttestation| {
+            if attestation.backend_id == backend_id {
+                Ok(())
+            } else {
+                Err("sandbox call attests an unexpected backend".to_owned())
+            }
+        };
+        entry.health.requests += 1;
+        let response = lease.execute(&request, &call_requirements, &verify_call).await;
+        match response {
+            Ok(response) => match response.outcome {
+                WorkerOutcome::Completed { output } => {
+                    entry.health.state = "ready".to_owned();
+                    self.apply_lsp_edit_if_requested(context, request, output, capabilities).await
+                }
+                WorkerOutcome::Failed { kind, message } => {
+                    let error = format!("{kind:?}: {message}");
+                    entry.health.state = "degraded".to_owned();
+                    entry.health.failures += 1;
+                    entry.health.last_error = Some(error.clone());
+                    Err(error)
+                }
+            },
+            Err(error) => {
+                entry.health.state = "failed".to_owned();
+                entry.health.failures += 1;
+                entry.health.last_error = Some(error.clone());
+                if let Some(mut lease) = entry.lease.take() {
+                    if let Err(cleanup) = lease.stop().await {
+                        entry.health.last_error =
+                            Some(format!("{error}; cleanup failed: {cleanup}"));
+                    }
+                }
+                Err(error)
+            }
+        }
+    }
+
+    async fn apply_lsp_edit_if_requested(
+        &self,
+        context: &ToolContext,
+        request: WorkerRequest,
+        mut output: ToolOutput,
+        capabilities: &ToolExecutionCapabilities,
+    ) -> Result<ToolOutput, String> {
+        if !request.input.get("apply").and_then(Value::as_bool).unwrap_or(false) {
+            return Ok(output);
+        }
+        let operation = request.input["operation"].as_str().unwrap_or_default();
+        if !matches!(operation, "rename" | "code_actions") {
+            return Err("LSP edit application is only available for rename and code_actions".into());
+        }
+        let edit = output
+            .metadata
+            .get("workspace_edit")
+            .filter(|value| !value.is_null())
+            .ok_or_else(|| "the language server returned no applicable workspace edit".to_owned())?
+            .clone();
+        let approvals = crate::checkpoints::WriteApprovals {
+            hardlink_paths: capabilities
+                .approved_hardlink_paths
+                .iter()
+                .filter_map(|approval| approval.path.to_str().map(str::to_owned))
+                .collect(),
+            external_git_dir: None,
+        };
+        let checkpoint = match self
+            .run_checkpoint(
+                &context.workspace_root,
+                crate::checkpoints::Operation::Create {
+                    name: format!("before-lsp-{operation}"),
+                    approvals,
+                },
+            )
+            .await
+        {
+            Ok(checkpoint) => Some(checkpoint),
+            Err(error) if error == "there are no workspace changes to checkpoint" => None,
+            Err(error) => return Err(format!("LSP edit checkpoint failed: {error}")),
+        };
+        let changed = crate::lsp_protocol::apply_workspace_edit(&context.workspace_root, &edit)?;
+        output.metadata["applied_files"] = serde_json::to_value(
+            changed.iter().map(|path| path.to_string_lossy().into_owned()).collect::<Vec<_>>(),
+        )
+        .map_err(|error| error.to_string())?;
+        output.metadata["checkpoint"] = checkpoint.map_or_else(
+            || serde_json::json!({"state": "clean_workspace"}),
+            |value| serde_json::json!({"state": "saved", "value": value}),
+        );
+        output.text.push_str("\nApplied through the guarded LSP checkpoint path.");
+        Ok(output)
+    }
+
     async fn execute_worker(
         &self,
         tool: Arc<dyn Tool>,
@@ -408,6 +643,18 @@ impl LinuxSandboxExecutor {
                     .map_err(|error| format!("cannot resolve worker workspace: {error}"))?,
             );
         }
+        let pinned_executables = pin_shell_executables(&mut request)?;
+        if request.tool.id == crate::lsp::WORKER_ID {
+            return self
+                .execute_persistent_lsp(
+                    tool.name(),
+                    context,
+                    request,
+                    pinned_executables,
+                    &capabilities,
+                )
+                .await;
+        }
         let formatter_config = if matches!(
             request.tool.id.as_str(),
             neurust_tools::worker::WRITE
@@ -432,7 +679,6 @@ impl LinuxSandboxExecutor {
                     .expect("formatter settings serialize");
         }
         let original_input = request.input.clone();
-        let pinned_executables = pin_shell_executables(&mut request)?;
         let limits = WorkerLimits {
             memory_bytes: request.capabilities.memory_bytes,
             process_count: request.capabilities.process_count,
@@ -2271,13 +2517,16 @@ impl ToolExecutor for LinuxSandboxExecutor {
 
     fn close_session<'a>(&'a self, session_id: &'a str) -> BoxFuture<'a, neurust::Result<()>> {
         Box::pin(async move {
-            let _ = session_id;
-            Ok(())
+            self.stop_lsp_workers(Some(session_id))
+                .await
+                .map_err(|error| Error::tool("sandbox", error))
         })
     }
 
     fn shutdown<'a>(&'a self) -> BoxFuture<'a, neurust::Result<()>> {
-        Box::pin(async move { Ok(()) })
+        Box::pin(async move {
+            self.stop_lsp_workers(None).await.map_err(|error| Error::tool("sandbox", error))
+        })
     }
 }
 

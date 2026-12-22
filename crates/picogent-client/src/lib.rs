@@ -32,10 +32,11 @@ pub mod daemon {
         usage_report, workspace_agents, workspace_catalog_refresh, workspace_chatgpt_models,
         workspace_command_tool_permission, workspace_config_remove, workspace_config_restore,
         workspace_config_set, workspace_config_set_many, workspace_config_snapshot,
-        workspace_local_models, workspace_mcp_add_http, workspace_mcp_add_stdio,
-        workspace_mcp_permission_revoke, workspace_mcp_reconnect, workspace_mcp_remove,
-        workspace_mcp_set_enabled, workspace_mcp_status, workspace_mcp_status_for_session,
-        workspace_mcp_tool_egress_set, workspace_reload,
+        workspace_local_models, workspace_lsp_status, workspace_lsp_status_for_session,
+        workspace_mcp_add_http, workspace_mcp_add_stdio, workspace_mcp_permission_revoke,
+        workspace_mcp_reconnect, workspace_mcp_remove, workspace_mcp_set_enabled,
+        workspace_mcp_status, workspace_mcp_status_for_session, workspace_mcp_tool_egress_set,
+        workspace_reload,
     };
 
     #[cfg(any(unix, windows))]

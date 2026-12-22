@@ -6044,6 +6044,7 @@ impl App {
             "/delete" => self.delete(runtime, argument),
             "/queue" => self.queue(runtime, tokio),
             "/mcp" => tokio.block_on(self.mcp(runtime, argument)),
+            "/lsp" => tokio.block_on(self.lsp(runtime, argument)),
             "/context" if argument.is_empty() => self.context(runtime),
             "/context" if argument == "preview" || argument.starts_with("preview ") => {
                 let references = argument.strip_prefix("preview").unwrap_or_default().trim();
@@ -8480,6 +8481,49 @@ impl App {
     }
 
     /// `/mcp` — server connection, exposed tool, and session permission status.
+    async fn lsp(&mut self, runtime: &UiRuntime, argument: &str) {
+        if !argument.is_empty() && argument != "status" {
+            self.push_row(Row::Notice { text: "usage: /lsp [status]".into() });
+            return;
+        }
+        let session_id = self.open_session().map(|session| session.id.clone());
+        let result = if let Some(session_id) = session_id.as_deref() {
+            crate::daemon::workspace_lsp_status_for_session(&runtime.cwd, session_id).await
+        } else {
+            crate::daemon::workspace_lsp_status(&runtime.cwd).await
+        };
+        match result {
+            Ok(status) => {
+                let servers = status["servers"].as_array().cloned().unwrap_or_default();
+                if servers.is_empty() {
+                    self.push_row(Row::Notice {
+                        text: "no persistent LSP workers have been started".into(),
+                    });
+                    return;
+                }
+                let mut text = String::from("LSP worker health:");
+                for server in servers {
+                    let name = server["server"].as_str().unwrap_or("unknown server");
+                    let state = server["state"].as_str().unwrap_or("unknown");
+                    let requests = server["requests"].as_u64().unwrap_or_default();
+                    let failures = server["failures"].as_u64().unwrap_or_default();
+                    write!(
+                        text,
+                        "\n  {name}: {state} · {requests} request(s) · {failures} failure(s)"
+                    )
+                    .ok();
+                    if let Some(error) = server["last_error"].as_str() {
+                        write!(text, " — {}", Self::mcp_status_text(error, 160)).ok();
+                    }
+                }
+                self.push_row(Row::Notice { text });
+            }
+            Err(error) => {
+                self.push_row(Row::Notice { text: format!("could not read LSP health: {error}") })
+            }
+        }
+    }
+
     async fn mcp(&mut self, runtime: &UiRuntime, argument: &str) {
         let fields = argument.split_whitespace().collect::<Vec<_>>();
         match Self::parse_mcp_auth_request(&fields) {

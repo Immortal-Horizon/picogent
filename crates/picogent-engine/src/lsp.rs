@@ -5,7 +5,7 @@ use neurust::error::Error;
 use neurust::error::Result as NeurustResult;
 use neurust::tool::worker::{
     DefaultResourceLimits, PROTOCOL_VERSION, WorkerFailureKind, WorkerOutcome, WorkerRequest,
-    WorkerResponse, WorkerSpec, WorkspaceAccess, read_request, write_response,
+    WorkerResponse, WorkerSpec, WorkspaceAccess, read_request_or_eof, write_response,
 };
 use neurust::tool::{Tool, ToolContext, ToolOutput};
 use serde::{Deserialize, Serialize};
@@ -183,7 +183,8 @@ impl Tool for LspTool {
                 "path": {"type": "string", "description": "Workspace-relative source file path."},
                 "line": {"type": "integer", "minimum": 0},
                 "character": {"type": "integer", "minimum": 0},
-                "new_name": {"type": "string", "minLength": 1, "maxLength": 256}
+                "new_name": {"type": "string", "minLength": 1, "maxLength": 256},
+                "apply": {"type": "boolean", "description": "For rename or code_actions, create a checkpoint and apply the first returned workspace edit."}
             },
             "required": ["operation", "path"],
             "additionalProperties": false
@@ -242,6 +243,33 @@ impl Tool for LspTool {
         Ok(input.clone())
     }
 
+    fn workspace_write_paths(&self, context: &ToolContext, input: &Value) -> Vec<PathBuf> {
+        if !input.get("apply").and_then(Value::as_bool).unwrap_or(false) {
+            return Vec::new();
+        }
+        input
+            .get("path")
+            .and_then(Value::as_str)
+            .and_then(|path| safe_relative(path).ok())
+            .map(|path| vec![context.workspace_root.join(path)])
+            .unwrap_or_default()
+    }
+
+    fn may_write_workspace(&self, input: &Value) -> bool {
+        input.get("apply").and_then(Value::as_bool).unwrap_or(false)
+    }
+
+    fn escalation_checks(
+        &self,
+        context: &ToolContext,
+        input: &Value,
+    ) -> Vec<(String, Vec<String>)> {
+        if !input.get("apply").and_then(Value::as_bool).unwrap_or(false) {
+            return Vec::new();
+        }
+        vec![("lsp_write".to_owned(), self.permission_resources(context, input))]
+    }
+
     fn execute<'a>(
         &'a self,
         _context: &'a ToolContext,
@@ -254,7 +282,7 @@ impl Tool for LspTool {
 fn validate_input(input: &Value) -> std::result::Result<(), String> {
     let object = input.as_object().ok_or("LSP input must be an object")?;
     if object.keys().any(|key| {
-        !matches!(key.as_str(), "operation" | "path" | "line" | "character" | "new_name")
+        !matches!(key.as_str(), "operation" | "path" | "line" | "character" | "new_name" | "apply")
     }) {
         return Err("LSP input contains an unsupported field".into());
     }
@@ -281,6 +309,11 @@ fn validate_input(input: &Value) -> std::result::Result<(), String> {
         }
     } else if input.get("new_name").is_some() {
         return Err("new_name is only valid for rename".into());
+    }
+    if input.get("apply").and_then(Value::as_bool).unwrap_or(false)
+        && !matches!(operation, "rename" | "code_actions")
+    {
+        return Err("apply is only valid for rename or code_actions".into());
     }
     Ok(())
 }
@@ -354,19 +387,24 @@ fn intern(value: String) -> &'static str {
 /// Runs the LSP worker protocol on standard input and output.
 pub async fn run_stdio() -> std::result::Result<(), String> {
     let mut input = stdin();
-    let request = read_request(&mut input).await?;
-    let result = run_request(&request).await;
-    let response = WorkerResponse {
-        protocol: PROTOCOL_VERSION,
-        execution_id: request.execution_id.clone(),
-        fence_generation: request.fence_generation,
-        call_id: request.call_id.clone(),
-        outcome: match result {
-            Ok(output) => WorkerOutcome::Completed { output },
-            Err((kind, message)) => WorkerOutcome::Failed { kind, message },
-        },
-    };
-    write_response(&mut stdout(), &request, &response).await.map_err(|error| error.to_string())
+    let mut output = stdout();
+    while let Some(request) = read_request_or_eof(&mut input).await? {
+        let result = run_request(&request).await;
+        let response = WorkerResponse {
+            protocol: PROTOCOL_VERSION,
+            execution_id: request.execution_id.clone(),
+            fence_generation: request.fence_generation,
+            call_id: request.call_id.clone(),
+            outcome: match result {
+                Ok(output) => WorkerOutcome::Completed { output },
+                Err((kind, message)) => WorkerOutcome::Failed { kind, message },
+            },
+        };
+        write_response(&mut output, &request, &response)
+            .await
+            .map_err(|error| error.to_string())?;
+    }
+    Ok(())
 }
 
 async fn run_request(
@@ -445,5 +483,15 @@ async fn run_request(
             "LSP result exceeds the 256 KiB output limit".into(),
         ));
     }
-    Ok(ToolOutput { text, attachments: Vec::new(), metadata: json!({"server": config.name}) })
+    let workspace_edit = crate::lsp_protocol::workspace_edit_from_result(operation, &result);
+    Ok(ToolOutput {
+        text,
+        attachments: Vec::new(),
+        metadata: json!({
+            "server": config.name,
+            "operation": request.input["operation"],
+            "workspace_edit": workspace_edit,
+            "checkpoint_required": request.input.get("apply").and_then(Value::as_bool).unwrap_or(false),
+        }),
+    })
 }

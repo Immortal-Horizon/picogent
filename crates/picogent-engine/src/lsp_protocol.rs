@@ -1,7 +1,7 @@
 //! Bounded Content-Length framing for language-server JSON-RPC messages.
 
 use serde_json::Value;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use tokio::io::{
     AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader,
 };
@@ -67,6 +67,124 @@ pub async fn query_server(
     query: Query<'_>,
 ) -> Result<Value, String> {
     query_server_with_timeouts(executable, args, query, REQUEST_TIMEOUT, SHUTDOWN_TIMEOUT).await
+}
+
+/// Extracts the first actionable workspace edit from a rename or code-action
+/// response. The edit remains JSON until the guarded host path applies it.
+pub fn workspace_edit_from_result(operation: Operation, result: &Value) -> Option<Value> {
+    match operation {
+        Operation::Rename => result.is_object().then(|| result.clone()),
+        Operation::CodeActions => result
+            .as_array()?
+            .iter()
+            .find_map(|action| action.get("edit").filter(|value| value.is_object()).cloned()),
+        _ => None,
+    }
+}
+
+/// Applies a bounded LSP workspace edit after the caller has created its
+/// guarded checkpoint. Only file URIs inside `workspace` are accepted.
+pub fn apply_workspace_edit(workspace: &Path, edit: &Value) -> Result<Vec<PathBuf>, String> {
+    const MAX_FILES: usize = 64;
+    const MAX_EDITS: usize = 512;
+    const MAX_BYTES: usize = 8 * 1024 * 1024;
+    let changes = edit
+        .get("changes")
+        .and_then(Value::as_object)
+        .ok_or_else(|| "LSP workspace edit must contain a `changes` map".to_owned())?;
+    if changes.len() > MAX_FILES {
+        return Err("LSP workspace edit changes too many files".into());
+    }
+    let workspace = workspace
+        .canonicalize()
+        .map_err(|error| format!("cannot resolve LSP edit workspace: {error}"))?;
+    let mut applied = Vec::new();
+    let mut total_edits = 0usize;
+    let mut total_bytes = 0usize;
+    for (uri, edits) in changes {
+        let url = Url::parse(uri).map_err(|error| format!("invalid LSP edit URI: {error}"))?;
+        let path = url
+            .to_file_path()
+            .map_err(|()| "LSP workspace edit URI is not a local file".to_owned())?
+            .canonicalize()
+            .map_err(|error| format!("cannot resolve LSP edit target: {error}"))?;
+        if !path.starts_with(&workspace) || !path.is_file() {
+            return Err("LSP workspace edit target is outside the workspace".into());
+        }
+        let entries = edits.as_array().ok_or_else(|| "LSP file edits must be arrays".to_owned())?;
+        total_edits = total_edits.saturating_add(entries.len());
+        if total_edits > MAX_EDITS {
+            return Err("LSP workspace edit contains too many edits".into());
+        }
+        let original = std::fs::read_to_string(&path)
+            .map_err(|error| format!("cannot read LSP edit target {}: {error}", path.display()))?;
+        let mut replacements = Vec::with_capacity(entries.len());
+        for entry in entries {
+            let range =
+                entry.get("range").ok_or_else(|| "LSP text edit has no range".to_owned())?;
+            let start = position_to_byte(&original, range.get("start"))?;
+            let end = position_to_byte(&original, range.get("end"))?;
+            if end < start {
+                return Err("LSP text edit range ends before it starts".into());
+            }
+            let text = entry
+                .get("newText")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "LSP text edit has no newText".to_owned())?;
+            total_bytes = total_bytes.saturating_add(text.len());
+            replacements.push((start, end, text.to_owned()));
+        }
+        replacements.sort_by(|left, right| right.0.cmp(&left.0).then(right.1.cmp(&left.1)));
+        let mut updated = original;
+        for (start, end, text) in replacements {
+            updated.replace_range(start..end, &text);
+        }
+        total_bytes = total_bytes.saturating_add(updated.len());
+        if total_bytes > MAX_BYTES {
+            return Err("LSP workspace edit exceeds the 8 MiB limit".into());
+        }
+        std::fs::write(&path, updated)
+            .map_err(|error| format!("cannot write LSP edit target {}: {error}", path.display()))?;
+        applied.push(path);
+    }
+    Ok(applied)
+}
+
+fn position_to_byte(text: &str, value: Option<&Value>) -> Result<usize, String> {
+    let position = value.ok_or_else(|| "LSP text edit has no position".to_owned())?;
+    let line = position
+        .get("line")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| "LSP text edit line is invalid".to_owned())? as usize;
+    let character = position
+        .get("character")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| "LSP text edit character is invalid".to_owned())?
+        as usize;
+    let mut offset = 0usize;
+    for (index, line_text) in text.split_inclusive('\n').enumerate() {
+        if index == line {
+            let mut units = 0usize;
+            for (byte, character_text) in line_text.char_indices() {
+                if units == character {
+                    return Ok(offset + byte);
+                }
+                units += character_text.len_utf16();
+                if units > character {
+                    return Err("LSP character is not on a UTF-16 boundary".into());
+                }
+            }
+            if units == character {
+                return Ok(offset + line_text.len());
+            }
+            return Err("LSP character is outside the line".into());
+        }
+        offset += line_text.len();
+    }
+    if line == text.lines().count() && character == 0 {
+        return Ok(text.len());
+    }
+    Err("LSP line is outside the document".into())
 }
 
 async fn query_server_with_timeouts(
@@ -511,6 +629,42 @@ mod tests {
         let (sent, received) = tokio::join!(write, read);
         sent.expect("frame writes");
         assert_eq!(received.expect("frame reads"), expected);
+    }
+
+    #[test]
+    fn applies_utf16_workspace_edits_inside_the_workspace() {
+        let workspace = tempfile::tempdir().expect("temporary workspace");
+        let document = workspace.path().join("main.rs");
+        std::fs::write(&document, "let café = 1;\n").expect("write test document");
+        let uri = Url::from_file_path(&document).expect("file URI").to_string();
+        let edit = serde_json::json!({
+            "changes": {
+                uri: [{
+                    "range": {
+                        "start": {"line": 0, "character": 4},
+                        "end": {"line": 0, "character": 8}
+                    },
+                    "newText": "tea"
+                }]
+            }
+        });
+        let changed = apply_workspace_edit(workspace.path(), &edit).expect("edit applies");
+        assert_eq!(changed, vec![document.canonicalize().unwrap()]);
+        assert_eq!(std::fs::read_to_string(&changed[0]).unwrap(), "let tea = 1;\n");
+    }
+
+    #[test]
+    fn rejects_workspace_edits_outside_the_workspace() {
+        let workspace = tempfile::tempdir().expect("temporary workspace");
+        let outside = tempfile::NamedTempFile::new().expect("outside file");
+        let uri = Url::from_file_path(outside.path()).expect("file URI").to_string();
+        let edit = serde_json::json!({
+            "changes": {uri: [{
+                "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 0}},
+                "newText": "blocked"
+            }]}
+        });
+        assert!(apply_workspace_edit(workspace.path(), &edit).is_err());
     }
 
     #[tokio::test]

@@ -2111,6 +2111,7 @@ pub fn palette_entries() -> Vec<(&'static str, &'static str)> {
             "review changes by turn, or run `/review agent` for a read-only subagent review",
         ),
         ("/mcp", "review MCP grants, revoke a saved grant, or reconnect a server"),
+        ("/lsp", "show persistent language-server worker health"),
         ("/credentials", "manage ChatGPT Plan sign-in and scheduled-use consent"),
         ("/reload", "re-read config and reconnect MCP servers"),
         ("/theme", "cycle through the color themes"),

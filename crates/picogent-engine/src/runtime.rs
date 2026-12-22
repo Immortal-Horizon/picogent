@@ -821,6 +821,29 @@ impl Runtime {
         }
     }
 
+    /// Reports persistent language-server workers owned by this runtime.
+    pub async fn lsp_health(&self, session_id: Option<&str>) -> Vec<serde_json::Value> {
+        #[cfg(target_os = "linux")]
+        {
+            return self
+                .mcp_executor
+                .lsp_health(Some(&self.cwd), session_id)
+                .await
+                .into_iter()
+                .filter_map(|health| serde_json::to_value(health).ok())
+                .collect();
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = session_id;
+            vec![serde_json::json!({
+                "workspace": self.cwd,
+                "state": "unavailable",
+                "reason": "persistent LSP workers require the verified Linux sandbox backend"
+            })]
+        }
+    }
+
     /// Stop any container calls still owned by this workspace runtime.
     pub(crate) async fn shutdown_sandbox_services(&self) -> Result<(), String> {
         #[cfg(target_os = "linux")]

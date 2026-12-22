@@ -2654,6 +2654,20 @@ where
                     Err(error) => ("error", serde_json::json!({"error": error})),
                 }
             }
+            "workspace.lsp_status" => {
+                let result = match (request.workspace.as_deref(), request.mode.as_deref()) {
+                    (Some(workspace), Some(mode)) => {
+                        let session_id =
+                            request.data.get("session_id").and_then(serde_json::Value::as_str);
+                        workspace_lsp_status_in_daemon(&state, workspace, mode, session_id).await
+                    }
+                    _ => Err("workspace.lsp_status requires workspace and mode".to_string()),
+                };
+                match result {
+                    Ok(data) => ("ok", data),
+                    Err(error) => ("error", serde_json::json!({"error": error})),
+                }
+            }
             "workspace.mcp_reconnect" => {
                 let result =
                     match (
@@ -5090,6 +5104,16 @@ async fn workspace_mcp_status_in_daemon(
         "warnings": warnings,
         "tool_count": registry.tools().len(),
     }))
+}
+
+async fn workspace_lsp_status_in_daemon(
+    state: &DaemonState,
+    workspace: &str,
+    mode: &str,
+    session_id: Option<&str>,
+) -> Result<serde_json::Value, String> {
+    let runtime = state.runtime(workspace, mode).await?;
+    Ok(serde_json::json!({"servers": runtime.lsp_health(session_id).await}))
 }
 
 fn mcp_server_tool_status(server_names: &[String], tool_names: &[&str]) -> Vec<serde_json::Value> {
@@ -10131,6 +10155,51 @@ pub async fn workspace_mcp_status(
     workspace: &std::path::Path,
 ) -> Result<serde_json::Value, String> {
     workspace_mcp_status_request(workspace, None).await
+}
+
+/// Reports persistent language-server workers owned by the workspace daemon.
+pub async fn workspace_lsp_status(
+    workspace: &std::path::Path,
+) -> Result<serde_json::Value, String> {
+    workspace_lsp_status_request(workspace, None).await
+}
+
+/// Reports persistent language-server workers for one session.
+pub async fn workspace_lsp_status_for_session(
+    workspace: &std::path::Path,
+    session_id: &str,
+) -> Result<serde_json::Value, String> {
+    workspace_lsp_status_request(workspace, Some(session_id)).await
+}
+
+async fn workspace_lsp_status_request(
+    workspace: &std::path::Path,
+    session_id: Option<&str>,
+) -> Result<serde_json::Value, String> {
+    let response = request(
+        "workspace.lsp_status",
+        Some(&workspace.to_string_lossy()),
+        Some("terminal"),
+        None,
+        None,
+        None,
+        session_id.map_or(
+            serde_json::Value::Null,
+            |session_id| serde_json::json!({"session_id": session_id}),
+        ),
+    )
+    .await?;
+    if response.protocol != PROTOCOL_VERSION || response.status != "ok" {
+        return Err(response
+            .data
+            .get("error")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                format!("daemon rejected workspace.lsp_status: {}", response.status)
+            }));
+    }
+    Ok(response.data)
 }
 
 /// Reconnects one enabled server from the daemon's active workspace config.
