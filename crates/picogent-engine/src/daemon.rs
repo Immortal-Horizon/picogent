@@ -2787,6 +2787,18 @@ where
                     Err(error) => ("error", serde_json::json!({"error": error})),
                 }
             }
+            "workspace.provider_health" => {
+                let result = match (request.workspace.as_deref(), request.mode.as_deref()) {
+                    (Some(workspace), Some(mode)) => {
+                        workspace_provider_health_in_daemon(&state, workspace, mode).await
+                    }
+                    _ => Err("workspace.provider_health requires workspace and mode".to_string()),
+                };
+                match result {
+                    Ok(data) => ("ok", data),
+                    Err(error) => ("error", serde_json::json!({"error": error})),
+                }
+            }
             "workspace.chatgpt_models" => {
                 let result = match (request.workspace.as_deref(), request.mode.as_deref()) {
                     (Some(workspace), Some(mode)) => {
@@ -4934,6 +4946,21 @@ async fn workspace_local_models_in_daemon(
         .structured
         .clone();
     crate::local_models::discover(&config, provider).await
+}
+
+async fn workspace_provider_health_in_daemon(
+    state: &DaemonState,
+    workspace: &str,
+    mode: &str,
+) -> Result<serde_json::Value, String> {
+    let runtime = state.runtime(workspace, mode).await?;
+    let config = runtime
+        .config_walk
+        .lock()
+        .map_err(|_| "workspace config is unavailable".to_string())?
+        .structured
+        .clone();
+    Ok(crate::provider_health::report(&config).await)
 }
 
 async fn workspace_chatgpt_models_in_daemon(
@@ -10436,6 +10463,23 @@ pub async fn workspace_local_models(
     )
     .await?;
     successful_data(response, "workspace.local_models")
+}
+
+/// Reports secret-free provider configuration and endpoint health.
+pub async fn workspace_provider_health(
+    workspace: &std::path::Path,
+) -> Result<serde_json::Value, String> {
+    let response = request(
+        "workspace.provider_health",
+        Some(&workspace.to_string_lossy()),
+        Some("terminal"),
+        None,
+        None,
+        None,
+        serde_json::Value::Null,
+    )
+    .await?;
+    successful_data(response, "workspace.provider_health")
 }
 
 /// Lists account-specific ChatGPT models through a per-user daemon.

@@ -39,7 +39,7 @@ pub mod daemon {
         workspace_mcp_add_stdio, workspace_mcp_permission_revoke, workspace_mcp_reconnect,
         workspace_mcp_remove, workspace_mcp_set_enabled, workspace_mcp_status,
         workspace_mcp_status_for_session, workspace_mcp_tool_egress_set, workspace_prompt_layers,
-        workspace_reload,
+        workspace_provider_health, workspace_reload,
     };
 
     #[cfg(any(unix, windows))]

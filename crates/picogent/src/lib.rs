@@ -1306,6 +1306,54 @@ fn run_provider_command(
             }
             Ok(())
         }
+        cli::ProviderCommands::Health { format } => {
+            let report = tokio.block_on(daemon::workspace_provider_health(workspace))?;
+            if matches!(format, cli::DoctorFormat::Json) {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&report)
+                        .map_err(|error| format!("cannot encode provider health: {error}"))?
+                );
+            } else {
+                let providers = report
+                    .get("providers")
+                    .and_then(serde_json::Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                if providers.is_empty() {
+                    println!("no providers are configured");
+                } else {
+                    for provider in providers {
+                        let id =
+                            provider.get("id").and_then(serde_json::Value::as_str).unwrap_or("?");
+                        let status = provider
+                            .get("status")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or("unknown");
+                        let endpoint = provider
+                            .get("endpoint")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or("unknown");
+                        let credential = if provider
+                            .get("credential_present")
+                            .and_then(serde_json::Value::as_bool)
+                            == Some(true)
+                        {
+                            "credential"
+                        } else {
+                            "no credential"
+                        };
+                        println!("{id}: {status} · {endpoint} · {credential}");
+                        if let Some(error) =
+                            provider.get("error").and_then(serde_json::Value::as_str)
+                        {
+                            println!("  {error}");
+                        }
+                    }
+                }
+            }
+            Ok(())
+        }
         cli::ProviderCommands::Add {
             id,
             api,

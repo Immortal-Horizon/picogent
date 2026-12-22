@@ -873,6 +873,12 @@ pub enum ProviderCommands {
         #[arg(long, value_enum, default_value_t = DoctorFormat::Table)]
         format: DoctorFormat,
     },
+    /// Show redacted provider configuration and endpoint health
+    Health {
+        /// Output format: table | json
+        #[arg(long, value_enum, default_value_t = DoctorFormat::Table)]
+        format: DoctorFormat,
+    },
     /// Add or replace a provider profile
     Add {
         /// Provider id (letters, numbers, `-`, and `_`)
