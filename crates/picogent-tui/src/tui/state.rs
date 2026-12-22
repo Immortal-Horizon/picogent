@@ -961,6 +961,19 @@ mod review_tests {
         assert_eq!(parsed[1].line, Some(4));
         assert_eq!(parsed[1].column, Some(7));
     }
+
+    #[test]
+    fn check_diagnostics_normalizes_python_go_and_shell_lines() {
+        let parsed = parse_check_diagnostics(
+            "src/main.py:4:7: error: undefined name\nsrc/main.go:8:2: package missing\nscripts/run.sh:3: command not found\n",
+        );
+        assert_eq!(parsed.len(), 3);
+        assert_eq!(parsed[0].path.as_deref(), Some("src/main.py"));
+        assert_eq!(parsed[0].line, Some(4));
+        assert_eq!(parsed[0].column, Some(7));
+        assert_eq!(parsed[1].path.as_deref(), Some("src/main.go"));
+        assert_eq!(parsed[2].path.as_deref(), Some("scripts/run.sh"));
+    }
 }
 
 #[cfg(test)]
@@ -6036,8 +6049,9 @@ impl App {
                 let references = argument.strip_prefix("preview").unwrap_or_default().trim();
                 self.context_preview(runtime, references);
             }
+            "/context" if argument == "ignores" => self.context_ignores(runtime),
             "/context" => self.push_row(Row::Notice {
-                text: "usage: /context [preview [@{workspace-path} ...]]".into(),
+                text: "usage: /context [preview [@{workspace-path} ...]|ignores]".into(),
             }),
             "/theme" => {
                 self.theme = self.theme.next();
@@ -9834,6 +9848,29 @@ impl App {
         self.push_row(Row::Notice { text: preview });
     }
 
+    fn context_ignores(&mut self, runtime: &UiRuntime) {
+        let report = match crate::tui::context::workspace_context_report(&runtime.cwd) {
+            Ok(report) => report,
+            Err(error) => {
+                self.push_row(Row::Notice { text: format!("could not inspect ignores: {error}") });
+                return;
+            }
+        };
+        let mut text = format!(
+            "context files: {} visible, {} ignored{}",
+            report.visible_files.len(),
+            report.ignored_files.len(),
+            if report.capped { " (scan capped)" } else { "" }
+        );
+        for entry in report.ignored_files.iter().take(30) {
+            write!(text, "\n- {} · {}: {}", entry.path, entry.source, entry.pattern).ok();
+        }
+        if report.ignored_files.len() > 30 {
+            write!(text, "\n… {} more", report.ignored_files.len() - 30).ok();
+        }
+        self.push_row(Row::Notice { text });
+    }
+
     /// The context window of the model's current session, if the catalog knows it.
     fn context_limit(&self, runtime: Option<&UiRuntime>) -> Option<u64> {
         let model = self.open_session()?.model_ref.as_deref()?;
@@ -10646,6 +10683,14 @@ fn parse_check_diagnostics(output: &str) -> Vec<CheckDiagnostic> {
     let mut diagnostics = Vec::new();
     let mut pending: Option<CheckDiagnostic> = None;
     for line in output.lines() {
+        if let Some(diagnostic) = parse_tool_diagnostic(line) {
+            flush_pending(&mut pending, &mut diagnostics);
+            push_diagnostic(&mut diagnostics, diagnostic);
+            if diagnostics.len() == MAX_PARSED_DIAGNOSTICS {
+                break;
+            }
+            continue;
+        }
         if let Some((prefix, severity_text)) = split_native_diagnostic(line)
             && let Some(mut diagnostic) = parse_severity(&severity_text)
         {
@@ -10689,6 +10734,51 @@ fn parse_check_diagnostics(output: &str) -> Vec<CheckDiagnostic> {
     flush_pending(&mut pending, &mut diagnostics);
     diagnostics.truncate(MAX_PARSED_DIAGNOSTICS);
     diagnostics
+}
+
+/// Parses the compact diagnostics emitted by Python, Go, JavaScript tools, and
+/// shell wrappers. The parser is deliberately conservative: only a path with
+/// a recognized source extension and numeric line/column fields is accepted.
+fn parse_tool_diagnostic(line: &str) -> Option<CheckDiagnostic> {
+    let trimmed = line.trim();
+    let (location, message) = trimmed.split_once(':').and_then(|(prefix, rest)| {
+        let rest = rest.trim_start();
+        let first = rest.split_once(':')?;
+        let line_number = first.0.parse::<usize>().ok()?;
+        let after_line = first.1;
+        let (column, message) = if let Some((column, message)) = after_line.split_once(':') {
+            (column.trim().parse::<usize>().ok(), message.trim())
+        } else {
+            (None, after_line.trim())
+        };
+        (line_number > 0 && !prefix.is_empty() && !message.is_empty())
+            .then_some(((prefix.to_owned(), line_number, column), message.to_owned()))
+    })?;
+    let extension = std::path::Path::new(&location.0)
+        .extension()
+        .and_then(std::ffi::OsStr::to_str)?
+        .to_ascii_lowercase();
+    if !matches!(
+        extension.as_str(),
+        "py" | "pyi" | "go" | "js" | "jsx" | "ts" | "tsx" | "sh" | "bash" | "zsh" | "fish"
+    ) {
+        return None;
+    }
+    let (severity, code, message) = if let Some(rest) = message.strip_prefix("error:") {
+        (DiagnosticSeverity::Error, None, rest.trim().to_owned())
+    } else if let Some(rest) = message.strip_prefix("warning:") {
+        (DiagnosticSeverity::Warning, None, rest.trim().to_owned())
+    } else {
+        (DiagnosticSeverity::Error, None, message)
+    };
+    Some(CheckDiagnostic {
+        severity,
+        code,
+        message,
+        path: Some(location.0),
+        line: Some(location.1),
+        column: location.2,
+    })
 }
 
 fn split_native_diagnostic(line: &str) -> Option<(String, String)> {
