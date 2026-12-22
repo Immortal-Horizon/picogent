@@ -972,7 +972,9 @@ mod tests {
 
         assert!(error.contains("timed out while handling textDocument/definition"));
         assert!(workspace.path().join(".lsp-fixture-hung").is_file());
-        assert!(started.elapsed() < Duration::from_secs(5));
+        // Compiling the fixture can exceed five seconds on Windows; the
+        // request itself remains bounded by the one-second RPC timeout.
+        assert!(started.elapsed() < Duration::from_secs(15));
     }
 
     async fn compile_fixture_server(workspace: &Path) -> std::path::PathBuf {

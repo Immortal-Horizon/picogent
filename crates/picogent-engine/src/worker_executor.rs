@@ -54,6 +54,7 @@ pub(crate) struct LspServerHealth {
     pub session_id: String,
     pub workspace: String,
     pub server: String,
+    pub sessions: Vec<String>,
     pub state: String,
     pub requests: u64,
     pub failures: u64,
@@ -65,6 +66,7 @@ pub(crate) struct LspServerHealth {
 struct PersistentLspWorker {
     lease: Option<SandboxWorkerLease>,
     health: LspServerHealth,
+    sessions: std::collections::HashSet<String>,
 }
 
 /// Picogent's Linux backend binds the generic SDK lease to the daemon-owned
@@ -172,7 +174,7 @@ impl LinuxSandboxExecutor {
             .filter(|worker| {
                 workspace
                     .is_none_or(|workspace| worker.health.workspace == workspace.to_string_lossy())
-                    && session_id.is_none_or(|session| worker.health.session_id == session)
+                    && session_id.is_none_or(|session| worker.sessions.contains(session))
             })
             .map(|worker| worker.health.clone())
             .collect()
@@ -180,16 +182,18 @@ impl LinuxSandboxExecutor {
 
     async fn stop_lsp_workers(&self, session_id: Option<&str>) -> Result<(), String> {
         let mut workers = self.lsp_workers.lock().await;
-        let keys = workers
-            .iter()
-            .filter(|(_, worker)| {
-                session_id.is_none_or(|session| worker.health.session_id == session)
-            })
-            .map(|(key, _)| key.clone())
-            .collect::<Vec<_>>();
+        let keys = workers.keys().cloned().collect::<Vec<_>>();
         let mut first_error = None;
         for key in keys {
             if let Some(worker) = workers.get_mut(&key) {
+                if let Some(session_id) = session_id {
+                    worker.sessions.remove(session_id);
+                    worker.health.sessions = worker.sessions.iter().cloned().collect();
+                    worker.health.sessions.sort();
+                    if !worker.sessions.is_empty() {
+                        continue;
+                    }
+                }
                 if let Some(mut lease) = worker.lease.take() {
                     if let Err(error) = lease.stop().await {
                         first_error.get_or_insert(error);
@@ -444,12 +448,16 @@ impl LinuxSandboxExecutor {
             .workspace_root
             .canonicalize()
             .map_err(|error| format!("cannot resolve LSP workspace: {error}"))?;
-        let key = format!("{}|{}|{}", request.session_id, workspace.display(), request.tool.id);
+        let key = format!("{}|{}", workspace.display(), request.tool.id);
+        let caller_session_id = request.session_id.clone();
+        let lease_session_id = format!("lsp:{}:{}", workspace.display(), request.tool.id);
+        let mut worker_request = request.clone();
+        worker_request.session_id = lease_session_id.clone();
         let mut workers = self.lsp_workers.lock().await;
         let entry = workers.entry(key).or_insert_with(|| PersistentLspWorker {
             lease: None,
             health: LspServerHealth {
-                session_id: request.session_id.clone(),
+                session_id: "shared".to_owned(),
                 workspace: workspace.to_string_lossy().into_owned(),
                 server: request
                     .tool
@@ -458,13 +466,18 @@ impl LinuxSandboxExecutor {
                     .and_then(Value::as_str)
                     .unwrap_or(tool_name)
                     .to_owned(),
+                sessions: Vec::new(),
                 state: "starting".to_owned(),
                 requests: 0,
                 failures: 0,
                 capabilities: Value::Null,
                 last_error: None,
             },
+            sessions: std::collections::HashSet::new(),
         });
+        entry.sessions.insert(caller_session_id);
+        entry.health.sessions = entry.sessions.iter().cloned().collect();
+        entry.health.sessions.sort();
         if entry.lease.is_none() {
             entry.health.state = "starting".to_owned();
             entry.health.last_error = None;
@@ -477,17 +490,17 @@ impl LinuxSandboxExecutor {
             .validate()?;
             let spec = SandboxLaunchSpec {
                 kind: SandboxWorkerKind::Tool {
-                    session_id: request.session_id.clone(),
-                    worker: request.tool.clone(),
+                    session_id: lease_session_id.clone(),
+                    worker: worker_request.tool.clone(),
                 },
-                capabilities: request.capabilities.clone(),
+                capabilities: worker_request.capabilities.clone(),
                 executable: std::env::current_exe()
                     .map_err(|error| format!("cannot resolve Picogent executable: {error}"))?,
-                arguments: vec![worker_entrypoint(&request.tool.id).to_owned()],
+                arguments: vec![worker_entrypoint(&worker_request.tool.id).to_owned()],
                 environment: Vec::new(),
                 executable_paths: pinned_executables,
                 working_directory: None,
-                allowed_unavailable_controls: linux_browser_unavailable_controls(&request)?,
+                allowed_unavailable_controls: linux_browser_unavailable_controls(&worker_request)?,
             };
             let backend = LinuxSandboxBackend { executor: self, tool: tool_name.to_owned() };
             let deadline = tokio::time::Instant::now() + limits.timeout;
@@ -512,7 +525,7 @@ impl LinuxSandboxExecutor {
             }
         }
         let lease = entry.lease.as_mut().expect("persistent LSP lease established");
-        let call_requirements = SandboxCallRequirements::for_worker(&request, Vec::new());
+        let call_requirements = SandboxCallRequirements::for_worker(&worker_request, Vec::new());
         let backend_id = "linux.cgroup-v2-worker";
         let verify_call = move |attestation: &SandboxCallAttestation| {
             if attestation.backend_id == backend_id {
@@ -522,7 +535,7 @@ impl LinuxSandboxExecutor {
             }
         };
         entry.health.requests += 1;
-        let response = lease.execute(&request, &call_requirements, &verify_call).await;
+        let response = lease.execute(&worker_request, &call_requirements, &verify_call).await;
         match response {
             Ok(response) => match response.outcome {
                 WorkerOutcome::Completed { output } => {
