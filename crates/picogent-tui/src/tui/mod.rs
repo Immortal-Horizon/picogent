@@ -10,6 +10,7 @@
 //! tested directly rather than discovered by someone with a small window.
 
 pub mod context;
+pub mod instruction_graph;
 pub mod jobs;
 pub mod layout;
 pub mod loop_;

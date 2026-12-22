@@ -6071,8 +6071,10 @@ impl App {
                 self.context_preview(runtime, references);
             }
             "/context" if argument == "ignores" => self.context_ignores(runtime),
+            "/context" if argument == "instructions" => self.context_instructions(runtime),
             "/context" => self.push_row(Row::Notice {
-                text: "usage: /context [preview [@{workspace-path} ...]|ignores]".into(),
+                text: "usage: /context [preview [@{workspace-path} ...]|ignores|instructions]"
+                    .into(),
             }),
             "/theme" => {
                 self.theme = self.theme.next();
@@ -10207,6 +10209,48 @@ impl App {
         }
         if report.ignored_files.len() > 30 {
             write!(text, "\n… {} more", report.ignored_files.len() - 30).ok();
+        }
+        self.push_row(Row::Notice { text });
+    }
+
+    fn context_instructions(&mut self, runtime: &UiRuntime) {
+        let config = match runtime.config() {
+            Ok(config) => config,
+            Err(error) => {
+                self.push_row(Row::Notice {
+                    text: format!("could not inspect instructions: {error}"),
+                });
+                return;
+            }
+        };
+        let graph =
+            crate::tui::instruction_graph::inspect(&runtime.cwd, &runtime.identity, &config);
+        let mut text = format!(
+            "instruction graph: {} files, {} diagnostics{}",
+            graph.nodes.len(),
+            graph.diagnostics.len(),
+            if graph.capped { " (diagnostics capped)" } else { "" }
+        );
+        for node in graph.nodes.iter().take(80) {
+            write!(text, "\n- {} (depth {})", node.path, node.depth).ok();
+            for import in &node.imports {
+                let target = import.target.as_deref().unwrap_or("?");
+                write!(text, "\n  ↳ {} -> {} [{}]", import.requested, target, import.status).ok();
+            }
+        }
+        if graph.nodes.len() > 80 {
+            write!(text, "\n… {} more files", graph.nodes.len() - 80).ok();
+        }
+        for diagnostic in graph.diagnostics.iter().take(40) {
+            let requested = diagnostic
+                .requested
+                .as_deref()
+                .map(|value| format!(" -> {value}"))
+                .unwrap_or_default();
+            write!(text, "\n! {}{} [{}]", diagnostic.source, requested, diagnostic.status).ok();
+        }
+        if graph.diagnostics.len() > 40 {
+            write!(text, "\n… {} more diagnostics", graph.diagnostics.len() - 40).ok();
         }
         self.push_row(Row::Notice { text });
     }
