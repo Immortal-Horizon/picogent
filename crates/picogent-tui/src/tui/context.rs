@@ -25,6 +25,9 @@ const MAX_DOCX_ZIP_ENTRIES: usize = 4096;
 const MAX_DOCX_XML_EVENTS: usize = 500_000;
 const MAX_DOCX_XML_DEPTH: usize = 128;
 const MAX_DOCX_TEXT_BYTES: usize = 512 * 1024;
+const MAX_ARCHIVE_ENTRIES: usize = 512;
+const MAX_ARCHIVE_ENTRY_BYTES: usize = 256 * 1024;
+const MAX_ARCHIVE_TEXT_BYTES: usize = 1 * 1024 * 1024;
 const MAX_RAW_ATTACHMENT_BYTES: usize = MAX_IMAGE_BYTES;
 const MAX_PREVIEW_CHARS: usize = 8 * 1024;
 const MAX_PREVIEW_CHARS_PER_ATTACHMENT: usize = 2 * 1024;
@@ -263,6 +266,20 @@ pub fn resolve_mentions(
                 data: body,
                 name: Some(reference.to_string()),
             });
+        } else if archive_format(&canonical_path, &bytes).is_some() {
+            if line_range.is_some() {
+                return Err(format!(
+                    "line ranges are not supported for archive `@{{{reference}}}`"
+                ));
+            }
+            let body = extract_archive_text(&bytes, &canonical_path, reference)
+                .map_err(|error| format!("could not extract `@{{{reference}}}`: {error}"))?;
+            attachments.push(Attachment {
+                kind: AttachmentKind::File,
+                mime: "text/plain".to_string(),
+                data: body,
+                name: Some(reference.to_string()),
+            });
         } else {
             if bytes.len() as u64 > MAX_TEXT_FILE_BYTES {
                 return Err(format!("file `@{{{relative}}}` exceeds the 512 KiB limit"));
@@ -287,6 +304,198 @@ pub fn resolve_mentions(
         return Err("attachments exceed the 24 MiB total size limit".into());
     }
     Ok((attachments, names))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ArchiveFormat {
+    Zip,
+    Tar,
+    TarGz,
+}
+
+fn archive_format(path: &Path, bytes: &[u8]) -> Option<ArchiveFormat> {
+    let extension = path.extension().and_then(|value| value.to_str()).unwrap_or_default();
+    let lower = extension.to_ascii_lowercase();
+    if lower == "zip" {
+        return Some(ArchiveFormat::Zip);
+    }
+    if lower == "tgz"
+        || lower == "gz"
+            && path
+                .file_stem()
+                .and_then(|value| value.to_str())
+                .is_some_and(|name| name.to_ascii_lowercase().ends_with(".tar"))
+    {
+        return Some(ArchiveFormat::TarGz);
+    }
+    if lower == "tar" || bytes.get(257..262) == Some(b"ustar") {
+        return Some(ArchiveFormat::Tar);
+    }
+    None
+}
+
+fn extract_archive_text(bytes: &[u8], path: &Path, reference: &str) -> Result<String, String> {
+    let format = archive_format(path, bytes).ok_or("unsupported archive format")?;
+    let mut output = format!("Archive `{reference}` (bounded text entries):\n");
+    match format {
+        ArchiveFormat::Zip => {
+            let mut archive = zip::ZipArchive::new(Cursor::new(bytes))
+                .map_err(|_| "archive is not a valid ZIP file".to_owned())?;
+            if archive.len() > MAX_ARCHIVE_ENTRIES {
+                return Err(format!("archive contains more than {MAX_ARCHIVE_ENTRIES} entries"));
+            }
+            for index in 0..archive.len() {
+                let mut entry = archive
+                    .by_index(index)
+                    .map_err(|_| "archive contains an invalid ZIP entry".to_owned())?;
+                if entry.encrypted() {
+                    return Err("encrypted ZIP archives are not supported".to_owned());
+                }
+                let name = entry
+                    .enclosed_name()
+                    .ok_or_else(|| "ZIP entry escapes the archive root".to_owned())?;
+                if entry.is_dir() {
+                    continue;
+                }
+                if entry.unix_mode().is_some_and(|mode| mode & 0o170000 == 0o120000) {
+                    return Err("ZIP symlink entries are not supported".to_owned());
+                }
+                if !is_text_archive_name(&name) {
+                    continue;
+                }
+                let mut body = Vec::new();
+                entry
+                    .by_ref()
+                    .take(MAX_ARCHIVE_ENTRY_BYTES as u64 + 1)
+                    .read_to_end(&mut body)
+                    .map_err(|_| "ZIP entry could not be decompressed".to_owned())?;
+                append_archive_entry(&mut output, name.to_string_lossy().as_ref(), &body)?;
+            }
+        }
+        ArchiveFormat::Tar => {
+            let archive = tar::Archive::new(Cursor::new(bytes));
+            extract_tar_text(archive, &mut output)?;
+        }
+        ArchiveFormat::TarGz => {
+            let decoder = flate2::read::GzDecoder::new(Cursor::new(bytes));
+            let archive = tar::Archive::new(decoder);
+            extract_tar_text(archive, &mut output)?;
+        }
+    }
+    if output == format!("Archive `{reference}` (bounded text entries):\n") {
+        output.push_str("[no supported text entries]\n");
+    }
+    Ok(output)
+}
+
+fn extract_tar_text<R: Read>(
+    mut archive: tar::Archive<R>,
+    output: &mut String,
+) -> Result<(), String> {
+    let entries = archive.entries().map_err(|_| "archive entries could not be read".to_owned())?;
+    let mut count = 0;
+    for entry in entries {
+        count += 1;
+        if count > MAX_ARCHIVE_ENTRIES {
+            return Err(format!("archive contains more than {MAX_ARCHIVE_ENTRIES} entries"));
+        }
+        let mut entry = entry.map_err(|_| "archive contains an invalid TAR entry".to_owned())?;
+        let entry_type = entry.header().entry_type();
+        if entry_type.is_symlink() || entry_type.is_hard_link() {
+            return Err("TAR link entries are not supported".to_owned());
+        }
+        if !entry_type.is_file() {
+            continue;
+        }
+        let path =
+            entry.path().map_err(|_| "TAR entry has an invalid path".to_owned())?.into_owned();
+        if !safe_archive_components(&path) {
+            return Err("TAR entry escapes the archive root".to_owned());
+        }
+        if !is_text_archive_name(&path) {
+            continue;
+        }
+        let mut body = Vec::new();
+        entry
+            .by_ref()
+            .take(MAX_ARCHIVE_ENTRY_BYTES as u64 + 1)
+            .read_to_end(&mut body)
+            .map_err(|_| "TAR entry could not be decompressed".to_owned())?;
+        append_archive_entry(output, path.to_string_lossy().as_ref(), &body)?;
+    }
+    Ok(())
+}
+
+fn safe_archive_components(path: &Path) -> bool {
+    path.components().all(|component| {
+        matches!(component, std::path::Component::Normal(_) | std::path::Component::CurDir)
+    })
+}
+
+fn is_text_archive_name(path: &Path) -> bool {
+    matches!(
+        path.extension()
+            .and_then(|value| value.to_str())
+            .map(|value| value.to_ascii_lowercase())
+            .as_deref(),
+        Some(
+            "txt"
+                | "md"
+                | "markdown"
+                | "rs"
+                | "py"
+                | "js"
+                | "jsx"
+                | "ts"
+                | "tsx"
+                | "json"
+                | "toml"
+                | "yaml"
+                | "yml"
+                | "xml"
+                | "html"
+                | "htm"
+                | "css"
+                | "csv"
+                | "log"
+                | "sh"
+                | "bash"
+                | "zsh"
+                | "fish"
+                | "go"
+                | "c"
+                | "h"
+                | "cpp"
+                | "hpp"
+                | "java"
+                | "rb"
+                | "php"
+                | "sql"
+        )
+    )
+}
+
+fn append_archive_entry(output: &mut String, name: &str, body: &[u8]) -> Result<(), String> {
+    if body.len() > MAX_ARCHIVE_ENTRY_BYTES {
+        return Err(format!(
+            "archive entry `{name}` exceeds the {MAX_ARCHIVE_ENTRY_BYTES} byte limit"
+        ));
+    }
+    let text = String::from_utf8(body.to_vec())
+        .map_err(|_| format!("archive entry `{name}` is not UTF-8 text"))?;
+    if output.len().saturating_add(text.len()).saturating_add(name.len() + 8)
+        > MAX_ARCHIVE_TEXT_BYTES
+    {
+        return Err(format!("archive text exceeds the {MAX_ARCHIVE_TEXT_BYTES} byte limit"));
+    }
+    output.push_str("\n--- ");
+    output.push_str(&name.replace('\\', "/"));
+    output.push_str(" ---\n");
+    output.push_str(&text);
+    if !text.ends_with('\n') {
+        output.push('\n');
+    }
+    Ok(())
 }
 
 fn extract_docx_text(bytes: &[u8]) -> Result<String, String> {
@@ -1120,6 +1329,32 @@ mod tests {
         writer.finish().expect("finish Office archive").into_inner()
     }
 
+    fn tar_archive(path: &str, contents: &[u8]) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        {
+            let mut builder = tar::Builder::new(&mut bytes);
+            let mut header = tar::Header::new_gnu();
+            header.set_path(path).expect("set TAR path");
+            header.set_size(contents.len() as u64);
+            header.set_mode(0o644);
+            header.set_cksum();
+            builder.append(&header, contents).expect("append TAR entry");
+            builder.finish().expect("finish TAR archive");
+        }
+        bytes
+    }
+
+    fn tar_traversal_archive() -> Vec<u8> {
+        let mut bytes = tar_archive("outside.txt", b"escape");
+        bytes[..100].fill(0);
+        bytes[..15].copy_from_slice(b"../outside.txt\0");
+        bytes[148..156].fill(b' ');
+        let checksum = bytes.iter().map(|byte| u32::from(*byte)).sum::<u32>();
+        let encoded = format!("{checksum:06o}\0 ");
+        bytes[148..156].copy_from_slice(encoded.as_bytes());
+        bytes
+    }
+
     fn pdf_with_pages(texts: &[&str]) -> Vec<u8> {
         use lopdf::content::{Content, Operation};
         use lopdf::{Document, Object, Stream, dictionary};
@@ -1258,6 +1493,52 @@ mod tests {
         )
         .expect("write DOCX");
         assert!(resolve_mentions("@{spec.docx#L1}", workspace.path(), &[]).is_err());
+    }
+
+    #[test]
+    fn archive_mentions_extract_bounded_text_with_source_attribution() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        std::fs::write(
+            workspace.path().join("sources.zip"),
+            office_zip(&[("src/lib.rs", "fn main() {}\n"), ("image.bin", "\0\0")]),
+        )
+        .expect("write ZIP");
+
+        let (attachments, names) =
+            resolve_mentions("Review @{sources.zip}", workspace.path(), &[]).expect("ZIP text");
+
+        assert_eq!(names, ["sources.zip"]);
+        assert!(attachments[0].data.contains("src/lib.rs"));
+        assert!(attachments[0].data.contains("fn main()"));
+        assert!(!attachments[0].data.contains("image.bin"));
+    }
+
+    #[test]
+    fn tar_mentions_extract_text_and_reject_traversal() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        std::fs::write(
+            workspace.path().join("sources.tar"),
+            tar_archive("src/lib.rs", b"pub fn answer() -> u8 { 42 }\n"),
+        )
+        .expect("write TAR");
+        let (attachments, _) =
+            resolve_mentions("Review @{sources.tar}", workspace.path(), &[]).expect("TAR text");
+        assert!(attachments[0].data.contains("pub fn answer"));
+
+        std::fs::write(workspace.path().join("escape.tar"), tar_traversal_archive())
+            .expect("write traversal TAR");
+        assert!(resolve_mentions("@{escape.tar}", workspace.path(), &[]).is_err());
+    }
+
+    #[test]
+    fn archive_mentions_enforce_entry_text_caps() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        std::fs::write(
+            workspace.path().join("large.zip"),
+            office_zip(&[("large.txt", &"x".repeat(MAX_ARCHIVE_ENTRY_BYTES + 1))]),
+        )
+        .expect("write large ZIP");
+        assert!(resolve_mentions("@{large.zip}", workspace.path(), &[]).is_err());
     }
 
     #[test]

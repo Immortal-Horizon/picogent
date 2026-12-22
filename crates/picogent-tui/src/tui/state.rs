@@ -773,9 +773,10 @@ mod usage_format_tests {
 #[cfg(test)]
 mod review_tests {
     use super::{
-        MAX_REVIEW_TOOL_DETAIL_CHARS, ReviewChange, ReviewOverlay, Row, bounded_tool_detail,
-        collect_review_turns, parse_check_diagnostics, review_restore_input, review_restore_scope,
-        review_rows_from_transcript, tool_detail_with_attestation, tool_review_changes,
+        MAX_PARSED_DIAGNOSTICS, MAX_REVIEW_TOOL_DETAIL_CHARS, ReviewChange, ReviewOverlay, Row,
+        bounded_tool_detail, collect_review_turns, parse_check_diagnostics, review_restore_input,
+        review_restore_scope, review_rows_from_transcript, tool_detail_with_attestation,
+        tool_review_changes,
     };
     fn changed(path: &str, before: &str, after: &str, failed: bool) -> Row {
         Row::Tool {
@@ -1052,6 +1053,29 @@ mod review_tests {
         assert_eq!(parsed[0].column, Some(7));
         assert_eq!(parsed[1].path.as_deref(), Some("src/main.go"));
         assert_eq!(parsed[2].path.as_deref(), Some("scripts/run.sh"));
+    }
+
+    #[test]
+    fn check_diagnostics_ignores_malformed_lines_and_caps_results() {
+        let mut output = String::from("src/main.py:not-a-line: malformed\n");
+        for index in 0..=MAX_PARSED_DIAGNOSTICS {
+            output.push_str(&format!("src/main.py:{index}:1: error: issue\n", index = index + 1));
+        }
+        let parsed = parse_check_diagnostics(&output);
+        assert_eq!(parsed.len(), MAX_PARSED_DIAGNOSTICS);
+        assert!(parsed.iter().all(|diagnostic| diagnostic.path.as_deref() == Some("src/main.py")));
+    }
+
+    #[test]
+    fn check_diagnostics_keeps_multiline_rust_messages_bounded() {
+        let parsed = parse_check_diagnostics(
+            "warning: unused import\n --> src/lib.rs:5:4\n  |\n  = note: remove it\n",
+        );
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].severity, super::DiagnosticSeverity::Warning);
+        assert_eq!(parsed[0].path.as_deref(), Some("src/lib.rs"));
+        assert_eq!(parsed[0].line, Some(5));
+        assert_eq!(parsed[0].column, Some(4));
     }
 }
 
