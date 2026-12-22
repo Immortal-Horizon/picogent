@@ -1975,6 +1975,8 @@ pub struct Ask {
     pub action: String,
     pub resources: Vec<String>,
     pub message: Option<String>,
+    pub source: Option<serde_json::Value>,
+    pub metadata: Option<serde_json::Value>,
 }
 
 /// A question the model asked, waiting to be answered.
@@ -4924,6 +4926,49 @@ impl App {
         }
     }
 
+    fn show_session_policy(&mut self, runtime: &UiRuntime, tokio: &tokio::runtime::Handle) {
+        let Some(session_id) = self.session_id.clone() else {
+            self.push_row(Row::Notice {
+                text: "open a session before inspecting its policy".into(),
+            });
+            return;
+        };
+        let modes = match tokio.block_on(crate::daemon::session_sandbox_modes(
+            &runtime.cwd,
+            "terminal",
+            &session_id,
+        )) {
+            Ok(modes) => modes,
+            Err(error) => {
+                self.push_row(Row::Notice {
+                    text: format!(
+                        "could not load session policy: {}",
+                        single_line_detail(&error, 512)
+                    ),
+                });
+                return;
+            }
+        };
+        let egress = match tokio.block_on(crate::daemon::session_shell_egress(
+            &runtime.cwd,
+            "terminal",
+            &session_id,
+        )) {
+            Ok(egress) => egress,
+            Err(error) => {
+                self.push_row(Row::Notice {
+                    text: format!(
+                        "could not load shell egress policy: {}",
+                        single_line_detail(&error, 512)
+                    ),
+                });
+                return;
+            }
+        };
+        self.push_row(Row::Notice { text: session_policy_text(&modes, &egress) });
+        self.set_status("session policy loaded · daemon reachable");
+    }
+
     fn record_task_run_message(&mut self, runtime: &UiRuntime, message_id: &str, assistant: bool) {
         let (Some(session_id), Some(submission_id)) =
             (self.session_id.clone(), self.active_task_submission_id.clone())
@@ -5286,10 +5331,19 @@ impl App {
             })
             .unwrap_or_default();
         let message = data.get("message").and_then(|value| value.as_str()).map(str::to_string);
+        let source = data.get("source").cloned();
+        let metadata = data.get("metadata").cloned();
         if id.is_empty() {
             return;
         }
-        self.ask = Some(Ask { id: id.to_string(), action: action.to_string(), resources, message });
+        self.ask = Some(Ask {
+            id: id.to_string(),
+            action: action.to_string(),
+            resources,
+            message,
+            source,
+            metadata,
+        });
     }
 
     fn finish(&mut self, runtime: &UiRuntime, message: &str, ok: bool) {
@@ -5813,6 +5867,7 @@ impl App {
             "/search" => self.search_sessions(runtime, tokio, argument),
             "/tasks" => self.coding_tasks(runtime, tokio, argument),
             "/delegations" => self.delegations(runtime, tokio, argument),
+            "/policy" | "/session-policy" => self.show_session_policy(runtime, tokio),
             "/check" => self.start_check(runtime, tokio, argument),
             "/export" => self.start_export(runtime, tokio, argument),
             "/share" => self.start_share(runtime, tokio, argument),
@@ -10376,6 +10431,57 @@ fn parse_sandbox_mode_selection(
     ))
 }
 
+fn session_policy_text(
+    modes: &std::collections::BTreeMap<
+        crate::security_policy::SandboxCapability,
+        crate::security_policy::SandboxSelection,
+    >,
+    egress: &[neurust::tool::NetworkDestination],
+) -> String {
+    let mut lines = vec!["session capability policy".to_string()];
+    for capability in [
+        crate::security_policy::SandboxCapability::WorkspaceFs,
+        crate::security_policy::SandboxCapability::Shell,
+        crate::security_policy::SandboxCapability::Mcp,
+        crate::security_policy::SandboxCapability::Browser,
+        crate::security_policy::SandboxCapability::Webfetch,
+        crate::security_policy::SandboxCapability::Websearch,
+        crate::security_policy::SandboxCapability::Container,
+        crate::security_policy::SandboxCapability::Lsp,
+    ] {
+        let selection = modes.get(&capability).copied().unwrap_or_default();
+        let mut detail = format!("  {}: {}", capability.as_key(), selection.mode.as_key());
+        if selection.acknowledged {
+            detail.push_str(" (acknowledged)");
+        }
+        if let Some(scope) = selection.network_scope {
+            detail.push_str(&format!(" · network {}", scope.as_key()));
+            if selection.network_scope_acknowledged {
+                detail.push_str(" (acknowledged)");
+            }
+        }
+        lines.push(detail);
+    }
+    let destinations = egress
+        .iter()
+        .map(|destination| {
+            if destination.host.contains(':') {
+                format!("[{}]:{}", destination.host, destination.port)
+            } else {
+                format!("{}:{}", destination.host, destination.port)
+            }
+        })
+        .collect::<Vec<_>>();
+    lines.push(format!(
+        "  shell_egress: {}",
+        if destinations.is_empty() { "none".to_string() } else { destinations.join(", ") }
+    ));
+    lines.push("  daemon: reachable (policy read through authenticated IPC)".to_string());
+    lines
+        .push("  use /sandbox-mode, /browser-network-mode, or /session-egress to edit".to_string());
+    lines.join("\n")
+}
+
 fn sandbox_mode_notice(
     capability: crate::security_policy::SandboxCapability,
     mode: crate::security_policy::SandboxMode,
@@ -10549,6 +10655,41 @@ mod shell_egress_tests {
         assert!(parse_shell_egress("example.test").is_err());
         assert!(parse_shell_egress("example.test:0").is_err());
         assert!(parse_shell_egress("clear").unwrap().is_empty());
+    }
+}
+
+#[cfg(test)]
+mod session_policy_tests {
+    use super::session_policy_text;
+    use crate::security_policy::{SandboxCapability, SandboxMode, SandboxSelection};
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn policy_summary_lists_every_capability_and_egress() {
+        let mut modes = BTreeMap::new();
+        modes.insert(
+            SandboxCapability::Shell,
+            SandboxSelection {
+                mode: SandboxMode::Minimal,
+                acknowledged: true,
+                ..SandboxSelection::default()
+            },
+        );
+        let text = session_policy_text(
+            &modes,
+            &[neurust::tool::NetworkDestination { host: "example.test".into(), port: 443 }],
+        );
+        assert!(text.contains("workspace_fs: secure"));
+        assert!(text.contains("shell: minimal (acknowledged)"));
+        assert!(text.contains("shell_egress: example.test:443"));
+        assert!(text.contains("daemon: reachable"));
+    }
+
+    #[test]
+    fn policy_summary_makes_empty_egress_explicit() {
+        let text = session_policy_text(&BTreeMap::new(), &[]);
+        assert!(text.contains("shell_egress: none"));
+        assert!(text.contains("use /sandbox-mode"));
     }
 }
 

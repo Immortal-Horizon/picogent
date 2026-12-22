@@ -1924,7 +1924,33 @@ fn draw_permission(
     ask: &crate::tui::state::Ask,
     palette: &Palette,
 ) {
-    let popup = sized_popup(area, if ask.message.is_some() { 12 } else { 9 }, 8, 30);
+    let capability = permission_capability(ask);
+    let sandbox = ask
+        .metadata
+        .as_ref()
+        .and_then(|metadata| metadata.get("sandbox_mode"))
+        .and_then(serde_json::Value::as_str);
+    let network = ask
+        .metadata
+        .as_ref()
+        .and_then(|metadata| metadata.get("network_scope"))
+        .and_then(serde_json::Value::as_str);
+    let policy_line = match (capability.as_deref(), sandbox, network) {
+        (Some(capability), Some(sandbox), Some(network)) => {
+            format!("  policy:    {capability} · sandbox {sandbox} · network {network}")
+        }
+        (Some(capability), Some(sandbox), None) => {
+            format!("  policy:    {capability} · sandbox {sandbox}")
+        }
+        (Some(capability), None, Some(network)) => {
+            format!("  policy:    {capability} · network {network}")
+        }
+        (Some(capability), None, None) => {
+            format!("  policy:    {capability} · use /policy for the full session boundary")
+        }
+        (None, _, _) => "  policy:    use /policy for the full session boundary".to_string(),
+    };
+    let popup = sized_popup(area, if ask.message.is_some() { 14 } else { 11 }, 8, 30);
     let height = popup.height;
 
     let mut lines = vec![
@@ -1935,6 +1961,7 @@ fn draw_permission(
         Line::from(""),
         Line::from(format!("  action:  {}", ask.action)),
         Line::from(format!("  targets: {}", ask.resources.join(", "))),
+        Line::from(policy_line),
         Line::from(ask.message.as_deref().unwrap_or("")),
         Line::from(""),
         Line::from(Span::styled(
@@ -1959,6 +1986,27 @@ fn draw_permission(
         ),
         popup,
     );
+}
+
+fn permission_capability(ask: &crate::tui::state::Ask) -> Option<String> {
+    ask.metadata
+        .as_ref()
+        .and_then(|metadata| metadata.get("capability"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned)
+        .or_else(|| match ask.action.as_str() {
+            "shell" | "command" | "check" => Some("shell".to_owned()),
+            "read" | "write" | "edit" | "patch" | "glob" | "grep" => {
+                Some("workspace_fs".to_owned())
+            }
+            "browser" => Some("browser".to_owned()),
+            "webfetch" => Some("webfetch".to_owned()),
+            "websearch" => Some("websearch".to_owned()),
+            "mcp" | "mcp_tool" | "mcp_resource" | "mcp_prompt" => Some("mcp".to_owned()),
+            "sandbox" | "container" => Some("container".to_owned()),
+            "lsp" => Some("lsp".to_owned()),
+            _ => None,
+        })
 }
 
 fn draw_command_palette(frame: &mut Frame, area: Rect, app: &App, palette: &Palette) {
@@ -2090,6 +2138,7 @@ pub fn palette_entries() -> Vec<(&'static str, &'static str)> {
         ("/copy", "copy the latest assistant response to the system clipboard"),
         ("/shell-egress", "view or set this session's interactive shell host:port allowlist"),
         ("/sandbox-mode", "view or set this session's sandbox mode per capability"),
+        ("/policy", "show the session capability, network, and daemon policy summary"),
         ("/browser-network-mode", "set this session's browser network scope"),
         ("/rename", "rename this session"),
         ("/pin", "pin or unpin this session in the session list"),
