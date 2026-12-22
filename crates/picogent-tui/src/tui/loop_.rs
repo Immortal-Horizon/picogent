@@ -592,6 +592,7 @@ pub fn handle_key(
         ModeKind::Confirm => handle_confirm_key(app, runtime, tokio, key),
         ModeKind::Palette => handle_palette_key(app, runtime, tokio, key),
         ModeKind::Settings => handle_settings_key(app, runtime, tokio, key),
+        ModeKind::Prompts => handle_prompts_key(app, runtime, tokio, key),
         ModeKind::ProviderSetup => handle_provider_setup_key(app, runtime, tokio, key),
         ModeKind::ConfigRecovery => handle_config_recovery_key(app, runtime, tokio, key),
         ModeKind::Menu => handle_menu_key(app, runtime, tokio, key),
@@ -1079,6 +1080,64 @@ fn handle_settings_key(
                 }
             }
         }
+        _ => {}
+    }
+}
+
+fn handle_prompts_key(
+    app: &mut App,
+    runtime: &UiRuntime,
+    tokio: &tokio::runtime::Handle,
+    key: KeyEvent,
+) {
+    if let Some(input) = &mut app.prompts_input {
+        match key.code {
+            KeyCode::Esc => app.prompts_input = None,
+            KeyCode::Backspace => {
+                input.pop();
+            }
+            KeyCode::Enter if key.modifiers.contains(KeyModifiers::SHIFT) => input.push('\n'),
+            KeyCode::Enter => app.save_prompt_editor(runtime, tokio),
+            KeyCode::Char(c) if !ctrl(key) => input.push(c),
+            _ => {}
+        }
+        return;
+    }
+    match key.code {
+        KeyCode::Esc => app.close_mode(),
+        KeyCode::Tab | KeyCode::Char('s') => {
+            app.prompts_area = match app.prompts_area {
+                crate::config_model::ConfigArea::Global => crate::config_model::ConfigArea::Project,
+                crate::config_model::ConfigArea::Project => crate::config_model::ConfigArea::Global,
+                crate::config_model::ConfigArea::System => crate::config_model::ConfigArea::Global,
+            };
+            app.prompts_notice.clear();
+        }
+        KeyCode::Char('u') => app.prompts_area = crate::config_model::ConfigArea::Global,
+        KeyCode::Char('w') => app.prompts_area = crate::config_model::ConfigArea::Project,
+        KeyCode::Up | KeyCode::Char('k') => app.prompts_index = app.prompts_index.saturating_sub(1),
+        KeyCode::Down | KeyCode::Char('j') => {
+            app.prompts_index =
+                (app.prompts_index + 1).min(app.prompt_editor_keys().len().saturating_sub(1));
+        }
+        KeyCode::Char('d') => app.prompts_diff = !app.prompts_diff,
+        KeyCode::Char('e') | KeyCode::Enter => {
+            if let Some(key) = app.prompt_editor_selected_key() {
+                app.prompts_input = Some(
+                    app.prompt_editor_layer_value(
+                        match app.prompts_area {
+                            crate::config_model::ConfigArea::Global => "user",
+                            crate::config_model::ConfigArea::Project => "workspace",
+                            crate::config_model::ConfigArea::System => "administrator",
+                        },
+                        &key,
+                    )
+                    .unwrap_or_default(),
+                );
+                app.prompts_notice = "edit text · Enter save · Esc cancel".into();
+            }
+        }
+        KeyCode::Char('r') => app.reset_prompt_editor(runtime, tokio),
         _ => {}
     }
 }

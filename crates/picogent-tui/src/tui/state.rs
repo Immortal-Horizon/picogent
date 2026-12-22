@@ -1060,6 +1060,8 @@ pub enum Mode {
     Palette,
     /// Interactive configuration editor.
     Settings,
+    /// Layered prompt editor with immutable administrator and host inspection.
+    Prompts,
     /// Configure a built-in or OpenAI/Anthropic-compatible provider.
     ProviderSetup,
     /// A selected config source vanished after startup; ask before restoring it.
@@ -1119,6 +1121,7 @@ impl Mode {
             Mode::Review(_) => ModeKind::Review,
             Mode::Palette => ModeKind::Palette,
             Mode::Settings => ModeKind::Settings,
+            Mode::Prompts => ModeKind::Prompts,
             Mode::ProviderSetup => ModeKind::ProviderSetup,
             Mode::ConfigRecovery => ModeKind::ConfigRecovery,
             Mode::Menu(_) => ModeKind::Menu,
@@ -1150,6 +1153,7 @@ pub enum ModeKind {
     Review,
     Palette,
     Settings,
+    Prompts,
     ProviderSetup,
     ConfigRecovery,
     Menu,
@@ -1161,7 +1165,7 @@ impl ModeKind {
     /// [`Mode::kind`], because `kind()` is a hand-written mirror of the enum and
     /// a variant added to one and forgotten in the other would become a mode
     /// that cannot be recognised — and so can never be closed.
-    pub const ALL: [ModeKind; 17] = [
+    pub const ALL: [ModeKind; 18] = [
         ModeKind::Transcript,
         ModeKind::Picking,
         ModeKind::Sessions,
@@ -1175,6 +1179,7 @@ impl ModeKind {
         ModeKind::Review,
         ModeKind::Palette,
         ModeKind::Settings,
+        ModeKind::Prompts,
         ModeKind::ProviderSetup,
         ModeKind::ConfigRecovery,
         ModeKind::Menu,
@@ -1197,6 +1202,7 @@ impl ModeKind {
             ModeKind::Review => "review",
             ModeKind::Palette => "palette",
             ModeKind::Settings => "settings",
+            ModeKind::Prompts => "prompts",
             ModeKind::ProviderSetup => "provider-setup",
             ModeKind::ConfigRecovery => "config-recovery",
             ModeKind::Menu => "menu",
@@ -1213,7 +1219,7 @@ impl ModeKind {
     /// which overlays take the whole window.
     #[must_use]
     pub fn is_full_screen(self) -> bool {
-        matches!(self, ModeKind::Output | ModeKind::Diff | ModeKind::Review)
+        matches!(self, ModeKind::Output | ModeKind::Diff | ModeKind::Review | ModeKind::Prompts)
     }
 
     /// Whether keys go to the composer.
@@ -1352,6 +1358,13 @@ pub struct App {
     pub settings_notice: String,
     pub settings_input: Option<String>,
     pub settings_path_scroll: usize,
+    /// Layered prompt data returned by the daemon for the current workspace.
+    pub prompt_layers_view: serde_json::Value,
+    pub prompts_index: usize,
+    pub prompts_area: crate::config_model::ConfigArea,
+    pub prompts_input: Option<String>,
+    pub prompts_diff: bool,
+    pub prompts_notice: String,
     pub provider_setup: crate::tui::providers::SetupState,
     pub pending_config_edit: Option<crate::config_model::PendingConfigEdit>,
     /// Where the jobs list's selection is.
@@ -2872,6 +2885,12 @@ impl App {
             settings_notice: String::new(),
             settings_input: None,
             settings_path_scroll: 0,
+            prompt_layers_view: serde_json::Value::Null,
+            prompts_index: 0,
+            prompts_area: crate::config_model::ConfigArea::Global,
+            prompts_input: None,
+            prompts_diff: false,
+            prompts_notice: String::new(),
             provider_setup: crate::tui::providers::SetupState::default(),
             pending_config_edit: None,
             should_quit: false,
@@ -9114,7 +9133,7 @@ impl App {
             Some(fields) => fields,
             None => {
                 self.push_row(Row::Notice {
-                    text: "usage: /prompts [show|set system <text>|set tool <id> <text>|reset system|reset tool <id>] [--local]".into(),
+                    text: "usage: /prompts [edit|show|set system <text>|set tool <id> <text>|reset system|reset tool <id>] [--local]".into(),
                 });
                 return;
             }
@@ -9130,10 +9149,12 @@ impl App {
             crate::config_model::ConfigArea::Global
         };
         match fields.as_slice() {
-            [] | ["show"] => match tokio.block_on(crate::daemon::workspace_prompt_layers(&runtime.cwd)) {
+            [] | ["edit"] => self.begin_prompts(runtime, tokio),
+            ["show"] => match tokio.block_on(crate::daemon::workspace_prompt_layers(&runtime.cwd)) {
                 Ok(data) => {
-                    let system = data["system_overlay"].as_str().unwrap_or_default();
-                    let tools = data["tool_overlays"].as_object();
+                    let effective = data.get("effective").unwrap_or(&data);
+                    let system = effective["system_overlay"].as_str().unwrap_or_default();
+                    let tools = effective["tool_overlays"].as_object();
                     let mut text = format!("system overlay:\n{}", prompt_display_text(system));
                     if let Some(tools) = tools {
                         for (tool, overlay) in tools {
@@ -9161,8 +9182,137 @@ impl App {
                 self.reset_prompt_overlay(runtime, tokio, area, Some(tool))
             }
             _ => self.push_row(Row::Notice {
-                text: "usage: /prompts [show|set system <text>|set tool <id> <text>|reset system|reset tool <id>] [--local]".into(),
+                text: "usage: /prompts [edit|show|set system <text>|set tool <id> <text>|reset system|reset tool <id>] [--local]".into(),
             }),
+        }
+    }
+
+    fn begin_prompts(&mut self, runtime: &UiRuntime, tokio: &tokio::runtime::Handle) {
+        match tokio.block_on(crate::daemon::workspace_prompt_layers(&runtime.cwd)) {
+            Ok(data) => {
+                self.prompt_layers_view = data;
+                self.prompts_index = 0;
+                self.prompts_area = crate::config_model::ConfigArea::Global;
+                self.prompts_input = None;
+                self.prompts_diff = false;
+                self.prompts_notice.clear();
+                self.enter(Mode::Prompts);
+            }
+            Err(error) => self.push_row(Row::Notice { text: error }),
+        }
+    }
+
+    pub fn prompt_editor_keys(&self) -> Vec<String> {
+        self.prompt_layers_view
+            .get("diff")
+            .and_then(serde_json::Value::as_array)
+            .map(|rows| {
+                rows.iter()
+                    .filter_map(|row| row.get("key").and_then(serde_json::Value::as_str))
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    pub fn prompt_editor_selected_key(&self) -> Option<String> {
+        self.prompt_editor_keys().get(self.prompts_index).cloned()
+    }
+
+    pub fn prompt_editor_effective(&self, key: &str) -> Option<String> {
+        let value = self.prompt_layers_view.get("effective").and_then(|effective| {
+            if key == "system_overlay" {
+                effective.get("system_overlay")
+            } else {
+                effective.get("tool_overlays").and_then(|tools| {
+                    key.strip_prefix("tool_overlays.").and_then(|tool| tools.get(tool))
+                })
+            }
+        })?;
+        value.as_str().map(str::to_owned)
+    }
+
+    pub fn prompt_editor_layer_value(&self, layer: &str, key: &str) -> Option<String> {
+        let value = self
+            .prompt_layers_view
+            .get("layers")
+            .and_then(serde_json::Value::as_array)?
+            .iter()
+            .find(|entry| entry.get("name").and_then(serde_json::Value::as_str) == Some(layer))
+            .and_then(|entry| {
+                if key == "system_overlay" {
+                    entry.get("system_overlay")
+                } else {
+                    entry.get("tool_overlays").and_then(|tools| {
+                        key.strip_prefix("tool_overlays.").and_then(|tool| tools.get(tool))
+                    })
+                }
+            })?;
+        value.as_str().map(str::to_owned)
+    }
+
+    fn refresh_prompt_editor(
+        &mut self,
+        runtime: &UiRuntime,
+        tokio: &tokio::runtime::Handle,
+    ) -> Result<(), String> {
+        self.prompt_layers_view =
+            tokio.block_on(crate::daemon::workspace_prompt_layers(&runtime.cwd))?;
+        let walk = crate::config_model::ConfigWalk::load_client(&runtime.identity, &runtime.cwd)?;
+        *runtime.config_walk.lock().map_err(|_| "config lock is unavailable".to_string())? = walk;
+        let count = self.prompt_editor_keys().len();
+        self.prompts_index = self.prompts_index.min(count.saturating_sub(1));
+        Ok(())
+    }
+
+    pub fn save_prompt_editor(&mut self, runtime: &UiRuntime, tokio: &tokio::runtime::Handle) {
+        let Some(key) = self.prompt_editor_selected_key() else { return };
+        let Some(text) = self.prompts_input.clone() else { return };
+        let prompt_key = if key == "system_overlay" {
+            crate::prompt_layers::key(None)
+        } else {
+            crate::prompt_layers::key(key.strip_prefix("tool_overlays."))
+        };
+        let Ok(prompt_key) = prompt_key else { return };
+        let result = tokio.block_on(crate::daemon::workspace_config_set(
+            &runtime.cwd,
+            self.prompts_area,
+            &prompt_key,
+            serde_json::Value::String(text),
+        ));
+        match result {
+            Ok(_) => {
+                self.prompts_input = None;
+                self.prompts_notice = "saved · applies to future turns".into();
+                if let Err(error) = self.refresh_prompt_editor(runtime, tokio) {
+                    self.prompts_notice = format!("saved, but refresh failed: {error}");
+                }
+            }
+            Err(error) => self.prompts_notice = format!("save failed: {error}"),
+        }
+    }
+
+    pub fn reset_prompt_editor(&mut self, runtime: &UiRuntime, tokio: &tokio::runtime::Handle) {
+        let Some(key) = self.prompt_editor_selected_key() else { return };
+        let prompt_key = if key == "system_overlay" {
+            crate::prompt_layers::key(None)
+        } else {
+            crate::prompt_layers::key(key.strip_prefix("tool_overlays."))
+        };
+        let Ok(prompt_key) = prompt_key else { return };
+        match tokio.block_on(crate::daemon::workspace_config_restore(
+            &runtime.cwd,
+            self.prompts_area,
+            &prompt_key,
+            None,
+        )) {
+            Ok(_) => {
+                self.prompts_notice = "reset · the lower layer now inherits".into();
+                if let Err(error) = self.refresh_prompt_editor(runtime, tokio) {
+                    self.prompts_notice = format!("reset, but refresh failed: {error}");
+                }
+            }
+            Err(error) => self.prompts_notice = format!("reset failed: {error}"),
         }
     }
 
@@ -11261,6 +11411,7 @@ mod mode_tests {
             })),
             Mode::Palette,
             Mode::Settings,
+            Mode::Prompts,
             Mode::ProviderSetup,
             Mode::ConfigRecovery,
             Mode::Menu(Box::new(MessageMenu {
@@ -11362,8 +11513,10 @@ mod mode_tests {
     #[test]
     fn only_the_viewers_are_full_screen() {
         for mode in every_mode() {
-            let expected =
-                matches!(mode.kind(), ModeKind::Output | ModeKind::Diff | ModeKind::Review);
+            let expected = matches!(
+                mode.kind(),
+                ModeKind::Output | ModeKind::Diff | ModeKind::Review | ModeKind::Prompts
+            );
             assert_eq!(
                 mode.is_full_screen(),
                 expected,

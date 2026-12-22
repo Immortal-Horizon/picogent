@@ -65,6 +65,146 @@ pub fn view(layers: &PromptLayers) -> Value {
     })
 }
 
+/// Returns the effective overlays together with the values contributed by
+/// each config layer. The administrator and host records are intentionally
+/// marked immutable: the TUI can inspect them, but its edit path only accepts
+/// the global and project areas.
+pub fn layered_view(walk: &crate::config_model::ConfigWalk, effective: &PromptLayers) -> Value {
+    let mut records = vec![layer_record(
+        "administrator",
+        "system",
+        false,
+        walk.layers
+            .iter()
+            .filter(|layer| layer.area == crate::config_model::ConfigArea::System)
+            .map(|layer| &layer.values),
+    )];
+    records.push(serde_json::json!({
+        "name": "host",
+        "area": "host",
+        "editable": false,
+        "system_overlay": crate::prompt_policy::PICOGENT_PROMPT_INSTRUCTIONS,
+        "tool_overlays": {},
+    }));
+    records.push(layer_record(
+        "user",
+        "global",
+        true,
+        walk.layers
+            .iter()
+            .filter(|layer| layer.area == crate::config_model::ConfigArea::Global)
+            .map(|layer| &layer.values),
+    ));
+    records.push(layer_record(
+        "workspace",
+        "project",
+        true,
+        walk.layers
+            .iter()
+            .filter(|layer| layer.area == crate::config_model::ConfigArea::Project)
+            .map(|layer| &layer.values),
+    ));
+
+    let mut keys = BTreeMap::<String, ()>::new();
+    keys.insert("system_overlay".into(), ());
+    for tool in effective.tool_overlays.keys() {
+        keys.insert(format!("tool_overlays.{tool}"), ());
+    }
+    for record in &records {
+        if let Some(tools) = record.get("tool_overlays").and_then(Value::as_object) {
+            for tool in tools.keys() {
+                keys.insert(format!("tool_overlays.{tool}"), ());
+            }
+        }
+        if record.get("system_overlay").and_then(Value::as_str).is_some() {
+            keys.insert("system_overlay".into(), ());
+        }
+    }
+
+    let diff = keys
+        .keys()
+        .map(|key| {
+            let mut row = serde_json::Map::new();
+            row.insert("key".into(), Value::String(key.clone()));
+            for record in &records {
+                let name = record.get("name").and_then(Value::as_str).unwrap_or("layer");
+                row.insert(name.into(), layer_value(record, key));
+            }
+            row.insert("effective".into(), effective_value(effective, key));
+            Value::Object(row)
+        })
+        .collect::<Vec<_>>();
+
+    serde_json::json!({
+        "effective": view(effective),
+        "layers": records,
+        "diff": diff,
+    })
+}
+
+fn layer_record<'a>(
+    name: &str,
+    area: &str,
+    editable: bool,
+    values: impl Iterator<Item = &'a TomlValue>,
+) -> Value {
+    let mut prompt = serde_json::Map::new();
+    for value in values {
+        let Some(table) = value
+            .get("extensions")
+            .and_then(|v| v.get(HOST_KEY))
+            .and_then(|v| v.get(PROMPTS_KEY))
+            .and_then(TomlValue::as_table)
+        else {
+            continue;
+        };
+        if let Some(system) = table.get(SYSTEM_KEY).and_then(TomlValue::as_str) {
+            prompt.insert(SYSTEM_KEY.into(), Value::String(system.into()));
+        }
+        if let Some(tools) = table.get(TOOLS_KEY).and_then(TomlValue::as_table) {
+            let destination =
+                prompt.entry(TOOLS_KEY).or_insert_with(|| Value::Object(serde_json::Map::new()));
+            if let Some(destination) = destination.as_object_mut() {
+                for (tool, text) in tools {
+                    if let Some(text) = text.as_str() {
+                        destination.insert(tool.clone(), Value::String(text.into()));
+                    }
+                }
+            }
+        }
+    }
+    serde_json::json!({
+        "name": name,
+        "area": area,
+        "editable": editable,
+        "system_overlay": prompt.remove(SYSTEM_KEY).unwrap_or(Value::Null),
+        "tool_overlays": prompt.remove(TOOLS_KEY).unwrap_or_else(|| Value::Object(serde_json::Map::new())),
+    })
+}
+
+fn layer_value(record: &Value, key: &str) -> Value {
+    if key == SYSTEM_KEY {
+        return record.get(SYSTEM_KEY).cloned().unwrap_or(Value::Null);
+    }
+    let Some(tool) = key.strip_prefix("tool_overlays.") else {
+        return Value::Null;
+    };
+    record.get(TOOLS_KEY).and_then(|tools| tools.get(tool)).cloned().unwrap_or(Value::Null)
+}
+
+fn effective_value(layers: &PromptLayers, key: &str) -> Value {
+    if key == SYSTEM_KEY {
+        return if layers.system_overlay.is_empty() {
+            Value::Null
+        } else {
+            Value::String(layers.system_overlay.clone())
+        };
+    }
+    key.strip_prefix("tool_overlays.")
+        .and_then(|tool| layers.tool_overlays.get(tool))
+        .map_or(Value::Null, |text| Value::String(text.clone()))
+}
+
 /// Returns the config key for a prompt overlay edit.
 pub fn key(tool: Option<&str>) -> Result<String, String> {
     match tool {

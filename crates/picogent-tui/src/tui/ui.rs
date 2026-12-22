@@ -90,6 +90,7 @@ pub fn draw_with(frame: &mut Frame, app: &mut App, runtime: Option<&crate::runti
         ModeKind::Review => draw_review(frame, whole, app, &palette),
         ModeKind::Palette => draw_command_palette(frame, whole, app, &palette),
         ModeKind::Settings => draw_settings(frame, whole, app, runtime, &palette),
+        ModeKind::Prompts => draw_prompts(frame, whole, app, &palette),
         ModeKind::ProviderSetup => draw_provider_setup(frame, whole, app, runtime, &palette),
         ModeKind::ConfigRecovery => draw_config_recovery(frame, whole, app, &palette),
         ModeKind::Menu => {
@@ -2116,6 +2117,7 @@ pub fn palette_entries() -> Vec<(&'static str, &'static str)> {
         ("/reload", "re-read config and reconnect MCP servers"),
         ("/theme", "cycle through the color themes"),
         ("/settings", "edit global or project configuration"),
+        ("/prompts", "inspect and edit layered system and tool prompts"),
         ("/quit", "leave picogent"),
     ]
 }
@@ -2297,6 +2299,152 @@ fn draw_settings(
             .wrap(Wrap { trim: true }),
         chunks[3],
     );
+}
+
+fn draw_prompts(frame: &mut Frame, area: Rect, app: &App, palette: &Palette) {
+    let popup = sized_popup(area, area.height.saturating_sub(2), 8, area.width.saturating_sub(6));
+    frame.render_widget(Clear, popup);
+    let block = Block::default()
+        .title(" Prompts · effective layers ")
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(palette.accent))
+        .style(Style::default().bg(palette.popup).fg(palette.text));
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
+    let columns = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Length(30), Constraint::Min(40)])
+        .split(inner);
+
+    let keys = app.prompt_editor_keys();
+    let items = keys
+        .iter()
+        .enumerate()
+        .map(|(index, key)| {
+            let marker = if index == app.prompts_index { "›" } else { " " };
+            let label = if key == "system_overlay" {
+                "system overlay".to_string()
+            } else {
+                key.strip_prefix("tool_overlays.").unwrap_or(key).to_string()
+            };
+            let source = ["administrator", "host", "user", "workspace"]
+                .iter()
+                .find(|layer| app.prompt_editor_layer_value(layer, key).is_some())
+                .copied()
+                .unwrap_or("default");
+            ListItem::new(Line::from(vec![
+                Span::styled(
+                    format!("{marker} {label}"),
+                    Style::default()
+                        .fg(if index == app.prompts_index { palette.accent } else { palette.text })
+                        .add_modifier(if index == app.prompts_index {
+                            Modifier::BOLD
+                        } else {
+                            Modifier::empty()
+                        }),
+                ),
+                Span::styled(format!("  {source}"), Style::default().fg(palette.muted)),
+            ]))
+        })
+        .collect::<Vec<_>>();
+    let list_block = Block::default().title(" Keys ").borders(Borders::RIGHT);
+    frame.render_widget(List::new(items).block(list_block), columns[0]);
+
+    let key = app.prompt_editor_selected_key().unwrap_or_else(|| "(none)".into());
+    let scope = match app.prompts_area {
+        crate::config_model::ConfigArea::Global => "user",
+        crate::config_model::ConfigArea::Project => "workspace",
+        crate::config_model::ConfigArea::System => "administrator",
+    };
+    let mut lines = vec![Line::from(vec![
+        Span::styled(key.clone(), Style::default().fg(palette.accent).add_modifier(Modifier::BOLD)),
+        Span::styled(format!("  edit scope: {scope}"), Style::default().fg(palette.muted)),
+    ])];
+    if let Some(input) = &app.prompts_input {
+        lines.push(Line::from(Span::styled("Editing", Style::default().fg(palette.warn))));
+        lines.extend(input.lines().map(|line| Line::from(format!("> {line}"))));
+    } else if app.prompts_diff {
+        lines.push(Line::from(Span::styled("Layer diff", Style::default().fg(palette.ok))));
+        for layer in ["administrator", "host", "user", "workspace"] {
+            let immutable = matches!(layer, "administrator" | "host");
+            let label = if immutable { format!("{layer} · read-only") } else { layer.into() };
+            lines.push(Line::from(Span::styled(
+                label,
+                Style::default().fg(if immutable { palette.warn } else { palette.muted }),
+            )));
+            let value =
+                app.prompt_editor_layer_value(layer, &key).unwrap_or_else(|| "(unset)".into());
+            let effective = app.prompt_editor_effective(&key).unwrap_or_default();
+            let differs = value != effective;
+            for line in value.lines() {
+                lines.push(Line::from(Span::styled(
+                    format!("{} {line}", if differs { "+" } else { " " }),
+                    Style::default().fg(if immutable {
+                        palette.muted
+                    } else if differs {
+                        palette.ok
+                    } else {
+                        palette.text
+                    }),
+                )));
+            }
+            if differs {
+                for line in effective.lines() {
+                    lines.push(Line::from(Span::styled(
+                        format!("- {line}"),
+                        Style::default().fg(palette.warn),
+                    )));
+                }
+            }
+        }
+        lines.push(Line::from(Span::styled("effective", Style::default().fg(palette.accent))));
+        for line in app.prompt_editor_effective(&key).unwrap_or_else(|| "(default)".into()).lines()
+        {
+            lines.push(Line::from(format!("  {line}")));
+        }
+    } else {
+        lines.push(Line::from(Span::styled("Effective value", Style::default().fg(palette.ok))));
+        for line in app.prompt_editor_effective(&key).unwrap_or_else(|| "(default)".into()).lines()
+        {
+            lines.push(Line::from(format!("  {line}")));
+        }
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            "Immutable layers",
+            Style::default().fg(palette.warn).add_modifier(Modifier::BOLD),
+        )));
+        for layer in ["administrator", "host"] {
+            let value =
+                app.prompt_editor_layer_value(layer, &key).unwrap_or_else(|| "(unset)".into());
+            lines.push(Line::from(format!("{layer} · read-only: {}", summarize_prompt(&value))));
+        }
+    }
+    if let Some(notice) = (!app.prompts_notice.is_empty()).then_some(app.prompts_notice.as_str()) {
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(notice, Style::default().fg(palette.muted))));
+    }
+    let help = if app.prompts_input.is_some() {
+        "Enter save · Esc cancel"
+    } else {
+        "↑↓ select · u user · w workspace · e edit · r reset · d diff · Tab switch scope · Esc close"
+    };
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(help, Style::default().fg(palette.muted))));
+    frame.render_widget(
+        Paragraph::new(lines)
+            .block(Block::default().title(" Detail ").borders(Borders::LEFT))
+            .wrap(Wrap { trim: false }),
+        columns[1],
+    );
+}
+
+fn summarize_prompt(value: &str) -> String {
+    let first = value.lines().next().unwrap_or_default();
+    if first.chars().count() > 56 {
+        format!("{}…", first.chars().take(55).collect::<String>())
+    } else {
+        first.to_string()
+    }
 }
 
 fn draw_provider_setup(

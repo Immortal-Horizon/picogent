@@ -5138,10 +5138,9 @@ async fn workspace_prompt_layers_in_daemon(
         .config_walk
         .lock()
         .map_err(|_| "workspace config is unavailable".to_string())?
-        .structured
         .clone();
-    let layers = crate::prompt_layers::from_config(&config)?;
-    Ok(crate::prompt_layers::view(&layers))
+    let effective = crate::prompt_layers::from_config(&config.structured)?;
+    Ok(crate::prompt_layers::layered_view(&config, &effective))
 }
 
 fn mcp_server_tool_status(server_names: &[String], tool_names: &[&str]) -> Vec<serde_json::Value> {
