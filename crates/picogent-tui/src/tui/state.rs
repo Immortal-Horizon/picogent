@@ -10741,20 +10741,32 @@ fn parse_check_diagnostics(output: &str) -> Vec<CheckDiagnostic> {
 /// a recognized source extension and numeric line/column fields is accepted.
 fn parse_tool_diagnostic(line: &str) -> Option<CheckDiagnostic> {
     let trimmed = line.trim();
-    let (location, message) = trimmed.split_once(':').and_then(|(prefix, rest)| {
-        let rest = rest.trim_start();
-        let first = rest.split_once(':')?;
-        let line_number = first.0.parse::<usize>().ok()?;
-        let after_line = first.1;
-        let (column, message) = if let Some((column, message)) = after_line.split_once(':') {
-            (column.trim().parse::<usize>().ok(), message.trim())
-        } else {
-            (None, after_line.trim())
-        };
-        (line_number > 0 && !prefix.is_empty() && !message.is_empty())
-            .then_some(((prefix.to_owned(), line_number, column), message.to_owned()))
-    })?;
-    let extension = std::path::Path::new(&location.0)
+    let (path, line_number, column, message) = if let Some((prefix, rest)) =
+        trimmed.split_once(": line ")
+    {
+        let line_number = rest.split_once(':')?.0.parse::<usize>().ok()?;
+        let message = rest.split_once(':')?.1.trim();
+        (prefix.to_owned(), line_number, None, message.to_owned())
+    } else {
+        trimmed.split_once(':').and_then(|(prefix, rest)| {
+            let rest = rest.trim_start();
+            let first = rest.split_once(':')?;
+            let line_number = first.0.parse::<usize>().ok()?;
+            let after_line = first.1;
+            let (column, message) = if let Some((column, message)) = after_line.split_once(':') {
+                (column.trim().parse::<usize>().ok(), message.trim())
+            } else {
+                (None, after_line.trim())
+            };
+            (line_number > 0 && !prefix.is_empty() && !message.is_empty()).then_some((
+                prefix.to_owned(),
+                line_number,
+                column,
+                message.to_owned(),
+            ))
+        })?
+    };
+    let extension = std::path::Path::new(&path)
         .extension()
         .and_then(std::ffi::OsStr::to_str)?
         .to_ascii_lowercase();
@@ -10769,15 +10781,21 @@ fn parse_tool_diagnostic(line: &str) -> Option<CheckDiagnostic> {
     } else if let Some(rest) = message.strip_prefix("warning:") {
         (DiagnosticSeverity::Warning, None, rest.trim().to_owned())
     } else {
-        (DiagnosticSeverity::Error, None, message)
+        let (code, message) = message
+            .strip_prefix('[')
+            .and_then(|value| value.split_once(']'))
+            .map_or((None, message.clone()), |(code, rest)| {
+                (Some(code.to_owned()), rest.trim_start_matches([':', ' ']).to_owned())
+            });
+        (DiagnosticSeverity::Error, code, message)
     };
     Some(CheckDiagnostic {
         severity,
         code,
         message,
-        path: Some(location.0),
-        line: Some(location.1),
-        column: location.2,
+        path: Some(path),
+        line: Some(line_number),
+        column,
     })
 }
 
