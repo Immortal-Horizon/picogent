@@ -388,8 +388,14 @@ fn intern(value: String) -> &'static str {
 pub async fn run_stdio() -> std::result::Result<(), String> {
     let mut input = stdin();
     let mut output = stdout();
+    let mut server = None;
     while let Some(request) = read_request_or_eof(&mut input).await? {
-        let result = run_request(&request).await;
+        let result = run_request(&request, &mut server).await;
+        if result.is_err() {
+            if let Some(server) = server.take() {
+                let _ = server.shutdown().await;
+            }
+        }
         let response = WorkerResponse {
             protocol: PROTOCOL_VERSION,
             execution_id: request.execution_id.clone(),
@@ -404,11 +410,15 @@ pub async fn run_stdio() -> std::result::Result<(), String> {
             .await
             .map_err(|error| error.to_string())?;
     }
+    if let Some(server) = server {
+        let _ = server.shutdown().await;
+    }
     Ok(())
 }
 
 async fn run_request(
     request: &WorkerRequest,
+    server: &mut Option<crate::lsp_protocol::PersistentServer>,
 ) -> std::result::Result<ToolOutput, (WorkerFailureKind, String)> {
     let fail_setup = |message: String| (WorkerFailureKind::Setup, message);
     if request.tool.id != WORKER_ID {
@@ -459,10 +469,23 @@ async fn run_request(
         .transpose()
         .map_err(|_| fail_setup("LSP character is too large".into()))?;
     let new_name = request.input.get("new_name").and_then(Value::as_str);
-    let result = crate::lsp_protocol::query_server(
-        &config.executable,
-        &config.args,
-        crate::lsp_protocol::Query {
+    if server.is_none() {
+        *server = Some(
+            crate::lsp_protocol::PersistentServer::start(
+                &config.executable,
+                &config.args,
+                workspace,
+                &config.language_id,
+                &Value::Null,
+            )
+            .await
+            .map_err(fail_setup)?,
+        );
+    }
+    let result = server
+        .as_mut()
+        .expect("persistent LSP server initialized")
+        .query(crate::lsp_protocol::Query {
             workspace,
             document: &document,
             language_id: &config.language_id,
@@ -471,10 +494,9 @@ async fn run_request(
             character,
             new_name,
             initialization_options: &Value::Null,
-        },
-    )
-    .await
-    .map_err(|error| (WorkerFailureKind::Tool, error))?;
+        })
+        .await
+        .map_err(|error| (WorkerFailureKind::Tool, error))?;
     let text = serde_json::to_string_pretty(&result)
         .map_err(|error| (WorkerFailureKind::Tool, error.to_string()))?;
     if text.len() > MAX_OUTPUT_BYTES {
@@ -484,6 +506,8 @@ async fn run_request(
         ));
     }
     let workspace_edit = crate::lsp_protocol::workspace_edit_from_result(operation, &result);
+    let capabilities =
+        server.as_ref().map(|server| server.capabilities().clone()).unwrap_or(Value::Null);
     Ok(ToolOutput {
         text,
         attachments: Vec::new(),
@@ -491,6 +515,7 @@ async fn run_request(
             "server": config.name,
             "operation": request.input["operation"],
             "workspace_edit": workspace_edit,
+            "capabilities": capabilities,
             "checkpoint_required": request.input.get("apply").and_then(Value::as_bool).unwrap_or(false),
         }),
     })

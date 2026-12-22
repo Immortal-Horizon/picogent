@@ -1,6 +1,7 @@
 //! Bounded Content-Length framing for language-server JSON-RPC messages.
 
 use serde_json::Value;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use tokio::io::{
     AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader,
@@ -340,6 +341,206 @@ async fn query_server_with_timeouts(
         (Ok(value), Ok(())) => Ok(value),
         (Err(error), _) => Err(error),
         (Ok(_), Err(error)) => Err(error),
+    }
+}
+
+/// A language-server process kept alive for the lifetime of one Picogent LSP
+/// worker lease. The worker owns one instance per workspace and discovered
+/// server; this type only owns the child JSON-RPC process and open documents.
+pub struct PersistentServer {
+    workspace: PathBuf,
+    language_id: String,
+    rpc: RpcProcess,
+    opened: HashSet<String>,
+    versions: HashMap<String, i32>,
+    capabilities: Value,
+}
+
+impl PersistentServer {
+    pub async fn start(
+        executable: &Path,
+        args: &[String],
+        workspace: &Path,
+        language_id: &str,
+        initialization_options: &Value,
+    ) -> Result<Self, String> {
+        if !executable.is_absolute() || !workspace.is_absolute() {
+            return Err("language-server paths must be absolute".into());
+        }
+        let workspace = workspace
+            .canonicalize()
+            .map_err(|error| format!("cannot resolve language-server workspace: {error}"))?;
+        let root_uri = Url::from_directory_path(&workspace)
+            .map_err(|()| "cannot convert language-server workspace to a file URI".to_owned())?
+            .to_string();
+        let mut child = Command::new(executable)
+            .args(args)
+            .current_dir(&workspace)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(|error| format!("cannot start configured language server: {error}"))?;
+        let stdin =
+            child.stdin.take().ok_or_else(|| "language-server stdin was not created".to_owned())?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| "language-server stdout was not created".to_owned())?;
+        let mut rpc = RpcProcess::new(child, stdin, stdout, REQUEST_TIMEOUT, SHUTDOWN_TIMEOUT);
+        let capabilities = rpc
+            .request(
+            "initialize",
+            serde_json::json!({
+                "processId": std::process::id(),
+                "rootUri": root_uri,
+                "workspaceFolders": [{"uri": root_uri, "name": "workspace"}],
+                "initializationOptions": initialization_options,
+                "capabilities": {
+                    "general": {"positionEncodings": ["utf-16"]},
+                    "textDocument": {
+                        "definition": {"dynamicRegistration": false, "linkSupport": true},
+                        "references": {"dynamicRegistration": false},
+                        "hover": {"dynamicRegistration": false, "contentFormat": ["markdown", "plaintext"]},
+                        "documentSymbol": {"dynamicRegistration": false, "hierarchicalDocumentSymbolSupport": true},
+                        "rename": {"dynamicRegistration": false, "prepareSupport": false},
+                        "codeAction": {"dynamicRegistration": false, "codeActionLiteralSupport": {"codeActionKind": {"valueSet": ["quickfix", "refactor", "source"]}}},
+                        "publishDiagnostics": {"relatedInformation": true},
+                        "diagnostic": {"dynamicRegistration": false, "relatedDocumentSupport": false}
+                    },
+                    "workspace": {"workspaceFolders": true, "configuration": false}
+                }
+            }),
+            )
+            .await?;
+        rpc.notify("initialized", serde_json::json!({})).await?;
+        Ok(Self {
+            workspace,
+            language_id: language_id.to_owned(),
+            rpc,
+            opened: HashSet::new(),
+            versions: HashMap::new(),
+            capabilities: capabilities.get("capabilities").cloned().unwrap_or(Value::Null),
+        })
+    }
+
+    #[must_use]
+    pub fn capabilities(&self) -> &Value {
+        &self.capabilities
+    }
+
+    pub async fn query(&mut self, query: Query<'_>) -> Result<Value, String> {
+        if query.workspace.canonicalize().map_err(|error| error.to_string())? != self.workspace {
+            return Err("persistent language-server workspace changed".into());
+        }
+        let document = query
+            .document
+            .canonicalize()
+            .map_err(|error| format!("cannot resolve language-server document: {error}"))?;
+        if !document.starts_with(&self.workspace) || !document.is_file() {
+            return Err("language-server document must be a file inside the workspace".into());
+        }
+        let metadata = tokio::fs::metadata(&document)
+            .await
+            .map_err(|error| format!("cannot inspect language-server document: {error}"))?;
+        if metadata.len() > MAX_DOCUMENT_BYTES {
+            return Err("language-server document exceeds the 2 MiB limit".into());
+        }
+        let text = tokio::fs::read_to_string(&document)
+            .await
+            .map_err(|error| format!("cannot read language-server document as UTF-8: {error}"))?;
+        let uri = Url::from_file_path(&document)
+            .map_err(|()| "cannot convert language-server document to a file URI".to_owned())?
+            .to_string();
+        let version = self.versions.entry(uri.clone()).or_insert(0);
+        *version = version.saturating_add(1);
+        self.rpc.track_document(&uri);
+        if self.opened.insert(uri.clone()) {
+            self.rpc
+                .notify(
+                    "textDocument/didOpen",
+                    serde_json::json!({"textDocument": {"uri": uri, "languageId": self.language_id, "version": *version, "text": text}}),
+                )
+                .await?;
+        } else {
+            self.rpc
+                .notify(
+                    "textDocument/didChange",
+                    serde_json::json!({"textDocument": {"uri": uri, "version": *version}, "contentChanges": [{"text": text}]}),
+                )
+                .await?;
+        }
+        let params =
+            query_params(query.operation, &uri, query.line, query.character, query.new_name)?;
+        let method = operation_method(query.operation);
+        match self.rpc.request(method, params).await {
+            Err(error) if query.operation == Operation::Diagnostics && error.contains("-32601") => {
+                self.rpc.push_diagnostics(&uri).await
+            }
+            result => result,
+        }
+    }
+
+    pub async fn shutdown(mut self) -> Result<(), String> {
+        self.rpc.shutdown().await
+    }
+}
+
+fn operation_method(operation: Operation) -> &'static str {
+    match operation {
+        Operation::Diagnostics => "textDocument/diagnostic",
+        Operation::Definition => "textDocument/definition",
+        Operation::References => "textDocument/references",
+        Operation::Hover => "textDocument/hover",
+        Operation::Symbols => "textDocument/documentSymbol",
+        Operation::Rename => "textDocument/rename",
+        Operation::CodeActions => "textDocument/codeAction",
+    }
+}
+
+fn query_params(
+    operation: Operation,
+    uri: &str,
+    line: Option<u32>,
+    character: Option<u32>,
+    new_name: Option<&str>,
+) -> Result<Value, String> {
+    let text_document = serde_json::json!({"textDocument": {"uri": uri}});
+    match operation {
+        Operation::Diagnostics | Operation::Symbols => Ok(text_document),
+        Operation::Definition
+        | Operation::Hover
+        | Operation::References
+        | Operation::Rename
+        | Operation::CodeActions => {
+            let (Some(line), Some(character)) = (line, character) else {
+                return Err(
+                    "this LSP operation requires a zero-based line and UTF-16 character".into()
+                );
+            };
+            let mut params = serde_json::json!({
+                "textDocument": {"uri": uri},
+                "position": {"line": line, "character": character}
+            });
+            if operation == Operation::References {
+                params["context"] = serde_json::json!({"includeDeclaration": true});
+            }
+            if operation == Operation::Rename {
+                let Some(new_name) = new_name.filter(|name| !name.is_empty()) else {
+                    return Err("rename requires a nonempty new_name".into());
+                };
+                params["newName"] = Value::String(new_name.to_owned());
+            }
+            if operation == Operation::CodeActions {
+                params["range"] = serde_json::json!({
+                    "start": {"line": line, "character": character},
+                    "end": {"line": line, "character": character}
+                });
+                params["context"] = serde_json::json!({"diagnostics": []});
+            }
+            Ok(params)
+        }
     }
 }
 
@@ -711,6 +912,35 @@ mod tests {
         .await
         .expect("push-only fixture diagnostics are collected");
         assert_eq!(diagnostics["items"][0]["message"], "fixture diagnostic");
+        assert!(workspace.path().join(".lsp-fixture-exited").is_file());
+    }
+
+    #[tokio::test]
+    async fn persistent_client_reuses_one_language_server_process() {
+        let workspace = tempfile::tempdir().expect("temporary workspace");
+        let document = workspace.path().join("main.rs");
+        tokio::fs::write(&document, "fn main() {}\n").await.expect("write test document");
+        let executable = compile_fixture_server(workspace.path()).await;
+        let mut server =
+            PersistentServer::start(&executable, &[], workspace.path(), "rust", &Value::Null)
+                .await
+                .expect("start persistent fixture server");
+        let query = |operation| Query {
+            workspace: workspace.path(),
+            document: &document,
+            language_id: "rust",
+            operation,
+            line: Some(0),
+            character: Some(3),
+            new_name: None,
+            initialization_options: &Value::Null,
+        };
+        let first = server.query(query(Operation::Definition)).await.expect("first query");
+        let second = server.query(query(Operation::Definition)).await.expect("second query");
+        assert_eq!(first[0]["range"]["start"]["line"], 0);
+        assert_eq!(second[0]["range"]["start"]["line"], 0);
+        assert!(!workspace.path().join(".lsp-fixture-exited").is_file());
+        server.shutdown().await.expect("shutdown persistent fixture server");
         assert!(workspace.path().join(".lsp-fixture-exited").is_file());
     }
 

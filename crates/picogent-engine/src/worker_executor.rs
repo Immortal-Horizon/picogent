@@ -57,6 +57,7 @@ pub(crate) struct LspServerHealth {
     pub state: String,
     pub requests: u64,
     pub failures: u64,
+    pub capabilities: Value,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
 }
@@ -460,6 +461,7 @@ impl LinuxSandboxExecutor {
                 state: "starting".to_owned(),
                 requests: 0,
                 failures: 0,
+                capabilities: Value::Null,
                 last_error: None,
             },
         });
@@ -525,6 +527,9 @@ impl LinuxSandboxExecutor {
             Ok(response) => match response.outcome {
                 WorkerOutcome::Completed { output } => {
                     entry.health.state = "ready".to_owned();
+                    if let Some(capabilities) = output.metadata.get("capabilities") {
+                        entry.health.capabilities = capabilities.clone();
+                    }
                     self.apply_lsp_edit_if_requested(context, request, output, capabilities).await
                 }
                 WorkerOutcome::Failed { kind, message } => {

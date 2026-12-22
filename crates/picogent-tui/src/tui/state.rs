@@ -8515,6 +8515,29 @@ impl App {
                     if let Some(error) = server["last_error"].as_str() {
                         write!(text, " — {}", Self::mcp_status_text(error, 160)).ok();
                     }
+                    if let Some(capabilities) = server["capabilities"].as_object() {
+                        let supported = [
+                            ("definitionProvider", "definition"),
+                            ("referencesProvider", "references"),
+                            ("hoverProvider", "hover"),
+                            ("documentSymbolProvider", "symbols"),
+                            ("renameProvider", "rename"),
+                            ("codeActionProvider", "code_actions"),
+                            ("diagnosticProvider", "diagnostics"),
+                        ];
+                        let unsupported = supported
+                            .iter()
+                            .filter(|(key, _)| {
+                                !capabilities
+                                    .get(*key)
+                                    .is_some_and(|value| value != &serde_json::Value::Bool(false))
+                            })
+                            .map(|(_, label)| *label)
+                            .collect::<Vec<_>>();
+                        if !unsupported.is_empty() {
+                            write!(text, "\n    unsupported: {}", unsupported.join(", ")).ok();
+                        }
+                    }
                 }
                 self.push_row(Row::Notice { text });
             }
