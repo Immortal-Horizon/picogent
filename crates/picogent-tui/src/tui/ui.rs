@@ -1935,21 +1935,7 @@ fn draw_permission(
         .as_ref()
         .and_then(|metadata| metadata.get("network_scope"))
         .and_then(serde_json::Value::as_str);
-    let policy_line = match (capability.as_deref(), sandbox, network) {
-        (Some(capability), Some(sandbox), Some(network)) => {
-            format!("  policy:    {capability} · sandbox {sandbox} · network {network}")
-        }
-        (Some(capability), Some(sandbox), None) => {
-            format!("  policy:    {capability} · sandbox {sandbox}")
-        }
-        (Some(capability), None, Some(network)) => {
-            format!("  policy:    {capability} · network {network}")
-        }
-        (Some(capability), None, None) => {
-            format!("  policy:    {capability} · use /policy for the full session boundary")
-        }
-        (None, _, _) => "  policy:    use /policy for the full session boundary".to_string(),
-    };
+    let policy_line = permission_policy_line(ask, capability.as_deref(), sandbox, network);
     let popup = sized_popup(area, if ask.message.is_some() { 14 } else { 11 }, 8, 30);
     let height = popup.height;
 
@@ -1986,6 +1972,61 @@ fn draw_permission(
         ),
         popup,
     );
+}
+
+fn permission_policy_line(
+    ask: &crate::tui::state::Ask,
+    capability: Option<&str>,
+    metadata_sandbox: Option<&str>,
+    metadata_network: Option<&str>,
+) -> String {
+    let Some(capability) = capability else {
+        return "  policy:    use /policy for the full session boundary".to_string();
+    };
+    let selection = ask.policy.as_ref().and_then(|policy| {
+        let capability = match capability {
+            "workspace_fs" => crate::security_policy::SandboxCapability::WorkspaceFs,
+            "shell" => crate::security_policy::SandboxCapability::Shell,
+            "mcp" => crate::security_policy::SandboxCapability::Mcp,
+            "browser" => crate::security_policy::SandboxCapability::Browser,
+            "webfetch" => crate::security_policy::SandboxCapability::Webfetch,
+            "websearch" => crate::security_policy::SandboxCapability::Websearch,
+            "container" => crate::security_policy::SandboxCapability::Container,
+            "lsp" => crate::security_policy::SandboxCapability::Lsp,
+            _ => return None,
+        };
+        policy.sandbox_modes.get(&capability).copied()
+    });
+    let sandbox = metadata_sandbox
+        .map(str::to_owned)
+        .or_else(|| selection.map(|item| item.mode.as_key().to_owned()));
+    let network = metadata_network.map(str::to_owned).or_else(|| {
+        selection.and_then(|item| item.network_scope).map(|scope| scope.as_key().to_owned())
+    });
+    let has_boundary = sandbox.is_some() || network.is_some();
+    let mut line = format!("  policy:    {capability}");
+    if let Some(sandbox) = &sandbox {
+        line.push_str(&format!(" · sandbox {sandbox}"));
+    }
+    if let Some(network) = &network {
+        line.push_str(&format!(" · network {network}"));
+    }
+    if capability == "shell"
+        && let Some(policy) = &ask.policy
+        && !policy.shell_egress.is_empty()
+    {
+        let destinations = policy
+            .shell_egress
+            .iter()
+            .map(|destination| format!("{}:{}", destination.host, destination.port))
+            .collect::<Vec<_>>()
+            .join(", ");
+        line.push_str(&format!(" · egress {destinations}"));
+    }
+    if !has_boundary {
+        line.push_str(" · use /policy for the full session boundary");
+    }
+    line
 }
 
 fn permission_capability(ask: &crate::tui::state::Ask) -> Option<String> {
@@ -2688,4 +2729,40 @@ fn draw_config_recovery(frame: &mut Frame, area: Rect, app: &App, palette: &Pale
 
 fn short(id: &str) -> String {
     if id.len() > 12 { format!("{}…", &id[..12]) } else { id.to_string() }
+}
+
+#[cfg(test)]
+mod permission_policy_tests {
+    use super::permission_policy_line;
+    use crate::security_policy::{SandboxCapability, SandboxMode, SandboxSelection};
+    use crate::tui::state::{Ask, SessionPolicySnapshot};
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn permission_popup_uses_cached_session_policy_when_event_has_no_metadata() {
+        let mut modes = BTreeMap::new();
+        modes.insert(
+            SandboxCapability::Shell,
+            SandboxSelection { mode: SandboxMode::Minimal, ..SandboxSelection::default() },
+        );
+        let ask = Ask {
+            id: "ask".into(),
+            action: "shell".into(),
+            resources: vec!["echo hi".into()],
+            message: None,
+            source: None,
+            metadata: None,
+            policy: Some(SessionPolicySnapshot {
+                sandbox_modes: modes,
+                shell_egress: vec![neurust::tool::NetworkDestination {
+                    host: "example.test".into(),
+                    port: 443,
+                }],
+            }),
+        };
+        assert_eq!(
+            permission_policy_line(&ask, Some("shell"), None, None),
+            "  policy:    shell · sandbox minimal · egress example.test:443"
+        );
+    }
 }

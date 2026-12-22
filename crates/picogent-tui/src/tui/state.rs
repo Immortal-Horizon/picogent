@@ -1324,6 +1324,10 @@ pub struct App {
     pub status_is_notice: bool,
     /// The permission request currently awaiting an answer.
     pub ask: Option<Ask>,
+    /// Policy fetched with the open session. Permission prompts use this
+    /// snapshot so their explanation is exact even when the Neurust request
+    /// itself has no host metadata.
+    policy_snapshot: Option<SessionPolicySnapshot>,
     /// A `question` the model asked, with the form state for answering it.
     ///
     /// Above `ask` in the key handler. A permission and a question can both be
@@ -1977,6 +1981,16 @@ pub struct Ask {
     pub message: Option<String>,
     pub source: Option<serde_json::Value>,
     pub metadata: Option<serde_json::Value>,
+    pub policy: Option<SessionPolicySnapshot>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct SessionPolicySnapshot {
+    pub sandbox_modes: std::collections::BTreeMap<
+        crate::security_policy::SandboxCapability,
+        crate::security_policy::SandboxSelection,
+    >,
+    pub shell_egress: Vec<neurust::tool::NetworkDestination>,
 }
 
 /// A question the model asked, waiting to be answered.
@@ -2878,6 +2892,7 @@ impl App {
 
             status_is_notice: session_error.is_some(),
             ask: None,
+            policy_snapshot: None,
             question: None,
             mode: Mode::Transcript,
             palette_filter: String::new(),
@@ -4002,10 +4017,27 @@ impl App {
         self.spent = Spent::default();
         self.can_undo = false;
         let Some(session_id) = self.session_id.clone() else {
+            self.policy_snapshot = None;
             self.plan_steps.clear();
             self.plan_task.clear();
             self.set_status("no session".to_string());
             return;
+        };
+        let modes = self.tokio.block_on(crate::daemon::session_sandbox_modes(
+            &runtime.cwd,
+            "terminal",
+            &session_id,
+        ));
+        let egress = self.tokio.block_on(crate::daemon::session_shell_egress(
+            &runtime.cwd,
+            "terminal",
+            &session_id,
+        ));
+        self.policy_snapshot = match (modes, egress) {
+            (Ok(sandbox_modes), Ok(shell_egress)) => {
+                Some(SessionPolicySnapshot { sandbox_modes, shell_egress })
+            }
+            _ => None,
         };
         match self.tokio.block_on(crate::daemon::session_plan(
             &runtime.cwd,
@@ -4642,9 +4674,20 @@ impl App {
             }
         };
         if action == "dashboard" {
-            let children = tokio
+            let children = match tokio
                 .block_on(crate::daemon::session_delegations(&runtime.cwd, &session_id))
-                .unwrap_or_default();
+            {
+                Ok(children) => children,
+                Err(error) => {
+                    self.push_row(Row::Notice {
+                        text: format!(
+                            "could not load delegated sessions: {}",
+                            single_line_detail(&error, 512)
+                        ),
+                    });
+                    return;
+                }
+            };
             self.push_row(Row::Notice { text: task_delegation_dashboard_text(&tasks, &children) });
             return;
         }
@@ -4847,9 +4890,19 @@ impl App {
                 }
             };
         if child_id == "dashboard" {
-            let tasks = tokio
-                .block_on(crate::daemon::session_tasks(&runtime.cwd, "terminal", &session_id))
-                .unwrap_or_default();
+            let tasks = match tokio.block_on(crate::daemon::session_tasks(
+                &runtime.cwd,
+                "terminal",
+                &session_id,
+            )) {
+                Ok(tasks) => tasks,
+                Err(error) => {
+                    self.push_row(Row::Notice {
+                        text: format!("could not load session tasks: {error}"),
+                    });
+                    return;
+                }
+            };
             self.push_row(Row::Notice { text: task_delegation_dashboard_text(&tasks, &children) });
             return;
         }
@@ -4983,6 +5036,10 @@ impl App {
                 return;
             }
         };
+        self.policy_snapshot = Some(SessionPolicySnapshot {
+            sandbox_modes: modes.clone(),
+            shell_egress: egress.clone(),
+        });
         self.push_row(Row::Notice { text: session_policy_text(&modes, &egress) });
         self.set_status("session policy loaded · daemon reachable");
     }
@@ -5361,6 +5418,7 @@ impl App {
             message,
             source,
             metadata,
+            policy: self.policy_snapshot.clone(),
         });
     }
 
