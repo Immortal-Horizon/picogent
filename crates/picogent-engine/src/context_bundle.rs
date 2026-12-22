@@ -9,6 +9,8 @@ use std::path::PathBuf;
 const MAX_FILES: usize = 32;
 const MAX_FILE_BYTES: usize = 64 * 1024;
 const MAX_TOTAL_BYTES: usize = 256 * 1024;
+const MAX_INSTRUCTION_BYTES: usize = 16 * 1024;
+const MAX_DIAGNOSTICS: usize = 128;
 
 pub struct ContextBundleTool;
 
@@ -29,7 +31,24 @@ impl Tool for ContextBundleTool {
         object_schema(
             json!({
                 "paths": {"type": "array", "minItems": 1, "maxItems": MAX_FILES, "items": {"type": "string", "maxLength": 4096}},
-                "include_manifest": {"type": "boolean", "default": true}
+                "include_manifest": {"type": "boolean", "default": true},
+                "include_instructions": {"type": "boolean", "default": true},
+                "diagnostics": {
+                    "type": "array", "maxItems": MAX_DIAGNOSTICS,
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "file": {"type": "string", "maxLength": 4096},
+                            "line": {"type": "integer", "minimum": 1},
+                            "column": {"type": "integer", "minimum": 1},
+                            "severity": {"type": "string", "maxLength": 32},
+                            "code": {"type": "string", "maxLength": 128},
+                            "message": {"type": "string", "maxLength": 4096}
+                        },
+                        "required": ["message"],
+                        "additionalProperties": false
+                    }
+                }
             }),
             &["paths"],
         )
@@ -107,6 +126,77 @@ impl Tool for ContextBundleTool {
                     break;
                 }
             }
+            if input.get("include_instructions").and_then(Value::as_bool).unwrap_or(true) {
+                let manifest = crate::project_init::scan_manifest(&context.workspace_root)
+                    .map_err(|error| neurust::error::Error::tool("context_bundle", error))?;
+                let mut instruction_sources = Vec::new();
+                for relative in manifest.instruction_files.iter().take(MAX_FILES) {
+                    let remaining = MAX_TOTAL_BYTES.saturating_sub(total);
+                    if remaining == 0 {
+                        break;
+                    }
+                    let path = WorkspacePath::new(relative).map_err(|error| {
+                        neurust::error::Error::tool(
+                            "context_bundle",
+                            format!("invalid instruction path `{relative}`: {error}"),
+                        )
+                    })?;
+                    let bytes = fs.read_file(&path).map_err(|error| {
+                        neurust::error::Error::tool(
+                            "context_bundle",
+                            format!("cannot read instruction `{relative}`: {error}"),
+                        )
+                    })?;
+                    let take = bytes.len().min(MAX_INSTRUCTION_BYTES).min(remaining);
+                    let content = String::from_utf8_lossy(&bytes[..take]);
+                    text.push_str(&format!(
+                        "\n--- instruction:{relative}{} ---\n{content}\n",
+                        if take < bytes.len() { " (truncated)" } else { "" }
+                    ));
+                    instruction_sources.push(json!({
+                        "path": relative,
+                        "bytes": take,
+                        "truncated": take < bytes.len()
+                    }));
+                }
+                sources.extend(instruction_sources);
+            }
+            if let Some(diagnostics) = input.get("diagnostics").and_then(Value::as_array) {
+                text.push_str("\n--- diagnostics ---\n");
+                let mut diagnostic_bytes = 0usize;
+                for diagnostic in diagnostics {
+                    let file =
+                        diagnostic.get("file").and_then(Value::as_str).unwrap_or("<unknown>");
+                    let line = diagnostic
+                        .get("line")
+                        .and_then(Value::as_u64)
+                        .map_or_else(String::new, |line| format!(":{line}"));
+                    let column = diagnostic
+                        .get("column")
+                        .and_then(Value::as_u64)
+                        .map_or_else(String::new, |column| format!(":{column}"));
+                    let severity =
+                        diagnostic.get("severity").and_then(Value::as_str).unwrap_or("diagnostic");
+                    let code = diagnostic
+                        .get("code")
+                        .and_then(Value::as_str)
+                        .map_or_else(String::new, |code| format!(" [{code}]"));
+                    let message = diagnostic.get("message").and_then(Value::as_str).unwrap_or("");
+                    let line = format!("{severity}{code} {file}{line}{column}: {message}\n");
+                    let remaining = MAX_TOTAL_BYTES.saturating_sub(total + diagnostic_bytes);
+                    if remaining == 0 {
+                        text.push_str("[diagnostics truncated]\n");
+                        break;
+                    }
+                    if line.len() > remaining {
+                        text.push_str("[diagnostics truncated]\n");
+                        break;
+                    }
+                    text.push_str(&line);
+                    diagnostic_bytes = diagnostic_bytes.saturating_add(line.len());
+                }
+                total = total.saturating_add(diagnostic_bytes);
+            }
             if input.get("include_manifest").and_then(Value::as_bool).unwrap_or(true) {
                 let manifest = crate::project_init::scan_manifest(&context.workspace_root)
                     .map_err(|error| neurust::error::Error::tool("context_bundle", error))?;
@@ -116,14 +206,29 @@ impl Tool for ContextBundleTool {
                         format!("cannot encode project manifest: {error}"),
                     )
                 })?;
-                text.push_str("\n--- project-manifest.json ---\n");
-                text.push_str(&manifest_text);
-                text.push('\n');
+                let remaining = MAX_TOTAL_BYTES.saturating_sub(total);
+                if remaining > 0 {
+                    let take = manifest_text.len().min(remaining);
+                    let content = String::from_utf8_lossy(&manifest_text.as_bytes()[..take]);
+                    text.push_str("\n--- project-manifest.json");
+                    if take < manifest_text.len() {
+                        text.push_str(" (truncated)");
+                    }
+                    text.push_str(" ---\n");
+                    text.push_str(&content);
+                    text.push('\n');
+                }
             }
             Ok(ToolOutput {
                 text,
                 attachments: Vec::new(),
-                metadata: json!({"sources": sources, "max_file_bytes": MAX_FILE_BYTES, "max_total_bytes": MAX_TOTAL_BYTES}),
+                metadata: json!({
+                    "sources": sources,
+                    "diagnostic_count": input.get("diagnostics").and_then(Value::as_array).map_or(0, Vec::len),
+                    "max_file_bytes": MAX_FILE_BYTES,
+                    "max_total_bytes": MAX_TOTAL_BYTES,
+                    "max_instruction_bytes": MAX_INSTRUCTION_BYTES
+                }),
             })
         })
     }
@@ -131,7 +236,12 @@ impl Tool for ContextBundleTool {
 
 fn validate_input(input: &Value) -> std::result::Result<(), String> {
     let object = input.as_object().ok_or("context bundle input must be an object")?;
-    if object.keys().any(|key| !matches!(key.as_str(), "paths" | "include_manifest")) {
+    if object.keys().any(|key| {
+        !matches!(
+            key.as_str(),
+            "paths" | "include_manifest" | "include_instructions" | "diagnostics"
+        )
+    }) {
         return Err("context bundle input contains an unsupported field".into());
     }
     let paths = input.get("paths").and_then(Value::as_array).ok_or("paths must be an array")?;
@@ -146,6 +256,51 @@ fn validate_input(input: &Value) -> std::result::Result<(), String> {
     }
     if input.get("include_manifest").is_some() && input["include_manifest"].as_bool().is_none() {
         return Err("include_manifest must be boolean".into());
+    }
+    if input.get("include_instructions").is_some()
+        && input["include_instructions"].as_bool().is_none()
+    {
+        return Err("include_instructions must be boolean".into());
+    }
+    if let Some(diagnostics) = input.get("diagnostics") {
+        let diagnostics = diagnostics.as_array().ok_or("diagnostics must be an array")?;
+        if diagnostics.len() > MAX_DIAGNOSTICS {
+            return Err(format!("diagnostics cannot contain more than {MAX_DIAGNOSTICS} entries"));
+        }
+        for diagnostic in diagnostics {
+            let object = diagnostic.as_object().ok_or("each diagnostic must be an object")?;
+            if object.keys().any(|key| {
+                !matches!(
+                    key.as_str(),
+                    "file" | "line" | "column" | "severity" | "code" | "message"
+                )
+            }) {
+                return Err("diagnostic contains an unsupported field".into());
+            }
+            let message = diagnostic
+                .get("message")
+                .and_then(Value::as_str)
+                .ok_or("each diagnostic requires a message")?;
+            if message.is_empty() || message.len() > 4096 {
+                return Err("diagnostic messages must be between 1 and 4096 bytes".into());
+            }
+            for key in ["file", "severity", "code"] {
+                if let Some(value) = diagnostic.get(key) {
+                    if value.as_str().is_none()
+                        || value.as_str().is_some_and(|value| value.len() > 4096)
+                    {
+                        return Err(format!("diagnostic {key} must be a bounded string"));
+                    }
+                }
+            }
+            for key in ["line", "column"] {
+                if let Some(value) = diagnostic.get(key) {
+                    if value.as_u64().is_none() {
+                        return Err(format!("diagnostic {key} must be a positive integer"));
+                    }
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -162,6 +317,20 @@ mod tests {
         assert!(validate_input(&json!({"paths": []})).is_err());
         assert!(
             validate_input(&json!({"paths": ["src/lib.rs"], "include_manifest": "yes"})).is_err()
+        );
+        assert!(
+            validate_input(&json!({
+                "paths": ["src/lib.rs"],
+                "diagnostics": [{"file": "src/lib.rs", "line": 3, "message": "error"}]
+            }))
+            .is_ok()
+        );
+        assert!(
+            validate_input(&json!({
+                "paths": ["src/lib.rs"],
+                "diagnostics": [{"message": ""}]
+            }))
+            .is_err()
         );
     }
 }
