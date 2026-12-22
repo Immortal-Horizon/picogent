@@ -74,7 +74,12 @@ impl McpOAuthProfile {
         }
         let issuer = url::Url::parse(&self.issuer)
             .map_err(|_| "MCP OAuth profile issuer URL is invalid".to_string())?;
-        if issuer.scheme() != "https"
+        let local_test_endpoint = cfg!(test)
+            && issuer.scheme() == "http"
+            && issuer
+                .host_str()
+                .is_some_and(|host| host == "localhost" || host == "127.0.0.1" || host == "[::1]");
+        if (issuer.scheme() != "https" && !local_test_endpoint)
             || issuer.host_str().is_none()
             || !issuer.username().is_empty()
             || issuer.password().is_some()
@@ -84,7 +89,12 @@ impl McpOAuthProfile {
         }
         let token_endpoint = url::Url::parse(&self.token_endpoint)
             .map_err(|_| "MCP OAuth profile token endpoint URL is invalid".to_string())?;
-        if token_endpoint.scheme() != "https"
+        let local_test_endpoint = cfg!(test)
+            && token_endpoint.scheme() == "http"
+            && token_endpoint
+                .host_str()
+                .is_some_and(|host| host == "localhost" || host == "127.0.0.1" || host == "[::1]");
+        if (token_endpoint.scheme() != "https" && !local_test_endpoint)
             || token_endpoint.host_str().is_none()
             || !token_endpoint.username().is_empty()
             || token_endpoint.password().is_some()

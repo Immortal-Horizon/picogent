@@ -526,6 +526,13 @@ fn safe_error(value: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use neurust::mcp::transport::{
+        CallContext, HttpAuthorizationProvider, HttpEgressAuthorizer, HttpTransport, Transport,
+    };
+    use neurust::tool::NetworkDestination;
+    use std::net::SocketAddr;
+    use std::sync::Arc;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     #[test]
     fn callback_parser_rejects_wrong_path_method_and_duplicate_fields() {
@@ -561,5 +568,191 @@ mod tests {
         .unwrap();
         assert!(!confidential.client_secret.as_deref().unwrap().is_empty());
         assert!(!confidential.is_valid_public_client());
+    }
+
+    struct FixedEgressAuthorizer {
+        address: SocketAddr,
+    }
+
+    impl HttpEgressAuthorizer for FixedEgressAuthorizer {
+        fn authorize<'a>(
+            &'a self,
+            _context: &'a CallContext,
+            _destination: &'a NetworkDestination,
+        ) -> BoxFuture<'a, Result<Vec<SocketAddr>, String>> {
+            Box::pin(async move { Ok(vec![self.address]) })
+        }
+    }
+
+    async fn read_http_request(stream: &mut TcpStream) -> String {
+        let mut bytes = Vec::new();
+        let mut chunk = [0_u8; 1024];
+        loop {
+            let read = stream.read(&mut chunk).await.unwrap();
+            assert_ne!(read, 0, "HTTP request ended before its headers");
+            bytes.extend_from_slice(&chunk[..read]);
+            let Some(header_end) = bytes.windows(4).position(|window| window == b"\r\n\r\n") else {
+                continue;
+            };
+            let header_end = header_end + 4;
+            let header_text = String::from_utf8_lossy(&bytes[..header_end]);
+            let content_length = header_text
+                .lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("content-length")
+                        .then(|| value.trim().parse::<usize>().ok())
+                        .flatten()
+                })
+                .unwrap_or(0);
+            while bytes.len() < header_end + content_length {
+                let read = stream.read(&mut chunk).await.unwrap();
+                assert_ne!(read, 0, "HTTP request ended before its body");
+                bytes.extend_from_slice(&chunk[..read]);
+            }
+            break;
+        }
+        String::from_utf8(bytes).unwrap()
+    }
+
+    async fn write_json_response(stream: &mut TcpStream, status: &str, body: &str) {
+        let wire = format!(
+            "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(wire.as_bytes()).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn expired_oauth_grant_refreshes_before_real_mcp_request_and_persists_recovery() {
+        let token_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let token_address = token_listener.local_addr().unwrap();
+        let token_task = tokio::spawn(async move {
+            let (mut stream, _) = token_listener.accept().await.unwrap();
+            let request = read_http_request(&mut stream).await;
+            assert!(request.starts_with("POST /token "));
+            assert!(request.contains("grant_type=refresh_token"));
+            assert!(request.contains("refresh_token=refresh-old"));
+            write_json_response(
+                &mut stream,
+                "200 OK",
+                r#"{"access_token":"fresh-access","token_type":"Bearer","expires_in":3600,"refresh_token":"refresh-new"}"#,
+            )
+            .await;
+        });
+
+        let mcp_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let mcp_address = mcp_listener.local_addr().unwrap();
+        let mcp_task = tokio::spawn(async move {
+            let (mut stream, _) = mcp_listener.accept().await.unwrap();
+            let request = read_http_request(&mut stream).await;
+            assert!(request.contains("authorization: Bearer fresh-access"));
+            let body = serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "result": {
+                    "protocolVersion": "2024-11-05",
+                    "capabilities": {},
+                    "serverInfo": {"name": "oauth-fixture", "version": "1"}
+                }
+            })
+            .to_string();
+            write_json_response(&mut stream, "200 OK", &body).await;
+        });
+
+        let config_dir = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let server_url = format!("http://{mcp_address}/mcp");
+        let token_endpoint = format!("http://{token_address}/token");
+        let profile = crate::mcp_oauth_profile::McpOAuthProfile {
+            server: "docs".into(),
+            workspace: workspace.path().canonicalize().unwrap().to_string_lossy().into_owned(),
+            server_url: server_url.clone(),
+            resource: format!("http://{mcp_address}"),
+            issuer: format!("http://{token_address}/issuer"),
+            token_endpoint,
+            client_id: "picogent-test-client".into(),
+            access_token: "expired-access".into(),
+            refresh_token: Some("refresh-old".into()),
+            token_type: "Bearer".into(),
+            expires_at_unix: 0,
+            scopes: vec!["mcp:read".into()],
+        };
+        crate::mcp_oauth_profile::save(
+            config_dir.path(),
+            crate::credential_store::Backend::Config,
+            workspace.path(),
+            &profile,
+        )
+        .unwrap();
+
+        let provider = McpOAuthAuthorizationProvider::new(
+            config_dir.path().to_owned(),
+            crate::credential_store::Backend::Config,
+            "docs".into(),
+            workspace.path().to_owned(),
+            server_url.clone(),
+        );
+        let transport = HttpTransport::new_with_egress_and_authorization(
+            server_url,
+            HashMap::new(),
+            Duration::from_secs(5),
+            &[mcp_address],
+            Arc::new(FixedEgressAuthorizer { address: mcp_address }),
+            Some(Arc::new(provider)),
+        )
+        .unwrap();
+        let response = transport.request(1, "initialize", None).await.unwrap();
+        assert_eq!(response["protocolVersion"], "2024-11-05");
+
+        let recovered = crate::mcp_oauth_profile::load(
+            config_dir.path(),
+            crate::credential_store::Backend::Config,
+            "docs",
+            workspace.path(),
+            &format!("http://{mcp_address}/mcp"),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(recovered.access_token, "fresh-access");
+        assert_eq!(recovered.refresh_token.as_deref(), Some("refresh-new"));
+        token_task.await.unwrap();
+        mcp_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn expired_oauth_grant_without_refresh_token_reports_reconnect_recovery() {
+        let config_dir = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let profile = crate::mcp_oauth_profile::McpOAuthProfile {
+            server: "docs".into(),
+            workspace: workspace.path().canonicalize().unwrap().to_string_lossy().into_owned(),
+            server_url: "http://127.0.0.1:1/mcp".into(),
+            resource: "http://127.0.0.1:1".into(),
+            issuer: "http://127.0.0.1:1/issuer".into(),
+            token_endpoint: "http://127.0.0.1:1/token".into(),
+            client_id: "picogent-test-client".into(),
+            access_token: "expired-access".into(),
+            refresh_token: None,
+            token_type: "Bearer".into(),
+            expires_at_unix: 0,
+            scopes: Vec::new(),
+        };
+        crate::mcp_oauth_profile::save(
+            config_dir.path(),
+            crate::credential_store::Backend::Config,
+            workspace.path(),
+            &profile,
+        )
+        .unwrap();
+        let provider = McpOAuthAuthorizationProvider::new(
+            config_dir.path().to_owned(),
+            crate::credential_store::Backend::Config,
+            "docs".into(),
+            workspace.path().to_owned(),
+            profile.server_url.clone(),
+        );
+        let error = provider.authorization_header().await.unwrap_err();
+        assert!(error.contains("reconnect this server"), "unexpected recovery error: {error}");
     }
 }
