@@ -281,6 +281,17 @@ pub fn dispatch(args: Cli) -> Result<(), String> {
             return Ok(());
         }
         Some(cli::Commands::Extensions {
+            command: cli::ExtensionCommands::TrustKey { key_id, public_key, local },
+        }) => {
+            let store = extension_store(&args.cwd()?, *local)?;
+            extensions::trust_key(&store, key_id, public_key)?;
+            println!(
+                "trusted extension publisher key `{key_id}` in {} scope",
+                if *local { "workspace" } else { "user" }
+            );
+            return Ok(());
+        }
+        Some(cli::Commands::Extensions {
             command: cli::ExtensionCommands::Install { source, commit, local },
         }) => {
             let workspace = args.cwd()?;

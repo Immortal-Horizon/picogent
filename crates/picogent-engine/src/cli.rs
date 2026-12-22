@@ -531,6 +531,14 @@ pub enum AgentProfileMode {
 pub enum ExtensionCommands {
     /// Validate a local extension bundle without activating it
     Validate { path: PathBuf },
+    /// Trust an Ed25519 publisher key for this extension store
+    TrustKey {
+        key_id: String,
+        public_key: String,
+        /// Store this trust decision in the selected workspace
+        #[arg(long)]
+        local: bool,
+    },
     /// Install a local bundle, or a Git revision pinned by --commit
     Install {
         source: String,
@@ -1396,6 +1404,23 @@ mod tests {
             Some(Commands::Extensions {
                 command: ExtensionCommands::Validate { path }
             }) if path == std::path::Path::new("./review-kit")
+        ));
+    }
+
+    #[test]
+    fn extension_trust_key_command_parses() {
+        let cli = Cli::try_parse_from([
+            "picogent",
+            "extensions",
+            "trust-key",
+            "publisher/key",
+            "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+            "--local",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Commands::Extensions { command: ExtensionCommands::TrustKey { local: true, .. } })
         ));
     }
 

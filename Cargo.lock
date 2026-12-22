@@ -5289,6 +5289,7 @@ dependencies = [
  "picogent-sandbox-windows",
  "regex",
  "reqwest",
+ "ring",
  "serde",
  "serde-saphyr",
  "serde_json",

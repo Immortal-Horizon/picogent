@@ -5,13 +5,14 @@
 //! installer or runtime is allowed to read bundle members.
 
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt::Write as FmtWrite;
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 
 use base64::Engine;
+use sha2::Digest;
 
 pub const MANIFEST_FILE: &str = "picogent-extension.toml";
 const MAX_MANIFEST_BYTES: u64 = 64 * 1024;
@@ -24,6 +25,8 @@ const MAX_ARCHIVE_ENTRIES: usize = 1024;
 const MAX_ARCHIVE_PATH_BYTES: usize = 1024;
 const MAX_RESOURCE_SELECTION_BYTES: usize = 4096;
 const MAX_SOURCE_RECORD_BYTES: usize = 4096;
+const MAX_TRUST_FILE_BYTES: u64 = 64 * 1024;
+const TRUST_FILE: &str = ".trusted-keys.toml";
 const RESOURCE_KINDS: [&str; 4] = ["agents", "skills", "commands", "command_tools"];
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
@@ -70,7 +73,7 @@ struct StoredExtensionSource {
     source: ExtensionSource,
 }
 
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExtensionManifest {
     pub id: String,
@@ -703,6 +706,146 @@ fn extract_git_archive(archive: &[u8], root: &Path) -> Result<(), String> {
     Ok(())
 }
 
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct TrustedKeysFile {
+    version: u8,
+    #[serde(default)]
+    keys: BTreeMap<String, String>,
+}
+
+/// Adds or replaces one trusted Ed25519 publisher key for an extension store.
+pub fn trust_key(store: &Path, key_id: &str, public_key: &str) -> Result<(), String> {
+    validate_publisher_field("trusted key_id", key_id, 256, |byte| {
+        byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b':' | b'_' | b'-' | b'/')
+    })?;
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(public_key)
+        .map_err(|_| "trusted publisher key must be standard base64".to_owned())?;
+    if decoded.len() != 32 {
+        return Err("trusted Ed25519 publisher keys must decode to 32 bytes".to_owned());
+    }
+    fs::create_dir_all(store)
+        .map_err(|error| format!("cannot create extension store {}: {error}", store.display()))?;
+    let path = store.join(TRUST_FILE);
+    let mut keys = load_trusted_keys(store)?;
+    keys.insert(key_id.to_owned(), public_key.to_owned());
+    let contents = toml::to_string_pretty(&TrustedKeysFile { version: 1, keys })
+        .map_err(|error| format!("cannot encode trusted extension keys: {error}"))?;
+    let mut temporary = tempfile::NamedTempFile::new_in(store)
+        .map_err(|error| format!("cannot stage trusted extension keys: {error}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        temporary
+            .as_file()
+            .set_permissions(fs::Permissions::from_mode(0o600))
+            .map_err(|error| format!("cannot restrict trusted extension keys: {error}"))?;
+    }
+    temporary
+        .write_all(contents.as_bytes())
+        .and_then(|()| temporary.as_file().sync_all())
+        .map_err(|error| format!("cannot write trusted extension keys: {error}"))?;
+    temporary
+        .persist(path)
+        .map_err(|error| format!("cannot activate trusted extension keys: {error}"))?;
+    Ok(())
+}
+
+fn load_trusted_keys(store: &Path) -> Result<BTreeMap<String, String>, String> {
+    let path = store.join(TRUST_FILE);
+    let metadata = match fs::symlink_metadata(&path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
+        Err(error) => return Err(format!("cannot inspect trusted extension keys: {error}")),
+    };
+    if !metadata.file_type().is_file() {
+        return Err("trusted extension keys must be a regular file".to_owned());
+    }
+    let file = fs::File::open(&path)
+        .map_err(|error| format!("cannot read trusted extension keys: {error}"))?;
+    let mut contents = String::new();
+    file.take(MAX_TRUST_FILE_BYTES + 1)
+        .read_to_string(&mut contents)
+        .map_err(|error| format!("cannot read trusted extension keys: {error}"))?;
+    if contents.len() as u64 > MAX_TRUST_FILE_BYTES {
+        return Err("trusted extension keys exceed the 64 KiB limit".to_owned());
+    }
+    let file: TrustedKeysFile = toml::from_str(&contents)
+        .map_err(|error| format!("trusted extension keys are invalid: {error}"))?;
+    if file.version != 1 {
+        return Err(format!("unsupported trusted extension keys version {}", file.version));
+    }
+    for (key_id, value) in &file.keys {
+        validate_publisher_field("trusted key_id", key_id, 256, |byte| {
+            byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b':' | b'_' | b'-' | b'/')
+        })?;
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(value)
+            .map_err(|_| format!("trusted publisher key `{key_id}` is not standard base64"))?;
+        if decoded.len() != 32 {
+            return Err(format!("trusted publisher key `{key_id}` must decode to 32 bytes"));
+        }
+    }
+    Ok(file.keys)
+}
+
+fn signature_message(bundle: &ValidatedBundle) -> Result<[u8; 32], String> {
+    let mut manifest = bundle.manifest.clone();
+    manifest.signature = None;
+    let manifest = toml::to_string(&manifest)
+        .map_err(|error| format!("cannot encode extension signature manifest: {error}"))?;
+    let mut members = manifest_members(&bundle.manifest);
+    members.sort();
+    let mut digest = sha2::Sha256::new();
+    digest.update(b"picogent-extension-signature-v1\0");
+    digest.update(manifest.as_bytes());
+    for member in members {
+        digest.update(member.as_os_str().as_encoded_bytes());
+        digest.update([0]);
+        let path = bundle.root.join(&member);
+        let contents = fs::read(&path).map_err(|error| {
+            format!("cannot read extension member {}: {error}", member.display())
+        })?;
+        if contents.len() as u64 > MAX_MEMBER_BYTES {
+            return Err(format!("extension member {} exceeds the size limit", member.display()));
+        }
+        digest.update(&contents);
+        digest.update([0]);
+    }
+    Ok(digest.finalize().into())
+}
+
+fn manifest_members(manifest: &ExtensionManifest) -> Vec<PathBuf> {
+    manifest
+        .agents
+        .iter()
+        .chain(&manifest.skills)
+        .chain(&manifest.commands)
+        .chain(&manifest.command_tools)
+        .cloned()
+        .collect()
+}
+
+fn signature_status(store: &Path, bundle: &ValidatedBundle) -> Result<&'static str, String> {
+    let Some(signature) = &bundle.manifest.signature else { return Ok("unsigned") };
+    let keys = load_trusted_keys(store)?;
+    let Some(public_key) = keys.get(&signature.key_id) else { return Ok("untrusted") };
+    let public_key = base64::engine::general_purpose::STANDARD
+        .decode(public_key)
+        .map_err(|_| "trusted publisher key is invalid base64".to_owned())?;
+    let signature_bytes = base64::engine::general_purpose::STANDARD
+        .decode(&signature.value)
+        .map_err(|_| "extension signature is invalid base64".to_owned())?;
+    let message = signature_message(bundle)?;
+    ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, public_key)
+        .verify(&message, &signature_bytes)
+        .map_err(|_| {
+            format!("extension signature failed for trusted key `{}`", signature.key_id)
+        })?;
+    Ok("verified")
+}
+
 /// List valid bundles from the per-user extension store.
 pub fn list_installed(store: &Path) -> Result<Vec<InstalledExtension>, String> {
     let entries = match fs::read_dir(store) {
@@ -723,6 +866,12 @@ pub fn list_installed(store: &Path) -> Result<Vec<InstalledExtension>, String> {
         }
         let bundle = validate_directory(&entry.path()).map_err(|error| {
             format!("installed extension at {} is invalid: {error}", entry.path().display())
+        })?;
+        signature_status(store, &bundle).map_err(|error| {
+            format!(
+                "installed extension at {} failed signature verification: {error}",
+                entry.path().display()
+            )
         })?;
         if entry.file_name().to_string_lossy() != bundle.manifest.id {
             return Err(format!(
@@ -767,6 +916,7 @@ pub fn inspect_installed(store: &Path, id: &str) -> Result<String, String> {
     if !bundle.root.starts_with(&canonical_store) {
         return Err(format!("extension `{id}` resolves outside its store"));
     }
+    let signature_state = signature_status(store, &bundle)?;
 
     let mut output = String::new();
     let manifest = &bundle.manifest;
@@ -816,7 +966,7 @@ pub fn inspect_installed(store: &Path, id: &str) -> Result<String, String> {
             );
             let _ = writeln!(
                 output,
-                "signature: declared {}, key {} (unverified)",
+                "signature: declared {}, key {} ({signature_state})",
                 safe_extension_text(&signature.algorithm),
                 safe_extension_text(&signature.key_id)
             );
@@ -2020,6 +2170,7 @@ fn resolve_member(root: &Path, member: &Path) -> Result<PathBuf, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ring::signature::KeyPair;
     use std::fs;
 
     fn write_archive(path: &Path, members: &[(&str, &[u8])]) {
@@ -2078,7 +2229,7 @@ mod tests {
         let report = inspect_installed(&store, "review-kit").unwrap();
         assert!(report.contains("publisher: example.org/review"), "{report}");
         assert!(report.contains("signature: declared ed25519-sha256"), "{report}");
-        assert!(report.contains("(unverified)"), "{report}");
+        assert!(report.contains("(untrusted)"), "{report}");
     }
 
     #[test]
@@ -2111,6 +2262,59 @@ mod tests {
             let error = validate_directory(root.path()).unwrap_err();
             assert!(error.contains(expected), "{label}: {error}");
         }
+    }
+
+    #[test]
+    fn verifies_trusted_publisher_signatures_and_rejects_tampering() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("source");
+        let store = root.path().join("store");
+        fs::create_dir_all(&source).unwrap();
+        bundle(
+            &source,
+            "id = 'review-kit'\nversion = '1.0.0'\ndescription = 'Review helpers'\nagents = ['agents/reviewer.md']\n",
+        );
+
+        let signing_key =
+            ring::signature::Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new())
+                .unwrap();
+        let key_pair = ring::signature::Ed25519KeyPair::from_pkcs8(signing_key.as_ref()).unwrap();
+        let mut manifest = validate_directory(&source).unwrap().manifest;
+        manifest.publisher = Some(ExtensionPublisher {
+            id: "example.org/review".to_owned(),
+            name: Some("Example Review Team".to_owned()),
+            key_id: Some("review-key".to_owned()),
+        });
+        let unsigned_manifest = toml::to_string_pretty(&manifest).unwrap();
+        fs::write(source.join(MANIFEST_FILE), unsigned_manifest).unwrap();
+        let signature =
+            key_pair.sign(&signature_message(&validate_directory(&source).unwrap()).unwrap());
+        manifest.signature = Some(ExtensionSignature {
+            algorithm: "ed25519-sha256".to_owned(),
+            key_id: "review-key".to_owned(),
+            value: base64::engine::general_purpose::STANDARD.encode(signature.as_ref()),
+        });
+        fs::write(source.join(MANIFEST_FILE), toml::to_string_pretty(&manifest).unwrap()).unwrap();
+
+        install_local(&source, &store).unwrap();
+        let untrusted = inspect_installed(&store, "review-kit").unwrap();
+        assert!(
+            untrusted.contains("signature: declared ed25519-sha256, key review-key (untrusted)")
+        );
+
+        trust_key(
+            &store,
+            "review-key",
+            &base64::engine::general_purpose::STANDARD.encode(key_pair.public_key().as_ref()),
+        )
+        .unwrap();
+        assert_eq!(list_installed(&store).unwrap().len(), 1);
+        let verified = inspect_installed(&store, "review-kit").unwrap();
+        assert!(verified.contains("signature: declared ed25519-sha256, key review-key (verified)"));
+
+        fs::write(store.join("review-kit/agents/reviewer.md"), "tampered").unwrap();
+        let error = list_installed(&store).unwrap_err();
+        assert!(error.contains("failed signature verification"), "{error}");
     }
 
     #[test]
