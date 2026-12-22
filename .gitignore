@@ -23,3 +23,7 @@ skills-lock.json
 # Local cargo overrides, such as patching the core dependency to a sibling
 # checkout. Per-developer, never committed.
 /.cargo/
+
+# Python contract fixture bytecode.
+__pycache__/
+*.py[cod]
