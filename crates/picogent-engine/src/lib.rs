@@ -52,6 +52,7 @@ pub use picogent_sandbox_bsd::freebsd_worker;
 pub use picogent_sandbox_bsd::openbsd_worker;
 pub mod paths;
 pub mod project_init;
+pub mod prompt_layers;
 mod prompt_policy;
 pub mod runtime;
 pub mod scheduled_tasks;

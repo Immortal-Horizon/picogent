@@ -2545,6 +2545,18 @@ where
                     Err(error) => ("error", serde_json::json!({"error": error})),
                 }
             }
+            "workspace.prompt_layers" => {
+                let result = match (request.workspace.as_deref(), request.mode.as_deref()) {
+                    (Some(workspace), Some(mode)) => {
+                        workspace_prompt_layers_in_daemon(&state, workspace, mode).await
+                    }
+                    _ => Err("workspace.prompt_layers requires workspace and mode".to_string()),
+                };
+                match result {
+                    Ok(data) => ("ok", data),
+                    Err(error) => ("error", serde_json::json!({"error": error})),
+                }
+            }
             "workspace.config.activate" => {
                 let result = match (
                     request.workspace.as_deref(),
@@ -5114,6 +5126,22 @@ async fn workspace_lsp_status_in_daemon(
 ) -> Result<serde_json::Value, String> {
     let runtime = state.runtime(workspace, mode).await?;
     Ok(serde_json::json!({"servers": runtime.lsp_health(session_id).await}))
+}
+
+async fn workspace_prompt_layers_in_daemon(
+    state: &DaemonState,
+    workspace: &str,
+    mode: &str,
+) -> Result<serde_json::Value, String> {
+    let runtime = state.runtime(workspace, mode).await?;
+    let config = runtime
+        .config_walk
+        .lock()
+        .map_err(|_| "workspace config is unavailable".to_string())?
+        .structured
+        .clone();
+    let layers = crate::prompt_layers::from_config(&config)?;
+    Ok(crate::prompt_layers::view(&layers))
 }
 
 fn mcp_server_tool_status(server_names: &[String], tool_names: &[&str]) -> Vec<serde_json::Value> {
@@ -8971,6 +8999,23 @@ pub async fn workspace_config_snapshot(
             }));
     }
     serde_json::from_value(response.data).map_err(|error| error.to_string())
+}
+
+/// Returns the validated effective Picogent prompt overlays for a workspace.
+pub async fn workspace_prompt_layers(
+    workspace: &std::path::Path,
+) -> Result<serde_json::Value, String> {
+    let response = request(
+        "workspace.prompt_layers",
+        Some(&workspace.to_string_lossy()),
+        Some("terminal"),
+        None,
+        None,
+        None,
+        serde_json::Value::Null,
+    )
+    .await?;
+    successful_data(response, "workspace.prompt_layers")
 }
 
 #[cfg(any(unix, windows))]

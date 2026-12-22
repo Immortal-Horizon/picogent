@@ -580,7 +580,8 @@ impl Runtime {
             cwd.clone(),
             Arc::clone(&identity),
         )
-        .with_host_prompt_instructions(crate::prompt_policy::PICOGENT_PROMPT_INSTRUCTIONS);
+        .with_host_prompt_instructions(crate::prompt_policy::PICOGENT_PROMPT_INSTRUCTIONS)
+        .with_prompt_layers(crate::prompt_layers::from_config(&config)?);
         #[cfg(any(unix, windows))]
         let manager = {
             let workspace_fs =
@@ -928,6 +929,7 @@ impl Runtime {
     ) -> Result<ReloadReport, String> {
         let mut config = config.clone();
         crate::agent_profiles::install_defaults(&mut config, &self.identity);
+        let prompt_layers = crate::prompt_layers::from_config(&config)?;
         for server in config.mcp.values_mut() {
             if let Some(maximum) = config_walk.effective_security_policy.max_memory_bytes {
                 let configured =
@@ -1064,6 +1066,9 @@ impl Runtime {
         report.tools = after;
         self.permissions
             .set_system_tool_ceiling(config_walk.effective_security_policy.neurust_ceiling());
+        if !self.manager.reload_prompt_layers(prompt_layers) {
+            return Err("prompt overlay validation failed during reload".into());
+        }
         *self.config_walk.lock().map_err(|_| "workspace config is unavailable".to_string())? =
             config_walk;
         self.manager.reload_configuration(Arc::new(config), providers);

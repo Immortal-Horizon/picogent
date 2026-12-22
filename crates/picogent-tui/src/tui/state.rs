@@ -6038,6 +6038,7 @@ impl App {
             "/model" => self.model(runtime, tokio, argument),
             "/models" => self.models(runtime, tokio, argument),
             "/credentials" => self.credentials(argument),
+            "/prompts" => self.prompts(runtime, tokio, argument),
             "/schedule" => self.schedule(argument),
             "/extensions" => self.extensions(argument),
             "/compact" => self.compact(runtime, tokio),
@@ -9108,6 +9109,128 @@ impl App {
         });
     }
 
+    fn prompts(&mut self, runtime: &UiRuntime, tokio: &tokio::runtime::Handle, argument: &str) {
+        let fields = match shlex::split(argument) {
+            Some(fields) => fields,
+            None => {
+                self.push_row(Row::Notice {
+                    text: "usage: /prompts [show|set system <text>|set tool <id> <text>|reset system|reset tool <id>] [--local]".into(),
+                });
+                return;
+            }
+        };
+        let (local, fields) = match fields.last().map(String::as_str) {
+            Some("--local") => (true, &fields[..fields.len() - 1]),
+            _ => (false, fields.as_slice()),
+        };
+        let fields = fields.iter().map(String::as_str).collect::<Vec<_>>();
+        let area = if local {
+            crate::config_model::ConfigArea::Project
+        } else {
+            crate::config_model::ConfigArea::Global
+        };
+        match fields.as_slice() {
+            [] | ["show"] => match tokio.block_on(crate::daemon::workspace_prompt_layers(&runtime.cwd)) {
+                Ok(data) => {
+                    let system = data["system_overlay"].as_str().unwrap_or_default();
+                    let tools = data["tool_overlays"].as_object();
+                    let mut text = format!("system overlay:\n{}", prompt_display_text(system));
+                    if let Some(tools) = tools {
+                        for (tool, overlay) in tools {
+                            let overlay = overlay.as_str().unwrap_or_default();
+                            write!(
+                                text,
+                                "\n\ntool `{tool}` overlay:\n{}",
+                                prompt_display_text(overlay)
+                            )
+                            .ok();
+                        }
+                    }
+                    self.push_row(Row::Notice { text });
+                }
+                Err(error) => self.push_row(Row::Notice { text: error }),
+            },
+            ["set", "system", text] if !text.is_empty() => {
+                self.update_prompt_overlay(runtime, tokio, area, None, text)
+            }
+            ["set", "tool", tool, text] if !tool.is_empty() && !text.is_empty() => {
+                self.update_prompt_overlay(runtime, tokio, area, Some(tool), text)
+            }
+            ["reset", "system"] => self.reset_prompt_overlay(runtime, tokio, area, None),
+            ["reset", "tool", tool] if !tool.is_empty() => {
+                self.reset_prompt_overlay(runtime, tokio, area, Some(tool))
+            }
+            _ => self.push_row(Row::Notice {
+                text: "usage: /prompts [show|set system <text>|set tool <id> <text>|reset system|reset tool <id>] [--local]".into(),
+            }),
+        }
+    }
+
+    fn update_prompt_overlay(
+        &mut self,
+        runtime: &UiRuntime,
+        tokio: &tokio::runtime::Handle,
+        area: crate::config_model::ConfigArea,
+        tool: Option<&str>,
+        text: &str,
+    ) {
+        if text.len() > neurust::prompt::PromptLayers::MAX_OVERLAY_BYTES {
+            self.push_row(Row::Notice { text: "prompt overlay exceeds the 64 KiB limit".into() });
+            return;
+        }
+        let key = match crate::prompt_layers::key(tool) {
+            Ok(key) => key,
+            Err(error) => {
+                self.push_row(Row::Notice { text: error });
+                return;
+            }
+        };
+        match tokio.block_on(crate::daemon::workspace_config_set(
+            &runtime.cwd,
+            area,
+            &key,
+            serde_json::Value::String(text.to_owned()),
+        )) {
+            Ok(_) => self.push_row(Row::Notice {
+                text: format!(
+                    "saved {} prompt overlay; it applies to future turns",
+                    if tool.is_some() { "tool" } else { "system" }
+                ),
+            }),
+            Err(error) => self.push_row(Row::Notice { text: error }),
+        }
+    }
+
+    fn reset_prompt_overlay(
+        &mut self,
+        runtime: &UiRuntime,
+        tokio: &tokio::runtime::Handle,
+        area: crate::config_model::ConfigArea,
+        tool: Option<&str>,
+    ) {
+        let key = match crate::prompt_layers::key(tool) {
+            Ok(key) => key,
+            Err(error) => {
+                self.push_row(Row::Notice { text: error });
+                return;
+            }
+        };
+        match tokio.block_on(crate::daemon::workspace_config_restore(
+            &runtime.cwd,
+            area,
+            &key,
+            None,
+        )) {
+            Ok(_) => self.push_row(Row::Notice {
+                text: format!(
+                    "reset {} prompt overlay; it applies to future turns",
+                    if tool.is_some() { "tool" } else { "system" }
+                ),
+            }),
+            Err(error) => self.push_row(Row::Notice { text: error }),
+        }
+    }
+
     fn schedule(&mut self, argument: &str) {
         let action = match Self::parse_schedule_action(argument) {
             Ok(action) => action,
@@ -10745,6 +10868,15 @@ fn review_restore_input(changes: &[ReviewChange]) -> Option<serde_json::Value> {
 }
 
 const MAX_PARSED_DIAGNOSTICS: usize = 200;
+
+fn prompt_display_text(text: &str) -> String {
+    const LIMIT: usize = 4_096;
+    let mut value = text.chars().take(LIMIT).collect::<String>();
+    if text.chars().count() > LIMIT {
+        value.push_str("\n[overlay truncated]");
+    }
+    value
+}
 
 fn parse_check_diagnostics(output: &str) -> Vec<CheckDiagnostic> {
     let mut diagnostics = Vec::new();

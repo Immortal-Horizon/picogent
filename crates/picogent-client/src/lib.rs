@@ -5,7 +5,8 @@
 //! with it.
 
 pub use picogent_engine::{
-    checkpoints, coding_plan, coding_tasks, config_model, paths, security_policy, settings, theme,
+    checkpoints, coding_plan, coding_tasks, config_model, paths, prompt_layers, security_policy,
+    settings, theme,
 };
 
 mod client;
@@ -36,7 +37,7 @@ pub mod daemon {
         workspace_mcp_add_http, workspace_mcp_add_stdio, workspace_mcp_permission_revoke,
         workspace_mcp_reconnect, workspace_mcp_remove, workspace_mcp_set_enabled,
         workspace_mcp_status, workspace_mcp_status_for_session, workspace_mcp_tool_egress_set,
-        workspace_reload,
+        workspace_prompt_layers, workspace_reload,
     };
 
     #[cfg(any(unix, windows))]
