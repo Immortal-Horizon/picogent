@@ -407,6 +407,40 @@ mod tests {
         echo.await.expect("echo task completes");
     }
 
+    #[tokio::test]
+    async fn expired_grant_fence_is_rejected_before_network_access() {
+        use neurust::tool::worker::{EgressOpenRequest, PROTOCOL_VERSION, write_egress_open};
+        use tokio::io::duplex;
+
+        let task_policy = policy("127.0.0.1");
+        let execution_id = "exec_expired".to_owned();
+        let (mut worker, daemon) = duplex(4096);
+        let broker = tokio::spawn(async move {
+            serve_connection(
+                daemon,
+                ExecutionGrant {
+                    execution_id: &execution_id,
+                    fence_generation: 9,
+                    tool: "webfetch",
+                    policy: &task_policy,
+                },
+            )
+            .await
+        });
+
+        let request = EgressOpenRequest {
+            protocol: PROTOCOL_VERSION,
+            execution_id: "exec_expired".into(),
+            fence_generation: 8,
+            request_id: "open_expired".into(),
+            destination: NetworkDestination { host: "127.0.0.1".into(), port: 443 },
+        };
+        write_egress_open(&mut worker, &request).await.expect("worker writes stale grant");
+        let error =
+            broker.await.expect("broker task completes").expect_err("stale fence must be rejected");
+        assert!(error.contains("active execution fence"));
+    }
+
     #[test]
     fn rejects_url_shaped_destination_hosts() {
         for host in ["https://example.test", "user@example.test", "example.test/path"] {

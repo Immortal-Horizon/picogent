@@ -1976,6 +1976,261 @@ mod unavailable_mcp_transport_tests {
 }
 
 #[cfg(test)]
+mod mcp_integration_fixture_tests {
+    use neurust::config::McpServerConfig;
+    use neurust::mcp::McpRegistry;
+    use neurust::mcp::transport::{StdioTransport, Transport, TransportFuture};
+    use neurust::tool::NetworkDestination;
+    use serde_json::{Value, json};
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, DuplexStream};
+
+    const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
+
+    fn single_transport_factory(
+        transport: Box<dyn Transport>,
+    ) -> impl Fn(String, McpServerConfig, Duration) -> Result<TransportFuture, String> + Send + Sync
+    {
+        let transport = Arc::new(Mutex::new(Some(transport)));
+        move |_name, _config, _timeout| {
+            let transport = Arc::clone(&transport);
+            Ok(Box::pin(async move {
+                transport
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .take()
+                    .ok_or_else(|| "stdio fixture transport was requested twice".to_owned())
+            }))
+        }
+    }
+
+    async fn serve_stdio_fixture(server: DuplexStream) {
+        let (reader, mut writer) = tokio::io::split(server);
+        let mut lines = BufReader::new(reader).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            let Ok(request) = serde_json::from_str::<Value>(&line) else { continue };
+            let Some(id) = request.get("id").cloned() else { continue };
+            let result = match request.get("method").and_then(Value::as_str).unwrap_or_default() {
+                "initialize" => json!({
+                    "protocolVersion": MCP_PROTOCOL_VERSION,
+                    "capabilities": {"resources": {}, "prompts": {}},
+                }),
+                "tools/list" => json!({
+                    "tools": [{
+                        "name": "search",
+                        "description": "Search the local fixture",
+                        "inputSchema": {"type": "object"},
+                    }],
+                }),
+                "resources/list" => json!({"resources": [{"uri": "fixture://notes"}]}),
+                "prompts/list" => json!({"prompts": [{"name": "summarize"}]}),
+                "resources/read" => {
+                    json!({"contents": [{"uri": "fixture://notes", "text": "stdio"}]})
+                }
+                "prompts/get" => {
+                    json!({"messages": [{"role": "user", "content": {"type": "text", "text": "summarize"}}]})
+                }
+                "tools/call" => json!({"content": [{"type": "text", "text": "fixture result"}]}),
+                _ => json!({}),
+            };
+            let response = json!({"jsonrpc": "2.0", "id": id, "result": result});
+            if writer.write_all(format!("{response}\n").as_bytes()).await.is_err() {
+                break;
+            }
+        }
+    }
+
+    async fn read_http_request(stream: &mut tokio::net::TcpStream) -> Option<Value> {
+        let mut bytes = Vec::new();
+        let mut chunk = [0_u8; 2048];
+        let body_start = loop {
+            let read = stream.read(&mut chunk).await.ok()?;
+            if read == 0 {
+                return None;
+            }
+            bytes.extend_from_slice(&chunk[..read]);
+            if let Some(position) = bytes.windows(4).position(|window| window == b"\r\n\r\n") {
+                break position + 4;
+            }
+            if bytes.len() > 64 * 1024 {
+                return None;
+            }
+        };
+        let headers = String::from_utf8_lossy(&bytes[..body_start]);
+        let content_length = headers.lines().find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.eq_ignore_ascii_case("content-length")
+                .then(|| value.trim().parse::<usize>().ok())
+                .flatten()
+        })?;
+        while bytes.len() < body_start + content_length {
+            let read = stream.read(&mut chunk).await.ok()?;
+            if read == 0 {
+                return None;
+            }
+            bytes.extend_from_slice(&chunk[..read]);
+        }
+        serde_json::from_slice(&bytes[body_start..body_start + content_length]).ok()
+    }
+
+    async fn serve_http_fixture(listener: tokio::net::TcpListener, fail_first: bool) {
+        let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else { break };
+            let attempts = Arc::clone(&attempts);
+            tokio::spawn(async move {
+                let Some(request) = read_http_request(&mut stream).await else { return };
+                let attempt = attempts.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                if fail_first && attempt == 0 {
+                    let body = "fixture unavailable";
+                    let _ = stream
+                        .write_all(format!("HTTP/1.1 503 Service Unavailable\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len()).as_bytes())
+                        .await;
+                    return;
+                }
+                let id = request.get("id").cloned().unwrap_or(Value::Null);
+                let result = match request.get("method").and_then(Value::as_str).unwrap_or_default()
+                {
+                    "initialize" => {
+                        json!({"protocolVersion": MCP_PROTOCOL_VERSION, "capabilities": {"resources": {}, "prompts": {}}})
+                    }
+                    "tools/list" => {
+                        json!({"tools": [{"name": "search", "description": "Search the HTTP fixture", "inputSchema": {"type": "object"}}]})
+                    }
+                    "resources/list" => json!({"resources": [{"uri": "fixture://remote"}]}),
+                    "prompts/list" => json!({"prompts": [{"name": "summarize"}]}),
+                    _ => json!({}),
+                };
+                let body = json!({"jsonrpc": "2.0", "id": id, "result": result}).to_string();
+                let _ = stream
+                    .write_all(format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\nmcp-session-id: fixture-session\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len()).as_bytes())
+                    .await;
+            });
+        }
+    }
+
+    #[tokio::test]
+    async fn local_stdio_fixture_discovers_tools_resources_and_prompts() {
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        let fixture = tokio::spawn(serve_stdio_fixture(server));
+        let (reader, writer) = tokio::io::split(client);
+        let transport =
+            StdioTransport::from_streams(reader, writer, "local-stdio-fixture".to_owned());
+        let config = HashMap::from([(
+            "local".to_owned(),
+            McpServerConfig {
+                enabled: Some(true),
+                command: Some(vec!["fixture".to_owned()]),
+                ..Default::default()
+            },
+        )]);
+
+        let registry = McpRegistry::connect_all_with_transport_factory(
+            &config,
+            &neurust::Identity::anonymous(),
+            single_transport_factory(Box::new(transport)),
+        )
+        .await;
+
+        assert_eq!(registry.server_count(), 1);
+        assert!(registry.failures().is_empty());
+        let names = registry.tools().iter().map(|tool| tool.name()).collect::<Vec<_>>();
+        assert!(names.contains(&"mcp__local__search"));
+        assert!(names.contains(&"mcp__local__resources_list"));
+        assert!(names.contains(&"mcp__local__prompts_list"));
+        registry.shutdown().await;
+        fixture.abort();
+    }
+
+    #[tokio::test]
+    async fn remote_http_fixture_reports_failure_then_recovers_on_reconnect() {
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("HTTP fixture binds");
+        let address = listener.local_addr().expect("HTTP fixture address");
+        let fixture = tokio::spawn(serve_http_fixture(listener, true));
+        let config = HashMap::from([(
+            "remote".to_owned(),
+            McpServerConfig {
+                enabled: Some(true),
+                server_url: Some(format!("http://{}/mcp", address)),
+                tool_egress: HashMap::from([(
+                    "search".to_owned(),
+                    vec![NetworkDestination { host: "127.0.0.1".to_owned(), port: address.port() }],
+                )]),
+                ..Default::default()
+            },
+        )]);
+
+        let failed = McpRegistry::connect_all(&config, &neurust::Identity::anonymous()).await;
+        assert_eq!(failed.server_count(), 0);
+        assert_eq!(failed.failures().len(), 1);
+        assert!(failed.failures()[0].reason.contains("HTTP 503"));
+
+        let recovered = McpRegistry::connect_all(&config, &neurust::Identity::anonymous()).await;
+        assert_eq!(recovered.server_count(), 1);
+        assert!(recovered.failures().is_empty());
+        assert!(recovered.tools().iter().any(|tool| tool.name() == "mcp__remote__search"));
+        recovered.shutdown().await;
+        fixture.abort();
+    }
+
+    #[tokio::test]
+    async fn a_failed_server_does_not_hide_a_healthy_fixture_server() {
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        let fixture = tokio::spawn(serve_stdio_fixture(server));
+        let (reader, writer) = tokio::io::split(client);
+        let transport = StdioTransport::from_streams(reader, writer, "healthy-fixture".to_owned());
+        let healthy = Arc::new(Mutex::new(Some(Box::new(transport) as Box<dyn Transport>)));
+        let config = HashMap::from([
+            (
+                "healthy".to_owned(),
+                McpServerConfig {
+                    enabled: Some(true),
+                    command: Some(vec!["fixture".to_owned()]),
+                    ..Default::default()
+                },
+            ),
+            (
+                "broken".to_owned(),
+                McpServerConfig {
+                    enabled: Some(true),
+                    command: Some(vec!["broken".to_owned()]),
+                    ..Default::default()
+                },
+            ),
+        ]);
+        let registry = McpRegistry::connect_all_with_transport_factory(
+            &config,
+            &neurust::Identity::anonymous(),
+            move |name, _config, _timeout| {
+                if name == "broken" {
+                    return Err("fixture process failed to start".to_owned());
+                }
+                let healthy = Arc::clone(&healthy);
+                Ok(Box::pin(async move {
+                    healthy
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .take()
+                        .ok_or_else(|| "healthy fixture requested twice".to_owned())
+                }))
+            },
+        )
+        .await;
+
+        assert_eq!(registry.server_count(), 1);
+        assert_eq!(registry.failures().len(), 1);
+        assert_eq!(registry.failures()[0].server, "broken");
+        assert!(registry.tools().iter().any(|tool| tool.name() == "mcp__healthy__search"));
+        registry.shutdown().await;
+        fixture.abort();
+    }
+}
+
+#[cfg(test)]
 mod mcp_bootstrap_policy_tests {
     use super::mcp_bootstrap_policy;
 
