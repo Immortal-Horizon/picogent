@@ -2136,6 +2136,10 @@ pub fn palette_entries() -> Vec<(&'static str, &'static str)> {
         ("/export", "write the current session transcript as Markdown or JSON"),
         ("/share", "write a redacted local HTML share artifact; use json for JSON"),
         ("/copy", "copy the latest assistant response to the system clipboard"),
+        (
+            "/voice",
+            "show or change dictation/full voice mode; use the CLI for --verify diagnostics",
+        ),
         ("/shell-egress", "view or set this session's interactive shell host:port allowlist"),
         ("/sandbox-mode", "view or set this session's sandbox mode per capability"),
         ("/policy", "show the session capability, network, and daemon policy summary"),
