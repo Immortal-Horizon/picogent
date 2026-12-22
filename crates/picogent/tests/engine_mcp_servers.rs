@@ -9,10 +9,19 @@ use neurust::config::McpServerConfig;
 use neurust::mcp::McpRegistry;
 use neurust::mcp::transport::{StdioTransport, Transport};
 use neurust::tool::ToolContext;
+#[cfg(target_os = "linux")]
+use neurust::tool::worker::{
+    McpCallScope, McpServerSpec, McpWorkerOutcome, McpWorkerRequest, PROTOCOL_VERSION,
+    read_mcp_response, write_mcp_request,
+};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::Duration;
+#[cfg(target_os = "linux")]
+use tokio::io::AsyncWriteExt;
+#[cfg(target_os = "linux")]
+use tokio::process::Command;
 
 /// Re-executes this test binary as an MCP server.
 ///
@@ -221,6 +230,98 @@ async fn a_server_that_exits_is_reported_not_hung() {
         .await
         .expect_err("a dead server must not look like a successful handshake");
     assert!(!err.is_empty());
+}
+
+/// The daemon launches Picogent's `__mcp_worker` entrypoint in the sandbox.
+/// This fixture exercises that worker entrypoint with a real external MCP child,
+/// rather than an in-memory transport or a mock backend. The child remains
+/// attached to the worker across calls, which is the lifecycle required by a
+/// persistent MCP server lease.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn sandbox_worker_launches_and_reuses_an_external_mcp_child() {
+    let transcript_dir = tempfile::tempdir().expect("fixture transcript directory");
+    let transcript = transcript_dir.path().join("worker-transcript.jsonl");
+    let worker_executable = std::path::PathBuf::from(env!("CARGO_BIN_EXE_picogent"));
+    let mut child = Command::new(&worker_executable)
+        .arg("__mcp_worker")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("Picogent MCP worker should start");
+    let mut stdin = child.stdin.take().expect("worker stdin");
+    let mut stdout = child.stdout.take().expect("worker stdout");
+
+    let server = McpServerSpec {
+        server_id: "fixture".to_owned(),
+        command: fixture_command(),
+        cwd: None,
+        environment: HashMap::from([(
+            "PICOGENT_MCP_FIXTURE_TRANSCRIPT".to_owned(),
+            transcript.to_string_lossy().into_owned(),
+        )]),
+        workspace: neurust::tool::worker::WorkspaceAccess::None,
+        memory_bytes: 64 * 1024 * 1024,
+        process_count: 4,
+        timeout_ms: 10_000,
+    };
+    let make_request = |request_id: u64, method: &str| McpWorkerRequest {
+        protocol: PROTOCOL_VERSION,
+        request_id,
+        method: method.to_owned(),
+        params: Some(json!({})),
+        server: server.clone(),
+        call: McpCallScope {
+            session_id: "session-1".to_owned(),
+            execution_id: format!("execution-{request_id}"),
+            fence_generation: request_id,
+            call_id: format!("call-{request_id}"),
+            tool: "mcp__fixture__tools_list".to_owned(),
+            egress: Vec::new(),
+            timeout_ms: 5_000,
+            output_bytes: 64 * 1024,
+        },
+    };
+
+    let initialize = make_request(1, "initialize");
+    write_mcp_request(&mut stdin, &initialize).await.expect("write initialize request");
+    let initialized =
+        tokio::time::timeout(Duration::from_secs(10), read_mcp_response(&mut stdout, &initialize))
+            .await
+            .expect("initialize response timeout")
+            .expect("initialize response");
+    match initialized.outcome {
+        McpWorkerOutcome::Completed { result } => {
+            assert_eq!(result["protocolVersion"], "2024-11-05");
+        }
+        McpWorkerOutcome::Failed { message } => panic!("worker failed initialize: {message}"),
+    }
+
+    let tools = make_request(2, "tools/list");
+    write_mcp_request(&mut stdin, &tools).await.expect("write tools/list request");
+    let listed =
+        tokio::time::timeout(Duration::from_secs(10), read_mcp_response(&mut stdout, &tools))
+            .await
+            .expect("tools/list response timeout")
+            .expect("tools/list response");
+    match listed.outcome {
+        McpWorkerOutcome::Completed { result } => {
+            assert_eq!(result["tools"][0]["name"], "echo");
+        }
+        McpWorkerOutcome::Failed { message } => panic!("worker failed tools/list: {message}"),
+    }
+
+    stdin.shutdown().await.expect("close worker stdin");
+    let status = tokio::time::timeout(Duration::from_secs(10), child.wait())
+        .await
+        .expect("worker shutdown timeout")
+        .expect("worker status");
+    assert!(status.success(), "worker exited unsuccessfully: {status}");
+    let transcript = std::fs::read_to_string(transcript).expect("fixture transcript");
+    assert!(transcript.contains(r#""method":"initialize""#));
+    assert!(transcript.contains(r#""method":"tools/list""#));
 }
 
 /// A command that does not exist must fail at spawn with a message that says
