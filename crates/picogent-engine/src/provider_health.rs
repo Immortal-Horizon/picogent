@@ -43,7 +43,7 @@ pub async fn report(config: &Config) -> Value {
                 "id": id,
                 "api": provider.api,
                 "enabled": !provider.disabled,
-                "base_url": base_url,
+                "base_url": base_url.map(safe_endpoint_origin),
                 "credential_present": credential_present,
                 "endpoint": endpoint,
             });
@@ -95,6 +95,14 @@ fn validate_endpoint(value: &str) -> &'static str {
     }
 }
 
+fn safe_endpoint_origin(value: &str) -> String {
+    let Ok(url) = Url::parse(value) else { return "[invalid endpoint]".into() };
+    if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
+        return "[invalid endpoint]".into();
+    }
+    url.origin().ascii_serialization()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -123,12 +131,32 @@ mod tests {
             },
         );
         let value = report(&config).await;
-        let local = &value["providers"][0];
+        let providers = value["providers"].as_array().unwrap();
+        let local = providers.iter().find(|entry| entry["id"] == "local").unwrap();
+        let remote = providers.iter().find(|entry| entry["id"] == "remote").unwrap();
         assert_eq!(local["endpoint"], "loopback");
         assert_eq!(local["credential_present"], true);
         assert!(!value.to_string().contains("secret-value"));
-        assert_eq!(value["providers"][1]["endpoint"], "remote");
-        assert_eq!(value["providers"][1]["status"], "warning");
+        assert_eq!(remote["endpoint"], "remote");
+        assert_eq!(remote["status"], "warning");
+    }
+
+    #[tokio::test]
+    async fn report_redacts_credentials_embedded_in_provider_urls() {
+        let mut config = Config::default();
+        config.provider.insert(
+            "unsafe-url".into(),
+            ProviderConfig {
+                base_url: Some("https://alice:password@example.test/v1?token=query-secret".into()),
+                ..Default::default()
+            },
+        );
+        let value = report(&config).await;
+        assert_eq!(value["providers"][0]["base_url"], "https://example.test");
+        let serialized = value.to_string();
+        assert!(!serialized.contains("alice"));
+        assert!(!serialized.contains("password"));
+        assert!(!serialized.contains("query-secret"));
     }
 
     #[test]
