@@ -774,9 +774,9 @@ mod usage_format_tests {
 mod review_tests {
     use super::{
         MAX_PARSED_DIAGNOSTICS, MAX_REVIEW_TOOL_DETAIL_CHARS, ReviewChange, ReviewOverlay, Row,
-        bounded_tool_detail, collect_review_turns, parse_check_diagnostics, review_restore_input,
-        review_restore_scope, review_rows_from_transcript, tool_detail_with_attestation,
-        tool_review_changes,
+        bounded_tool_detail, collect_review_turns, parse_check_diagnostics, parse_check_request,
+        review_restore_input, review_restore_scope, review_rows_from_transcript,
+        tool_detail_with_attestation, tool_review_changes,
     };
     fn changed(path: &str, before: &str, after: &str, failed: bool) -> Row {
         Row::Tool {
@@ -1076,6 +1076,16 @@ mod review_tests {
         assert_eq!(parsed[0].path.as_deref(), Some("src/lib.rs"));
         assert_eq!(parsed[0].line, Some(5));
         assert_eq!(parsed[0].column, Some(4));
+    }
+
+    #[test]
+    fn check_request_supports_severity_and_file_filters_without_rewriting_commands() {
+        let (command, severity, file) =
+            parse_check_request("--severity warning --file src/lib.rs cargo test -- --nocapture")
+                .expect("parse check request");
+        assert_eq!(command, "cargo test -- --nocapture");
+        assert_eq!(severity, Some(super::DiagnosticSeverity::Warning));
+        assert_eq!(file.as_deref(), Some("src/lib.rs"));
     }
 }
 
@@ -1994,6 +2004,8 @@ impl TerminalCommandRequest {
 pub struct CheckResult {
     pub command: String,
     pub session_id: String,
+    severity_filter: Option<DiagnosticSeverity>,
+    file_filter: Option<String>,
     pub result: Result<crate::daemon::CheckOutput, String>,
 }
 
@@ -3587,7 +3599,12 @@ impl App {
                         if output.truncated { " · output truncated" } else { "" },
                     ),
                 });
-                for diagnostic in diagnostics {
+                for diagnostic in diagnostics.into_iter().filter(|diagnostic| {
+                    result.severity_filter.is_none_or(|severity| diagnostic.severity == severity)
+                        && result.file_filter.as_deref().is_none_or(|path| {
+                            diagnostic.path.as_deref().is_some_and(|actual| actual == path)
+                        })
+                }) {
                     self.push_row(Row::Notice { text: format_diagnostic(&diagnostic) });
                 }
                 self.set_status(format!("check {status}"));
@@ -3809,9 +3826,18 @@ impl App {
     }
 
     fn start_check(&mut self, runtime: &UiRuntime, tokio: &tokio::runtime::Handle, command: &str) {
-        let command = command.trim();
+        let (command, severity_filter, file_filter) = match parse_check_request(command) {
+            Ok(request) => request,
+            Err(error) => {
+                self.push_row(Row::Notice { text: error });
+                return;
+            }
+        };
         if command.is_empty() {
-            self.push_row(Row::Notice { text: "usage: /check <command>".into() });
+            self.push_row(Row::Notice {
+                text: "usage: /check [--severity error|warning|note] [--file path] <command>"
+                    .into(),
+            });
             return;
         }
         if self.pending_check {
@@ -3848,7 +3874,13 @@ impl App {
         tokio.spawn(async move {
             let result =
                 crate::daemon::run_check(&workspace, "terminal", &session_id, &command).await;
-            let _ = sender.send(CheckResult { command, session_id, result });
+            let _ = sender.send(CheckResult {
+                command,
+                session_id,
+                severity_filter,
+                file_filter,
+                result,
+            });
         });
     }
 
@@ -11624,6 +11656,54 @@ fn review_restore_input(changes: &[ReviewChange]) -> Option<serde_json::Value> {
 }
 
 const MAX_PARSED_DIAGNOSTICS: usize = 200;
+
+fn parse_check_request(
+    input: &str,
+) -> Result<(String, Option<DiagnosticSeverity>, Option<String>), String> {
+    let tokens = shlex::split(input.trim())
+        .ok_or_else(|| "check command contains an unterminated quote".to_owned())?;
+    let mut command = Vec::new();
+    let mut severity = None;
+    let mut file = None;
+    let mut options = true;
+    let mut index = 0;
+    while index < tokens.len() {
+        let token = &tokens[index];
+        if options && token == "--" {
+            options = false;
+            command.push(token.as_str());
+            index += 1;
+            continue;
+        }
+        if options && token == "--severity" {
+            let value = tokens
+                .get(index + 1)
+                .ok_or_else(|| "--severity requires one of error, warning, or note".to_owned())?;
+            severity = Some(match value.as_str() {
+                "error" => DiagnosticSeverity::Error,
+                "warning" | "warn" => DiagnosticSeverity::Warning,
+                "note" | "info" => DiagnosticSeverity::Note,
+                _ => return Err("--severity requires error, warning, or note".to_owned()),
+            });
+            index += 2;
+            continue;
+        }
+        if options && token == "--file" {
+            let value = tokens
+                .get(index + 1)
+                .filter(|value| !value.is_empty())
+                .ok_or_else(|| "--file requires a workspace-relative path".to_owned())?;
+            file = Some(value.clone());
+            index += 2;
+            continue;
+        }
+        command.push(token.as_str());
+        index += 1;
+    }
+    let command =
+        shlex::try_join(command).map_err(|_| "could not encode check command".to_owned())?;
+    Ok((command, severity, file))
+}
 
 fn prompt_display_text(text: &str) -> String {
     const LIMIT: usize = 4_096;

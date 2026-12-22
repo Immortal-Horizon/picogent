@@ -1755,6 +1755,20 @@ mod tests {
     }
 
     #[test]
+    fn explicit_file_reference_overrides_context_ignore_selection() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        std::fs::write(workspace.path().join(".picogentignore"), "private.txt\n").unwrap();
+        std::fs::write(workspace.path().join("private.txt"), "explicitly requested\n").unwrap();
+
+        let report = workspace_context_report(workspace.path()).expect("context report");
+        assert!(!report.visible_files.iter().any(|path| path == "private.txt"));
+        let (attachments, names) =
+            resolve_mentions("Read @{private.txt}", workspace.path(), &[]).expect("explicit read");
+        assert_eq!(names, ["private.txt"]);
+        assert_eq!(attachments[0].data, "explicitly requested\n");
+    }
+
+    #[test]
     fn preview_shows_text_and_image_metadata_without_image_payload() {
         let attachments = vec![
             Attachment {
