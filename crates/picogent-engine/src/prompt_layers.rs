@@ -41,12 +41,9 @@ pub fn from_config(config: &neurust::config::Config) -> Result<PromptLayers, Str
         for (tool, text) in tools {
             if tool.trim().is_empty()
                 || tool.len() > 128
-                || !tool.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"_-.:".contains(&byte))
+                || !tool.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"_-".contains(&byte))
             {
-                return Err(
-                    "prompt tool IDs must contain only letters, digits, '_', '-', '.', or ':'"
-                        .into(),
-                );
+                return Err("prompt tool IDs must contain only letters, digits, '_' or '-'".into());
             }
             tool_overlays.insert(tool.clone(), toml_string(text)?);
         }
@@ -77,13 +74,11 @@ pub fn key(tool: Option<&str>) -> Result<String, String> {
                 && tool.len() <= 128
                 && tool
                     .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || b"_-.:".contains(&byte)) =>
+                    .all(|byte| byte.is_ascii_alphanumeric() || b"_-".contains(&byte)) =>
         {
             Ok(format!("extensions.{HOST_KEY}.{PROMPTS_KEY}.{TOOLS_KEY}.{tool}"))
         }
-        Some(_) => {
-            Err("tool prompt IDs must contain only letters, digits, '_', '-', '.', or ':'".into())
-        }
+        Some(_) => Err("tool prompt IDs must contain only letters, digits, '_' or '-'".into()),
     }
 }
 
