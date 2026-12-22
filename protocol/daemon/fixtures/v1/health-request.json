@@ -1,0 +1,12 @@
+{
+  "protocol": 1,
+  "operation": "health",
+  "workspace": null,
+  "mode": null,
+  "limit": null,
+  "session": null,
+  "after": null,
+  "data": null,
+  "client_config": null,
+  "client_configs": []
+}

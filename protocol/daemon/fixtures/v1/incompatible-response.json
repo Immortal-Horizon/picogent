@@ -1,0 +1,11 @@
+{
+  "protocol": 1,
+  "status": "incompatible",
+  "version": "2.0.0",
+  "pid": 1234,
+  "data": {
+    "requested_protocol": 2,
+    "supported_protocols": [1],
+    "error": "daemon protocol 2 is unsupported; this daemon supports protocol 1"
+  }
+}

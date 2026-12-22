@@ -2339,7 +2339,7 @@ where
     }
     let stopping = compatible && can_shutdown && request.operation == "shutdown";
     let (status, data) = if !compatible {
-        ("incompatible", serde_json::Value::Null)
+        ("incompatible", incompatible_protocol_data(request.protocol))
     } else {
         match request.operation.as_str() {
             "health" => (
@@ -3690,6 +3690,16 @@ where
         let _ = shutdown.send(true);
     }
     Ok(())
+}
+
+fn incompatible_protocol_data(requested: u16) -> serde_json::Value {
+    serde_json::json!({
+        "requested_protocol": requested,
+        "supported_protocols": [PROTOCOL_VERSION],
+        "error": format!(
+            "daemon protocol {requested} is unsupported; this daemon supports protocol {PROTOCOL_VERSION}"
+        ),
+    })
 }
 
 fn verify_broker_principal(owner_uid: Option<u32>, peer_uid: Option<u32>) -> Result<(), String> {
@@ -6131,6 +6141,27 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn incompatible_protocol_response_advertises_supported_versions() {
+        let data = incompatible_protocol_data(2);
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../protocol/daemon/fixtures/v1/incompatible-response.json"
+        ))
+        .expect("versioned incompatibility fixture");
+
+        assert_eq!(data["requested_protocol"], 2);
+        assert_eq!(data["supported_protocols"], serde_json::json!([PROTOCOL_VERSION]));
+        assert_eq!(fixture["protocol"], PROTOCOL_VERSION);
+        assert_eq!(fixture["status"], "incompatible");
+        assert_eq!(fixture["data"], data);
+        assert_eq!(
+            data["error"],
+            format!(
+                "daemon protocol 2 is unsupported; this daemon supports protocol {PROTOCOL_VERSION}"
+            )
+        );
+    }
 
     #[test]
     fn delegation_status_uses_live_state_and_latest_execution_event() {

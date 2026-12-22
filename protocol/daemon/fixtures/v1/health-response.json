@@ -1,0 +1,11 @@
+{
+  "protocol": 1,
+  "status": "ok",
+  "version": "2.0.0",
+  "pid": 1234,
+  "data": {
+    "system_service": false,
+    "worker_sandbox_available": true,
+    "worker_sandbox_warning": null
+  }
+}
