@@ -32,6 +32,7 @@ pub mod credential_broker;
 // Windows atomic config replacement uses the documented OS ABI.
 #[allow(unsafe_code)]
 pub mod config_model;
+pub mod context_bundle;
 pub mod credential_store;
 pub mod extensions;
 // Native IPC/process setup is audited here; tests also follow the daemon wire layout.
