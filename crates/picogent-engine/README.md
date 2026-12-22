@@ -116,6 +116,7 @@ to that directory and point to Markdown agents, skills, and commands, or TOML
 command-tool declarations:
 
 ```toml
+schema_version = 1
 id = "review-kit"
 version = "1.0.0"
 description = "Code review helpers"
@@ -127,7 +128,11 @@ command_tools = ["tools/issue_lookup.toml"]
 
 Validation rejects unknown manifest keys, paths that escape the bundle,
 symlinked members, repeated member paths, unsupported file types, and bundles
-over the current size limits. Validation does not install the bundle or make
+over the current size limits. The manifest schema version is independent of
+the bundle version; omitted versions are treated as schema version 1 for
+backward compatibility, and unsupported schema versions are rejected before
+installation or activation. Activation also rejects materialized asset-name
+collisions before the snapshot is accepted. Validation does not install the bundle or make
 its resources active. It checks command-tool TOML syntax and member types; the
 runtime still applies its normal tool schema and executable checks when those
 tools are activated. Install refuses to overwrite an existing extension ID;

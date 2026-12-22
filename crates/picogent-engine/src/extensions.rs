@@ -15,6 +15,7 @@ use base64::Engine;
 use sha2::Digest;
 
 pub const MANIFEST_FILE: &str = "picogent-extension.toml";
+pub const CURRENT_MANIFEST_SCHEMA_VERSION: u32 = 1;
 const MAX_MANIFEST_BYTES: u64 = 64 * 1024;
 const MAX_MEMBERS: usize = 256;
 const MAX_HOOKS: usize = 32;
@@ -76,11 +77,15 @@ struct StoredExtensionSource {
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExtensionManifest {
+    /// Version of the extension manifest format, independent of bundle version.
+    /// Omitted by legacy bundles and interpreted as schema version 1.
+    #[serde(default = "default_manifest_schema_version")]
+    pub schema_version: u32,
     pub id: String,
     pub version: String,
     pub description: String,
     /// Optional publisher identity. Its presence does not imply signature
-    /// verification; it is provenance metadata for future trust policies.
+    /// verification; trust is established only by a verified trusted key.
     #[serde(default)]
     pub publisher: Option<ExtensionPublisher>,
     /// Optional detached signature metadata. Unsigned bundles remain valid.
@@ -114,9 +119,12 @@ pub struct ExtensionPublisher {
 pub struct ExtensionSignature {
     pub algorithm: String,
     pub key_id: String,
-    /// Base64-encoded detached signature bytes. Verification is deliberately
-    /// deferred until a trusted key registry exists.
+    /// Base64-encoded detached Ed25519 signature bytes over the bundle digest.
     pub value: String,
+}
+
+fn default_manifest_schema_version() -> u32 {
+    CURRENT_MANIFEST_SCHEMA_VERSION
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -1663,6 +1671,12 @@ pub fn validate_directory(path: &Path) -> Result<ValidatedBundle, String> {
         .map_err(|error| format!("cannot read {}: {error}", manifest_path.display()))?;
     let manifest: ExtensionManifest = toml::from_str(&manifest_text)
         .map_err(|error| format!("invalid {}: {error}", manifest_path.display()))?;
+    if manifest.schema_version != CURRENT_MANIFEST_SCHEMA_VERSION {
+        return Err(format!(
+            "unsupported extension manifest schema_version {}; this Picogent build supports schema version {}",
+            manifest.schema_version, CURRENT_MANIFEST_SCHEMA_VERSION
+        ));
+    }
     validate_id(&manifest.id)?;
     if manifest.version.is_empty() || manifest.version.len() > 64 || manifest.version.contains('\0')
     {
@@ -2203,8 +2217,30 @@ mod tests {
 
         let result = validate_directory(root.path()).unwrap();
         assert_eq!(result.manifest.id, "review-kit");
+        assert_eq!(result.manifest.schema_version, CURRENT_MANIFEST_SCHEMA_VERSION);
         assert_eq!(result.member_count, 1);
         assert!(result.total_bytes > 0);
+    }
+
+    #[test]
+    fn rejects_incompatible_manifest_schema_before_install() {
+        let current = tempfile::tempdir().unwrap();
+        bundle(
+            current.path(),
+            "schema_version = 1\nid = 'review-kit'\nversion = '1.0.0'\ndescription = 'Review helpers'\nagents = ['agents/reviewer.md']\n",
+        );
+        assert_eq!(
+            validate_directory(current.path()).unwrap().manifest.schema_version,
+            CURRENT_MANIFEST_SCHEMA_VERSION
+        );
+
+        let source = tempfile::tempdir().unwrap();
+        bundle(
+            source.path(),
+            "schema_version = 2\nid = 'review-kit'\nversion = '1.0.0'\ndescription = 'Review helpers'\nagents = ['agents/reviewer.md']\n",
+        );
+        let error = install_local(source.path(), &source.path().join("store")).unwrap_err();
+        assert!(error.contains("unsupported extension manifest schema_version 2"), "{error}");
     }
 
     #[test]
