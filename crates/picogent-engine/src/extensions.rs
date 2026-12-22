@@ -11,6 +11,8 @@ use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 
+use base64::Engine;
+
 pub const MANIFEST_FILE: &str = "picogent-extension.toml";
 const MAX_MANIFEST_BYTES: u64 = 64 * 1024;
 const MAX_MEMBERS: usize = 256;
@@ -74,6 +76,13 @@ pub struct ExtensionManifest {
     pub id: String,
     pub version: String,
     pub description: String,
+    /// Optional publisher identity. Its presence does not imply signature
+    /// verification; it is provenance metadata for future trust policies.
+    #[serde(default)]
+    pub publisher: Option<ExtensionPublisher>,
+    /// Optional detached signature metadata. Unsigned bundles remain valid.
+    #[serde(default)]
+    pub signature: Option<ExtensionSignature>,
     #[serde(default)]
     pub agents: Vec<PathBuf>,
     #[serde(default)]
@@ -85,6 +94,26 @@ pub struct ExtensionManifest {
     /// Event bindings that invoke one of this bundle's command tools.
     #[serde(default)]
     pub hooks: Vec<ExtensionHook>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExtensionPublisher {
+    pub id: String,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub key_id: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExtensionSignature {
+    pub algorithm: String,
+    pub key_id: String,
+    /// Base64-encoded detached signature bytes. Verification is deliberately
+    /// deferred until a trusted key registry exists.
+    pub value: String,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -762,6 +791,40 @@ pub fn inspect_installed(store: &Path, id: &str) -> Result<String, String> {
         );
     }
     let _ = writeln!(output, "{}", safe_extension_text(&manifest.description));
+    match (&manifest.publisher, &manifest.signature) {
+        (None, None) => {
+            let _ = writeln!(output, "publisher: unsigned local metadata");
+        }
+        (Some(publisher), None) => {
+            let _ = writeln!(
+                output,
+                "publisher: {}{} (signature not declared)",
+                safe_extension_text(&publisher.id),
+                publisher.name.as_deref().map_or(String::new(), |name| {
+                    format!(" — {}", safe_extension_text(name))
+                })
+            );
+        }
+        (Some(publisher), Some(signature)) => {
+            let _ = writeln!(
+                output,
+                "publisher: {}{}",
+                safe_extension_text(&publisher.id),
+                publisher.name.as_deref().map_or(String::new(), |name| {
+                    format!(" — {}", safe_extension_text(name))
+                })
+            );
+            let _ = writeln!(
+                output,
+                "signature: declared {}, key {} (unverified)",
+                safe_extension_text(&signature.algorithm),
+                safe_extension_text(&signature.key_id)
+            );
+        }
+        (None, Some(_)) => {
+            unreachable!("manifest validation rejects signatures without publishers")
+        }
+    }
     let _ = writeln!(output, "Enabled resources: {resources}");
     let _ = writeln!(output, "\nDeclared resources:");
     for (kind, paths) in [
@@ -1458,6 +1521,7 @@ pub fn validate_directory(path: &Path) -> Result<ValidatedBundle, String> {
     if manifest.description.trim().is_empty() || manifest.description.len() > 2048 {
         return Err("extension description must contain 1–2048 bytes".to_owned());
     }
+    validate_publisher_signature(&manifest)?;
     if manifest.hooks.len() > MAX_HOOKS {
         return Err(format!("extension contains more than {MAX_HOOKS} hooks"));
     }
@@ -1816,6 +1880,72 @@ fn validate_id(id: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn validate_publisher_signature(manifest: &ExtensionManifest) -> Result<(), String> {
+    let Some(publisher) = &manifest.publisher else {
+        if manifest.signature.is_some() {
+            return Err("extension signature metadata requires a publisher table".to_owned());
+        }
+        return Ok(());
+    };
+    validate_publisher_field("publisher id", &publisher.id, 128, |byte| {
+        byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-' | b':' | b'/')
+    })?;
+    if let Some(name) = &publisher.name {
+        validate_text_field("publisher name", name, 256)?;
+    }
+    if let Some(key_id) = &publisher.key_id {
+        validate_publisher_field("publisher key_id", key_id, 256, |byte| {
+            byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-' | b':' | b'/')
+        })?;
+    }
+    let Some(signature) = &manifest.signature else {
+        return Ok(());
+    };
+    if signature.algorithm != "ed25519-sha256" {
+        return Err(format!(
+            "unsupported extension signature algorithm `{}`; expected `ed25519-sha256`",
+            signature.algorithm
+        ));
+    }
+    validate_publisher_field("signature key_id", &signature.key_id, 256, |byte| {
+        byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-' | b':' | b'/')
+    })?;
+    if let Some(publisher_key_id) = &publisher.key_id
+        && publisher_key_id != &signature.key_id
+    {
+        return Err("extension signature key_id does not match publisher key_id".to_owned());
+    }
+    if signature.value.len() > 4096 {
+        return Err("extension signature value exceeds the 4096-byte limit".to_owned());
+    }
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(&signature.value)
+        .map_err(|_| "extension signature value must be standard base64".to_owned())?;
+    if decoded.len() != 64 {
+        return Err("ed25519-sha256 extension signatures must decode to 64 bytes".to_owned());
+    }
+    Ok(())
+}
+
+fn validate_text_field(field: &str, value: &str, max_bytes: usize) -> Result<(), String> {
+    if value.is_empty() || value.len() > max_bytes || value.chars().any(char::is_control) {
+        return Err(format!("{field} must contain 1–{max_bytes} non-control bytes"));
+    }
+    Ok(())
+}
+
+fn validate_publisher_field(
+    field: &str,
+    value: &str,
+    max_bytes: usize,
+    allowed: impl Fn(u8) -> bool,
+) -> Result<(), String> {
+    if value.is_empty() || value.len() > max_bytes || !value.bytes().all(allowed) {
+        return Err(format!("{field} contains invalid characters or exceeds {max_bytes} bytes"));
+    }
+    Ok(())
+}
+
 fn validate_member_path(kind: &str, path: &Path) -> Result<(), String> {
     if path.as_os_str().is_empty()
         || path.is_absolute()
@@ -1924,6 +2054,63 @@ mod tests {
         assert_eq!(result.manifest.id, "review-kit");
         assert_eq!(result.member_count, 1);
         assert!(result.total_bytes > 0);
+    }
+
+    #[test]
+    fn accepts_unsigned_and_declared_publisher_signature_metadata() {
+        let unsigned = tempfile::tempdir().unwrap();
+        bundle(
+            unsigned.path(),
+            "id = 'review-kit'\nversion = '1.0.0'\ndescription = 'Review helpers'\nagents = ['agents/reviewer.md']\n",
+        );
+        assert!(validate_directory(unsigned.path()).is_ok());
+
+        let signed = tempfile::tempdir().unwrap();
+        bundle(
+            signed.path(),
+            "id = 'review-kit'\nversion = '1.0.0'\ndescription = 'Review helpers'\nagents = ['agents/reviewer.md']\n\n[publisher]\nid = 'example.org/review'\nname = 'Example Review Team'\nkey_id = 'review-key-1'\n\n[signature]\nalgorithm = 'ed25519-sha256'\nkey_id = 'review-key-1'\nvalue = 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=='\n",
+        );
+        let validated = validate_directory(signed.path()).unwrap();
+        assert_eq!(validated.manifest.publisher.as_ref().unwrap().id, "example.org/review");
+        assert_eq!(validated.manifest.signature.as_ref().unwrap().algorithm, "ed25519-sha256");
+        let store = signed.path().join("store");
+        install_local(signed.path(), &store).unwrap();
+        let report = inspect_installed(&store, "review-kit").unwrap();
+        assert!(report.contains("publisher: example.org/review"), "{report}");
+        assert!(report.contains("signature: declared ed25519-sha256"), "{report}");
+        assert!(report.contains("(unverified)"), "{report}");
+    }
+
+    #[test]
+    fn rejects_malformed_or_inconsistent_signature_metadata() {
+        let cases = [
+            (
+                "signature without publisher",
+                "id = 'review-kit'\nversion = '1'\ndescription = 'Review'\nsignature = { algorithm = 'ed25519-sha256', key_id = 'key', value = 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==' }\n",
+                "requires a publisher",
+            ),
+            (
+                "unsupported algorithm",
+                "id = 'review-kit'\nversion = '1'\ndescription = 'Review'\npublisher = { id = 'example.org/review' }\nsignature = { algorithm = 'rsa', key_id = 'key', value = 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==' }\n",
+                "unsupported extension signature algorithm",
+            ),
+            (
+                "key mismatch",
+                "id = 'review-kit'\nversion = '1'\ndescription = 'Review'\npublisher = { id = 'example.org/review', key_id = 'publisher-key' }\nsignature = { algorithm = 'ed25519-sha256', key_id = 'other-key', value = 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==' }\n",
+                "does not match publisher",
+            ),
+            (
+                "invalid value",
+                "id = 'review-kit'\nversion = '1'\ndescription = 'Review'\npublisher = { id = 'example.org/review' }\nsignature = { algorithm = 'ed25519-sha256', key_id = 'key', value = 'not-base64' }\n",
+                "standard base64",
+            ),
+        ];
+        for (label, manifest, expected) in cases {
+            let root = tempfile::tempdir().unwrap();
+            bundle(root.path(), manifest);
+            let error = validate_directory(root.path()).unwrap_err();
+            assert!(error.contains(expected), "{label}: {error}");
+        }
     }
 
     #[test]
