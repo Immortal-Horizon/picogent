@@ -2672,6 +2672,21 @@ destinations = [{ host = "notify.example.test", port = 443 }]
             .unwrap();
         assert!(commit.status.success());
         let commit = String::from_utf8(commit.stdout).unwrap().trim().to_owned();
+        fs::write(
+            source.join("picogent-extension.toml"),
+            "id = 'another-bundle'\nversion = '2.0.0'\ndescription = 'Mismatched update'\nagents = ['agents/reviewer.md']\n",
+        )
+        .unwrap();
+        git(&["add", "."]);
+        git(&["commit", "--quiet", "-m", "invalid bundle ID"]);
+        let invalid_commit = Command::new("git")
+            .arg("-C")
+            .arg(&source)
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .unwrap();
+        assert!(invalid_commit.status.success());
+        let invalid_commit = String::from_utf8(invalid_commit.stdout).unwrap().trim().to_owned();
         let source_url = url::Url::from_file_path(&source).unwrap().to_string();
         let store = root.path().join("extensions");
         install_git(&source_url, &"0".repeat(40), &store).unwrap_err();
@@ -2684,6 +2699,17 @@ destinations = [{ host = "notify.example.test", port = 443 }]
         let initial = String::from_utf8(initial.stdout).unwrap().trim().to_owned();
         install_git(&source_url, &initial, &store).unwrap();
         enable_installed(&store, "review-kit").unwrap();
+
+        let error = update_git(&store, "review-kit", &invalid_commit).unwrap_err();
+        assert!(error.contains("expected `review-kit`"), "{error}");
+        let unchanged = list_installed(&store).unwrap().remove(0);
+        assert_eq!(unchanged.version, "1.0.0");
+        assert!(unchanged.enabled);
+        assert_eq!(unchanged.source.unwrap().commit, initial);
+        assert_eq!(
+            fs::read_to_string(unchanged.path.join("agents/reviewer.md")).unwrap(),
+            "Review changes carefully."
+        );
 
         let check = check_git_update(&store, "review-kit", &commit).unwrap();
         assert!(check.changed);
