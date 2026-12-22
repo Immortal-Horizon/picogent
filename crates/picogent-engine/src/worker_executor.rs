@@ -1619,6 +1619,7 @@ async fn start_mcp_transport(
     let lease = backend.launch(launch).await?;
     Ok(Box::new(SandboxedMcpTransport {
         spec,
+        attestation: lease.attestation().clone(),
         lease: Arc::new(tokio::sync::Mutex::new(Some(lease))),
         closed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         next_fence: std::sync::atomic::AtomicU64::new(1),
@@ -1629,6 +1630,7 @@ async fn start_mcp_transport(
 #[cfg(target_os = "linux")]
 struct SandboxedMcpTransport {
     spec: McpServerSpec,
+    attestation: SandboxAttestation,
     lease: Arc<tokio::sync::Mutex<Option<SandboxWorkerLease>>>,
     closed: Arc<std::sync::atomic::AtomicBool>,
     next_fence: std::sync::atomic::AtomicU64,
@@ -1843,6 +1845,10 @@ impl neurust::mcp::transport::Transport for SandboxedMcpTransport {
 
     fn describe(&self) -> String {
         format!("sandboxed MCP service {}", self.spec.server_id)
+    }
+
+    fn verified_controls_snapshot(&self) -> Option<Value> {
+        Some(self.attestation.verified_controls_snapshot())
     }
 }
 
