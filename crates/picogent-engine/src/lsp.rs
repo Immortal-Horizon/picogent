@@ -391,10 +391,10 @@ pub async fn run_stdio() -> std::result::Result<(), String> {
     let mut server = None;
     while let Some(request) = read_request_or_eof(&mut input).await? {
         let result = run_request(&request, &mut server).await;
-        if result.is_err() {
-            if let Some(server) = server.take() {
-                let _ = server.shutdown().await;
-            }
+        if result.is_err()
+            && let Some(server) = server.take()
+        {
+            let _ = server.shutdown().await;
         }
         let response = WorkerResponse {
             protocol: PROTOCOL_VERSION,

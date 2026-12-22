@@ -285,19 +285,18 @@ fn validate_input(input: &Value) -> std::result::Result<(), String> {
                 return Err("diagnostic messages must be between 1 and 4096 bytes".into());
             }
             for key in ["file", "severity", "code"] {
-                if let Some(value) = diagnostic.get(key) {
-                    if value.as_str().is_none()
-                        || value.as_str().is_some_and(|value| value.len() > 4096)
-                    {
-                        return Err(format!("diagnostic {key} must be a bounded string"));
-                    }
+                if let Some(value) = diagnostic.get(key)
+                    && (value.as_str().is_none()
+                        || value.as_str().is_some_and(|value| value.len() > 4096))
+                {
+                    return Err(format!("diagnostic {key} must be a bounded string"));
                 }
             }
             for key in ["line", "column"] {
-                if let Some(value) = diagnostic.get(key) {
-                    if value.as_u64().is_none() {
-                        return Err(format!("diagnostic {key} must be a positive integer"));
-                    }
+                if let Some(value) = diagnostic.get(key)
+                    && value.as_u64().is_none()
+                {
+                    return Err(format!("diagnostic {key} must be a positive integer"));
                 }
             }
         }
