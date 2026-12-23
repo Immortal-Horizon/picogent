@@ -1,3 +1,5 @@
+pub use crate::client::ConfigSnapshotProvider;
+use crate::client::WorkspaceClient;
 use agent_client_protocol::v1::ConnectionTo;
 use agent_client_protocol::v1::schema::{
     AgentCapabilities, CancelNotification, CloseSessionRequest, CloseSessionResponse, ContentBlock,
@@ -16,12 +18,16 @@ use agent_client_protocol::v1::schema::{
 };
 use agent_client_protocol::{Agent, Client, Error, Stdio, schema::ProtocolVersion};
 use base64::Engine as _;
-use picogent_client::{ClientMode, DaemonEndpointPolicy, IpcClient, WorkspaceClient, daemon};
+#[cfg(feature = "legacy-discovery")]
+use picogent_client::DaemonEndpointPolicy;
+use picogent_client::IpcClient;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+
+mod client;
 
 #[derive(Clone)]
 struct SessionBinding {
@@ -34,13 +40,60 @@ type Sessions = Arc<Mutex<HashMap<String, SessionBinding>>>;
 
 const SESSION_LIST_PAGE_SIZE: usize = 100;
 const SESSION_LIST_MAX_OFFSET: usize = 1_000_000;
+const ACP_EVENT_BUFFER_CAPACITY: usize = 256;
+
+fn enqueue_follow_event(
+    sender: &tokio::sync::mpsc::Sender<(String, Value)>,
+    overflow: &AtomicBool,
+    status: &str,
+    event: &Value,
+) -> bool {
+    let terminal = is_terminal_event(event);
+    let sent = match sender.try_send((status.to_owned(), event.clone())) {
+        Ok(()) => true,
+        Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+            overflow.store(true, Ordering::Release);
+            false
+        }
+        Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => false,
+    };
+    sent && !terminal
+}
+
+struct AbortOnDropTask<T>(Option<tokio::task::JoinHandle<T>>);
+
+impl<T> AbortOnDropTask<T> {
+    fn new(task: tokio::task::JoinHandle<T>) -> Self {
+        Self(Some(task))
+    }
+
+    fn abort(&self) {
+        if let Some(task) = &self.0 {
+            task.abort();
+        }
+    }
+
+    async fn join(mut self) -> Result<T, tokio::task::JoinError> {
+        self.0.take().expect("task handle is present before join").await
+    }
+}
+
+impl<T> Drop for AbortOnDropTask<T> {
+    fn drop(&mut self) {
+        if let Some(task) = &self.0 {
+            task.abort();
+        }
+    }
+}
 
 /// Serve ACP over stdin/stdout. Agent execution remains in the Picogent daemon.
+#[cfg(feature = "legacy-discovery")]
 pub async fn serve() -> Result<(), String> {
     serve_with_endpoint_policy(DaemonEndpointPolicy::Automatic).await
 }
 
 /// Serve ACP with one daemon endpoint selected by the executable during startup.
+#[cfg(feature = "legacy-discovery")]
 pub async fn serve_with_endpoint_policy(
     endpoint_policy: DaemonEndpointPolicy,
 ) -> Result<(), String> {
@@ -49,6 +102,17 @@ pub async fn serve_with_endpoint_policy(
 
 /// Serve ACP using a daemon connection selected and pinned by the host.
 pub async fn serve_with_ipc(ipc: Arc<IpcClient>) -> Result<(), String> {
+    serve_with_ipc_and_config(ipc, Arc::new(|_| Ok(None))).await
+}
+
+/// Serve ACP with host-owned configuration snapshots and pinned daemon IPC.
+///
+/// The host is responsible for loading configuration because this crate does
+/// not depend on Picogent's engine or configuration filesystem implementation.
+pub async fn serve_with_ipc_and_config(
+    ipc: Arc<IpcClient>,
+    snapshots: ConfigSnapshotProvider,
+) -> Result<(), String> {
     let sessions: Sessions = Arc::default();
     let supports_question_forms = Arc::new(AtomicBool::new(false));
     Agent
@@ -82,6 +146,7 @@ pub async fn serve_with_ipc(ipc: Arc<IpcClient>) -> Result<(), String> {
             {
                 let sessions = sessions.clone();
                 let ipc = Arc::clone(&ipc);
+                let snapshots = Arc::clone(&snapshots);
                 async move |request: ListSessionsRequest, responder, _connection| {
                     let offset = match parse_session_list_cursor(request.cursor.as_deref()) {
                         Ok(offset) => offset,
@@ -104,7 +169,11 @@ pub async fn serve_with_ipc(ipc: Arc<IpcClient>) -> Result<(), String> {
                             );
                         }
                     };
-                    let client = WorkspaceClient::with_ipc(workspace.clone(), Arc::clone(&ipc));
+                    let client = WorkspaceClient::new(
+                        workspace.to_string_lossy().into_owned(),
+                        Arc::clone(&ipc),
+                        Arc::clone(&snapshots),
+                    );
                     match client.sessions_page(SESSION_LIST_PAGE_SIZE + 1, offset).await {
                         Ok(mut rows) => {
                             let has_more = rows.len() > SESSION_LIST_PAGE_SIZE;
@@ -163,7 +232,7 @@ pub async fn serve_with_ipc(ipc: Arc<IpcClient>) -> Result<(), String> {
                         ));
                     };
                     if let Err(error) = binding.client
-                        .attach_session(binding.daemon_session)
+                        .attach_session(binding.daemon_session, binding.permission_mode)
                         .delete()
                         .await
                     {
@@ -194,7 +263,7 @@ pub async fn serve_with_ipc(ipc: Arc<IpcClient>) -> Result<(), String> {
                         ));
                     };
                     if let Err(error) = binding.client
-                        .attach_session(binding.daemon_session)
+                        .attach_session(binding.daemon_session, binding.permission_mode)
                         .close()
                         .await
                     {
@@ -231,14 +300,14 @@ pub async fn serve_with_ipc(ipc: Arc<IpcClient>) -> Result<(), String> {
                         ));
                     }
                     let renamed = match binding.client
-                        .attach_session(binding.daemon_session)
+                        .attach_session(binding.daemon_session, binding.permission_mode)
                         .rename(title)
                         .await
                     {
                         Ok(session) => session,
                         Err(error) => return responder.respond_with_error(Error::invalid_params().data(error)),
                     };
-                    responder.respond(SetSessionTitleResponse::new(renamed.title.as_deref().unwrap_or(title)))
+                    responder.respond(SetSessionTitleResponse::new(renamed))
                 }
             },
             agent_client_protocol::on_receive_request!(),
@@ -247,6 +316,7 @@ pub async fn serve_with_ipc(ipc: Arc<IpcClient>) -> Result<(), String> {
             {
                 let sessions = sessions.clone();
                 let ipc = Arc::clone(&ipc);
+                let snapshots = Arc::clone(&snapshots);
                 async move |request: NewSessionRequest, responder, _connection| {
                     if !request.additional_directories.is_empty()
                         || !request.mcp_servers.is_empty()
@@ -260,21 +330,22 @@ pub async fn serve_with_ipc(ipc: Arc<IpcClient>) -> Result<(), String> {
                         Ok(path) => path,
                         Err(error) => return responder.respond_with_error(Error::invalid_params().data(error)),
                     };
-                    let client = WorkspaceClient::with_ipc(workspace.clone(), Arc::clone(&ipc));
+                    let client = WorkspaceClient::new(
+                        workspace.to_string_lossy().into_owned(),
+                        Arc::clone(&ipc),
+                        Arc::clone(&snapshots),
+                    );
                     if let Err(error) = client.reload().await {
                         return responder.respond_with_error(Error::internal_error().data(error));
                     }
-                    match client
-                        .create_session(daemon::CreateSessionRequest::default())
-                        .await
-                    {
+                    match client.create_session().await {
                         Ok(session) => {
-                            let id = session.id().to_owned();
+                            let id = session.id.clone();
                             sessions.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).insert(
                                 id.clone(),
                                 SessionBinding {
                                     daemon_session: id.clone(),
-                                    permission_mode: "terminal".into(),
+                                    permission_mode: session.permission_mode,
                                     client,
                                 },
                             );
@@ -292,6 +363,7 @@ pub async fn serve_with_ipc(ipc: Arc<IpcClient>) -> Result<(), String> {
             {
                 let sessions = sessions.clone();
                 let ipc = Arc::clone(&ipc);
+                let snapshots = Arc::clone(&snapshots);
                 async move |request: LoadSessionRequest, responder, connection: ConnectionTo<Client>| {
                     if !request.additional_directories.is_empty()
                         || !request.mcp_servers.is_empty()
@@ -305,13 +377,16 @@ pub async fn serve_with_ipc(ipc: Arc<IpcClient>) -> Result<(), String> {
                         Ok(path) => path,
                         Err(error) => return responder.respond_with_error(Error::invalid_params().data(error)),
                     };
-                    let workspace_client =
-                        WorkspaceClient::with_ipc(workspace.clone(), Arc::clone(&ipc));
+                    let workspace_client = WorkspaceClient::new(
+                        workspace.to_string_lossy().into_owned(),
+                        Arc::clone(&ipc),
+                        Arc::clone(&snapshots),
+                    );
                     if let Err(error) = workspace_client.reload().await {
                         return responder.respond_with_error(Error::internal_error().data(error));
                     }
                     let id = request.session_id.to_string();
-                    let transcript = match workspace_client.attach_session(id.clone()).transcript(1000).await {
+                    let transcript = match workspace_client.attach_session(id.clone(), "terminal").transcript(1000).await {
                         Ok(transcript) => transcript,
                         Err(error) => return responder.respond_with_error(Error::invalid_params().data(error)),
                     };
@@ -361,6 +436,7 @@ pub async fn serve_with_ipc(ipc: Arc<IpcClient>) -> Result<(), String> {
             {
                 let sessions = sessions.clone();
                 let ipc = Arc::clone(&ipc);
+                let snapshots = Arc::clone(&snapshots);
                 async move |request: ResumeSessionRequest, responder, _connection| {
                     if !request.additional_directories.is_empty()
                         || !request.mcp_servers.is_empty()
@@ -378,13 +454,16 @@ pub async fn serve_with_ipc(ipc: Arc<IpcClient>) -> Result<(), String> {
                             );
                         }
                     };
-                    let workspace_client =
-                        WorkspaceClient::with_ipc(workspace.clone(), Arc::clone(&ipc));
+                    let workspace_client = WorkspaceClient::new(
+                        workspace.to_string_lossy().into_owned(),
+                        Arc::clone(&ipc),
+                        Arc::clone(&snapshots),
+                    );
                     if let Err(error) = workspace_client.reload().await {
                         return responder.respond_with_error(Error::internal_error().data(error));
                     }
                     let id = request.session_id.to_string();
-                    let transcript = match workspace_client.attach_session(id.clone()).transcript(1).await {
+                    let transcript = match workspace_client.attach_session(id.clone(), "terminal").transcript(1).await {
                         Ok(transcript) => transcript,
                         Err(error) => {
                             return responder.respond_with_error(
@@ -444,8 +523,11 @@ pub async fn serve_with_ipc(ipc: Arc<IpcClient>) -> Result<(), String> {
                             "unknown ACP session",
                         ));
                     };
-                    let mut session = binding.client.attach_session(binding.daemon_session.clone());
-                    if let Err(error) = session.set_mode(client_mode(permission_mode)) .await {
+                    let mut session = binding.client.attach_session(
+                        binding.daemon_session.clone(),
+                        binding.permission_mode.clone(),
+                    );
+                    if let Err(error) = session.set_mode(permission_mode).await {
                         return responder.respond_with_error(Error::internal_error().data(error));
                     }
                     binding.permission_mode = permission_mode.to_owned();
@@ -508,7 +590,7 @@ pub async fn serve_with_ipc(ipc: Arc<IpcClient>) -> Result<(), String> {
                     else { return Ok(()); };
                     let _ = binding
                         .client
-                        .attach_session(binding.daemon_session)
+                        .attach_session(binding.daemon_session, binding.permission_mode)
                         .interrupt()
                         .await;
                     Ok(())
@@ -542,15 +624,6 @@ fn acp_permission_mode(mode_id: &str) -> Option<&'static str> {
         "deny" => Some("deny"),
         "bypass" => Some("bypass"),
         _ => None,
-    }
-}
-
-fn client_mode(mode: &str) -> ClientMode {
-    match mode {
-        "deny" => ClientMode::Deny,
-        "auto" => ClientMode::Auto,
-        "bypass" => ClientMode::Bypass,
-        _ => ClientMode::Interactive,
     }
 }
 
@@ -608,6 +681,7 @@ fn negotiate_protocol_version(requested: ProtocolVersion) -> ProtocolVersion {
     if requested == ProtocolVersion::V1 { requested } else { ProtocolVersion::V1 }
 }
 
+#[cfg(feature = "legacy-discovery")]
 fn current_ipc_client(policy: DaemonEndpointPolicy) -> IpcClient {
     #[cfg(unix)]
     {
@@ -785,7 +859,7 @@ fn bounded_acp_text(text: &str) -> String {
     bounded
 }
 
-fn prompt_input(blocks: Vec<ContentBlock>) -> Result<neurust::session::PromptInput, String> {
+fn prompt_input(blocks: Vec<ContentBlock>) -> Result<Value, String> {
     const MAX_IMAGE_BYTES: usize = 16 * 1024 * 1024;
     const MAX_TOTAL_IMAGE_BYTES: usize = 32 * 1024 * 1024;
     let mut text = String::new();
@@ -815,12 +889,11 @@ fn prompt_input(blocks: Vec<ContentBlock>) -> Result<neurust::session::PromptInp
                     .checked_add(decoded_size)
                     .filter(|size| *size <= MAX_TOTAL_IMAGE_BYTES)
                     .ok_or_else(|| "ACP prompt images exceed the 32 MiB total limit".to_owned())?;
-                attachments.push(neurust::session::Attachment {
-                    kind: neurust::session::AttachmentKind::Image,
-                    mime: image.mime_type.clone(),
-                    data: format!("data:{};base64,{}", image.mime_type, image.data),
-                    name: None,
-                });
+                attachments.push(serde_json::json!({
+                    "type": "image",
+                    "mime": image.mime_type,
+                    "data": format!("data:{};base64,{}", image.mime_type, image.data),
+                }));
             }
             _ => {
                 return Err(
@@ -832,7 +905,7 @@ fn prompt_input(blocks: Vec<ContentBlock>) -> Result<neurust::session::PromptInp
     if text.trim().is_empty() && attachments.is_empty() {
         return Err("ACP prompt must include text or an image".into());
     }
-    Ok(neurust::session::PromptInput { text, attachments, ..Default::default() })
+    Ok(serde_json::json!({"text": text, "attachments": attachments}))
 }
 
 fn is_image_mime_type(value: &str) -> bool {
@@ -847,27 +920,26 @@ fn is_image_mime_type(value: &str) -> bool {
 async fn run_prompt(
     binding: &SessionBinding,
     acp_session_id: String,
-    input: neurust::session::PromptInput,
+    input: Value,
     connection: &ConnectionTo<Client>,
     supports_question_forms: bool,
 ) -> Result<PromptResponse, Error> {
     let session = binding
         .client
-        .clone()
-        .with_mode(client_mode(&binding.permission_mode))
-        .attach_session(binding.daemon_session.clone());
+        .attach_session(binding.daemon_session.clone(), binding.permission_mode.clone());
     let after = session.cursor().await.map_err(|error| Error::internal_error().data(error))?;
-    let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel::<(String, Value)>();
+    let (sender, mut receiver) =
+        tokio::sync::mpsc::channel::<(String, Value)>(ACP_EVENT_BUFFER_CAPACITY);
+    let event_overflow = Arc::new(AtomicBool::new(false));
+    let follower_overflow = Arc::clone(&event_overflow);
     let follower_session = session.clone();
-    let follower = tokio::spawn(async move {
+    let follower = AbortOnDropTask::new(tokio::spawn(async move {
         follower_session
             .follow(after, |status, event| {
-                let terminal = is_terminal_event(event);
-                let sent = sender.send((status.to_string(), event.clone())).is_ok();
-                sent && !terminal
+                enqueue_follow_event(&sender, &follower_overflow, status, event)
             })
             .await
-    });
+    }));
     match receiver.recv().await {
         Some((status, _)) if status == "attached" => {}
         Some((_, event)) => {
@@ -885,7 +957,7 @@ async fn run_prompt(
             return Err(Error::internal_error().data("Picogent session event stream closed"));
         }
     }
-    if let Err(error) = session.prompt(input, false).await {
+    if let Err(error) = session.prompt(input).await {
         follower.abort();
         return Err(Error::internal_error().data(error));
     }
@@ -895,7 +967,7 @@ async fn run_prompt(
             return Err(Error::internal_error().data("Picogent event stream reported a gap"));
         }
         match event.get("type").and_then(Value::as_str).unwrap_or_default() {
-            neurust::bus::kind::TEXT_DELTA => {
+            picogent_client::protocol::event_kind::TEXT_DELTA => {
                 if let Some(delta) = event.pointer("/data/delta").and_then(Value::as_str)
                     && !delta.is_empty()
                 {
@@ -909,7 +981,7 @@ async fn run_prompt(
                         .map_err(|error| Error::internal_error().data(error.to_string()))?;
                 }
             }
-            neurust::bus::kind::TOOL_CALLED => {
+            picogent_client::protocol::event_kind::TOOL_CALLED => {
                 let data = event.get("data").cloned().unwrap_or(Value::Null);
                 if let Some(update) = tool_call_started_update(&data) {
                     connection
@@ -917,7 +989,7 @@ async fn run_prompt(
                         .map_err(|error| Error::internal_error().data(error.to_string()))?;
                 }
             }
-            neurust::bus::kind::MESSAGE_PART_UPDATED => {
+            picogent_client::protocol::event_kind::MESSAGE_PART_UPDATED => {
                 let data = event.get("data").cloned().unwrap_or(Value::Null);
                 if let Some(update) = tool_call_result_update(&data) {
                     connection
@@ -925,7 +997,7 @@ async fn run_prompt(
                         .map_err(|error| Error::internal_error().data(error.to_string()))?;
                 }
             }
-            neurust::bus::kind::PERMISSION_ASKED => {
+            picogent_client::protocol::event_kind::PERMISSION_ASKED => {
                 let data = event.get("data").cloned().unwrap_or(Value::Null);
                 let Some(id) = data.get("id").and_then(Value::as_str).filter(|id| !id.is_empty())
                 else {
@@ -942,7 +1014,7 @@ async fn run_prompt(
                 };
                 let _ = session.reply_permission(id, daemon_permission_choice(&reply)).await;
             }
-            neurust::bus::kind::QUESTION_ASKED => {
+            picogent_client::protocol::event_kind::QUESTION_ASKED => {
                 let data = event.get("data").cloned().unwrap_or(Value::Null);
                 let interaction_id = data.get("id").and_then(Value::as_str).unwrap_or_default();
                 if interaction_id.is_empty() {
@@ -975,17 +1047,24 @@ async fn run_prompt(
                         .map_err(|error| Error::internal_error().data(error.to_string()))?;
                 }
             }
-            neurust::bus::kind::SESSION_EXECUTION_INTERRUPTED => {
+            picogent_client::protocol::event_kind::SESSION_EXECUTION_INTERRUPTED => {
                 stop_reason = StopReason::Cancelled
             }
-            neurust::bus::kind::SESSION_EXECUTION_FAILED => stop_reason = StopReason::Refusal,
+            picogent_client::protocol::event_kind::SESSION_EXECUTION_FAILED => {
+                stop_reason = StopReason::Refusal;
+            }
             _ => {}
         }
         if is_terminal_event(&event) {
             break;
         }
     }
-    match follower.await {
+    if event_overflow.load(Ordering::Acquire) {
+        return Err(Error::internal_error().data(
+            "Picogent event stream exceeded the ACP consumer buffer; reconnect and resume the session",
+        ));
+    }
+    match follower.join().await {
         Ok(Ok(_)) => Ok(PromptResponse::new(stop_reason)),
         Ok(Err(error)) => Err(Error::internal_error().data(error)),
         Err(error) => Err(Error::internal_error().data(error.to_string())),
@@ -1155,9 +1234,9 @@ fn daemon_permission_choice(acp_option_id: &str) -> &'static str {
 fn is_terminal_event(event: &Value) -> bool {
     matches!(
         event.get("type").and_then(Value::as_str),
-        Some(neurust::bus::kind::SESSION_EXECUTION_SUCCEEDED)
-            | Some(neurust::bus::kind::SESSION_EXECUTION_FAILED)
-            | Some(neurust::bus::kind::SESSION_EXECUTION_INTERRUPTED)
+        Some(picogent_client::protocol::event_kind::SESSION_EXECUTION_SUCCEEDED)
+            | Some(picogent_client::protocol::event_kind::SESSION_EXECUTION_FAILED)
+            | Some(picogent_client::protocol::event_kind::SESSION_EXECUTION_INTERRUPTED)
     )
 }
 
@@ -1172,10 +1251,10 @@ fn interaction_answer_value(answers: Option<Vec<String>>) -> Value {
 mod tests {
     use super::{
         acp_mode_from_persisted, acp_mode_id, acp_mode_state, acp_permission_mode,
-        agent_capabilities, bounded_acp_text, daemon_permission_choice, interaction_answer_value,
-        is_terminal_event, loaded_session_updates, negotiate_protocol_version,
-        next_session_list_cursor, parse_session_list_cursor, prompt_input, question_form_request,
-        tool_call_result_update, tool_call_started_update,
+        agent_capabilities, bounded_acp_text, daemon_permission_choice, enqueue_follow_event,
+        interaction_answer_value, is_terminal_event, loaded_session_updates,
+        negotiate_protocol_version, next_session_list_cursor, parse_session_list_cursor,
+        prompt_input, question_form_request, tool_call_result_update, tool_call_started_update,
     };
     use agent_client_protocol::schema::ProtocolVersion;
     use agent_client_protocol::v1::schema::{
@@ -1246,8 +1325,8 @@ mod tests {
             ContentBlock::ResourceLink(ResourceLink::new("notes", "file:///notes.md")),
         ])
         .expect("text and linked context are supported");
-        assert_eq!(prompt.text, "Inspect this\n[context resource: notes (file:///notes.md)]");
-        assert!(prompt.attachments.is_empty());
+        assert_eq!(prompt["text"], "Inspect this\n[context resource: notes (file:///notes.md)]");
+        assert!(prompt["attachments"].as_array().unwrap().is_empty());
     }
 
     #[test]
@@ -1255,10 +1334,11 @@ mod tests {
         let prompt =
             prompt_input(vec![ContentBlock::Image(ImageContent::new("aGVsbG8=", "image/png"))])
                 .expect("image-only prompt is valid");
-        assert!(prompt.text.is_empty());
-        assert_eq!(prompt.attachments.len(), 1);
-        assert_eq!(prompt.attachments[0].mime, "image/png");
-        assert_eq!(prompt.attachments[0].data, "data:image/png;base64,aGVsbG8=");
+        assert_eq!(prompt["text"], "");
+        assert_eq!(prompt["attachments"].as_array().unwrap().len(), 1);
+        assert_eq!(prompt["attachments"][0]["mime"], "image/png");
+        assert_eq!(prompt["attachments"][0]["data"], "data:image/png;base64,aGVsbG8=");
+        assert_eq!(prompt["attachments"][0]["type"], "image");
         assert!(prompt_input(Vec::new()).is_err());
         assert!(prompt_input(vec![ContentBlock::Text(TextContent::new("  "))]).is_err());
         assert!(
@@ -1283,6 +1363,29 @@ mod tests {
         assert!(is_terminal_event(&json!({"type": "session.execution.failed"})));
         assert!(is_terminal_event(&json!({"type": "session.execution.interrupted"})));
         assert!(!is_terminal_event(&json!({"type": "text.delta"})));
+    }
+
+    #[tokio::test]
+    async fn slow_acp_consumer_is_bounded_and_stream_gap_is_reported() {
+        let (sender, mut receiver) = tokio::sync::mpsc::channel(1);
+        let overflow = std::sync::atomic::AtomicBool::new(false);
+        assert!(enqueue_follow_event(
+            &sender,
+            &overflow,
+            "event",
+            &json!({"type": "text.delta", "data": {"delta": "first"}}),
+        ));
+        assert!(!enqueue_follow_event(
+            &sender,
+            &overflow,
+            "event",
+            &json!({"type": "text.delta", "data": {"delta": "second"}}),
+        ));
+        assert!(overflow.load(std::sync::atomic::Ordering::Acquire));
+        assert_eq!(
+            receiver.recv().await.expect("buffer retains first event").1["data"]["delta"],
+            "first"
+        );
     }
 
     #[test]

@@ -142,6 +142,19 @@ impl WorkspaceRpcClient {
         data: serde_json::Value,
         client_config: Option<serde_json::Value>,
     ) -> Result<serde_json::Value, RpcError> {
+        let response = self.call_raw(operation, mode, session, limit, data, client_config).await?;
+        Ok(self.validate_response(response)?.data)
+    }
+
+    async fn call_raw(
+        &self,
+        operation: &str,
+        mode: Option<&str>,
+        session: Option<&str>,
+        limit: Option<usize>,
+        data: serde_json::Value,
+        client_config: Option<serde_json::Value>,
+    ) -> Result<protocol::Response, RpcError> {
         let response = self
             .ipc
             .request(&request(
@@ -154,7 +167,7 @@ impl WorkspaceRpcClient {
                 client_config,
             ))
             .await?;
-        Ok(self.validate_response(response)?.data)
+        self.validate_protocol(response)
     }
 
     /// Attaches a handle to an existing session without a daemon round trip.
@@ -171,23 +184,35 @@ impl WorkspaceRpcClient {
         &self,
         response: protocol::Response,
     ) -> Result<protocol::Response, RpcError> {
+        let response = self.validate_protocol(response)?;
+        if response.status != "ok" {
+            return Err(response_error(response, "daemon rejected the request"));
+        }
+        Ok(response)
+    }
+
+    fn validate_protocol(
+        &self,
+        response: protocol::Response,
+    ) -> Result<protocol::Response, RpcError> {
         if response.protocol != protocol::PROTOCOL_VERSION {
             return Err(RpcError::IncompatibleProtocol {
                 server: response.protocol,
                 client: protocol::PROTOCOL_VERSION,
             });
         }
-        if response.status != "ok" {
-            let message = response
-                .data
-                .get("error")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or("daemon rejected the request")
-                .to_owned();
-            return Err(RpcError::Rejected { status: response.status, message });
-        }
         Ok(response)
     }
+}
+
+fn response_error(response: protocol::Response, fallback: &str) -> RpcError {
+    let message = response
+        .data
+        .get("error")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or(fallback)
+        .to_owned();
+    RpcError::Rejected { status: response.status, message }
 }
 
 /// Engine-independent handle to one session within a workspace.
@@ -238,6 +263,55 @@ impl SessionRpcClient {
         client_config: Option<serde_json::Value>,
     ) -> Result<serde_json::Value, RpcError> {
         self.workspace.submit_prompt(&self.mode, &self.session, prompt, client_config).await
+    }
+
+    /// Replies to a permission prompt. Returns false when another attached
+    /// client already answered it.
+    pub async fn reply_permission(
+        &self,
+        id: &str,
+        reply: &str,
+        client_config: Option<serde_json::Value>,
+    ) -> Result<bool, RpcError> {
+        self.call_raceable(
+            "permission.reply",
+            serde_json::json!({"id": id, "reply": reply}),
+            client_config,
+        )
+        .await
+    }
+
+    /// Answers a question. Returns false when another attached client already
+    /// answered it.
+    pub async fn answer_interaction(
+        &self,
+        id: &str,
+        outcome: protocol::InteractionAnswer,
+        client_config: Option<serde_json::Value>,
+    ) -> Result<bool, RpcError> {
+        self.call_raceable(
+            "interaction.answer",
+            serde_json::json!({"id": id, "outcome": outcome}),
+            client_config,
+        )
+        .await
+    }
+
+    async fn call_raceable(
+        &self,
+        operation: &str,
+        data: serde_json::Value,
+        client_config: Option<serde_json::Value>,
+    ) -> Result<bool, RpcError> {
+        let response = self
+            .workspace
+            .call_raw(operation, Some(&self.mode), Some(&self.session), None, data, client_config)
+            .await?;
+        match response.status.as_str() {
+            "ok" => Ok(true),
+            "stale" => Ok(false),
+            _ => Err(response_error(response, "daemon rejected the interaction reply")),
+        }
     }
 
     /// Changes the durable permission mode for future turns in this session.
@@ -364,5 +438,56 @@ mod tests {
         assert_eq!(value.mode.as_deref(), Some("deny"));
         assert_eq!(value.data["input"]["id"], "sub_123");
         assert_eq!(value.client_config.unwrap()["providers"], serde_json::json!([]));
+    }
+}
+
+#[cfg(all(test, unix))]
+mod interaction_tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+    use tokio::net::UnixListener;
+
+    #[tokio::test]
+    async fn stale_interaction_replies_are_reported_as_lost_races() {
+        let unique = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let directory = std::env::temp_dir().join(format!("picogent-rpc-race-{unique}"));
+        std::fs::create_dir(&directory).unwrap();
+        let endpoint = directory.join("daemon.sock");
+        let listener = UnixListener::bind(&endpoint).unwrap();
+        let server = tokio::spawn(async move {
+            for expected in ["permission.reply", "interaction.answer"] {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let request = protocol::read_request(&mut stream).await.unwrap();
+                assert_eq!(request.operation, expected);
+                protocol::write_response(
+                    &mut stream,
+                    &protocol::Response {
+                        protocol: protocol::PROTOCOL_VERSION,
+                        status: "stale".to_owned(),
+                        version: "test".to_owned(),
+                        pid: 1,
+                        data: serde_json::json!({"accepted": false}),
+                    },
+                )
+                .await
+                .unwrap();
+            }
+        });
+
+        let client = WorkspaceRpcClient::new(
+            "/workspace/project",
+            Arc::new(IpcClient::new(endpoint, None, protocol::DaemonEndpointPolicy::PerUser)),
+        )
+        .attach_session("terminal", "ses_test");
+        assert!(!client.reply_permission("perm-1", "reject", None).await.unwrap());
+        assert!(
+            !client
+                .answer_interaction("question-1", protocol::InteractionAnswer::Cancelled, None)
+                .await
+                .unwrap()
+        );
+
+        server.await.unwrap();
+        std::fs::remove_dir_all(directory).unwrap();
     }
 }

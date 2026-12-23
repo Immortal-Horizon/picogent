@@ -14,6 +14,18 @@ pub const PROTOCOL_VERSION: u16 = 1;
 pub const MAX_REQUEST_BYTES: usize = 3 * 1024 * 1024;
 pub const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 
+/// Durable event names carried by daemon follow streams.
+pub mod event_kind {
+    pub const SESSION_EXECUTION_SUCCEEDED: &str = "session.execution.succeeded";
+    pub const SESSION_EXECUTION_FAILED: &str = "session.execution.failed";
+    pub const SESSION_EXECUTION_INTERRUPTED: &str = "session.execution.interrupted";
+    pub const MESSAGE_PART_UPDATED: &str = "message.part.updated";
+    pub const TEXT_DELTA: &str = "session.text.delta";
+    pub const TOOL_CALLED: &str = "session.tool.called";
+    pub const PERMISSION_ASKED: &str = "permission.asked";
+    pub const QUESTION_ASKED: &str = "question.asked";
+}
+
 #[derive(Debug)]
 pub enum FrameReadError {
     Transport(io::Error),

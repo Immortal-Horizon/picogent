@@ -130,8 +130,18 @@ pub fn dispatch(args: Cli) -> Result<(), String> {
         }
         Some(cli::Commands::Acp {}) => {
             let policy = tokio.block_on(daemon::ensure_running_endpoint_policy())?;
-            return tokio
-                .block_on(picogent_acp::serve_with_ipc(std::sync::Arc::new(daemon_ipc(policy))));
+            let snapshots: picogent_acp::ConfigSnapshotProvider =
+                std::sync::Arc::new(|workspace| {
+                    let identity = picogent_engine::identity::identity();
+                    let snapshot = picogent_engine::config_model::ConfigWalk::client_snapshot(
+                        &identity, workspace,
+                    )?;
+                    serde_json::to_value(snapshot).map(Some).map_err(|error| error.to_string())
+                });
+            return tokio.block_on(picogent_acp::serve_with_ipc_and_config(
+                std::sync::Arc::new(daemon_ipc(policy)),
+                snapshots,
+            ));
         }
         Some(cli::Commands::DaemonStart {}) => return tokio.block_on(daemon::start()),
         Some(cli::Commands::DaemonStop {}) => return tokio.block_on(daemon::stop()),

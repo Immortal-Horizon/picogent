@@ -407,7 +407,11 @@ activated by sending the resulting validated snapshot over the selected IPC
 connection.
 ACP retains a client per protocol session and routes prompt, follow, mode,
 permission, question, and basic session lifecycle operations through the typed
-API. The CLI's configuration read, edit, and reload commands also use the
+API. The `picogent-acp` crate uses the engine-independent
+`WorkspaceRpcClient`; the executable supplies the validated configuration
+snapshot provider and pinned daemon endpoint. Its default dependency graph does
+not include `picogent-engine`, while daemon path discovery remains an opt-in
+legacy feature. The CLI's configuration read, edit, and reload commands also use the
 typed workspace client while keeping output rendering in the executable. MCP
 status, reconnect, and configuration commands use that same pinned client;
 provider configuration, health, and credential updates do too. Interactive
