@@ -17,6 +17,29 @@ const SCHEDULER_RESTART_INITIAL_DELAY: Duration = Duration::from_millis(250);
 const SCHEDULER_RESTART_MAX_DELAY: Duration = Duration::from_secs(10);
 const MAX_CONNECTION_TASKS: usize = 256;
 
+#[cfg(unix)]
+async fn handle_unix_connection(
+    stream: tokio::net::UnixStream,
+    socket_owner: u32,
+    shutdown: watch::Sender<bool>,
+    state: Arc<super::UserHost>,
+) -> Result<(), String> {
+    let peer = stream
+        .peer_cred()
+        .map_err(|err| format!("cannot verify daemon peer credentials: {err}"))?;
+    verify_unix_peer_uid(peer.uid(), socket_owner)?;
+    super::handle_connection(stream, shutdown, state, true, Some(peer.uid())).await
+}
+
+#[cfg(unix)]
+pub(super) fn verify_unix_peer_uid(peer_uid: u32, socket_owner: u32) -> Result<(), String> {
+    if peer_uid == socket_owner {
+        Ok(())
+    } else {
+        Err(format!("daemon peer uid {peer_uid} does not match socket owner uid {socket_owner}"))
+    }
+}
+
 pub(super) struct DaemonSupervisor {
     shutdown: watch::Sender<bool>,
     connections: JoinSet<()>,
@@ -429,7 +452,7 @@ pub(super) async fn serve_owned(exit_on_stdin_close: bool) -> Result<(), String>
                 let shutdown = supervisor.shutdown_sender();
                 let state = Arc::clone(&state);
                 supervisor.spawn_connection(async move {
-                    if let Err(err) = super::handle_unix_connection(stream, socket_owner, shutdown, state).await {
+                    if let Err(err) = handle_unix_connection(stream, socket_owner, shutdown, state).await {
                         tracing::debug!(error = %err, "daemon client disconnected with an error");
                     }
                 });

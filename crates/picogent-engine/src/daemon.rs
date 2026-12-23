@@ -371,29 +371,6 @@ pub async fn serve_credential_broker() -> Result<(), String> {
     crate::credential_broker::serve_user_helper().await
 }
 
-#[cfg(unix)]
-async fn handle_unix_connection(
-    stream: tokio::net::UnixStream,
-    socket_owner: u32,
-    shutdown: tokio::sync::watch::Sender<bool>,
-    state: Arc<UserHost>,
-) -> Result<(), String> {
-    let peer = stream
-        .peer_cred()
-        .map_err(|err| format!("cannot verify daemon peer credentials: {err}"))?;
-    verify_unix_peer_uid(peer.uid(), socket_owner)?;
-    handle_connection(stream, shutdown, state, true, Some(peer.uid())).await
-}
-
-#[cfg(unix)]
-fn verify_unix_peer_uid(peer_uid: u32, socket_owner: u32) -> Result<(), String> {
-    if peer_uid == socket_owner {
-        Ok(())
-    } else {
-        Err(format!("daemon peer uid {peer_uid} does not match socket owner uid {socket_owner}"))
-    }
-}
-
 fn incompatible_protocol_data(requested: u16) -> serde_json::Value {
     picogent_protocol::incompatible_response(
         env!("CARGO_PKG_VERSION"),
@@ -4756,9 +4733,11 @@ mod tests {
         let client_peer = client.peer_cred().expect("client peer credentials");
 
         assert_eq!(server_peer.uid(), client_peer.uid());
-        verify_unix_peer_uid(server_peer.uid(), client_peer.uid()).expect("matching uid accepted");
+        supervisor::verify_unix_peer_uid(server_peer.uid(), client_peer.uid())
+            .expect("matching uid accepted");
         assert!(
-            verify_unix_peer_uid(server_peer.uid(), client_peer.uid().wrapping_add(1)).is_err()
+            supervisor::verify_unix_peer_uid(server_peer.uid(), client_peer.uid().wrapping_add(1))
+                .is_err()
         );
     }
 
