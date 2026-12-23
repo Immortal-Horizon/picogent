@@ -48,6 +48,84 @@ async fn bounded_shutdown_stage<F: Future>(
     let stage_deadline = (tokio::time::Instant::now() + stage_budget).min(shutdown_deadline);
     tokio::time::timeout_at(stage_deadline, future).await.ok()
 }
+
+async fn shutdown_workspace_runtime(runtime: &crate::runtime::Runtime) -> Result<(), String> {
+    let shutdown_deadline = tokio::time::Instant::now() + WORKSPACE_SHUTDOWN_TIMEOUT;
+    let mut errors = Vec::new();
+
+    if bounded_shutdown_stage(
+        shutdown_deadline,
+        WORKSPACE_SHUTDOWN_STAGE_TIMEOUT,
+        runtime.shutdown_background_tasks(),
+    )
+    .await
+    .is_none()
+    {
+        errors.push("workspace background tasks exceeded their shutdown deadline".to_owned());
+    }
+
+    for session in runtime.sessions(usize::MAX) {
+        match bounded_shutdown_stage(
+            shutdown_deadline,
+            WORKSPACE_SHUTDOWN_STAGE_TIMEOUT,
+            runtime.manager.interrupt(&session.id),
+        )
+        .await
+        {
+            Some(Ok(())) => {}
+            Some(Err(error)) => {
+                tracing::debug!(%error, session = %session.id, "workspace revoke could not interrupt session");
+            }
+            None => errors.push(format!(
+                "session {} interrupt exceeded the workspace shutdown deadline",
+                session.id
+            )),
+        }
+    }
+
+    if bounded_shutdown_stage(
+        shutdown_deadline,
+        WORKSPACE_SHUTDOWN_STAGE_TIMEOUT,
+        runtime.manager.shutdown(),
+    )
+    .await
+    .is_none()
+    {
+        errors.push("runtime manager exceeded its shutdown deadline".to_owned());
+    }
+
+    for session in runtime.sessions(usize::MAX) {
+        match bounded_shutdown_stage(
+            shutdown_deadline,
+            WORKSPACE_SHUTDOWN_STAGE_TIMEOUT,
+            runtime.manager.await_idle_timeout(&session.id, WORKSPACE_SHUTDOWN_STAGE_TIMEOUT),
+        )
+        .await
+        {
+            Some(Ok(())) => {}
+            Some(Err(error)) => {
+                errors.push(format!("session {} did not stop: {error}", session.id));
+            }
+            None => errors
+                .push(format!("session {} exceeded the workspace shutdown deadline", session.id)),
+        }
+    }
+
+    match bounded_shutdown_stage(
+        shutdown_deadline,
+        WORKSPACE_SHUTDOWN_STAGE_TIMEOUT,
+        runtime.shutdown_sandbox_services(),
+    )
+    .await
+    {
+        Some(Ok(())) => {}
+        Some(Err(error)) => errors.push(format!("sandbox service cleanup failed: {error}")),
+        None => errors.push("sandbox service cleanup exceeded its shutdown deadline".to_owned()),
+    }
+
+    if errors.is_empty() { Ok(()) } else { Err(errors.join("; ")) }
+}
+
 /// State and resource ownership for one authenticated OS user. Per-user mode
 /// constructs one host; the system daemon keeps one host per admitted UID.
 pub(super) struct UserHost {
@@ -639,24 +717,7 @@ impl UserHost {
         let host = self.workspace_hosts.get(&workspace).await;
         let runtime = host.as_ref().and_then(|host| host.runtime.get().cloned());
         if let Some(runtime) = runtime {
-            runtime.shutdown_background_tasks().await;
-            let sessions = runtime.sessions(usize::MAX);
-            for session in sessions {
-                if let Err(error) = runtime.manager.interrupt(&session.id).await {
-                    tracing::debug!(%error, session = %session.id, "workspace revoke found no active session to interrupt");
-                }
-            }
-            runtime.manager.shutdown().await;
-            for session in runtime.sessions(usize::MAX) {
-                runtime
-                    .manager
-                    .await_idle_timeout(&session.id, std::time::Duration::from_secs(10))
-                    .await
-                    .map_err(|error| {
-                        format!("workspace revoke could not stop session {}: {error}", session.id)
-                    })?;
-            }
-            runtime.shutdown_sandbox_services().await?;
+            shutdown_workspace_runtime(&runtime).await?;
         }
 
         self.workspace_hosts.remove(&workspace).await;
@@ -679,8 +740,13 @@ impl UserHost {
         std::fs::read_dir(&workspace).map_err(|error| {
             format!("workspace ACL is not available for {}: {error}", workspace.display())
         })?;
-        self.revoked_workspaces.lock().await.remove(&workspace);
+        if let Some(host) = self.workspace_hosts.get(&workspace).await
+            && let Some(runtime) = host.runtime.get()
+        {
+            shutdown_workspace_runtime(runtime).await?;
+        }
         self.workspace_hosts.remove(&workspace).await;
+        self.revoked_workspaces.lock().await.remove(&workspace);
         Ok(workspace)
     }
 

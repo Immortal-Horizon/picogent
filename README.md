@@ -362,7 +362,10 @@ holds the same workspace read gate through the full asynchronous apply, so
 revocation cannot remove the host midway through a reload. The runtime also
 owns extension-hook observers and stale MCP cleanup tasks in a bounded `JoinSet`;
 shutdown stops the observer, drains those tasks, then closes the session manager
-and sandbox services. A runtime that has entered shutdown rejects later reloads.
+and sandbox services. Workspace revocation attempts every teardown stage under a
+shared deadline; if cleanup fails, access remains revoked and the host is retained
+so an explicit restore can retry cleanup before replacing it. A runtime that has
+entered shutdown rejects later reloads.
 RPC framing and operation dispatch live under `daemon/rpc/`; session admission,
 interaction, inspection, and mutation operations are grouped in
 `daemon/session_operations.rs`. Workspace model, agent, MCP, LSP, and
