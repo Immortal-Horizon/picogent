@@ -3,7 +3,9 @@
 //! The per-user local RPC endpoint. Requests and responses use length-prefixed
 //! JSON frames so later operations can share the same transport.
 
-pub use picogent_protocol::{AgentSummary, CheckOutput, DaemonEndpointPolicy, SessionSearchHit};
+pub use picogent_protocol::{
+    AgentSummary, CheckOutput, CreateSessionRequest, DaemonEndpointPolicy, SessionSearchHit,
+};
 use picogent_protocol::{ClientWorkspaceConfig, Request, Response};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -242,6 +244,16 @@ fn permission_mode(mode: &str) -> Result<neurust::permission::Mode, String> {
         "auto" => Ok(neurust::permission::Mode::AutoAccept),
         "bypass" => Ok(neurust::permission::Mode::Bypass),
         other => Err(format!("unknown daemon client mode `{other}`")),
+    }
+}
+
+fn session_permission_mode(mode: &str) -> Result<neurust::permission::Mode, String> {
+    match mode {
+        "prompt" => Ok(neurust::permission::Mode::Prompt),
+        "auto_accept" => Ok(neurust::permission::Mode::AutoAccept),
+        "deny_all" => Ok(neurust::permission::Mode::DenyAll),
+        "bypass" => Ok(neurust::permission::Mode::Bypass),
+        other => Err(format!("unknown session permission mode `{other}`")),
     }
 }
 
@@ -1641,37 +1653,6 @@ async fn permission_reply(
     Ok(serde_json::json!({"accepted": true}))
 }
 
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct CreateSessionRequest {
-    #[serde(default)]
-    pub title: Option<String>,
-    #[serde(default)]
-    pub agent: Option<String>,
-    #[serde(default)]
-    pub model: Option<String>,
-    #[serde(default)]
-    pub parent_id: Option<String>,
-    #[serde(default)]
-    pub forked_from: Option<String>,
-    #[serde(default)]
-    pub permission_mode: Option<neurust::permission::Mode>,
-}
-
-impl From<CreateSessionRequest> for neurust::session::CreateOptions {
-    fn from(request: CreateSessionRequest) -> Self {
-        Self {
-            id: None,
-            title: request.title,
-            agent: request.agent,
-            model: request.model,
-            parent_id: request.parent_id,
-            forked_from: request.forked_from,
-            permission_mode: request.permission_mode,
-        }
-    }
-}
-
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct SessionPromptRequest {
@@ -1707,16 +1688,30 @@ async fn create_session_in_daemon(
     mode: &str,
     data: serde_json::Value,
 ) -> Result<serde_json::Value, String> {
-    let mut request: CreateSessionRequest = serde_json::from_value(data)
+    let request: CreateSessionRequest = serde_json::from_value(data)
         .map_err(|err| format!("invalid session.create data: {err}"))?;
-    request.permission_mode.get_or_insert(permission_mode(mode)?);
+    let default_mode = permission_mode(mode)?;
+    let requested_mode =
+        request.permission_mode.as_deref().map(session_permission_mode).transpose()?;
     let runtime = state.runtime(workspace, mode).await?;
     for related_session in
         [request.parent_id.as_deref(), request.forked_from.as_deref()].into_iter().flatten()
     {
         session_in_workspace(&runtime, related_session)?;
     }
-    let session = runtime.manager.create(request.into()).await.map_err(|err| err.to_string())?;
+    let session = runtime
+        .manager
+        .create(neurust::session::CreateOptions {
+            id: None,
+            title: request.title,
+            agent: request.agent,
+            model: request.model,
+            parent_id: request.parent_id,
+            forked_from: request.forked_from,
+            permission_mode: Some(requested_mode.unwrap_or(default_mode)),
+        })
+        .await
+        .map_err(|err| err.to_string())?;
     serde_json::to_value(session).map_err(|err| err.to_string())
 }
 
@@ -5712,14 +5707,19 @@ mod tests {
             model: Some("provider/model".to_string()),
             parent_id: None,
             forked_from: None,
-            permission_mode: Some(neurust::permission::Mode::Prompt),
+            permission_mode: Some("prompt".to_owned()),
         };
         let create =
             serde_json::from_value::<CreateSessionRequest>(serde_json::to_value(create).unwrap())
                 .unwrap();
         assert_eq!(create.title.as_deref(), Some("Review"));
         assert_eq!(create.agent.as_deref(), Some("build"));
-        assert_eq!(create.permission_mode, Some(neurust::permission::Mode::Prompt));
+        assert_eq!(create.permission_mode.as_deref(), Some("prompt"));
+        assert_eq!(
+            session_permission_mode(create.permission_mode.as_deref().unwrap()).unwrap(),
+            neurust::permission::Mode::Prompt
+        );
+        assert!(session_permission_mode("unexpected").is_err());
 
         let prompt = SessionPromptRequest {
             input: neurust::session::PromptInput::new("inspect the changes"),

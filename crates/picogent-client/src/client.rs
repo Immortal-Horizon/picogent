@@ -1072,7 +1072,7 @@ impl WorkspaceClient {
     /// Creates a daemon-owned session in this workspace.
     pub async fn create_session(
         &self,
-        options: crate::daemon::CreateSessionRequest,
+        options: crate::protocol::CreateSessionRequest,
     ) -> Result<SessionClient, String> {
         let value = rpc(
             &self.ipc,

@@ -1093,7 +1093,8 @@ The local daemon wire contract is isolated in `picogent-protocol`, which has
 no engine, database, or sandbox dependency. It owns the v1 JSON envelopes,
 length-prefixed framing, compatibility response, frame limits, and shared
 engine-independent response DTOs for agent discovery, transcript search, and
-check results. The
+check results, plus session-creation input. Permission names remain strings at
+the protocol edge and are validated before conversion inside the daemon. The
 `picogent-client` SDK exposes this protocol contract. Its default
 feature set is engine-independent. Existing frontend APIs still opt into the
 `engine-compat` feature while migration proceeds. Applications that need only

@@ -125,6 +125,26 @@ pub struct CheckOutput {
     pub stderr: String,
 }
 
+/// Client-owned session creation fields accepted by `session.create`.
+/// Permission names are validated by the daemon so this wire type stays
+/// independent of Neurust's permission model.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct CreateSessionRequest {
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub agent: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub parent_id: Option<String>,
+    #[serde(default)]
+    pub forked_from: Option<String>,
+    #[serde(default)]
+    pub permission_mode: Option<String>,
+}
+
 pub fn encode_request(request: &Request) -> Result<Vec<u8>, String> {
     encode(request, MAX_REQUEST_BYTES, "request")
 }
@@ -333,5 +353,14 @@ mod tests {
         };
         let check_json = serde_json::to_value(&check).unwrap();
         assert_eq!(serde_json::from_value::<CheckOutput>(check_json).unwrap(), check);
+
+        let create = CreateSessionRequest {
+            title: Some("Review".to_owned()),
+            permission_mode: Some("prompt".to_owned()),
+            ..Default::default()
+        };
+        let create_json = serde_json::to_value(&create).unwrap();
+        assert_eq!(create_json["permission_mode"], "prompt");
+        assert_eq!(serde_json::from_value::<CreateSessionRequest>(create_json).unwrap(), create);
     }
 }
