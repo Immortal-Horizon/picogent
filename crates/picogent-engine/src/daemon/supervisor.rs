@@ -3,6 +3,8 @@
 #[cfg(any(unix, windows))]
 use super::scheduler::{MAX_CONCURRENT_TASK_RUNS_PER_USER_DAEMON, Scheduler};
 use std::future::Future;
+#[cfg(any(unix, test))]
+use std::path::PathBuf;
 #[cfg(any(unix, windows))]
 use std::sync::Arc;
 use std::time::Duration;
@@ -176,6 +178,119 @@ impl DaemonSupervisor {
     }
 }
 
+#[cfg(any(unix, test))]
+pub(super) fn startup_admitted_uids(
+    members: &[(u32, PathBuf)],
+    service_uid: u32,
+) -> std::collections::HashSet<u32> {
+    let mut uids = members.iter().map(|(uid, _)| *uid).collect::<std::collections::HashSet<_>>();
+    uids.insert(service_uid);
+    uids.insert(0);
+    uids
+}
+
+#[cfg(unix)]
+fn prepare_system_socket_directory(path: &std::path::Path, gid: libc::gid_t) -> Result<(), String> {
+    use std::os::unix::fs::MetadataExt;
+
+    let metadata = std::fs::symlink_metadata(path).map_err(|error| {
+        format!("cannot inspect system socket directory {}: {error}", path.display())
+    })?;
+    // SAFETY: `geteuid` takes no pointers and returns this daemon's effective UID.
+    let service_uid = unsafe { libc::geteuid() };
+    if !metadata.file_type().is_dir()
+        || metadata.uid() != service_uid
+        || metadata.gid() != gid
+        || metadata.mode() & 0o022 != 0
+        || metadata.mode() & 0o7777 != 0o2710
+    {
+        return Err(format!("refusing unsafe system socket directory {}", path.display()));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn home_for_uid(uid: u32) -> Result<PathBuf, String> {
+    use std::ffi::CStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let mut record = std::mem::MaybeUninit::<libc::passwd>::zeroed();
+    let mut result = std::ptr::null_mut();
+    let mut buffer = vec![0_u8; 16 * 1024];
+    // SAFETY: record, result, and buffer are writable and live for the call;
+    // getpwuid_r initializes result only on success.
+    let status = unsafe {
+        libc::getpwuid_r(
+            uid,
+            record.as_mut_ptr(),
+            buffer.as_mut_ptr().cast(),
+            buffer.len(),
+            &mut result,
+        )
+    };
+    if status != 0 || result.is_null() {
+        return Err(format!("cannot resolve authenticated OS user {uid}"));
+    }
+    // SAFETY: successful getpwuid_r initialized `record` and returned its address.
+    let record = unsafe { record.assume_init() };
+    if record.pw_dir.is_null() {
+        return Err(format!("OS user {uid} has no home directory"));
+    }
+    // SAFETY: pw_dir is a NUL-terminated field in the live account record.
+    let home = PathBuf::from(std::ffi::OsStr::from_bytes(unsafe {
+        CStr::from_ptr(record.pw_dir).to_bytes()
+    }));
+    if !home.is_absolute() {
+        return Err(format!("OS user {uid} has a non-absolute home directory"));
+    }
+    Ok(home)
+}
+
+#[cfg(any(unix, test))]
+pub(super) fn try_exclusive_file_lock(
+    file: &std::fs::File,
+    path: &std::path::Path,
+) -> Result<(), String> {
+    use fs2::FileExt;
+
+    file.try_lock_exclusive().map_err(|error| {
+        if error.kind() == std::io::ErrorKind::WouldBlock {
+            "another Picogent daemon owns the startup lock".to_owned()
+        } else {
+            format!("cannot acquire daemon lock {}: {error}", path.display())
+        }
+    })
+}
+
+#[cfg(unix)]
+pub(super) fn acquire_daemon_lock(directory: &std::path::Path) -> Result<std::fs::File, String> {
+    use std::fs::OpenOptions;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+
+    let path = directory.join("daemon.lock");
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .mode(0o600)
+        .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW)
+        .open(&path)
+        .map_err(|error| format!("cannot open daemon lock {}: {error}", path.display()))?;
+    let metadata = file
+        .metadata()
+        .map_err(|error| format!("cannot inspect daemon lock {}: {error}", path.display()))?;
+    // SAFETY: `geteuid` takes no pointers and returns the effective UID of this process.
+    let effective_uid = unsafe { libc::geteuid() };
+    if !metadata.file_type().is_file() || metadata.uid() != effective_uid || metadata.nlink() != 1 {
+        return Err(format!("refusing unsafe daemon lock file {}", path.display()));
+    }
+    file.set_permissions(std::fs::Permissions::from_mode(0o600))
+        .map_err(|error| format!("cannot protect daemon lock {}: {error}", path.display()))?;
+    try_exclusive_file_lock(&file, &path)?;
+    Ok(file)
+}
+
 #[cfg(any(unix, windows))]
 pub(super) fn watch_owner_pipe(shutdown: tokio::sync::watch::Sender<bool>) -> Result<(), String> {
     std::thread::Builder::new()
@@ -209,7 +324,7 @@ pub(super) async fn serve_owned(exit_on_stdin_close: bool) -> Result<(), String>
     }
     std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))
         .map_err(|err| format!("cannot protect daemon directory {}: {err}", parent.display()))?;
-    let _daemon_lock = super::acquire_daemon_lock(parent)?;
+    let _daemon_lock = acquire_daemon_lock(parent)?;
     #[cfg(target_os = "linux")]
     {
         let recovered =
@@ -349,8 +464,8 @@ pub(super) async fn serve_system() -> Result<(), String> {
     let path = crate::paths::system_socket_path();
     let parent =
         path.parent().ok_or_else(|| "system daemon socket has no parent directory".to_string())?;
-    super::prepare_system_socket_directory(parent, allowed_gid)?;
-    let _daemon_lock = super::acquire_daemon_lock(parent)?;
+    prepare_system_socket_directory(parent, allowed_gid)?;
+    let _daemon_lock = acquire_daemon_lock(parent)?;
 
     match std::fs::symlink_metadata(&path) {
         Ok(metadata) if metadata.file_type().is_socket() => {
@@ -392,7 +507,7 @@ pub(super) async fn serve_system() -> Result<(), String> {
         .map_err(|error| format!("cannot verify system daemon socket: {error}"))?;
     // SAFETY: geteuid reads the effective UID of this service process.
     let service_uid = unsafe { libc::geteuid() };
-    let admitted_uids = super::startup_admitted_uids(&members, service_uid);
+    let admitted_uids = startup_admitted_uids(&members, service_uid);
     if !metadata.file_type().is_socket()
         || metadata.uid() != service_uid
         || metadata.gid() != allowed_gid
@@ -477,7 +592,7 @@ pub(super) async fn serve_system() -> Result<(), String> {
                     tracing::warn!(uid, "system daemon peer was not admitted at service startup");
                     continue;
                 }
-                let home = match super::home_for_uid(uid) {
+                let home = match home_for_uid(uid) {
                     Ok(home) => home,
                     Err(error) => {
                         tracing::warn!(uid, %error, "cannot resolve system daemon peer account");

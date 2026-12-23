@@ -85,17 +85,6 @@ pub struct DelegationSummary {
     pub status: DelegationStatus,
 }
 
-#[cfg(any(unix, test))]
-fn startup_admitted_uids(
-    members: &[(u32, PathBuf)],
-    service_uid: u32,
-) -> std::collections::HashSet<u32> {
-    let mut uids = members.iter().map(|(uid, _)| *uid).collect::<std::collections::HashSet<_>>();
-    uids.insert(service_uid);
-    uids.insert(0);
-    uids
-}
-
 #[cfg(unix)]
 fn prepare_user_state_directory(
     root: &std::path::Path,
@@ -361,105 +350,6 @@ fn ensure_policy_supported(policy: DaemonEndpointPolicy) -> Result<(), String> {
     }
     let _ = policy;
     Ok(())
-}
-
-#[cfg(unix)]
-fn prepare_system_socket_directory(path: &std::path::Path, gid: libc::gid_t) -> Result<(), String> {
-    use std::os::unix::fs::MetadataExt;
-
-    let metadata = std::fs::symlink_metadata(path).map_err(|error| {
-        format!("cannot inspect system socket directory {}: {error}", path.display())
-    })?;
-    // SAFETY: `geteuid` takes no pointers and returns this daemon's effective UID.
-    let service_uid = unsafe { libc::geteuid() };
-    if !metadata.file_type().is_dir()
-        || metadata.uid() != service_uid
-        || metadata.gid() != gid
-        || metadata.mode() & 0o022 != 0
-        || metadata.mode() & 0o7777 != 0o2710
-    {
-        return Err(format!("refusing unsafe system socket directory {}", path.display()));
-    }
-    Ok(())
-}
-
-#[cfg(unix)]
-fn home_for_uid(uid: u32) -> Result<PathBuf, String> {
-    use std::ffi::CStr;
-    use std::os::unix::ffi::OsStrExt;
-
-    let mut record = std::mem::MaybeUninit::<libc::passwd>::zeroed();
-    let mut result = std::ptr::null_mut();
-    let mut buffer = vec![0_u8; 16 * 1024];
-    // SAFETY: record, result, and buffer are writable and live for the call;
-    // getpwuid_r initializes result only on success.
-    let status = unsafe {
-        libc::getpwuid_r(
-            uid,
-            record.as_mut_ptr(),
-            buffer.as_mut_ptr().cast(),
-            buffer.len(),
-            &mut result,
-        )
-    };
-    if status != 0 || result.is_null() {
-        return Err(format!("cannot resolve authenticated OS user {uid}"));
-    }
-    // SAFETY: successful getpwuid_r initialized `record` and returned its address.
-    let record = unsafe { record.assume_init() };
-    if record.pw_dir.is_null() {
-        return Err(format!("OS user {uid} has no home directory"));
-    }
-    // SAFETY: pw_dir is a NUL-terminated field in the live account record.
-    let home = PathBuf::from(std::ffi::OsStr::from_bytes(unsafe {
-        CStr::from_ptr(record.pw_dir).to_bytes()
-    }));
-    if !home.is_absolute() {
-        return Err(format!("OS user {uid} has a non-absolute home directory"));
-    }
-    Ok(home)
-}
-
-#[cfg(any(unix, test))]
-fn try_exclusive_file_lock(file: &std::fs::File, path: &std::path::Path) -> Result<(), String> {
-    use fs2::FileExt;
-
-    file.try_lock_exclusive().map_err(|error| {
-        if error.kind() == std::io::ErrorKind::WouldBlock {
-            "another Picogent daemon owns the startup lock".to_owned()
-        } else {
-            format!("cannot acquire daemon lock {}: {error}", path.display())
-        }
-    })
-}
-
-#[cfg(unix)]
-fn acquire_daemon_lock(directory: &std::path::Path) -> Result<std::fs::File, String> {
-    use std::fs::OpenOptions;
-    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
-
-    let path = directory.join("daemon.lock");
-    let file = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .mode(0o600)
-        .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW)
-        .open(&path)
-        .map_err(|error| format!("cannot open daemon lock {}: {error}", path.display()))?;
-    let metadata = file
-        .metadata()
-        .map_err(|error| format!("cannot inspect daemon lock {}: {error}", path.display()))?;
-    // SAFETY: `geteuid` takes no pointers and returns the effective UID of this process.
-    let effective_uid = unsafe { libc::geteuid() };
-    if !metadata.file_type().is_file() || metadata.uid() != effective_uid || metadata.nlink() != 1 {
-        return Err(format!("refusing unsafe daemon lock file {}", path.display()));
-    }
-    file.set_permissions(std::fs::Permissions::from_mode(0o600))
-        .map_err(|error| format!("cannot protect daemon lock {}: {error}", path.display()))?;
-    try_exclusive_file_lock(&file, &path)?;
-    Ok(file)
 }
 
 pub async fn serve() -> Result<(), String> {
@@ -3112,7 +3002,7 @@ mod tests {
     fn system_peer_admission_uses_the_startup_membership_snapshot() {
         let members =
             vec![(1001, PathBuf::from("/home/alice")), (1002, PathBuf::from("/home/bob"))];
-        let admitted = startup_admitted_uids(&members, 995);
+        let admitted = supervisor::startup_admitted_uids(&members, 995);
 
         assert!(admitted.contains(&1001));
         assert!(admitted.contains(&1002));
@@ -3777,17 +3667,18 @@ mod tests {
             .write(true)
             .open(&path)
             .expect("first lock handle");
-        try_exclusive_file_lock(&first, &path).expect("first owner acquires lock");
+        supervisor::try_exclusive_file_lock(&first, &path).expect("first owner acquires lock");
 
         let second = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
             .open(&path)
             .expect("second lock handle");
-        assert!(try_exclusive_file_lock(&second, &path).is_err());
+        assert!(supervisor::try_exclusive_file_lock(&second, &path).is_err());
 
         drop(first);
-        try_exclusive_file_lock(&second, &path).expect("lock releases when owner exits");
+        supervisor::try_exclusive_file_lock(&second, &path)
+            .expect("lock releases when owner exits");
     }
 
     #[cfg(unix)]
@@ -3796,10 +3687,11 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
 
         let directory = tempfile::tempdir().expect("temporary lock directory");
-        let first = acquire_daemon_lock(directory.path()).expect("first daemon owns lock");
+        let first =
+            supervisor::acquire_daemon_lock(directory.path()).expect("first daemon owns lock");
         let metadata = first.metadata().expect("lock metadata");
         assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
-        assert!(acquire_daemon_lock(directory.path()).is_err());
+        assert!(supervisor::acquire_daemon_lock(directory.path()).is_err());
     }
 
     #[test]
