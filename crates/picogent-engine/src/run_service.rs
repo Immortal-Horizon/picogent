@@ -142,7 +142,13 @@ impl<'a> RunService<'a> {
             agent: request.agent.map(str::to_owned),
             ..Default::default()
         };
-        let admitted = self.admit_with_receiver(&session.id, input, None, events).await?;
+        // Persisting the session's mode in `resolve_session` is not enough:
+        // another run may update it while this request expands a command.
+        // Install the mode atomically with this prompt so each admitted turn
+        // keeps the policy selected by its own caller.
+        let admitted = self
+            .admit_with_receiver(&session.id, input, Some(request.permission_mode), events)
+            .await?;
         Ok(StartedExecution {
             session: admitted.session,
             events: admitted.events,
