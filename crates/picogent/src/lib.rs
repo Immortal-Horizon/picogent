@@ -256,11 +256,11 @@ pub fn dispatch(args: Cli) -> Result<(), String> {
                 );
                 return Ok(());
             }
-            let result = tokio.block_on(daemon::workspace_config_set_many(
-                &workspace,
-                config_model::ConfigArea::Global,
-                updates,
-            ))?;
+            let policy = tokio.block_on(daemon::ensure_running_endpoint_policy())?;
+            let client =
+                picogent_client::WorkspaceClient::new(&workspace).with_endpoint_policy(policy);
+            let result = tokio
+                .block_on(client.set_config_many(config_model::ConfigArea::Global, updates))?;
             println!("local voice model paths saved to user config and reloaded");
             println!("build Picogent with `--features voice-sherpa` to enable local inference");
             if let Some(warnings) = result.get("warnings").and_then(serde_json::Value::as_array) {
@@ -275,10 +275,14 @@ pub fn dispatch(args: Cli) -> Result<(), String> {
             return Ok(());
         }
         Some(cli::Commands::Voice { command: cli::VoiceCommands::Status { format, verify } }) => {
-            let snapshot = tokio.block_on(daemon::workspace_config_snapshot(&args.cwd()?))?;
+            let workspace = args.cwd()?;
+            let policy = tokio.block_on(daemon::ensure_running_endpoint_policy())?;
+            let client =
+                picogent_client::WorkspaceClient::new(&workspace).with_endpoint_policy(policy);
+            let snapshot = tokio.block_on(client.config_snapshot())?;
             let voice = snapshot
-                .tree
-                .pointer("/extensions/picogent/voice")
+                .get("tree")
+                .and_then(|tree| tree.pointer("/extensions/picogent/voice"))
                 .cloned()
                 .unwrap_or(serde_json::Value::Null);
             let mut report = voice_models::status_report(&voice, cfg!(feature = "voice-sherpa"));
@@ -1024,8 +1028,9 @@ pub fn dispatch(args: Cli) -> Result<(), String> {
                     return Ok(());
                 }
                 let key = "extensions.picogent.security.allow_chatgpt_plan_background_usage";
-                tokio.block_on(daemon::workspace_config_set_many(
-                    &cwd,
+                let client = picogent_client::WorkspaceClient::new(&cwd)
+                    .with_endpoint_policy(endpoint_policy);
+                tokio.block_on(client.set_config_many(
                     config_model::ConfigArea::Global,
                     vec![(key.to_owned(), serde_json::json!(allow))],
                 ))?;

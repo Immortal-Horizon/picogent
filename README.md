@@ -407,7 +407,8 @@ status, reconnect, and configuration commands use that same pinned client;
 provider configuration, health, and credential updates do too. Interactive
 OAuth remains in its specialized CLI flow. Model discovery and refresh also use
 the pinned workspace client, as do agent-profile listing and changes and
-workspace revoke/restore operations.
+workspace revoke/restore operations. Voice configuration and ChatGPT background
+usage settings use the same client path.
 Headless retries keep the selected daemon and submission ID fixed, and retry
 only transport failures. Shell-backed slash-command expansion records a durable
 preflight marker before running; completed output is reused for a retry, while
