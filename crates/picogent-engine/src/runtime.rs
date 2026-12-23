@@ -502,13 +502,15 @@ impl Runtime {
                             server_name,
                             config,
                             timeout,
-                            Arc::clone(&executor),
-                            workspace.clone(),
-                            false,
-                            system_ceiling.clone(),
-                            oauth_config_dir.clone(),
-                            oauth_backend,
-                            system_daemon,
+                            McpTransportContext {
+                                executor: Arc::clone(&executor),
+                                workspace: workspace.clone(),
+                                bootstrap_allowed: false,
+                                system_ceiling: system_ceiling.clone(),
+                                oauth_config_dir: oauth_config_dir.clone(),
+                                oauth_backend,
+                                system_daemon,
+                            },
                         )
                     },
                 )
@@ -1068,13 +1070,15 @@ impl Runtime {
                         server_name,
                         config,
                         timeout,
-                        Arc::clone(&executor),
-                        workspace.clone(),
-                        true,
-                        system_ceiling.clone(),
-                        oauth_config_dir.clone(),
-                        oauth_backend,
-                        system_daemon,
+                        McpTransportContext {
+                            executor: Arc::clone(&executor),
+                            workspace: workspace.clone(),
+                            bootstrap_allowed: true,
+                            system_ceiling: system_ceiling.clone(),
+                            oauth_config_dir: oauth_config_dir.clone(),
+                            oauth_backend,
+                            system_daemon,
+                        },
                     )
                 },
             )
@@ -1212,13 +1216,15 @@ impl Runtime {
                         registered_name,
                         config,
                         timeout,
-                        Arc::clone(&executor),
-                        workspace.clone(),
-                        true,
-                        system_ceiling.clone(),
-                        oauth_config_dir.clone(),
-                        oauth_backend,
-                        system_daemon,
+                        McpTransportContext {
+                            executor: Arc::clone(&executor),
+                            workspace: workspace.clone(),
+                            bootstrap_allowed: true,
+                            system_ceiling: system_ceiling.clone(),
+                            oauth_config_dir: oauth_config_dir.clone(),
+                            oauth_backend,
+                            system_daemon,
+                        },
                     )
                 },
             )
@@ -1421,10 +1427,7 @@ fn mcp_bootstrap_policy(
 }
 
 #[cfg(target_os = "linux")]
-fn mcp_transport_factory(
-    server_name: String,
-    config: neurust::config::McpServerConfig,
-    timeout: std::time::Duration,
+struct McpTransportContext {
     executor: Arc<crate::worker_executor::LinuxSandboxExecutor>,
     workspace: PathBuf,
     bootstrap_allowed: bool,
@@ -1432,7 +1435,24 @@ fn mcp_transport_factory(
     oauth_config_dir: PathBuf,
     oauth_backend: crate::credential_store::Backend,
     system_daemon: bool,
+}
+
+#[cfg(target_os = "linux")]
+fn mcp_transport_factory(
+    server_name: String,
+    config: neurust::config::McpServerConfig,
+    timeout: std::time::Duration,
+    context: McpTransportContext,
 ) -> Result<neurust::mcp::transport::TransportFuture, String> {
+    let McpTransportContext {
+        executor,
+        workspace,
+        bootstrap_allowed,
+        system_ceiling,
+        oauth_config_dir,
+        oauth_backend,
+        system_daemon,
+    } = context;
     if config.oauth_enabled && config.server_url.is_none() {
         return Err("MCP OAuth is supported only for remote HTTP servers".to_owned());
     }
@@ -1483,6 +1503,18 @@ fn mcp_transport_factory(
 mod remote_mcp_bootstrap_tests {
     use super::*;
 
+    fn context(bootstrap_allowed: bool, system_daemon: bool) -> McpTransportContext {
+        McpTransportContext {
+            executor: Arc::new(crate::worker_executor::LinuxSandboxExecutor::new()),
+            workspace: PathBuf::from("/workspace"),
+            bootstrap_allowed,
+            system_ceiling: crate::security_policy::SystemSecurityPolicy::default(),
+            oauth_config_dir: PathBuf::new(),
+            oauth_backend: crate::credential_store::Backend::Config,
+            system_daemon,
+        }
+    }
+
     #[test]
     fn remote_mcp_bootstrap_requires_explicit_workspace_reload() {
         let config = neurust::config::McpServerConfig {
@@ -1493,13 +1525,7 @@ mod remote_mcp_bootstrap_tests {
             "docs".to_owned(),
             config.clone(),
             std::time::Duration::from_secs(5),
-            Arc::new(crate::worker_executor::LinuxSandboxExecutor::new()),
-            PathBuf::from("/workspace"),
-            false,
-            crate::security_policy::SystemSecurityPolicy::default(),
-            PathBuf::new(),
-            crate::credential_store::Backend::Config,
-            false,
+            context(false, false),
         );
         assert!(denied.err().unwrap().contains("explicit workspace config reload"));
 
@@ -1507,13 +1533,7 @@ mod remote_mcp_bootstrap_tests {
             "docs".to_owned(),
             config,
             std::time::Duration::from_secs(5),
-            Arc::new(crate::worker_executor::LinuxSandboxExecutor::new()),
-            PathBuf::from("/workspace"),
-            true,
-            crate::security_policy::SystemSecurityPolicy::default(),
-            PathBuf::new(),
-            crate::credential_store::Backend::Config,
-            false,
+            context(true, false),
         );
         assert!(admitted.is_ok(), "reload-authorized bootstrap must create a transport future");
     }
@@ -1525,29 +1545,11 @@ mod remote_mcp_bootstrap_tests {
             oauth_enabled: true,
             ..Default::default()
         };
-        let args = || {
-            (
-                std::time::Duration::from_secs(5),
-                Arc::new(crate::worker_executor::LinuxSandboxExecutor::new()),
-                PathBuf::from("/workspace"),
-                true,
-                crate::security_policy::SystemSecurityPolicy::default(),
-                PathBuf::new(),
-                crate::credential_store::Backend::Config,
-            )
-        };
-        let (timeout, executor, workspace, reload, ceiling, config_dir, backend) = args();
         let system_daemon = mcp_transport_factory(
             "docs".to_owned(),
             oauth_config.clone(),
-            timeout,
-            executor,
-            workspace,
-            reload,
-            ceiling,
-            config_dir,
-            backend,
-            true,
+            std::time::Duration::from_secs(5),
+            context(true, true),
         );
         let system_daemon = match system_daemon {
             Ok(_) => panic!("shared system daemon must reject MCP OAuth"),
@@ -1558,18 +1560,11 @@ mod remote_mcp_bootstrap_tests {
         let mut stdio_config = oauth_config;
         stdio_config.server_url = None;
         stdio_config.command = Some(vec!["mcp-server".to_owned()]);
-        let (timeout, executor, workspace, reload, ceiling, config_dir, backend) = args();
         let stdio = mcp_transport_factory(
             "docs".to_owned(),
             stdio_config,
-            timeout,
-            executor,
-            workspace,
-            reload,
-            ceiling,
-            config_dir,
-            backend,
-            false,
+            std::time::Duration::from_secs(5),
+            context(true, false),
         );
         let stdio = match stdio {
             Ok(_) => panic!("stdio MCP must reject OAuth"),

@@ -737,8 +737,11 @@ pub async fn serve_system() -> Result<(), String> {
             if let Err(error) = crate::container_sandbox::recover_orphaned_containers(&home).await {
                 tracing::warn!(target: "picogent::sandbox", uid, %error, "container recovery failed for user");
             }
+            let scheduler_state = Arc::clone(&state);
+            let scheduler_slots = Arc::clone(&global_slots);
             supervisor.spawn_scheduler(move |shutdown| {
-                Scheduler::new(Arc::clone(&state), Arc::clone(&global_slots)).run(shutdown)
+                Scheduler::new(Arc::clone(&scheduler_state), Arc::clone(&scheduler_slots))
+                    .run(shutdown)
             });
         }
     }
@@ -5883,15 +5886,35 @@ async fn probe() -> Result<Response, String> {
 async fn probe_per_user() -> Result<Response, String> {
     request_with_policy(
         DaemonEndpointPolicy::PerUser,
-        "health",
-        None,
-        None,
-        None,
-        None,
-        None,
-        serde_json::Value::Null,
+        RpcRequestFields::new("health", None, None, None, None, None, serde_json::Value::Null),
     )
     .await
+}
+
+#[cfg(unix)]
+struct RpcRequestFields<'a> {
+    operation: &'a str,
+    workspace: Option<&'a str>,
+    mode: Option<&'a str>,
+    limit: Option<usize>,
+    session: Option<&'a str>,
+    after: Option<i64>,
+    data: serde_json::Value,
+}
+
+#[cfg(unix)]
+impl<'a> RpcRequestFields<'a> {
+    fn new(
+        operation: &'a str,
+        workspace: Option<&'a str>,
+        mode: Option<&'a str>,
+        limit: Option<usize>,
+        session: Option<&'a str>,
+        after: Option<i64>,
+        data: serde_json::Value,
+    ) -> Self {
+        Self { operation, workspace, mode, limit, session, after, data }
+    }
 }
 
 #[cfg(unix)]
@@ -5905,19 +5928,17 @@ async fn request(
     data: serde_json::Value,
 ) -> Result<Response, String> {
     let (stream, _) = connect_selected_daemon().await.map_err(|error| error.to_string())?;
-    request_on_stream(stream, operation, workspace, mode, limit, session, after, data).await
+    request_on_stream(
+        stream,
+        RpcRequestFields::new(operation, workspace, mode, limit, session, after, data),
+    )
+    .await
 }
 
 #[cfg(unix)]
 async fn request_with_policy(
     policy: DaemonEndpointPolicy,
-    operation: &str,
-    workspace: Option<&str>,
-    mode: Option<&str>,
-    limit: Option<usize>,
-    session: Option<&str>,
-    after: Option<i64>,
-    data: serde_json::Value,
+    request: RpcRequestFields<'_>,
 ) -> Result<Response, String> {
     use std::sync::atomic::Ordering;
     if let Some(selected) = endpoint_from_code(SELECTED_DAEMON_ENDPOINT.load(Ordering::Acquire)) {
@@ -5944,7 +5965,7 @@ async fn request_with_policy(
             );
         }
     }
-    request_on_stream(stream, operation, workspace, mode, limit, session, after, data).await
+    request_on_stream(stream, request).await
 }
 
 fn selected_or_configured_policy() -> Result<DaemonEndpointPolicy, String> {
@@ -6027,14 +6048,18 @@ async fn connect_selected_daemon()
             .map_err(EndpointSelectionError::Failed);
     }
 
-    let (stream, endpoint) = connect_daemon(daemon_endpoint_policy()?).await?;
+    let policy = daemon_endpoint_policy().map_err(EndpointSelectionError::Failed)?;
+    let (stream, endpoint) = connect_daemon(policy).await?;
     let code = endpoint_code(endpoint);
     match SELECTED_DAEMON_ENDPOINT.compare_exchange(0, code, Ordering::AcqRel, Ordering::Acquire) {
         Ok(_) => Ok((stream, endpoint)),
         Err(selected) => {
             drop(stream);
-            let selected = endpoint_from_code(selected)
-                .ok_or_else(|| "daemon endpoint selection state is invalid".to_owned())?;
+            let selected = endpoint_from_code(selected).ok_or_else(|| {
+                EndpointSelectionError::Failed(
+                    "daemon endpoint selection state is invalid".to_owned(),
+                )
+            })?;
             connect_endpoint(selected)
                 .await
                 .map(|stream| (stream, selected))
@@ -6054,14 +6079,9 @@ async fn connect_endpoint(endpoint: DaemonEndpoint) -> Result<tokio::net::UnixSt
 #[cfg(unix)]
 async fn request_on_stream(
     mut stream: tokio::net::UnixStream,
-    operation: &str,
-    workspace: Option<&str>,
-    mode: Option<&str>,
-    limit: Option<usize>,
-    session: Option<&str>,
-    after: Option<i64>,
-    data: serde_json::Value,
+    request: RpcRequestFields<'_>,
 ) -> Result<Response, String> {
+    let RpcRequestFields { operation, workspace, mode, limit, session, after, data } = request;
     let client_config = match workspace {
         Some(workspace) if !matches!(operation, "workspace.revoke" | "workspace.restore") => Some(
             serde_json::to_value(crate::config_model::ConfigWalk::client_snapshot(
@@ -7056,13 +7076,15 @@ pub async fn ensure_running() -> Result<(), String> {
         Ok((stream, _endpoint)) => {
             let response = request_on_stream(
                 stream,
-                "health",
-                None,
-                None,
-                None,
-                None,
-                None,
-                serde_json::Value::Null,
+                RpcRequestFields::new(
+                    "health",
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    serde_json::Value::Null,
+                ),
             )
             .await?;
             if response.status != "ok" {
@@ -7311,13 +7333,15 @@ async fn sessions_page_with_policy(
     #[cfg(unix)]
     let response = request_with_policy(
         policy,
-        "sessions.list",
-        Some(&workspace.to_string_lossy()),
-        Some("terminal"),
-        Some(limit),
-        None,
-        None,
-        serde_json::json!({"offset": offset}),
+        RpcRequestFields::new(
+            "sessions.list",
+            Some(&workspace.to_string_lossy()),
+            Some("terminal"),
+            Some(limit),
+            None,
+            None,
+            serde_json::json!({"offset": offset}),
+        ),
     )
     .await?;
     #[cfg(windows)]
@@ -7545,13 +7569,15 @@ async fn session_with_policy(
     #[cfg(unix)]
     let response = request_with_policy(
         policy,
-        "session.read",
-        Some(&workspace.to_string_lossy()),
-        Some("terminal"),
-        None,
-        Some(id),
-        None,
-        serde_json::Value::Null,
+        RpcRequestFields::new(
+            "session.read",
+            Some(&workspace.to_string_lossy()),
+            Some("terminal"),
+            None,
+            Some(id),
+            None,
+            serde_json::Value::Null,
+        ),
     )
     .await?;
     #[cfg(windows)]

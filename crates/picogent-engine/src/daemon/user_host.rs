@@ -523,7 +523,7 @@ impl UserHost {
         }
         #[cfg(unix)]
         if let Some(owner_uid) = self.owner_uid {
-            verify_workspace_owner(&workspace, owner_uid)?;
+            verify_workspace_owner(workspace, owner_uid)?;
         }
         let _ = permission_mode(mode)?;
         let host = self.workspace_hosts.get_or_create(workspace, &self.store).await;

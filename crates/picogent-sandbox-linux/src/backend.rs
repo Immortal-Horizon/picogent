@@ -1533,7 +1533,7 @@ fn bubblewrap_arguments_with_entrypoint(
         }
         args.extend(["--ro-bind".into(), "/dev/null".into(), secret.path().as_os_str().into()]);
         for grant in workspace.external_path_grants() {
-            let Ok(relative) = secret.path().strip_prefix(&grant.mount_path()) else { continue };
+            let Ok(relative) = secret.path().strip_prefix(grant.mount_path()) else { continue };
             let external_secret = grant.source_path().join(relative);
             args.extend(["--ro-bind".into(), "/dev/null".into(), external_secret.into()]);
         }

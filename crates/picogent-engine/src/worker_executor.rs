@@ -194,10 +194,10 @@ impl LinuxSandboxExecutor {
                         continue;
                     }
                 }
-                if let Some(mut lease) = worker.lease.take() {
-                    if let Err(error) = lease.stop().await {
-                        first_error.get_or_insert(error);
-                    }
+                if let Some(mut lease) = worker.lease.take()
+                    && let Err(error) = lease.stop().await
+                {
+                    first_error.get_or_insert(error);
                 }
                 worker.health.state = "stopped".to_owned();
             }
@@ -595,11 +595,10 @@ impl LinuxSandboxExecutor {
                 entry.health.state = "failed".to_owned();
                 entry.health.failures += 1;
                 entry.health.last_error = Some(error.clone());
-                if let Some(mut lease) = entry.lease.take() {
-                    if let Err(cleanup) = lease.stop().await {
-                        entry.health.last_error =
-                            Some(format!("{error}; cleanup failed: {cleanup}"));
-                    }
+                if let Some(mut lease) = entry.lease.take()
+                    && let Err(cleanup) = lease.stop().await
+                {
+                    entry.health.last_error = Some(format!("{error}; cleanup failed: {cleanup}"));
                 }
                 Err(error)
             }

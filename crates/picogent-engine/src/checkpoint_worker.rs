@@ -14,7 +14,7 @@ const WORKSPACE: &str = "/workspace";
 pub fn run_stdio() -> Result<(), String> {
     #[cfg(target_os = "linux")]
     {
-        return run_linux_stdio();
+        run_linux_stdio()
     }
     #[cfg(not(target_os = "linux"))]
     {
