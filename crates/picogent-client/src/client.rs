@@ -1076,7 +1076,7 @@ impl WorkspaceClient {
             serde_json::to_value(options).map_err(|error| error.to_string())?,
         )
         .await?;
-        let session: neurust_store::Session = serde_json::from_value(value)
+        let session: crate::protocol::SessionSummary = serde_json::from_value(value)
             .map_err(|error| format!("invalid created session: {error}"))?;
         Ok(self.attach_session(session.id))
     }
@@ -1553,7 +1553,7 @@ impl SessionClient {
     }
 
     /// Renames this session and returns the daemon's updated session record.
-    pub async fn rename(&self, title: &str) -> Result<neurust_store::Session, String> {
+    pub async fn rename(&self, title: &str) -> Result<crate::protocol::SessionSummary, String> {
         let value = self.mutate("rename", serde_json::json!({"title": title})).await?;
         serde_json::from_value(value).map_err(|error| format!("invalid renamed session: {error}"))
     }
@@ -1570,7 +1570,7 @@ impl SessionClient {
     /// Forks this session, optionally through a specific transcript message.
     pub async fn fork(&self, at: Option<&str>) -> Result<SessionClient, String> {
         let value = self.mutate("fork", serde_json::json!({"at": at})).await?;
-        let fork: neurust_store::Session = serde_json::from_value(value)
+        let fork: crate::protocol::SessionSummary = serde_json::from_value(value)
             .map_err(|error| format!("invalid forked session: {error}"))?;
         Ok(SessionClient {
             workspace: self.workspace.clone(),

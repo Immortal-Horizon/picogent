@@ -5256,7 +5256,6 @@ name = "picogent-client"
 version = "2.0.0"
 dependencies = [
  "neurust",
- "neurust-store",
  "picogent-engine",
  "picogent-protocol",
  "serde",
