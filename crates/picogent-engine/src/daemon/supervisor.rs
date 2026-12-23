@@ -78,11 +78,23 @@ impl DaemonSupervisor {
                     },
                     changed = shutdown.changed() => {
                         if changed.is_err() || *shutdown.borrow() {
-                            // Keep child ownership explicit. Aborting and awaiting
-                            // the worker prevents shutdown from detaching a scheduler.
-                            // The task has already received the same shutdown signal.
-                            task.abort();
-                            let _ = task.await;
+                            // The child has the same shutdown receiver and may need
+                            // to stop active runs and persist their outcomes. Give it
+                            // the scheduler drain window before forcefully aborting.
+                            match tokio::time::timeout(SCHEDULER_DRAIN_TIMEOUT, &mut task).await {
+                                Ok(result) => log_task_result(
+                                    "scheduler task failed during shutdown",
+                                    result,
+                                ),
+                                Err(_) => {
+                                    tracing::warn!(
+                                        target: "picogent::scheduler",
+                                        "scheduler task exceeded shutdown deadline; aborting it"
+                                    );
+                                    task.abort();
+                                    let _ = task.await;
+                                }
+                            }
                             return;
                         }
                     }
@@ -227,5 +239,34 @@ async fn supervisor_restarts_a_panicked_scheduler_and_stops_it_on_shutdown() {
     tokio::time::timeout(Duration::from_secs(1), supervisor.drain())
         .await
         .expect("scheduler supervisor stopped within the deadline");
+    assert!(supervisor.schedulers.is_empty());
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn supervisor_waits_for_scheduler_cleanup_after_shutdown_signal() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let (mut supervisor, _receiver) = DaemonSupervisor::new();
+    let cleanup_finished = Arc::new(AtomicBool::new(false));
+    let observed_cleanup = Arc::clone(&cleanup_finished);
+    supervisor.spawn_scheduler(move |mut shutdown| {
+        let cleanup_finished = Arc::clone(&observed_cleanup);
+        async move {
+            if shutdown.changed().await.is_ok() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                cleanup_finished.store(true, Ordering::Release);
+            }
+        }
+    });
+
+    tokio::task::yield_now().await;
+    supervisor.request_shutdown();
+    tokio::time::timeout(Duration::from_secs(1), supervisor.drain())
+        .await
+        .expect("scheduler cleanup completes within its deadline");
+
+    assert!(cleanup_finished.load(Ordering::Acquire));
     assert!(supervisor.schedulers.is_empty());
 }

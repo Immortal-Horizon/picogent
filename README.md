@@ -339,8 +339,10 @@ Windows currently supports the per-user named pipe only.
 
 Daemon shutdown stops new accepts first, signals schedulers, drains tracked RPC
 connections for up to five seconds, and gives scheduler tasks up to ten seconds
-to record their outcomes. Remaining tasks are aborted before workspace runtimes
-are stopped. Workspace and sandbox-service shutdown share a thirty-second
+to stop active runs and record their outcomes. The scheduler supervisor now
+waits for that cleanup after broadcasting shutdown; it aborts a scheduler only
+when the same deadline expires. Remaining tasks are then aborted before
+workspace runtimes are stopped. Workspace and sandbox-service shutdown share a thirty-second
 deadline per user host, with ten-second limits for each shutdown stage; a timed
 out runtime is logged and sandbox cleanup is still attempted while time remains.
 The system daemon stops user hosts concurrently under one shared thirty-second
@@ -380,7 +382,8 @@ checks its durable terminal state; a stalled `session.follow` closes so the
 client can reconnect from its last durable sequence. A broadcast gap is
 reported explicitly and requires replay from that cursor.
 The daemon supervisor restarts a scheduler that panics or exits unexpectedly
-with bounded backoff, and cancels and reaps its child on coordinated shutdown.
+with bounded backoff, and waits for its shutdown cleanup before cancelling and
+reaping a child that exceeds the coordinated shutdown deadline.
 The daemon's `session.run` handler enters this service directly; it does not
 invoke the CLI command implementation. The CLI keeps recovery notices and
 terminal rendering in its frontend layer. If a scheduled prompt was durably
