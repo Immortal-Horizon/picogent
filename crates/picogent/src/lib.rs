@@ -727,11 +727,11 @@ pub fn dispatch(args: Cli) -> Result<(), String> {
         return Ok(());
     }
     if let Some(cli::Commands::Workspace { command }) = &args.command {
+        let client =
+            picogent_client::WorkspaceClient::new(&cwd).with_endpoint_policy(endpoint_policy);
         let response = match command {
-            cli::WorkspaceCommands::Revoke {} => tokio.block_on(daemon::workspace_revoke(&cwd))?,
-            cli::WorkspaceCommands::Restore {} => {
-                tokio.block_on(daemon::workspace_restore(&cwd))?
-            }
+            cli::WorkspaceCommands::Revoke {} => tokio.block_on(client.revoke_workspace())?,
+            cli::WorkspaceCommands::Restore {} => tokio.block_on(client.restore_workspace())?,
         };
         if let Some(path) = response["workspace"].as_str() {
             match command {

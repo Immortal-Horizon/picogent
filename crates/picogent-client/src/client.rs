@@ -231,6 +231,34 @@ impl WorkspaceClient {
         .await
     }
 
+    /// Fences this workspace and stops its persistent services before ACL removal.
+    pub async fn revoke_workspace(&self) -> Result<serde_json::Value, String> {
+        rpc(
+            &self.ipc,
+            "workspace.revoke",
+            Some(&self.workspace),
+            Some(self.mode.as_str()),
+            None,
+            None,
+            serde_json::Value::Null,
+        )
+        .await
+    }
+
+    /// Restores workspace runtime access after the service account can reach it.
+    pub async fn restore_workspace(&self) -> Result<serde_json::Value, String> {
+        rpc(
+            &self.ipc,
+            "workspace.restore",
+            Some(&self.workspace),
+            Some(self.mode.as_str()),
+            None,
+            None,
+            serde_json::Value::Null,
+        )
+        .await
+    }
+
     fn config_walk(&self) -> Result<picogent_engine::config_model::ConfigWalk, String> {
         picogent_engine::config_model::ConfigWalk::load_client(
             &picogent_engine::identity::identity(),
