@@ -2590,6 +2590,50 @@ mod tests {
         assert!(!Arc::ptr_eq(&original, &restored));
     }
 
+    #[tokio::test]
+    async fn run_service_rejects_a_session_from_another_workspace() {
+        let home = tempfile::tempdir().expect("user home");
+        let data = tempfile::tempdir().expect("daemon state");
+        let first_workspace = tempfile::tempdir().expect("first workspace");
+        let second_workspace = tempfile::tempdir().expect("second workspace");
+        let identity = Arc::new(crate::identity::system_user_identity_at(
+            home.path().to_path_buf(),
+            data.path().to_path_buf(),
+        ));
+        let state = UserHost::new_with_identity(identity).expect("daemon state");
+        let first_path = first_workspace.path().to_string_lossy().into_owned();
+        let second_path = second_workspace.path().to_string_lossy().into_owned();
+        let first = state.runtime(&first_path, "terminal").await.expect("first runtime");
+        let second = state.runtime(&second_path, "terminal").await.expect("second runtime");
+        let session = first
+            .manager
+            .create(neurust::session::CreateOptions::default())
+            .await
+            .expect("session in first workspace");
+
+        let run_service = crate::run_service::RunService::new(&second);
+        for selection in [
+            crate::run_service::SessionSelection::Existing(&session.id),
+            crate::run_service::SessionSelection::Create { id: Some(&session.id) },
+        ] {
+            let error = run_service
+                .resolve_session(crate::run_service::SessionRequest {
+                    selection,
+                    agent: None,
+                    model: None,
+                    permission_mode: neurust::permission::Mode::DenyAll,
+                })
+                .await
+                .expect_err("a run must not cross workspace boundaries");
+
+            assert!(error.contains("not found in this workspace"), "unexpected error: {error}");
+        }
+        let unchanged =
+            first.store.session(&session.id).expect("session remains readable").unwrap();
+        assert_eq!(unchanged.permission_mode, neurust::permission::Mode::Prompt);
+        state.shutdown_workspaces().await;
+    }
+
     #[test]
     fn session_permission_mode_rpc_persists_future_turn_mode() {
         on_daemon_sized_stack(|| {

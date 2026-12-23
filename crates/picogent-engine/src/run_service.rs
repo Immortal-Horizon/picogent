@@ -178,6 +178,7 @@ impl<'a> RunService<'a> {
         };
 
         if let Some(session) = selected {
+            let session = self.ensure_session_in_workspace(session)?;
             if apply_run_choices {
                 manager
                     .set_mode(&session.id, request.permission_mode)
@@ -208,6 +209,17 @@ impl<'a> RunService<'a> {
             ..Default::default()
         };
         manager.create(options).await.map_err(|error| error.to_string())
+    }
+
+    fn ensure_session_in_workspace(
+        &self,
+        session: neurust_store::Session,
+    ) -> Result<neurust_store::Session, String> {
+        if session.project_id == self.runtime.project {
+            Ok(session)
+        } else {
+            Err(format!("session `{}` not found in this workspace", session.id))
+        }
     }
 
     /// Subscribes before admission, then submits under either the durable
