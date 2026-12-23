@@ -402,7 +402,9 @@ connection.
 ACP retains a client per protocol session and routes prompt, follow, mode,
 permission, question, and basic session lifecycle operations through the typed
 API. The CLI's configuration read, edit, and reload commands also use the
-typed workspace client while keeping output rendering in the executable.
+typed workspace client while keeping output rendering in the executable. MCP
+status, reconnect, and configuration commands use that same pinned client;
+interactive OAuth remains in its specialized CLI flow.
 Headless retries keep the selected daemon and submission ID fixed, and retry
 only transport failures. Shell-backed slash-command expansion records a durable
 preflight marker before running; completed output is reused for a retry, while

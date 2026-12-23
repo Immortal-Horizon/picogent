@@ -571,12 +571,14 @@ pub fn dispatch(args: Cli) -> Result<(), String> {
         ));
     }
     if let Some(cli::Commands::Mcp { command }) = &args.command {
+        let client =
+            picogent_client::WorkspaceClient::new(&cwd).with_endpoint_policy(endpoint_policy);
         match command {
             cli::McpCommands::Auth { command } => {
                 return run_mcp_oauth_command(command, &cwd, &tokio);
             }
             cli::McpCommands::Status { format } => {
-                let status = tokio.block_on(daemon::workspace_mcp_status(&cwd))?;
+                let status = tokio.block_on(client.mcp_status(None))?;
                 match format {
                     cli::DoctorFormat::Json => println!(
                         "{}",
@@ -587,7 +589,7 @@ pub fn dispatch(args: Cli) -> Result<(), String> {
                 }
             }
             cli::McpCommands::Reconnect { server, format } => {
-                let result = tokio.block_on(daemon::workspace_mcp_reconnect(&cwd, server))?;
+                let result = tokio.block_on(client.reconnect_mcp(server))?;
                 match format {
                     cli::DoctorFormat::Json => println!(
                         "{}",
@@ -624,8 +626,7 @@ pub fn dispatch(args: Cli) -> Result<(), String> {
                 let mut argv = Vec::with_capacity(args.len() + 1);
                 argv.push(command.clone());
                 argv.extend(args.iter().cloned());
-                tokio.block_on(daemon::workspace_mcp_add_stdio(
-                    &cwd,
+                tokio.block_on(client.add_mcp_stdio(
                     name,
                     &argv,
                     working_directory.as_deref(),
@@ -641,8 +642,7 @@ pub fn dispatch(args: Cli) -> Result<(), String> {
                 } else {
                     config_model::ConfigArea::Global
                 };
-                tokio.block_on(daemon::workspace_mcp_add_http(
-                    &cwd,
+                tokio.block_on(client.add_mcp_http(
                     name,
                     url,
                     client_metadata_url.as_deref(),
@@ -658,7 +658,7 @@ pub fn dispatch(args: Cli) -> Result<(), String> {
                 } else {
                     config_model::ConfigArea::Global
                 };
-                tokio.block_on(daemon::workspace_mcp_remove(&cwd, server, area))?;
+                tokio.block_on(client.remove_mcp(server, area))?;
                 println!("removed MCP server `{server}` and reloaded workspace config");
             }
             cli::McpCommands::Egress { command } => match command {
@@ -672,8 +672,7 @@ pub fn dispatch(args: Cli) -> Result<(), String> {
                     } else {
                         config_model::ConfigArea::Global
                     };
-                    tokio.block_on(daemon::workspace_mcp_tool_egress_set(
-                        &cwd,
+                    tokio.block_on(client.set_mcp_tool_egress(
                         server,
                         tool,
                         Some(&destinations),
@@ -689,9 +688,7 @@ pub fn dispatch(args: Cli) -> Result<(), String> {
                     } else {
                         config_model::ConfigArea::Global
                     };
-                    tokio.block_on(daemon::workspace_mcp_tool_egress_set(
-                        &cwd, server, tool, None, area,
-                    ))?;
+                    tokio.block_on(client.set_mcp_tool_egress(server, tool, None, area))?;
                     println!(
                         "cleared egress destinations for MCP tool `{server}/{tool}` and reloaded config"
                     );
@@ -705,8 +702,7 @@ pub fn dispatch(args: Cli) -> Result<(), String> {
                 } else {
                     config_model::ConfigArea::Global
                 };
-                let result = tokio
-                    .block_on(daemon::workspace_mcp_set_enabled(&cwd, server, area, enabled))?;
+                let result = tokio.block_on(client.set_mcp_enabled(server, area, enabled))?;
                 let failed = result["activation"]["failed"].as_array();
                 if enabled {
                     if let Some(reason) = failed
