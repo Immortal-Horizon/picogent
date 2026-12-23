@@ -152,6 +152,89 @@ pub struct SessionSummary {
     pub updated_at: i64,
 }
 
+/// Token counters included with a delegated session result.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+pub struct DelegationTokenUsage {
+    #[serde(default)]
+    pub input: u64,
+    #[serde(default)]
+    pub output: u64,
+    #[serde(default)]
+    pub reasoning: u64,
+    #[serde(default)]
+    pub cache_read: u64,
+    #[serde(default)]
+    pub cache_write: u64,
+}
+
+/// Persisted session fields returned for a child delegation.
+///
+/// This intentionally mirrors the stable JSON shape without depending on
+/// Neurust's storage crate.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
+pub struct DelegationSessionSummary {
+    pub id: String,
+    #[serde(default)]
+    pub parent_id: Option<String>,
+    #[serde(default)]
+    pub forked_from: Option<String>,
+    pub project_id: String,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub agent_id: Option<String>,
+    #[serde(default)]
+    pub model_ref: Option<String>,
+    #[serde(default)]
+    pub permission_mode: String,
+    #[serde(default)]
+    pub policy_generation: u64,
+    #[serde(default)]
+    pub pinned: bool,
+    pub created_at: i64,
+    pub updated_at: i64,
+    #[serde(default)]
+    pub archived_at: Option<i64>,
+    #[serde(default)]
+    pub tokens: DelegationTokenUsage,
+    #[serde(default)]
+    pub cost: f64,
+}
+
+/// A child session together with its current or most recent execution state.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+pub struct DelegationSummary {
+    #[serde(flatten)]
+    pub session: DelegationSessionSummary,
+    pub status: DelegationStatus,
+}
+
+/// Current or most recent execution state of a child delegation.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum DelegationStatus {
+    Running,
+    Succeeded,
+    Failed,
+    Interrupted,
+    Idle,
+    Unknown,
+}
+
+impl DelegationStatus {
+    #[must_use]
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::Running => "running",
+            Self::Succeeded => "succeeded",
+            Self::Failed => "failed",
+            Self::Interrupted => "interrupted",
+            Self::Idle => "idle",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
 /// Bounded process result for a client-requested check operation.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct CheckOutput {

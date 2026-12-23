@@ -1,7 +1,8 @@
 //! Session-scoped admission, inspection, interaction, and mutation operations.
 
 use super::{
-    DelegationStatus, DelegationSummary, UserHost, permission_mode, session_permission_mode,
+    DelegationSessionSummary, DelegationStatus, DelegationSummary, DelegationTokenUsage, UserHost,
+    permission_mode, session_permission_mode,
 };
 use picogent_protocol::{
     CheckOutput, CreateSessionRequest, InteractionAnswer, SessionPromptRequest,
@@ -608,12 +609,43 @@ pub(super) async fn delegations_in_daemon(
     let runtime = state.runtime(workspace, mode).await?;
     let session = session_in_workspace(&runtime, session_id)?;
     let children = runtime.store.children_of(&session.id).map_err(|error| error.to_string())?;
-    let children =
-        children.into_iter().filter(|child| child.project_id == runtime.project).map(|session| {
+    let children = children
+        .into_iter()
+        .filter(|child| child.project_id == runtime.project)
+        .map(|session| {
             let status = delegation_status(&runtime, &session.id);
-            DelegationSummary { session, status }
-        });
-    serde_json::to_value(children.collect::<Vec<_>>()).map_err(|error| error.to_string())
+            let permission_mode = serde_json::to_value(session.permission_mode)
+                .map_err(|error| error.to_string())?
+                .as_str()
+                .map(str::to_owned)
+                .ok_or_else(|| "session permission mode is not a protocol string".to_owned())?;
+            let session = DelegationSessionSummary {
+                id: session.id,
+                parent_id: session.parent_id,
+                forked_from: session.forked_from,
+                project_id: session.project_id,
+                title: session.title,
+                agent_id: session.agent_id,
+                model_ref: session.model_ref,
+                permission_mode,
+                policy_generation: session.policy_generation,
+                pinned: session.pinned,
+                created_at: session.created_at,
+                updated_at: session.updated_at,
+                archived_at: session.archived_at,
+                tokens: DelegationTokenUsage {
+                    input: session.tokens.input,
+                    output: session.tokens.output,
+                    reasoning: session.tokens.reasoning,
+                    cache_read: session.tokens.cache_read,
+                    cache_write: session.tokens.cache_write,
+                },
+                cost: session.cost,
+            };
+            Ok(DelegationSummary { session, status })
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    serde_json::to_value(children).map_err(|error| error.to_string())
 }
 
 pub(super) fn delegation_status(

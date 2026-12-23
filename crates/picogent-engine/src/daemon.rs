@@ -4,11 +4,12 @@
 //! JSON frames so later operations can share the same transport.
 
 pub use picogent_protocol::{
-    AgentSummary, CheckOutput, CreateSessionRequest, DaemonEndpointPolicy, InteractionAnswer,
-    RunRequest, SessionPromptRequest, SessionSearchHit, ShellChunk, ShellOutcome,
+    AgentSummary, CheckOutput, CreateSessionRequest, DaemonEndpointPolicy,
+    DelegationSessionSummary, DelegationStatus, DelegationSummary, DelegationTokenUsage,
+    InteractionAnswer, RunRequest, SessionPromptRequest, SessionSearchHit, ShellChunk,
+    ShellOutcome,
 };
 use picogent_protocol::{ClientWorkspaceConfig, Request, Response};
-use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 #[cfg(test)]
 use std::sync::Arc;
@@ -82,39 +83,6 @@ use user_host::{PrincipalId, UserHostRegistry};
 const PROTOCOL_VERSION: u16 = picogent_protocol::PROTOCOL_VERSION;
 #[cfg(test)]
 const MAX_RESPONSE_BYTES: usize = picogent_protocol::MAX_RESPONSE_BYTES;
-
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum DelegationStatus {
-    Running,
-    Succeeded,
-    Failed,
-    Interrupted,
-    Idle,
-    Unknown,
-}
-
-impl DelegationStatus {
-    #[must_use]
-    pub const fn as_str(&self) -> &'static str {
-        match self {
-            Self::Running => "running",
-            Self::Succeeded => "succeeded",
-            Self::Failed => "failed",
-            Self::Interrupted => "interrupted",
-            Self::Idle => "idle",
-            Self::Unknown => "unknown",
-        }
-    }
-}
-
-/// A child session together with its current or most recent execution state.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct DelegationSummary {
-    #[serde(flatten)]
-    pub session: neurust_store::Session,
-    pub status: DelegationStatus,
-}
 
 #[cfg(unix)]
 fn prepare_user_state_directory(
@@ -550,7 +518,7 @@ mod tests {
     #[test]
     fn delegation_summary_flattens_session_fields_and_serializes_status_tags() {
         let summary = DelegationSummary {
-            session: neurust_store::Session {
+            session: DelegationSessionSummary {
                 id: "ses_child".into(),
                 parent_id: Some("ses_parent".into()),
                 forked_from: None,
@@ -558,7 +526,7 @@ mod tests {
                 title: Some("inspect".into()),
                 agent_id: Some("general".into()),
                 model_ref: None,
-                permission_mode: neurust::permission::Mode::DenyAll,
+                permission_mode: "deny_all".into(),
                 policy_generation: 0,
                 pinned: false,
                 created_at: 1,
@@ -572,6 +540,8 @@ mod tests {
         let encoded = serde_json::to_value(summary).expect("delegation JSON");
         assert_eq!(encoded["status"], "succeeded");
         assert_eq!(encoded["id"], "ses_child");
+        assert_eq!(encoded["permission_mode"], "deny_all");
+        assert_eq!(encoded["tokens"]["input"], 0);
         let decoded: DelegationSummary =
             serde_json::from_value(encoded).expect("delegation JSON round trip");
         assert_eq!(decoded.session.id, "ses_child");

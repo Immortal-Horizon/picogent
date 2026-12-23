@@ -1388,7 +1388,7 @@ impl SessionClient {
     }
 
     /// Lists durable child delegation records for this session.
-    pub async fn delegations(&self) -> Result<Vec<crate::daemon::DelegationSummary>, String> {
+    pub async fn delegations(&self) -> Result<Vec<crate::protocol::DelegationSummary>, String> {
         let value = rpc(
             &self.ipc,
             "session.delegations",
