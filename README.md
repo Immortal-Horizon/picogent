@@ -416,7 +416,9 @@ activated by sending the resulting validated snapshot over the selected IPC
 connection.
 ACP retains a client per protocol session and routes prompt, follow, mode,
 permission, question, and basic session lifecycle operations through the typed
-API. The `picogent-acp` crate uses the engine-independent
+API. `picogent-client`'s default build contains only IPC/protocol and serialization
+dependencies; engine-backed config and workspace conveniences remain behind its
+opt-in `engine-compat` feature. The `picogent-acp` crate uses the engine-independent
 `WorkspaceRpcClient`; the executable supplies the validated configuration
 snapshot provider and pinned daemon endpoint. Its default dependency graph does
 not include `picogent-engine`, while daemon path discovery remains an opt-in

@@ -228,32 +228,7 @@ impl WorkspaceClient {
 
     /// Reads health information from the daemon selected for this client.
     pub async fn health(&self) -> Result<crate::protocol::Response, String> {
-        let response = self
-            .ipc
-            .request(&crate::protocol::Request {
-                protocol: crate::protocol::PROTOCOL_VERSION,
-                operation: "health".to_owned(),
-                workspace: None,
-                mode: None,
-                limit: None,
-                session: None,
-                after: None,
-                data: serde_json::Value::Null,
-                client_config: None,
-                client_configs: Vec::new(),
-            })
-            .await
-            .map_err(|error| error.to_string())?;
-        if response.protocol != crate::protocol::PROTOCOL_VERSION {
-            return Err(format!(
-                "daemon protocol mismatch (server protocol {})",
-                response.protocol
-            ));
-        }
-        if response.status != "ok" {
-            return Err(format!("daemon health check failed: {}", response.status));
-        }
-        Ok(response)
+        self.ipc.health().await
     }
 
     /// Reports whether the selected daemon is a shared system service.
