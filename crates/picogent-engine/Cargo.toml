@@ -20,6 +20,7 @@ neurust-store.workspace = true
 neurust-tools.workspace = true
 picogent-sandbox.workspace = true
 picogent-browser.workspace = true
+picogent-protocol.workspace = true
 base64.workspace = true
 clap.workspace = true
 chrono.workspace = true

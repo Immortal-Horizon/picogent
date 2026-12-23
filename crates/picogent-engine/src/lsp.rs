@@ -347,46 +347,6 @@ fn safe_relative(path: &str) -> std::result::Result<PathBuf, String> {
     Ok(path.to_path_buf())
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn discovers_only_supported_servers_already_on_path() {
-        let directory = tempfile::tempdir().expect("temporary PATH directory");
-        #[cfg(windows)]
-        let server_name = "rust-analyzer.exe";
-        #[cfg(not(windows))]
-        let server_name = "rust-analyzer";
-        std::fs::write(directory.path().join(server_name), b"fixture")
-            .expect("create discovered executable");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(
-                directory.path().join(server_name),
-                std::fs::Permissions::from_mode(0o755),
-            )
-            .expect("mark fixture executable");
-        }
-
-        let path = std::env::join_paths([directory.path()]).expect("fixture PATH");
-        let tools = discover_in_path(&path).expect("discover supported server");
-
-        assert_eq!(tools.len(), 1);
-        assert_eq!(tools[0].name(), "lsp_rust_analyzer");
-        assert!(tools[0].worker_spec().is_some());
-    }
-
-    #[test]
-    fn rejects_non_normalized_workspace_paths() {
-        for path in ["", "../outside.rs", "sub/../source.rs", "/etc/passwd"] {
-            assert!(safe_relative(path).is_err(), "accepted {path:?}");
-        }
-        assert_eq!(safe_relative("src/main.rs").unwrap(), PathBuf::from("src/main.rs"));
-    }
-}
-
 fn intern(value: String) -> &'static str {
     static VALUES: OnceLock<Mutex<std::collections::HashMap<String, &'static str>>> =
         OnceLock::new();
@@ -538,4 +498,44 @@ async fn run_request(
             "checkpoint_required": request.input.get("apply").and_then(Value::as_bool).unwrap_or(false),
         }),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn discovers_only_supported_servers_already_on_path() {
+        let directory = tempfile::tempdir().expect("temporary PATH directory");
+        #[cfg(windows)]
+        let server_name = "rust-analyzer.exe";
+        #[cfg(not(windows))]
+        let server_name = "rust-analyzer";
+        std::fs::write(directory.path().join(server_name), b"fixture")
+            .expect("create discovered executable");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(
+                directory.path().join(server_name),
+                std::fs::Permissions::from_mode(0o755),
+            )
+            .expect("mark fixture executable");
+        }
+
+        let path = std::env::join_paths([directory.path()]).expect("fixture PATH");
+        let tools = discover_in_path(&path).expect("discover supported server");
+
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0].name(), "lsp_rust_analyzer");
+        assert!(tools[0].worker_spec().is_some());
+    }
+
+    #[test]
+    fn rejects_non_normalized_workspace_paths() {
+        for path in ["", "../outside.rs", "sub/../source.rs", "/etc/passwd"] {
+            assert!(safe_relative(path).is_err(), "accepted {path:?}");
+        }
+        assert_eq!(safe_relative("src/main.rs").unwrap(), PathBuf::from("src/main.rs"));
+    }
 }

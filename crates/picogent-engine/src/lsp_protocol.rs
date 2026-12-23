@@ -907,6 +907,103 @@ where
 }
 
 #[cfg(test)]
+const FIXTURE_SERVER_SOURCE: &str = r#"
+use std::io::{self, BufRead, Read, Write};
+
+fn send(output: &mut impl Write, value: &str) {
+    write!(output, "Content-Length: {}\r\n\r\n{}", value.len(), value).unwrap();
+    output.flush().unwrap();
+}
+
+fn main() {
+    let stdin = io::stdin();
+    let mut input = stdin.lock();
+    let stdout = io::stdout();
+    let mut output = stdout.lock();
+    let mut initialized = false;
+    let mut opened = false;
+    let mut document_uri = String::new();
+    let mut initialization_id: Option<String> = None;
+    loop {
+        let mut length = None;
+        loop {
+            let mut line = String::new();
+            if input.read_line(&mut line).unwrap() == 0 { return; }
+            if line == "\r\n" || line == "\n" { break; }
+            if let Some(value) = line.strip_prefix("Content-Length:") {
+                length = Some(value.trim().parse::<usize>().unwrap());
+            }
+        }
+        let mut bytes = vec![0; length.expect("Content-Length")];
+        input.read_exact(&mut bytes).unwrap();
+        let message = String::from_utf8(bytes).unwrap();
+        if let Some(id) = initialization_id.take() {
+            assert!(message.contains("\"error\":"), "server request was not answered");
+            let response = format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{\"capabilities\":{{\"definitionProvider\":true}}}}}}");
+            send(&mut output, &response);
+            continue;
+        }
+        let method = if message.contains("\"method\":\"initialize\"") {
+            "initialize"
+        } else if message.contains("\"method\":\"textDocument/didOpen\"") {
+            "didOpen"
+        } else if message.contains("\"method\":\"textDocument/definition\"") {
+            "definition"
+        } else if message.contains("\"method\":\"textDocument/diagnostic\"") {
+            "diagnostics"
+        } else if message.contains("\"method\":\"shutdown\"") {
+            "shutdown"
+        } else if message.contains("\"method\":\"exit\"") {
+            let _ = std::fs::write(".lsp-fixture-exited", b"exited");
+            return;
+        } else {
+            continue;
+        };
+        if method == "didOpen" {
+            opened = initialized && message.contains("fn main() {}\\n");
+            let uri = message
+                .split_once("\"uri\":\"")
+                .unwrap()
+                .1
+                .split('"')
+                .next()
+                .unwrap();
+            document_uri = uri.to_owned();
+            let notification = format!(
+                "{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{{\"uri\":\"{}\",\"diagnostics\":[{{\"message\":\"fixture diagnostic\",\"severity\":1}}]}}}}",
+                document_uri
+            );
+            send(&mut output, &notification);
+            continue;
+        }
+        let id = message.split_once("\"id\":").unwrap().1
+            .chars().take_while(|character| character.is_ascii_digit()).collect::<String>();
+        if method == "initialize" {
+            initialized = message.contains("\"rootUri\":\"")
+                && message.contains("\"diagnostic\":");
+            let server_request = format!(
+                "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"method\":\"workspace/configuration\",\"params\":{{\"items\":[]}}}}"
+            );
+            send(&mut output, &server_request);
+            initialization_id = Some(id);
+            continue;
+        }
+        if method == "definition" && std::env::args().any(|argument| argument == "--hang") {
+            let _ = std::fs::write(".lsp-fixture-hung", b"waiting");
+            loop { std::thread::sleep(std::time::Duration::from_secs(60)); }
+        }
+        let response = match method {
+            "definition" if initialized && opened => format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":[{{\"uri\":\"file:///fixture.rs\",\"range\":{{\"start\":{{\"line\":0,\"character\":0}},\"end\":{{\"line\":0,\"character\":8}}}}}}]}}"),
+            "diagnostics" => format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"error\":{{\"code\":-32601,\"message\":\"pull diagnostics not supported\"}}}}"),
+            "shutdown" => format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":null}}"),
+            _ => format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"error\":{{\"code\":-32603,\"message\":\"fixture initialization failed\"}}}}"),
+        };
+        send(&mut output, &response);
+    }
+}
+"#;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use tokio::io::{BufReader, duplex};
@@ -1177,100 +1274,3 @@ mod tests {
         executable
     }
 }
-
-#[cfg(test)]
-const FIXTURE_SERVER_SOURCE: &str = r#"
-use std::io::{self, BufRead, Read, Write};
-
-fn send(output: &mut impl Write, value: &str) {
-    write!(output, "Content-Length: {}\r\n\r\n{}", value.len(), value).unwrap();
-    output.flush().unwrap();
-}
-
-fn main() {
-    let stdin = io::stdin();
-    let mut input = stdin.lock();
-    let stdout = io::stdout();
-    let mut output = stdout.lock();
-    let mut initialized = false;
-    let mut opened = false;
-    let mut document_uri = String::new();
-    let mut initialization_id: Option<String> = None;
-    loop {
-        let mut length = None;
-        loop {
-            let mut line = String::new();
-            if input.read_line(&mut line).unwrap() == 0 { return; }
-            if line == "\r\n" || line == "\n" { break; }
-            if let Some(value) = line.strip_prefix("Content-Length:") {
-                length = Some(value.trim().parse::<usize>().unwrap());
-            }
-        }
-        let mut bytes = vec![0; length.expect("Content-Length")];
-        input.read_exact(&mut bytes).unwrap();
-        let message = String::from_utf8(bytes).unwrap();
-        if let Some(id) = initialization_id.take() {
-            assert!(message.contains("\"error\":"), "server request was not answered");
-            let response = format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{\"capabilities\":{{\"definitionProvider\":true}}}}}}");
-            send(&mut output, &response);
-            continue;
-        }
-        let method = if message.contains("\"method\":\"initialize\"") {
-            "initialize"
-        } else if message.contains("\"method\":\"textDocument/didOpen\"") {
-            "didOpen"
-        } else if message.contains("\"method\":\"textDocument/definition\"") {
-            "definition"
-        } else if message.contains("\"method\":\"textDocument/diagnostic\"") {
-            "diagnostics"
-        } else if message.contains("\"method\":\"shutdown\"") {
-            "shutdown"
-        } else if message.contains("\"method\":\"exit\"") {
-            let _ = std::fs::write(".lsp-fixture-exited", b"exited");
-            return;
-        } else {
-            continue;
-        };
-        if method == "didOpen" {
-            opened = initialized && message.contains("fn main() {}\\n");
-            let uri = message
-                .split_once("\"uri\":\"")
-                .unwrap()
-                .1
-                .split('"')
-                .next()
-                .unwrap();
-            document_uri = uri.to_owned();
-            let notification = format!(
-                "{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{{\"uri\":\"{}\",\"diagnostics\":[{{\"message\":\"fixture diagnostic\",\"severity\":1}}]}}}}",
-                document_uri
-            );
-            send(&mut output, &notification);
-            continue;
-        }
-        let id = message.split_once("\"id\":").unwrap().1
-            .chars().take_while(|character| character.is_ascii_digit()).collect::<String>();
-        if method == "initialize" {
-            initialized = message.contains("\"rootUri\":\"")
-                && message.contains("\"diagnostic\":");
-            let server_request = format!(
-                "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"method\":\"workspace/configuration\",\"params\":{{\"items\":[]}}}}"
-            );
-            send(&mut output, &server_request);
-            initialization_id = Some(id);
-            continue;
-        }
-        if method == "definition" && std::env::args().any(|argument| argument == "--hang") {
-            let _ = std::fs::write(".lsp-fixture-hung", b"waiting");
-            loop { std::thread::sleep(std::time::Duration::from_secs(60)); }
-        }
-        let response = match method {
-            "definition" if initialized && opened => format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":[{{\"uri\":\"file:///fixture.rs\",\"range\":{{\"start\":{{\"line\":0,\"character\":0}},\"end\":{{\"line\":0,\"character\":8}}}}}}]}}"),
-            "diagnostics" => format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"error\":{{\"code\":-32601,\"message\":\"pull diagnostics not supported\"}}}}"),
-            "shutdown" => format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":null}}"),
-            _ => format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"error\":{{\"code\":-32603,\"message\":\"fixture initialization failed\"}}}}"),
-        };
-        send(&mut output, &response);
-    }
-}
-"#;

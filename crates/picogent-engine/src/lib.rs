@@ -55,6 +55,7 @@ pub mod project_init;
 pub mod prompt_layers;
 mod prompt_policy;
 pub mod provider_health;
+pub mod run_service;
 pub mod runtime;
 pub mod scheduled_tasks;
 pub mod security_policy;

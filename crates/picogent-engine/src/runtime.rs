@@ -58,6 +58,7 @@ use neurust_tools::search::consent::ConsentGate;
     not(windows)
 ))]
 use serde_json::Value;
+use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -165,6 +166,9 @@ pub struct Runtime {
     /// Enabled extension hooks. These receive only sanitized event metadata.
     lifecycle_hooks: std::sync::RwLock<Vec<crate::extensions::HookBinding>>,
     lifecycle_hook_listener_started: AtomicBool,
+    lifecycle_hook_listener: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
+    background_tasks: std::sync::Mutex<tokio::task::JoinSet<()>>,
+    workspace_stopping: tokio::sync::RwLock<bool>,
     /// Mutable allowlist snapshot used to hide tools denied by the administrator
     /// from model discovery. Dispatch independently enforces the same ceiling.
     system_allowed_tools: Arc<std::sync::RwLock<Option<Vec<String>>>>,
@@ -637,6 +641,9 @@ impl Runtime {
             lsp_tool_names: std::sync::Mutex::new(lsp_tool_names),
             lifecycle_hooks: std::sync::RwLock::new(lifecycle_hooks),
             lifecycle_hook_listener_started: AtomicBool::new(false),
+            lifecycle_hook_listener: std::sync::Mutex::new(None),
+            background_tasks: std::sync::Mutex::new(tokio::task::JoinSet::new()),
+            workspace_stopping: tokio::sync::RwLock::new(false),
             system_allowed_tools,
             manager,
             permissions,
@@ -668,7 +675,7 @@ impl Runtime {
         }
         let mut events = self.bus.subscribe();
         let runtime = Arc::downgrade(self);
-        tokio::spawn(async move {
+        let listener = tokio::spawn(async move {
             loop {
                 let event = match events.recv().await {
                     Ok(event) => event,
@@ -682,6 +689,8 @@ impl Runtime {
                 runtime.dispatch_lifecycle_hooks(&event);
             }
         });
+        *self.lifecycle_hook_listener.lock().unwrap_or_else(|error| error.into_inner()) =
+            Some(listener);
     }
 
     fn dispatch_lifecycle_hooks(self: &Arc<Self>, event: &BusEvent) {
@@ -703,19 +712,89 @@ impl Runtime {
             let runtime = Arc::clone(self);
             let session_id = session_id.to_owned();
             let metadata = metadata.clone();
-            tokio::spawn(async move {
+            let tool = hook.tool.clone();
+            let skipped_session_id = session_id.clone();
+            if !self.spawn_background_task(move || async move {
                 if let Err(error) =
-                    runtime.manager.preflight_tool(&session_id, &hook.tool, metadata).await
+                    runtime.manager.preflight_tool(&session_id, &tool, metadata).await
                 {
                     tracing::warn!(
                         target: "picogent::extensions",
                         session = %session_id,
-                        tool = %hook.tool,
+                        tool = %tool,
                         %error,
                         "lifecycle hook did not complete"
                     );
                 }
-            });
+            }) {
+                tracing::warn!(
+                    target: "picogent::extensions",
+                    session = %skipped_session_id,
+                    tool = %hook.tool,
+                    "lifecycle hook was skipped because the workspace task limit was reached"
+                );
+            }
+        }
+    }
+
+    fn spawn_background_task<F, Task>(&self, build_task: F) -> bool
+    where
+        F: FnOnce() -> Task,
+        Task: Future<Output = ()> + Send + 'static,
+    {
+        const MAX_BACKGROUND_TASKS: usize = 128;
+        let mut tasks = self.background_tasks.lock().unwrap_or_else(|error| error.into_inner());
+        while let Some(result) = tasks.try_join_next() {
+            if let Err(error) = result {
+                tracing::warn!(target: "picogent::daemon", %error, "workspace background task failed");
+            }
+        }
+        if tasks.len() >= MAX_BACKGROUND_TASKS {
+            return false;
+        }
+        tasks.spawn(build_task());
+        true
+    }
+
+    /// Stops workspace-owned observers and auxiliary cleanup tasks before the
+    /// runtime is revoked or the daemon releases its execution resources.
+    pub(crate) async fn shutdown_background_tasks(&self) {
+        {
+            let mut lifecycle = self.workspace_stopping.write().await;
+            *lifecycle = true;
+        }
+        let listener = {
+            self.lifecycle_hook_listener.lock().unwrap_or_else(|error| error.into_inner()).take()
+        };
+        if let Some(listener) = listener {
+            listener.abort();
+            if let Err(error) = listener.await
+                && !error.is_cancelled()
+            {
+                tracing::warn!(target: "picogent::extensions", %error, "lifecycle hook observer failed during shutdown");
+            }
+        }
+
+        let mut tasks = {
+            let mut stored =
+                self.background_tasks.lock().unwrap_or_else(|error| error.into_inner());
+            std::mem::take(&mut *stored)
+        };
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !tasks.is_empty() {
+            match tokio::time::timeout_at(deadline, tasks.join_next()).await {
+                Ok(Some(Ok(()))) => {}
+                Ok(Some(Err(error))) => {
+                    tracing::warn!(target: "picogent::daemon", %error, "workspace background task failed during shutdown");
+                }
+                Ok(None) => break,
+                Err(_) => {
+                    tracing::warn!(target: "picogent::daemon", "workspace background tasks exceeded their shutdown deadline; aborting remaining tasks");
+                    tasks.abort_all();
+                    while tasks.join_next().await.is_some() {}
+                    break;
+                }
+            }
         }
     }
 
@@ -873,6 +952,10 @@ impl Runtime {
     ///
     /// Returns a message naming the problem if the configuration cannot be read.
     pub async fn reload(&self) -> Result<ReloadReport, String> {
+        let lifecycle = self.workspace_stopping.read().await;
+        if *lifecycle {
+            return Err("workspace runtime is shutting down".to_owned());
+        }
         let loaded = Config::load_with_system_dir(
             &self.identity,
             &self.cwd,
@@ -892,6 +975,10 @@ impl Runtime {
         snapshot: crate::config_model::ConfigSnapshot,
         credential_broker: Option<Arc<crate::credential_broker::BrokerClient>>,
     ) -> Result<ReloadReport, String> {
+        let lifecycle = self.workspace_stopping.read().await;
+        if *lifecycle {
+            return Err("workspace runtime is shutting down".to_owned());
+        }
         let config_walk = crate::config_model::ConfigWalk::from_client_snapshot(
             snapshot,
             &self.identity,
@@ -1059,7 +1146,11 @@ impl Runtime {
             let mut slot = self.mcp.lock().await;
             std::mem::replace(&mut *slot, Arc::new(reconnected))
         };
-        tokio::spawn(async move { stale.shutdown().await });
+        let stale_cleanup = Arc::clone(&stale);
+        if !self.spawn_background_task(move || async move { stale_cleanup.shutdown().await }) {
+            tracing::warn!(target: "picogent::daemon", "MCP cleanup task limit reached; waiting for stale connections to stop");
+            stale.shutdown().await;
+        }
 
         let after = neurust::registry::tool_names(&self.tools.scope());
         report.removed = before.iter().filter(|name| !after.contains(name)).cloned().collect();
@@ -1772,7 +1863,7 @@ mod chatgpt_provider_tests {
         assert!(provider.models.contains_key("gpt-test"));
         let registry = Registry::build_with_credential_resolver_and_available_providers(
             &config,
-            &Catalog::bundled(),
+            Catalog::bundled(),
             &crate::identity::identity(),
             None,
             &["openai".to_owned()],

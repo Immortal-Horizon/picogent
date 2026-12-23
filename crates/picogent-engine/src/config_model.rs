@@ -89,7 +89,7 @@ pub struct PendingConfigEdit {
 
 #[derive(Debug)]
 pub enum ConfigEditError {
-    MissingFile(PendingConfigEdit),
+    MissingFile(Box<PendingConfigEdit>),
     Other(String),
 }
 
@@ -1089,12 +1089,12 @@ impl ConfigWalk {
         let original = match read_text_bounded(&path, MAX_CONFIG_SOURCE_BYTES) {
             Ok(text) => text,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound && cached.is_some() => {
-                return Err(ConfigEditError::MissingFile(PendingConfigEdit {
+                return Err(ConfigEditError::MissingFile(Box::new(PendingConfigEdit {
                     area,
                     path,
                     key: key.into(),
                     value: Some(value),
-                }));
+                })));
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
             Err(error) => {
@@ -1123,12 +1123,12 @@ impl ConfigWalk {
             Ok(text) => text,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound && cached.is_some() => {
                 let (key, value) = &updates[0];
-                return Err(ConfigEditError::MissingFile(PendingConfigEdit {
+                return Err(ConfigEditError::MissingFile(Box::new(PendingConfigEdit {
                     area,
                     path,
                     key: key.clone(),
                     value: Some(value.clone()),
-                }));
+                })));
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
             Err(error) => {
@@ -1153,12 +1153,12 @@ impl ConfigWalk {
         let original = match read_text_bounded(&path, MAX_CONFIG_SOURCE_BYTES) {
             Ok(text) => text,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound && cached.is_some() => {
-                return Err(ConfigEditError::MissingFile(PendingConfigEdit {
+                return Err(ConfigEditError::MissingFile(Box::new(PendingConfigEdit {
                     area,
                     path,
                     key: key.into(),
                     value: None,
-                }));
+                })));
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 return Err(ConfigEditError::Other(format!(
@@ -3229,7 +3229,7 @@ mod tests {
             &workspace,
             &workspace,
             &identity,
-            &[asset_dir.to_path_buf()],
+            std::slice::from_ref(asset_dir),
         );
         assert!(skills.iter().any(|skill| skill.name == "review-kit__reviewer"));
         let commands = neurust::command::load(asset_dir, &identity);

@@ -4,9 +4,9 @@
 //! event can be missed, and exits when the turn reaches a terminal state.
 
 use crate::cli::Format;
+use crate::run_service::RunService;
 use crate::runtime::Runtime;
 use neurust::bus::{Event, kind};
-use neurust::session::{CreateOptions, PromptInput, SessionManager};
 use serde_json::json;
 
 /// Events that only drive the live text view; not interesting as records.
@@ -20,7 +20,14 @@ pub async fn execute(runtime: &Runtime, options: RunOptions) -> Result<(), Strin
         return emit_transcript(runtime, &started.session.id, started.format).await;
     }
     render_start(&started);
-    let outcome = follow(&mut started.events, &started.session.id, started.format).await;
+    let outcome = follow(
+        runtime,
+        &mut started.events,
+        &started.session.id,
+        &mut started.replay_cursor,
+        started.format,
+    )
+    .await;
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     emit_transcript(runtime, &started.session.id, started.format).await?;
     outcome
@@ -34,139 +41,39 @@ pub struct StartedRun {
     pub agent: String,
     pub deny_note: bool,
     pub has_turn: bool,
+    pub replay_cursor: i64,
 }
 
 /// Resolves and submits a turn while subscribing before the first event.
 pub async fn start(runtime: &Runtime, options: RunOptions) -> Result<StartedRun, String> {
-    let manager = &runtime.manager;
-    if options.text.trim().is_empty() && options.session.is_none() {
-        return Err("nothing to do: pass a prompt, or --session <id>".to_string());
-    }
-
     for recovery in runtime.recover().await? {
         if options.format == Format::Default {
             eprintln!("recovered session {}: {}", recovery.session, recovery.reason);
         }
     }
 
-    let events = runtime.bus.subscribe();
-    let session = match resolve_session(manager, &options).await? {
-        Some(session) => {
-            manager
-                .set_mode(&session.id, options.permission_mode)
-                .await
-                .map_err(|err| err.to_string())?;
-            if let Some(agent) = &options.agent {
-                manager
-                    .switch_agent(&session.id, agent)
-                    .await
-                    .map_err(|err| format!("cannot select agent `{agent}`: {err}"))?;
-            }
-            if let Some(model) = &options.model {
-                manager
-                    .switch_model(&session.id, model)
-                    .await
-                    .map_err(|err| format!("cannot select model `{model}`: {err}"))?;
-            }
-            manager.get(&session.id).await.map_err(|err| err.to_string())?
-        }
-        None => {
-            if let Some(id) = options.session_id.as_deref() {
-                if runtime.store.session(id).map_err(|err| err.to_string())?.is_some() {
-                    manager.get(id).await.map_err(|err| err.to_string())?
-                } else {
-                    manager
-                        .create(CreateOptions {
-                            id: Some(id.to_string()),
-                            title: None,
-                            agent: options.agent.clone(),
-                            model: options.model.clone(),
-                            permission_mode: Some(options.permission_mode),
-                            ..Default::default()
-                        })
-                        .await
-                        .map_err(|err| err.to_string())?
-                }
-            } else {
-                manager
-                    .create(CreateOptions {
-                        title: None,
-                        agent: options.agent.clone(),
-                        model: options.model.clone(),
-                        permission_mode: Some(options.permission_mode),
-                        ..Default::default()
-                    })
-                    .await
-                    .map_err(|err| err.to_string())?
-            }
-        }
-    };
-    let model = runtime.describe_model(options.model.as_deref());
-    let agent = options.agent.clone().unwrap_or_else(|| "build".to_string());
-    let deny_note = session.permission_mode == neurust::permission::Mode::DenyAll;
-    if options.text.trim().is_empty() {
-        return Ok(StartedRun {
-            session,
-            events,
-            format: options.format,
-            model,
-            agent,
-            deny_note,
-            has_turn: false,
-        });
-    }
-
-    let commands = runtime.commands();
-    let expansion =
-        if let Some(plan) = neurust::command::plan(&options.text, &commands) {
-            let shell_steps = plan
-                .segments
-                .iter()
-                .filter_map(|segment| match segment {
-                    neurust::command::CommandSegment::Shell(command) => Some(command.clone()),
-                    neurust::command::CommandSegment::Text(_) => None,
-                })
-                .collect::<Vec<_>>();
-            let mut outputs = Vec::with_capacity(shell_steps.len());
-            for command in shell_steps {
-                outputs.push(
-                    manager
-                        .preflight_shell(&session.id, &command)
-                        .await
-                        .map_err(|error| error.to_string())?,
-                );
-            }
-            Some(plan.finish(&outputs).ok_or_else(|| {
-                "command expansion did not receive every shell result".to_string()
-            })?)
-        } else {
-            None
-        };
-    let text = expansion.as_ref().map_or_else(|| options.text.clone(), |e| e.text.clone());
-    if let Some(expansion) = &expansion {
-        if let Some(agent) = &expansion.agent {
-            manager
-                .switch_agent(&session.id, agent)
-                .await
-                .map_err(|err| format!("/{} wants agent `{agent}`: {err}", expansion.command))?;
-        }
-        if let Some(model) = &expansion.model {
-            manager
-                .switch_model(&session.id, model)
-                .await
-                .map_err(|err| format!("/{} wants model `{model}`: {err}", expansion.command))?;
-        }
-    }
-    let input =
-        PromptInput { id: options.submission_id, text, agent: options.agent, ..Default::default() };
-    let admitted =
-        manager.admit(&session.id, &input, input.delivery).map_err(|err| err.to_string())?;
-    if admitted.is_some() {
-        manager.resume(&session.id).await.map_err(|err| err.to_string())?;
-    }
-    let has_turn = admitted.is_some() || manager.is_running(&session.id);
-
-    Ok(StartedRun { session, events, format: options.format, model, agent, deny_note, has_turn })
+    let started = RunService::new(runtime)
+        .start(crate::run_service::StartRequest {
+            text: &options.text,
+            session: options.session.as_deref(),
+            continue_last: options.continue_last,
+            model: options.model.as_deref(),
+            agent: options.agent.as_deref(),
+            new_session_id: options.session_id.as_deref(),
+            submission_id: options.submission_id.as_deref(),
+            permission_mode: options.permission_mode,
+        })
+        .await?;
+    Ok(StartedRun {
+        session: started.session,
+        events: started.events,
+        format: options.format,
+        model: started.model,
+        agent: started.agent,
+        deny_note: started.deny_note,
+        has_turn: started.has_turn,
+        replay_cursor: started.replay_cursor,
+    })
 }
 
 fn render_start(started: &StartedRun) {
@@ -197,33 +104,38 @@ pub struct RunOptions {
     pub submission_id: Option<String>,
 }
 
-/// Resolves an explicit `--session` or the most recent session for `--continue`.
-async fn resolve_session(
-    manager: &SessionManager,
-    options: &RunOptions,
-) -> Result<Option<neurust_store::Session>, String> {
-    if let Some(id) = &options.session {
-        return manager.get(id).await.map(Some).map_err(|err| err.to_string());
-    }
-    if options.continue_last {
-        let sessions = manager.list(1).await.map_err(|err| err.to_string())?;
-        return Ok(sessions.into_iter().next());
-    }
-    Ok(None)
-}
-
 /// Streams events until the turn reaches a terminal state.
 async fn follow(
+    runtime: &Runtime,
     events: &mut tokio::sync::broadcast::Receiver<Event>,
     session_id: &str,
+    cursor: &mut i64,
     format: Format,
 ) -> Result<(), String> {
     let live = format == Format::Default;
     loop {
-        match events.recv().await {
-            Ok(event) => {
+        match tokio::time::timeout(std::time::Duration::from_millis(250), events.recv()).await {
+            Err(_) => {
+                if let Some(terminal) = crate::run_service::RunService::new(runtime)
+                    .poll_terminal(session_id, cursor)?
+                {
+                    if terminal.kind == kind::SESSION_EXECUTION_FAILED {
+                        let reason = terminal
+                            .data
+                            .get("error")
+                            .and_then(|value| value.as_str())
+                            .unwrap_or("turn failed");
+                        return Err(reason.to_string());
+                    }
+                    return Ok(());
+                }
+            }
+            Ok(Ok(event)) => {
                 if event.session_id.as_deref() != Some(session_id) {
                     continue;
+                }
+                if let Some(seq) = event.seq {
+                    *cursor = (*cursor).max(seq);
                 }
                 match format {
                     Format::Json => {
@@ -245,14 +157,14 @@ async fn follow(
                     return Ok(());
                 }
             }
-            Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+            Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped))) => {
                 // A lagging subscriber loses live smoothness only; the durable
                 // transcript is read back below.
                 if live {
                     eprintln!("(event stream lagged, {skipped} events skipped)");
                 }
             }
-            Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+            Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) => {
                 return Err("event stream closed before the turn finished".to_string());
             }
         }
