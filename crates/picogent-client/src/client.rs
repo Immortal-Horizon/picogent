@@ -14,7 +14,7 @@ fn client_config_snapshot(workspace: &Path) -> Result<serde_json::Value, String>
 }
 
 async fn rpc(
-    ipc: &IpcClient,
+    ipc: &Arc<IpcClient>,
     operation: &str,
     workspace: Option<&Path>,
     mode: Option<&str>,
@@ -22,17 +22,26 @@ async fn rpc(
     limit: Option<usize>,
     data: serde_json::Value,
 ) -> Result<serde_json::Value, String> {
-    let workspace_text = workspace.map(|path| path.to_string_lossy().into_owned());
     let client_config = match (workspace, operation) {
         (Some(_), "workspace.revoke" | "workspace.restore") => None,
         (Some(path), _) => Some(client_config_snapshot(path)?),
         (None, _) => None,
     };
+    if let Some(workspace) = workspace {
+        return crate::WorkspaceRpcClient::new(
+            workspace.to_string_lossy().into_owned(),
+            Arc::clone(ipc),
+        )
+        .call(operation, mode, session, limit, data, client_config)
+        .await
+        .map_err(|error| error.to_string());
+    }
+
     let response = ipc
         .request(&crate::protocol::Request {
             protocol: crate::protocol::PROTOCOL_VERSION,
             operation: operation.to_owned(),
-            workspace: workspace_text,
+            workspace: None,
             mode: mode.map(str::to_owned),
             limit,
             session: session.map(str::to_owned),
@@ -46,15 +55,7 @@ async fn rpc(
     if response.protocol != crate::protocol::PROTOCOL_VERSION {
         return Err(format!("daemon protocol mismatch (server protocol {})", response.protocol));
     }
-    if response.status == "incompatible" {
-        return Err(response
-            .data
-            .get("error")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("daemon protocol is incompatible")
-            .to_owned());
-    }
-    if response.status == "error" {
+    if response.status != "ok" {
         return Err(response
             .data
             .get("error")
