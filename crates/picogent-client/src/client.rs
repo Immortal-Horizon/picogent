@@ -725,14 +725,23 @@ impl WorkspaceClient {
 
     /// Reads usage and cost data for this workspace over the requested period.
     pub async fn usage_report(&self, days: usize) -> Result<serde_json::Value, String> {
+        self.usage_report_scope(days, false).await
+    }
+
+    /// Reads usage data for this workspace or all workspaces owned by the user.
+    pub async fn usage_report_scope(
+        &self,
+        days: usize,
+        all_workspaces: bool,
+    ) -> Result<serde_json::Value, String> {
         let value = rpc(
             &self.ipc,
             "usage.report",
-            Some(&self.workspace),
+            (!all_workspaces).then_some(self.workspace.as_path()),
             Some(self.mode.as_str()),
             None,
             Some(days),
-            serde_json::json!({"all": false}),
+            serde_json::json!({"all": all_workspaces}),
         )
         .await?;
         Ok(value)

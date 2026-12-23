@@ -866,7 +866,9 @@ pub fn dispatch(args: Cli) -> Result<(), String> {
         return Ok(());
     }
     if let Some(cli::Commands::Stats { days, all, format }) = &args.command {
-        let report = tokio.block_on(daemon::usage_report(&cwd, *days as usize, *all))?;
+        let client =
+            picogent_client::WorkspaceClient::new(&cwd).with_endpoint_policy(endpoint_policy);
+        let report = tokio.block_on(client.usage_report_scope(*days as usize, *all))?;
         let report: commands::ops::UsageReport = serde_json::from_value(report)
             .map_err(|error| format!("invalid usage report from daemon: {error}"))?;
         return commands::ops::print_stats_report(&report, *days, *format);
