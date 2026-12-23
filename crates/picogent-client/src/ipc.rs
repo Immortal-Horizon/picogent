@@ -162,8 +162,26 @@ impl IpcClient {
     }
 
     #[must_use]
+    /// Applies endpoint policy before discovery. Once this client has selected
+    /// a daemon, the returned client remains pinned to that endpoint so a
+    /// derived handle cannot silently switch storage. Create a new `IpcClient`
+    /// to begin a new logical client session with another policy.
     pub fn with_policy(&self, policy: DaemonEndpointPolicy) -> Self {
-        Self::new(self.user_endpoint.clone(), self.system_endpoint.clone(), policy)
+        if let Some(selected) = self.selected.get().copied() {
+            let selected_policy = match selected {
+                EndpointKind::PerUser => DaemonEndpointPolicy::PerUser,
+                EndpointKind::System => DaemonEndpointPolicy::System,
+            };
+            let client = Self::new(
+                self.user_endpoint.clone(),
+                self.system_endpoint.clone(),
+                selected_policy,
+            );
+            let _ = client.selected.set(selected);
+            client
+        } else {
+            Self::new(self.user_endpoint.clone(), self.system_endpoint.clone(), policy)
+        }
     }
 
     /// Sends one request while preserving endpoint and protocol failure kinds.
@@ -443,6 +461,21 @@ mod stream_tests {
         }
     }
 
+    #[test]
+    fn derived_client_preserves_an_already_selected_endpoint() {
+        let client = IpcClient::new(
+            "/tmp/picogent-user.sock",
+            Some("/tmp/picogent-system.sock".into()),
+            DaemonEndpointPolicy::Automatic,
+        );
+        client.selected.set(EndpointKind::System).expect("select system endpoint");
+
+        let derived = client.with_policy(DaemonEndpointPolicy::PerUser);
+
+        assert_eq!(derived.policy(), DaemonEndpointPolicy::System);
+        assert_eq!(derived.selected.get(), Some(&EndpointKind::System));
+    }
+
     #[tokio::test]
     async fn stream_request_reads_responses_until_the_client_stops() {
         let (client, mut server) = tokio::io::duplex(4096);
@@ -598,16 +631,20 @@ mod tests {
         let response = client.request(&request()).await.unwrap();
         assert_eq!(response.status, "system");
         let mut statuses = Vec::new();
-        client
-            .stream_request(
+        let derived = client.with_policy(DaemonEndpointPolicy::PerUser);
+        tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            derived.stream_request(
                 &Request { operation: "session.follow".into(), ..request() },
                 |response| {
                     statuses.push(response.status.clone());
                     response.status != "replay_event"
                 },
-            )
-            .await
-            .unwrap();
+            ),
+        )
+        .await
+        .expect("follow uses the previously selected system endpoint")
+        .unwrap();
         assert_eq!(statuses, ["attached", "replay_event"]);
         system_server.await.unwrap();
         assert!(
