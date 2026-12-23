@@ -59,7 +59,4 @@ pub mod daemon {
         AgentSummary, CheckOutput, CreateSessionRequest, InteractionAnswer, SessionSearchHit,
         ShellChunk, ShellOutcome,
     };
-
-    #[cfg(any(unix, windows))]
-    pub use picogent_engine::daemon::{schedule_reload_data, schedule_status_data};
 }
