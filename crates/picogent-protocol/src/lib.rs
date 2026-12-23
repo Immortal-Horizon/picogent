@@ -145,6 +145,18 @@ pub struct CreateSessionRequest {
     pub permission_mode: Option<String>,
 }
 
+/// Prompt submission envelope for `session.prompt`.
+///
+/// The nested value is opaque here because its attachment and policy shapes
+/// are owned by the runtime; the daemon validates it before admission.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct SessionPromptRequest {
+    pub input: Value,
+    #[serde(default)]
+    pub queue: bool,
+}
+
 pub fn encode_request(request: &Request) -> Result<Vec<u8>, String> {
     encode(request, MAX_REQUEST_BYTES, "request")
 }
@@ -362,5 +374,13 @@ mod tests {
         let create_json = serde_json::to_value(&create).unwrap();
         assert_eq!(create_json["permission_mode"], "prompt");
         assert_eq!(serde_json::from_value::<CreateSessionRequest>(create_json).unwrap(), create);
+
+        let prompt = SessionPromptRequest {
+            input: serde_json::json!({"text": "inspect", "id": "sub_1"}),
+            queue: true,
+        };
+        let prompt_json = serde_json::to_value(&prompt).unwrap();
+        assert_eq!(prompt_json["input"]["id"], "sub_1");
+        assert_eq!(serde_json::from_value::<SessionPromptRequest>(prompt_json).unwrap(), prompt);
     }
 }

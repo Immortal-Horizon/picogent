@@ -4,7 +4,8 @@
 //! JSON frames so later operations can share the same transport.
 
 pub use picogent_protocol::{
-    AgentSummary, CheckOutput, CreateSessionRequest, DaemonEndpointPolicy, SessionSearchHit,
+    AgentSummary, CheckOutput, CreateSessionRequest, DaemonEndpointPolicy, SessionPromptRequest,
+    SessionSearchHit,
 };
 use picogent_protocol::{ClientWorkspaceConfig, Request, Response};
 use serde::{Deserialize, Serialize};
@@ -1653,14 +1654,6 @@ async fn permission_reply(
     Ok(serde_json::json!({"accepted": true}))
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct SessionPromptRequest {
-    pub input: neurust::session::PromptInput,
-    #[serde(default)]
-    pub queue: bool,
-}
-
 fn session_in_workspace(
     runtime: &crate::runtime::Runtime,
     session_id: &str,
@@ -2775,7 +2768,8 @@ async fn prompt_session_in_daemon(
         .set_session_egress_allowlist(session_id, shell_egress)
         .await
         .map_err(|error| error.to_string())?;
-    let mut input = request.input;
+    let mut input: neurust::session::PromptInput = serde_json::from_value(request.input)
+        .map_err(|err| format!("invalid session.prompt input: {err}"))?;
     if request.queue {
         input.delivery = neurust::log::Delivery::Queue;
     }
@@ -3808,8 +3802,11 @@ mod tests {
                     text: format!("prompt {sequence}"),
                     ..Default::default()
                 };
-                let data = serde_json::to_value(SessionPromptRequest { input, queue: true })
-                    .expect("prompt request data");
+                let data = serde_json::to_value(SessionPromptRequest {
+                    input: serde_json::to_value(input).expect("prompt input data"),
+                    queue: true,
+                })
+                .expect("prompt request data");
                 let request = Request {
                     protocol: PROTOCOL_VERSION,
                     operation: "session.prompt".into(),
@@ -5722,13 +5719,15 @@ mod tests {
         assert!(session_permission_mode("unexpected").is_err());
 
         let prompt = SessionPromptRequest {
-            input: neurust::session::PromptInput::new("inspect the changes"),
+            input: serde_json::to_value(neurust::session::PromptInput::new("inspect the changes"))
+                .unwrap(),
             queue: true,
         };
         let prompt =
             serde_json::from_value::<SessionPromptRequest>(serde_json::to_value(prompt).unwrap())
                 .unwrap();
-        assert_eq!(prompt.input.text, "inspect the changes");
+        let input: neurust::session::PromptInput = serde_json::from_value(prompt.input).unwrap();
+        assert_eq!(input.text, "inspect the changes");
         assert!(prompt.queue);
 
         let bytes = encode_request(Request {
@@ -8121,8 +8120,11 @@ pub async fn prompt_session(
     input: neurust::session::PromptInput,
     queue: bool,
 ) -> Result<(), String> {
-    let data = serde_json::to_value(SessionPromptRequest { input, queue })
-        .map_err(|err| err.to_string())?;
+    let data = serde_json::to_value(SessionPromptRequest {
+        input: serde_json::to_value(input).map_err(|err| err.to_string())?,
+        queue,
+    })
+    .map_err(|err| err.to_string())?;
     let response = request(
         "session.prompt",
         Some(&workspace.to_string_lossy()),

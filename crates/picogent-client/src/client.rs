@@ -1220,6 +1220,7 @@ impl SessionClient {
     /// Set [`crate::PromptInput::id`] to a stable caller-generated
     /// value when a lost connection may lead to retrying the same submission.
     pub async fn prompt(&self, input: crate::PromptInput, queue: bool) -> Result<(), String> {
+        let input = serde_json::to_value(input).map_err(|error| error.to_string())?;
         rpc(
             &self.ipc,
             "session.prompt",
@@ -1227,7 +1228,8 @@ impl SessionClient {
             Some(self.mode.as_str()),
             Some(&self.session_id),
             None,
-            serde_json::json!({"input": input, "queue": queue}),
+            serde_json::to_value(crate::protocol::SessionPromptRequest { input, queue })
+                .map_err(|error| error.to_string())?,
         )
         .await
         .map(|_| ())
