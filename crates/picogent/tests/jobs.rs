@@ -40,7 +40,12 @@ fn local_chunk(
             text: chunk.text,
             cursor: chunk.cursor,
             remaining: chunk.remaining,
-            outcome: chunk.outcome,
+            outcome: match chunk.outcome {
+                Outcome::Running => picogent::daemon::ShellOutcome::Running,
+                Outcome::Exited(code) => picogent::daemon::ShellOutcome::Exited(code),
+                Outcome::Killed => picogent::daemon::ShellOutcome::Killed,
+                Outcome::Interrupted => picogent::daemon::ShellOutcome::Interrupted,
+            },
         })
 }
 

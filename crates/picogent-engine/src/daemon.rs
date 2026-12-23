@@ -5,7 +5,7 @@
 
 pub use picogent_protocol::{
     AgentSummary, CheckOutput, CreateSessionRequest, DaemonEndpointPolicy, InteractionAnswer,
-    RunRequest, SessionPromptRequest, SessionSearchHit, ShellChunk,
+    RunRequest, SessionPromptRequest, SessionSearchHit, ShellChunk, ShellOutcome,
 };
 use picogent_protocol::{ClientWorkspaceConfig, Request, Response};
 use serde::{Deserialize, Serialize};

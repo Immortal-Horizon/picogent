@@ -57,7 +57,7 @@ pub mod daemon {
     };
     pub use picogent_protocol::{
         AgentSummary, CheckOutput, CreateSessionRequest, InteractionAnswer, SessionSearchHit,
-        ShellChunk,
+        ShellChunk, ShellOutcome,
     };
 
     #[cfg(any(unix, windows))]
