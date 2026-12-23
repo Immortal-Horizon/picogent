@@ -515,7 +515,7 @@ pub fn dispatch(args: Cli) -> Result<(), String> {
         );
     }
     if let Some(cli::Commands::Provider { command }) = &args.command {
-        return run_provider_command(&tokio, &cwd, command);
+        return run_provider_command(&tokio, &cwd, endpoint_policy, command);
     }
     if let Some(cli::Commands::Extensions { command }) = &args.command {
         let Some((id, tool, local, grant)) = (match command {
@@ -1354,14 +1354,18 @@ fn bounded_process_text(bytes: &[u8]) -> String {
 fn run_provider_command(
     tokio: &tokio::runtime::Runtime,
     workspace: &std::path::Path,
+    endpoint_policy: picogent_client::DaemonEndpointPolicy,
     command: &cli::ProviderCommands,
 ) -> Result<(), String> {
     use std::io::IsTerminal;
 
+    let client =
+        picogent_client::WorkspaceClient::new(workspace).with_endpoint_policy(endpoint_policy);
     match command {
         cli::ProviderCommands::List { format } => {
-            let snapshot = tokio.block_on(daemon::workspace_config_snapshot(workspace))?;
-            let records = provider_records(&snapshot.tree);
+            let snapshot = tokio.block_on(client.config_snapshot())?;
+            let tree = snapshot.get("tree").ok_or("daemon omitted configuration tree")?;
+            let records = provider_records(tree);
             if matches!(format, cli::DoctorFormat::Json) {
                 println!(
                     "{}",
@@ -1390,7 +1394,7 @@ fn run_provider_command(
             Ok(())
         }
         cli::ProviderCommands::Health { format } => {
-            let report = tokio.block_on(daemon::workspace_provider_health(workspace))?;
+            let report = tokio.block_on(client.provider_health())?;
             if matches!(format, cli::DoctorFormat::Json) {
                 println!(
                     "{}",
@@ -1473,7 +1477,7 @@ fn run_provider_command(
                 validate_provider_model(model)?;
                 updates.push(("model".into(), serde_json::json!(format!("{id}/{model}"))));
             }
-            tokio.block_on(daemon::workspace_config_set_many(workspace, area, updates))?;
+            tokio.block_on(client.set_config_many(area, updates))?;
 
             let mut secrets = Vec::new();
             if let Some(environment) = api_key_env {
@@ -1484,7 +1488,7 @@ fn run_provider_command(
                     .push(("header:Authorization".to_string(), read_provider_secret(environment)?));
             }
             if !secrets.is_empty() {
-                tokio.block_on(daemon::provider_secrets_set(workspace, area, id, &secrets))?;
+                tokio.block_on(client.set_provider_secrets(area, id, &secrets))?;
             }
             println!(
                 "saved provider `{id}` in {} config{}",
@@ -1501,10 +1505,10 @@ fn run_provider_command(
                         .into(),
                 );
             }
-            let snapshot = tokio.block_on(daemon::workspace_config_snapshot(workspace))?;
+            let snapshot = tokio.block_on(client.config_snapshot())?;
             if snapshot
-                .tree
-                .get("provider")
+                .get("tree")
+                .and_then(|tree| tree.get("provider"))
                 .and_then(serde_json::Value::as_object)
                 .is_none_or(|providers| !providers.contains_key(id))
             {
@@ -1521,8 +1525,7 @@ fn run_provider_command(
             } else {
                 config_model::ConfigArea::Global
             };
-            tokio.block_on(daemon::provider_secrets_set(
-                workspace,
+            tokio.block_on(client.set_provider_secrets(
                 area,
                 id,
                 &[(field.to_string(), secret)],
@@ -1542,11 +1545,7 @@ fn run_provider_command(
             } else {
                 config_model::ConfigArea::Global
             };
-            tokio.block_on(daemon::workspace_config_remove(
-                workspace,
-                area,
-                &format!("provider.{id}"),
-            ))?;
+            tokio.block_on(client.remove_config(area, &format!("provider.{id}")))?;
             println!(
                 "removed provider `{id}` from {} config",
                 if *local { "workspace" } else { "user" }

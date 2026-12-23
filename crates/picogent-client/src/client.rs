@@ -667,6 +667,20 @@ impl WorkspaceClient {
         .await
     }
 
+    /// Reports secret-free provider configuration and endpoint health.
+    pub async fn provider_health(&self) -> Result<serde_json::Value, String> {
+        rpc(
+            &self.ipc,
+            "workspace.provider_health",
+            Some(&self.workspace),
+            Some(self.mode.as_str()),
+            None,
+            None,
+            serde_json::Value::Null,
+        )
+        .await
+    }
+
     /// Refreshes the bundled provider/model catalog through the daemon.
     pub async fn refresh_catalog(&self) -> Result<serde_json::Value, String> {
         rpc(
