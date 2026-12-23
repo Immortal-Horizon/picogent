@@ -1708,6 +1708,64 @@ mod tests {
         assert_eq!(terminal.data["reason"], "simulated lost broadcast");
     }
 
+    #[tokio::test]
+    async fn run_service_rejects_reused_submission_ids_with_different_owners_or_input() {
+        let workspace = tempfile::tempdir().expect("temporary workspace");
+        let state = UserHost {
+            identity: Arc::new(crate::identity::identity()),
+            owner_uid: None,
+            store: Arc::new(neurust_store::Store::memory().expect("shared store")),
+            workspace_hosts: WorkspaceHostRegistry::default(),
+            revoked_workspaces: tokio::sync::Mutex::default(),
+            workspace_configs: tokio::sync::Mutex::default(),
+            credential_broker: tokio::sync::Mutex::default(),
+            tasks: tokio::sync::RwLock::new(TaskSnapshot {
+                generation: 0,
+                config: crate::scheduled_tasks::TaskFile::default(),
+                last_error: None,
+            }),
+        };
+        let runtime = state
+            .runtime(&workspace.path().to_string_lossy(), "terminal")
+            .await
+            .expect("workspace runtime");
+        let first = runtime
+            .manager
+            .create(neurust::session::CreateOptions::default())
+            .await
+            .expect("first session");
+        let second = runtime
+            .manager
+            .create(neurust::session::CreateOptions::default())
+            .await
+            .expect("second session");
+        let service = crate::run_service::RunService::new(&runtime);
+        let prompt = |text: &str| neurust::session::PromptInput {
+            id: Some("sub_stable".to_owned()),
+            text: text.to_owned(),
+            ..Default::default()
+        };
+
+        service
+            .admit(&first.id, prompt("original"), Some(neurust::permission::Mode::DenyAll))
+            .await
+            .expect("original admission");
+        service
+            .admit(&first.id, prompt("original"), Some(neurust::permission::Mode::DenyAll))
+            .await
+            .expect("same submission is a safe retry");
+        let changed = service
+            .admit(&first.id, prompt("changed"), Some(neurust::permission::Mode::DenyAll))
+            .await;
+        assert!(matches!(changed, Err(error) if error.contains("different prompt input")));
+        let cross_session = service
+            .admit(&second.id, prompt("original"), Some(neurust::permission::Mode::DenyAll))
+            .await;
+        assert!(
+            matches!(cross_session, Err(error) if error.contains("another session or operation"))
+        );
+    }
+
     #[test]
     fn clean_shutdown_cancels_scheduled_occurrence_for_manual_retry() {
         use neurust_store::scheduled_tasks::RunState;

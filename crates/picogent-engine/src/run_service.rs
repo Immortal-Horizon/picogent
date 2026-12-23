@@ -252,6 +252,8 @@ impl<'a> RunService<'a> {
     ) -> Result<RunAdmission, String> {
         let delivery = input.delivery;
         let submission_id = input.id.clone();
+        let requested_identity =
+            submission_id.as_ref().map(|_| prompt_identity(&input)).transpose()?;
         let manager = &self.runtime.manager;
         let replay_cursor = manager.replay_cursor(session_id).map_err(|error| error.to_string())?;
         let already_admitted = match submission_id.as_deref() {
@@ -277,6 +279,24 @@ impl<'a> RunService<'a> {
             }
         }
         .map_err(|error| error.to_string())?;
+        if let (Some(id), Some(requested_identity)) =
+            (submission_id.as_deref(), requested_identity.as_ref())
+        {
+            let Some(item) =
+                self.runtime.store.inbox_item(id, session_id).map_err(|error| error.to_string())?
+            else {
+                return Err(format!(
+                    "submission ID `{id}` is already used by another session or operation"
+                ));
+            };
+            let admitted_input: PromptInput = serde_json::from_str(&item.payload)
+                .map_err(|error| format!("cannot inspect durable submission `{id}`: {error}"))?;
+            if prompt_identity(&admitted_input)? != *requested_identity {
+                return Err(format!(
+                    "submission ID `{id}` was already used for different prompt input"
+                ));
+            }
+        }
         let session = manager.get(session_id).await.map_err(|error| error.to_string())?;
         // `resume()` only queues an actor command. A newly admitted prompt can
         // therefore be durable before the actor publishes its running state.
@@ -357,6 +377,17 @@ impl<'a> RunService<'a> {
         *cursor = (*cursor).max(page.cursor);
         Ok(None)
     }
+}
+
+fn prompt_identity(input: &PromptInput) -> Result<serde_json::Value, String> {
+    serde_json::to_value((
+        &input.text,
+        &input.response_style,
+        &input.attachments,
+        &input.agent,
+        &input.delivery,
+    ))
+    .map_err(|error| format!("cannot encode prompt identity: {error}"))
 }
 
 #[derive(Serialize, Deserialize)]
@@ -483,7 +514,8 @@ fn is_terminal(kind: &str) -> bool {
 
 #[cfg(test)]
 mod preflight_tests {
-    use super::PreflightRecord;
+    use super::{PreflightRecord, prompt_identity};
+    use neurust::session::PromptInput;
 
     fn expansion() -> neurust::command::Expansion {
         neurust::command::Expansion {
@@ -519,5 +551,21 @@ mod preflight_tests {
             expansion: expansion(),
         };
         assert!(record.resolve("different-input").unwrap_err().contains("different command input"));
+    }
+
+    #[test]
+    fn prompt_identity_ignores_admission_policy_but_covers_user_content() {
+        let original = PromptInput {
+            id: Some("sub_1".to_owned()),
+            text: "same prompt".to_owned(),
+            ..Default::default()
+        };
+        let mut admitted = original.clone();
+        admitted.permission_mode = Some(neurust::permission::Mode::DenyAll);
+        admitted.policy_generation = Some(4);
+        assert_eq!(prompt_identity(&original).unwrap(), prompt_identity(&admitted).unwrap());
+
+        admitted.text = "different prompt".to_owned();
+        assert_ne!(prompt_identity(&original).unwrap(), prompt_identity(&admitted).unwrap());
     }
 }

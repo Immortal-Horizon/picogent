@@ -453,7 +453,9 @@ and shutdown now use the client crate's selected-endpoint health and shutdown
 operations, with presentation and sandbox capability notices owned by the CLI
 frontend; daemon launch remains executable-specific.
 Headless retries keep the selected daemon and submission ID fixed, and retry
-only transport failures. Shell-backed slash-command expansion records a durable
+only transport failures. The daemon verifies that a retried submission ID is
+still bound to the same session and prompt payload; conflicting reuse is
+rejected. Shell-backed slash-command expansion records a durable
 preflight marker before running; completed output is reused for a retry, while
 an interrupted preflight remains uncertain and is never repeated automatically.
 Unix and Windows daemon listeners both register connection and scheduler tasks
