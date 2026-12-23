@@ -267,6 +267,130 @@ impl BrokerResponse {
     }
 }
 
+/// Runs the per-user login-session helper that gives the system daemon access
+/// to this user's keyring without exposing that keyring to the service account.
+#[cfg(unix)]
+pub async fn serve_user_helper() -> Result<(), String> {
+    use std::time::Duration;
+    use tokio::net::UnixStream;
+
+    let mut terminate =
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            .map_err(|error| format!("cannot listen for credential broker shutdown: {error}"))?;
+    loop {
+        let connected = tokio::select! {
+            _ = tokio::signal::ctrl_c() => return Ok(()),
+            _ = terminate.recv() => return Ok(()),
+            result = UnixStream::connect(crate::paths::system_socket_path()) => result,
+        };
+        match connected {
+            Ok(stream) => {
+                if let Err(error) = credential_broker_session(stream).await {
+                    tracing::warn!(target: "picogent::credentials", %error, "credential broker disconnected");
+                }
+            }
+            Err(error) => {
+                tracing::debug!(target: "picogent::credentials", %error, "system daemon unavailable to credential broker");
+            }
+        }
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => return Ok(()),
+            _ = terminate.recv() => return Ok(()),
+            _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+        }
+    }
+}
+
+#[cfg(not(unix))]
+pub async fn serve_user_helper() -> Result<(), String> {
+    Err("per-user OS-keyring broker is not available on this platform".into())
+}
+
+#[cfg(unix)]
+async fn credential_broker_session(mut stream: tokio::net::UnixStream) -> Result<(), String> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let request = picogent_protocol::Request {
+        protocol: picogent_protocol::PROTOCOL_VERSION,
+        operation: "credentials.broker.connect".into(),
+        workspace: None,
+        mode: None,
+        limit: None,
+        session: None,
+        after: None,
+        data: serde_json::to_value(crate::credential_broker::BrokerHandshake {
+            protocol: crate::credential_broker::BROKER_PROTOCOL_VERSION,
+        })
+        .map_err(|error| error.to_string())?,
+        client_config: None,
+        client_configs: Vec::new(),
+    };
+    picogent_protocol::write_request(&mut stream, &request).await?;
+    let response = picogent_protocol::read_response(&mut stream).await?;
+    if response.protocol != picogent_protocol::PROTOCOL_VERSION || response.status != "ok" {
+        return Err(response.data["error"]
+            .as_str()
+            .unwrap_or("system daemon refused credential broker registration")
+            .to_owned());
+    }
+
+    loop {
+        let mut length = [0_u8; 4];
+        stream.read_exact(&mut length).await.map_err(|error| error.to_string())?;
+        let length = u32::from_be_bytes(length) as usize;
+        if length == 0 || length > crate::credential_broker::MAX_BROKER_SECRET_BYTES + 8192 {
+            return Err("invalid credential broker request frame size".into());
+        }
+        let mut bytes = vec![0; length];
+        stream.read_exact(&mut bytes).await.map_err(|error| error.to_string())?;
+        let request: crate::credential_broker::BrokerRequest =
+            serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;
+        let id = request.id;
+        let result = match request.validate() {
+            Ok(()) => {
+                tokio::task::spawn_blocking(move || execute_credential_broker_request(request))
+                    .await
+                    .map_err(|error| format!("credential keyring operation failed: {error}"))?
+            }
+            Err(error) => Err(error),
+        };
+        let response = crate::credential_broker::BrokerResponse { id, result };
+        let bytes = serde_json::to_vec(&response).map_err(|error| error.to_string())?;
+        stream
+            .write_all(&(bytes.len() as u32).to_be_bytes())
+            .await
+            .map_err(|error| error.to_string())?;
+        stream.write_all(&bytes).await.map_err(|error| error.to_string())?;
+    }
+}
+
+#[cfg(unix)]
+fn execute_credential_broker_request(
+    request: crate::credential_broker::BrokerRequest,
+) -> Result<Option<String>, String> {
+    use crate::credential_broker::{BrokerField, BrokerOperation};
+    use crate::credential_store::{Keyring, SecretField};
+
+    let field = match request.field {
+        BrokerField::ApiKey => SecretField::ApiKey,
+        BrokerField::Header(name) => SecretField::Header(name),
+    };
+    match request.operation {
+        BrokerOperation::Probe => Keyring::probe().map(|()| None),
+        BrokerOperation::Get => Keyring::get(&request.provider, &request.scope, &field),
+        BrokerOperation::Set => {
+            let secret =
+                request.secret.as_deref().ok_or("credential broker set requires a secret")?;
+            Keyring::set(&request.provider, &request.scope, &field, secret)?;
+            Ok(None)
+        }
+        BrokerOperation::Delete => {
+            Keyring::delete(&request.provider, &request.scope, &field)?;
+            Ok(None)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
