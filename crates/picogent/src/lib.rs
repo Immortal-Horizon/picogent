@@ -504,9 +504,11 @@ pub fn dispatch(args: Cli) -> Result<(), String> {
     let cwd = args.cwd()?;
     if let Some(cli::Commands::Models { query, refresh, source, provider, format }) = &args.command
     {
+        let client =
+            picogent_client::WorkspaceClient::new(&cwd).with_endpoint_policy(endpoint_policy);
         return run_model_discovery(
             &tokio,
-            &cwd,
+            &client,
             &query.join(" "),
             *refresh,
             *source,
@@ -1083,7 +1085,7 @@ pub fn dispatch(args: Cli) -> Result<(), String> {
 
 fn run_model_discovery(
     tokio: &tokio::runtime::Runtime,
-    workspace: &std::path::Path,
+    client: &picogent_client::WorkspaceClient,
     query: &str,
     refresh: bool,
     source: cli::ModelSource,
@@ -1097,7 +1099,7 @@ fn run_model_discovery(
     let (records, heading) = match source {
         cli::ModelSource::Catalog => {
             let catalog = if refresh {
-                let response = tokio.block_on(daemon::workspace_catalog_refresh(workspace))?;
+                let response = tokio.block_on(client.refresh_catalog())?;
                 serde_json::from_value::<neurust::catalog::Catalog>(response["catalog"].clone())
                     .map_err(|error| format!("daemon returned an invalid model catalog: {error}"))?
             } else {
@@ -1139,7 +1141,7 @@ fn run_model_discovery(
             (records, format!("public catalog {}", catalog.generated))
         }
         cli::ModelSource::Local => {
-            let result = tokio.block_on(daemon::workspace_local_models(workspace, provider))?;
+            let result = tokio.block_on(client.local_models(provider))?;
             let records = result
                 .get("providers")
                 .and_then(serde_json::Value::as_array)
@@ -1175,7 +1177,7 @@ fn run_model_discovery(
             (records, "configured local providers".to_string())
         }
         cli::ModelSource::Chatgpt => {
-            let models = tokio.block_on(daemon::workspace_chatgpt_models(workspace))?;
+            let models = tokio.block_on(client.chatgpt_models())?;
             let records = models
                 .into_iter()
                 .filter(|model| matches_terms(&[model.slug.as_str(), model.name.as_str()], &terms))

@@ -405,7 +405,8 @@ API. The CLI's configuration read, edit, and reload commands also use the
 typed workspace client while keeping output rendering in the executable. MCP
 status, reconnect, and configuration commands use that same pinned client;
 provider configuration, health, and credential updates do too. Interactive
-OAuth remains in its specialized CLI flow.
+OAuth remains in its specialized CLI flow. Model discovery and refresh also use
+the pinned workspace client.
 Headless retries keep the selected daemon and submission ID fixed, and retry
 only transport failures. Shell-backed slash-command expansion records a durable
 preflight marker before running; completed output is reused for a retry, while
