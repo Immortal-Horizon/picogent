@@ -373,7 +373,16 @@ prompt-layer operations are grouped in `daemon/workspace_operations.rs` instead
 of the daemon entry module. Snapshot activation, workspace edits, and credential
 backend operations live in `daemon/config_operations.rs`. Engines still run as
 Tokio tasks in the daemon; worker processes and platform sandbox backends remain
-the OS isolation boundary.
+the OS isolation boundary. A Tokio task panic does not inherently crash the
+process, and the supervisor restarts scheduler tasks, but per-user engine tasks
+do not protect other users from process aborts, out-of-memory termination, or
+other process-wide failures. We keep this in-process model for now: a per-user
+engine process would add another IPC protocol and duplicate runtime memory, while
+the durable per-user stores and scheduler leases already define restart recovery
+at the daemon boundary. Revisit process-level engine isolation if production
+evidence shows cross-user impact from engine failures or if credential and OS
+privilege separation requires each user's engine to run under that user's
+identity.
 
 Each user host runs its own durable scheduler component. It records deterministic
 occurrences and advances schedule cursors transactionally, then claims queued
