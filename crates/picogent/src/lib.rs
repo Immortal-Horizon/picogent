@@ -138,7 +138,8 @@ pub fn dispatch(args: Cli) -> Result<(), String> {
         Some(cli::Commands::DaemonStatus {}) => return tokio.block_on(daemon::status()),
         Some(cli::Commands::Doctor { format }) => {
             let workspace = args.cwd()?;
-            let client = picogent_client::WorkspaceClient::new(&workspace);
+            let client =
+                workspace_client(&workspace, picogent_client::DaemonEndpointPolicy::Automatic);
             let report = tokio.block_on(doctor_report(&workspace, &client));
             match format {
                 cli::DoctorFormat::Json => println!(
@@ -261,8 +262,7 @@ pub fn dispatch(args: Cli) -> Result<(), String> {
                 return Ok(());
             }
             let policy = tokio.block_on(daemon::ensure_running_endpoint_policy())?;
-            let client =
-                picogent_client::WorkspaceClient::new(&workspace).with_endpoint_policy(policy);
+            let client = workspace_client(&workspace, policy);
             let result = tokio
                 .block_on(client.set_config_many(config_model::ConfigArea::Global, updates))?;
             println!("local voice model paths saved to user config and reloaded");
@@ -281,8 +281,7 @@ pub fn dispatch(args: Cli) -> Result<(), String> {
         Some(cli::Commands::Voice { command: cli::VoiceCommands::Status { format, verify } }) => {
             let workspace = args.cwd()?;
             let policy = tokio.block_on(daemon::ensure_running_endpoint_policy())?;
-            let client =
-                picogent_client::WorkspaceClient::new(&workspace).with_endpoint_policy(policy);
+            let client = workspace_client(&workspace, policy);
             let snapshot = tokio.block_on(client.config_snapshot())?;
             let voice = snapshot
                 .get("tree")
@@ -526,8 +525,7 @@ pub fn dispatch(args: Cli) -> Result<(), String> {
     let cwd = args.cwd()?;
     if let Some(cli::Commands::Models { query, refresh, source, provider, format }) = &args.command
     {
-        let client =
-            picogent_client::WorkspaceClient::new(&cwd).with_endpoint_policy(endpoint_policy);
+        let client = workspace_client(&cwd, endpoint_policy);
         return run_model_discovery(
             &tokio,
             &client,
@@ -551,8 +549,7 @@ pub fn dispatch(args: Cli) -> Result<(), String> {
         };
         let store = extension_store(&cwd, local)?;
         let tool_name = extensions::installed_command_tool_name(&store, id, tool)?;
-        let client =
-            picogent_client::WorkspaceClient::new(&cwd).with_endpoint_policy(endpoint_policy);
+        let client = workspace_client(&cwd, endpoint_policy);
         let result = tokio.block_on(client.set_command_tool_permission(&tool_name, grant))?;
         let changed = result["changed"].as_bool().unwrap_or(false);
         let resource = result["resource"].as_str().unwrap_or("unknown executable");
@@ -597,8 +594,7 @@ pub fn dispatch(args: Cli) -> Result<(), String> {
         ));
     }
     if let Some(cli::Commands::Mcp { command }) = &args.command {
-        let client =
-            picogent_client::WorkspaceClient::new(&cwd).with_endpoint_policy(endpoint_policy);
+        let client = workspace_client(&cwd, endpoint_policy);
         match command {
             cli::McpCommands::Auth { command } => {
                 return run_mcp_oauth_command(command, &cwd, endpoint_policy, &tokio);
@@ -751,8 +747,7 @@ pub fn dispatch(args: Cli) -> Result<(), String> {
         return Ok(());
     }
     if let Some(cli::Commands::Workspace { command }) = &args.command {
-        let client =
-            picogent_client::WorkspaceClient::new(&cwd).with_endpoint_policy(endpoint_policy);
+        let client = workspace_client(&cwd, endpoint_policy);
         let response = match command {
             cli::WorkspaceCommands::Revoke {} => tokio.block_on(client.revoke_workspace())?,
             cli::WorkspaceCommands::Restore {} => tokio.block_on(client.restore_workspace())?,
@@ -772,8 +767,7 @@ pub fn dispatch(args: Cli) -> Result<(), String> {
         return Ok(());
     }
     if let Some(cli::Commands::Sessions { limit, pinned, format }) = &args.command {
-        let client =
-            picogent_client::WorkspaceClient::new(&cwd).with_endpoint_policy(endpoint_policy);
+        let client = workspace_client(&cwd, endpoint_policy);
         let mut sessions = tokio.block_on(client.sessions(*limit))?;
         if *pinned {
             sessions.retain(|session| session.pinned);
@@ -781,9 +775,7 @@ pub fn dispatch(args: Cli) -> Result<(), String> {
         return commands::sessions::list_rows(&sessions, *format);
     }
     if let Some(cli::Commands::Session { id, format }) = &args.command {
-        let client = picogent_client::WorkspaceClient::new(&cwd)
-            .with_endpoint_policy(endpoint_policy)
-            .attach_session(id.clone());
+        let client = workspace_client(&cwd, endpoint_policy).attach_session(id.clone());
         let session = tokio.block_on(client.read())?;
         return commands::sessions::show_data(&session, *format);
     }
@@ -792,9 +784,7 @@ pub fn dispatch(args: Cli) -> Result<(), String> {
             cli::ShareFormat::Html => ("html", picogent_client::ShareFormat::Html),
             cli::ShareFormat::Json => ("json", picogent_client::ShareFormat::Json),
         };
-        let client = picogent_client::WorkspaceClient::new(&cwd)
-            .with_endpoint_policy(endpoint_policy)
-            .attach_session(id.clone());
+        let client = workspace_client(&cwd, endpoint_policy).attach_session(id.clone());
         let content = tokio.block_on(client.share(client_format, !no_redact))?;
         let output =
             output.clone().unwrap_or_else(|| cwd.join(format!("session-{id}-share.{format_name}")));
@@ -815,24 +805,18 @@ pub fn dispatch(args: Cli) -> Result<(), String> {
         return Ok(());
     }
     if let Some(cli::Commands::Replay { id, after, format }) = &args.command {
-        let session = picogent_client::WorkspaceClient::new(&cwd)
-            .with_endpoint_policy(endpoint_policy)
-            .attach_session(id.clone());
+        let session = workspace_client(&cwd, endpoint_policy).attach_session(id.clone());
         let page = tokio.block_on(session.replay(*after))?;
         return commands::sessions::replay_data(id, *after, &page, *format);
     }
     if let Some(cli::Commands::Fork { id, at }) = &args.command {
-        let session = picogent_client::WorkspaceClient::new(&cwd)
-            .with_endpoint_policy(endpoint_policy)
-            .attach_session(id.clone());
+        let session = workspace_client(&cwd, endpoint_policy).attach_session(id.clone());
         let fork = tokio.block_on(session.fork(at.as_deref()))?;
         println!("{}", fork.id());
         return Ok(());
     }
     if let Some(cli::Commands::Revert { id, from }) = &args.command {
-        let session = picogent_client::WorkspaceClient::new(&cwd)
-            .with_endpoint_policy(endpoint_policy)
-            .attach_session(id.clone());
+        let session = workspace_client(&cwd, endpoint_policy).attach_session(id.clone());
         let report: neurust::session::RevertReport = serde_json::from_value(
             tokio.block_on(session.mutate("revert", serde_json::json!({"from": from})))?,
         )
@@ -841,9 +825,7 @@ pub fn dispatch(args: Cli) -> Result<(), String> {
         return Ok(());
     }
     if let Some(cli::Commands::Undo { id }) = &args.command {
-        let session = picogent_client::WorkspaceClient::new(&cwd)
-            .with_endpoint_policy(endpoint_policy)
-            .attach_session(id.clone());
+        let session = workspace_client(&cwd, endpoint_policy).attach_session(id.clone());
         let report: neurust::session::UndoReport = serde_json::from_value(
             tokio.block_on(session.mutate("undo_revert", serde_json::Value::Null))?,
         )
@@ -855,34 +837,27 @@ pub fn dispatch(args: Cli) -> Result<(), String> {
         return Ok(());
     }
     if let Some(cli::Commands::Rename { id, title }) = &args.command {
-        let session = picogent_client::WorkspaceClient::new(&cwd)
-            .with_endpoint_policy(endpoint_policy)
-            .attach_session(id.clone());
+        let session = workspace_client(&cwd, endpoint_policy).attach_session(id.clone());
         let renamed = tokio.block_on(session.rename(title))?;
         println!("{} · {}", renamed.id, renamed.title.as_deref().unwrap_or("(untitled)"));
         return Ok(());
     }
     if let Some(cli::Commands::Pin { id, unpin }) = &args.command {
         let pinned = !unpin;
-        let session = picogent_client::WorkspaceClient::new(&cwd)
-            .with_endpoint_policy(endpoint_policy)
-            .attach_session(id.clone());
+        let session = workspace_client(&cwd, endpoint_policy).attach_session(id.clone());
         tokio.block_on(session.set_pinned(pinned))?;
         println!("{} session {id}", if pinned { "pinned" } else { "unpinned" });
         return Ok(());
     }
     if let Some(cli::Commands::Stats { days, all, format }) = &args.command {
-        let client =
-            picogent_client::WorkspaceClient::new(&cwd).with_endpoint_policy(endpoint_policy);
+        let client = workspace_client(&cwd, endpoint_policy);
         let report = tokio.block_on(client.usage_report_scope(*days as usize, *all))?;
         let report: commands::ops::UsageReport = serde_json::from_value(report)
             .map_err(|error| format!("invalid usage report from daemon: {error}"))?;
         return commands::ops::print_stats_report(&report, *days, *format);
     }
     if let Some(cli::Commands::Tasks { id }) = &args.command {
-        let session = picogent_client::WorkspaceClient::new(&cwd)
-            .with_endpoint_policy(endpoint_policy)
-            .attach_session(id.clone());
+        let session = workspace_client(&cwd, endpoint_policy).attach_session(id.clone());
         let children = tokio.block_on(session.delegations())?;
         return commands::ops::print_delegations(id, &children);
     }
@@ -900,8 +875,7 @@ pub fn dispatch(args: Cli) -> Result<(), String> {
         ..
     }) = &args.command
     {
-        let client =
-            picogent_client::WorkspaceClient::new(&cwd).with_endpoint_policy(endpoint_policy);
+        let client = workspace_client(&cwd, endpoint_policy);
         let agent = agent_profile_value(
             id,
             system_prompt,
@@ -943,8 +917,7 @@ pub fn dispatch(args: Cli) -> Result<(), String> {
     }) = &args.command
     {
         validate_agent_profile_id(id)?;
-        let client =
-            picogent_client::WorkspaceClient::new(&cwd).with_endpoint_policy(endpoint_policy);
+        let client = workspace_client(&cwd, endpoint_policy);
         let existing = tokio.block_on(client.configured_agents())?;
         require_configured_agent(&existing, id)?;
         let updates = agent_profile_updates(
@@ -967,8 +940,7 @@ pub fn dispatch(args: Cli) -> Result<(), String> {
     }) = &args.command
     {
         validate_agent_profile_id(id)?;
-        let client =
-            picogent_client::WorkspaceClient::new(&cwd).with_endpoint_policy(endpoint_policy);
+        let client = workspace_client(&cwd, endpoint_policy);
         let existing = tokio.block_on(client.configured_agents())?;
         require_configured_agent(&existing, id)?;
         let area = agent_config_area(*local);
@@ -980,14 +952,12 @@ pub fn dispatch(args: Cli) -> Result<(), String> {
         return Ok(());
     }
     if let Some(cli::Commands::Agent { command: None, id, list, format }) = &args.command {
-        let client =
-            picogent_client::WorkspaceClient::new(&cwd).with_endpoint_policy(endpoint_policy);
+        let client = workspace_client(&cwd, endpoint_policy);
         let agents = tokio.block_on(client.configured_agents())?;
         return commands::print_agents(&agents, id.clone(), *list, *format);
     }
     if let Some(cli::Commands::Config { reload, agent, model, show }) = &args.command {
-        let client =
-            picogent_client::WorkspaceClient::new(&cwd).with_endpoint_policy(endpoint_policy);
+        let client = workspace_client(&cwd, endpoint_policy);
         if *reload {
             let response = tokio.block_on(client.reload_report())?;
             println!(
@@ -1028,8 +998,7 @@ pub fn dispatch(args: Cli) -> Result<(), String> {
         return Ok(());
     }
     if let Some(cli::Commands::Credentials { command }) = &args.command {
-        let client =
-            picogent_client::WorkspaceClient::new(&cwd).with_endpoint_policy(endpoint_policy);
+        let client = workspace_client(&cwd, endpoint_policy);
         return match command {
             cli::CredentialCommands::Status {} => {
                 let status = tokio.block_on(client.credential_backend_status())?;
@@ -1066,8 +1035,7 @@ pub fn dispatch(args: Cli) -> Result<(), String> {
                     return Ok(());
                 }
                 let key = "extensions.picogent.security.allow_chatgpt_plan_background_usage";
-                let client = picogent_client::WorkspaceClient::new(&cwd)
-                    .with_endpoint_policy(endpoint_policy);
+                let client = workspace_client(&cwd, endpoint_policy);
                 tokio.block_on(client.set_config_many(
                     config_model::ConfigArea::Global,
                     vec![(key.to_owned(), serde_json::json!(allow))],
@@ -1408,6 +1376,13 @@ fn daemon_ipc(policy: picogent_client::DaemonEndpointPolicy) -> picogent_client:
     ipc
 }
 
+fn workspace_client(
+    workspace: impl Into<std::path::PathBuf>,
+    policy: picogent_client::DaemonEndpointPolicy,
+) -> picogent_client::WorkspaceClient {
+    picogent_client::WorkspaceClient::with_ipc(workspace, std::sync::Arc::new(daemon_ipc(policy)))
+}
+
 fn read_task_source() -> Result<String, String> {
     use std::io::Read;
 
@@ -1609,8 +1584,7 @@ fn run_provider_command(
 ) -> Result<(), String> {
     use std::io::IsTerminal;
 
-    let client =
-        picogent_client::WorkspaceClient::new(workspace).with_endpoint_policy(endpoint_policy);
+    let client = workspace_client(workspace, endpoint_policy);
     match command {
         cli::ProviderCommands::List { format } => {
             let snapshot = tokio.block_on(client.config_snapshot())?;
@@ -1959,8 +1933,7 @@ fn run_mcp_oauth_command(
     let config_dir = identity.paths().config_dir.clone();
     let backend = credential_store::backend(&config_dir)?;
     let config = config_model::ConfigWalk::load_client(&identity, workspace)?.structured;
-    let client =
-        picogent_client::WorkspaceClient::new(workspace).with_endpoint_policy(endpoint_policy);
+    let client = workspace_client(workspace, endpoint_policy);
     match command {
         cli::McpAuthCommands::Connect { server } => {
             let server_config = config
@@ -2074,8 +2047,7 @@ fn run_chatgpt_auth_command(
     let identity = identity::identity();
     let config_dir = identity.paths().config_dir.clone();
     let backend = credential_store::backend(&config_dir)?;
-    let client =
-        picogent_client::WorkspaceClient::new(workspace).with_endpoint_policy(endpoint_policy);
+    let client = workspace_client(workspace, endpoint_policy);
     tokio.block_on(async {
         if client.is_system_daemon().await? {
             return Err(
@@ -2182,8 +2154,7 @@ fn run_project_init(
     use std::io::{BufRead, Write};
 
     let workspace = args.cwd()?;
-    let client =
-        picogent_client::WorkspaceClient::new(&workspace).with_endpoint_policy(endpoint_policy);
+    let client = workspace_client(&workspace, endpoint_policy);
     if manifest_only {
         if dry_run {
             return Err("--manifest and --dry-run cannot be combined".into());
@@ -2250,8 +2221,7 @@ fn run_context_command(
     command: &cli::ContextCommands,
 ) -> Result<(), String> {
     let workspace = args.cwd()?;
-    let client =
-        picogent_client::WorkspaceClient::new(&workspace).with_endpoint_policy(endpoint_policy);
+    let client = workspace_client(&workspace, endpoint_policy);
     match command {
         cli::ContextCommands::Manifest { json } => {
             let manifest = tokio.block_on(client.project_manifest())?;
