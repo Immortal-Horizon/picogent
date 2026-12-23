@@ -467,164 +467,10 @@ pub async fn serve() -> Result<(), String> {
     serve_owned(false).await
 }
 
-#[cfg(any(unix, windows))]
-fn watch_owner_pipe(shutdown: tokio::sync::watch::Sender<bool>) -> Result<(), String> {
-    std::thread::Builder::new()
-        .name("daemon-owner".into())
-        .spawn(move || {
-            let _ = std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink());
-            let _ = shutdown.send(true);
-        })
-        .map(|_| ())
-        .map_err(|error| format!("cannot watch daemon owner: {error}"))
-}
-
 #[cfg(unix)]
-/// Runs a daemon child that exits when its owning launcher disconnects.
+/// Runs the per-user daemon listener on the current Unix platform.
 pub async fn serve_owned(exit_on_stdin_close: bool) -> Result<(), String> {
-    use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
-    use tokio::net::UnixListener;
-
-    let path = socket_path();
-    let parent =
-        path.parent().ok_or_else(|| "daemon socket has no parent directory".to_string())?;
-    std::fs::create_dir_all(parent)
-        .map_err(|err| format!("cannot create daemon directory {}: {err}", parent.display()))?;
-    let parent_metadata = std::fs::symlink_metadata(parent).map_err(|error| {
-        format!("cannot inspect daemon directory {}: {error}", parent.display())
-    })?;
-    // SAFETY: `geteuid` takes no pointers and returns the effective UID of this process.
-    let effective_uid = unsafe { libc::geteuid() };
-    if !parent_metadata.file_type().is_dir() || parent_metadata.uid() != effective_uid {
-        return Err(format!("refusing unsafe daemon directory {}", parent.display()));
-    }
-    std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))
-        .map_err(|err| format!("cannot protect daemon directory {}: {err}", parent.display()))?;
-    let _daemon_lock = acquire_daemon_lock(parent)?;
-    #[cfg(target_os = "linux")]
-    {
-        let recovered =
-            crate::worker_sandbox::recover_orphaned_worker_cgroups(&crate::paths::state_dir())
-                .await?;
-        if recovered > 0 {
-            tracing::warn!(
-                target: "picogent::sandbox",
-                count = recovered,
-                "stopped worker cgroups left by a previous daemon run"
-            );
-        }
-        let recovered =
-            crate::container_sandbox::recover_orphaned_containers(&crate::paths::home()).await?;
-        if recovered > 0 {
-            tracing::warn!(
-                target: "picogent::sandbox",
-                count = recovered,
-                "stopped containers left by a previous daemon run"
-            );
-        }
-    }
-    let state = Arc::new(UserHost::new()?);
-
-    match std::fs::symlink_metadata(&path) {
-        Ok(metadata) if metadata.file_type().is_socket() => {
-            if metadata.uid() != effective_uid {
-                return Err(format!(
-                    "refusing daemon socket owned by another uid: {}",
-                    path.display()
-                ));
-            }
-            match tokio::net::UnixStream::connect(&path).await {
-                Ok(_) => return Err("picogent daemon is already accepting connections".to_string()),
-                Err(err)
-                    if matches!(
-                        err.kind(),
-                        std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::NotFound
-                    ) =>
-                {
-                    std::fs::remove_file(&path).map_err(|remove_err| {
-                        format!("cannot remove stale daemon socket: {remove_err}")
-                    })?;
-                }
-                Err(err) => {
-                    return Err(format!("cannot determine whether daemon is running: {err}"));
-                }
-            }
-        }
-        Ok(_) => {
-            return Err(format!("refusing to replace non-socket daemon path {}", path.display()));
-        }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-        Err(err) => return Err(format!("cannot inspect daemon socket {}: {err}", path.display())),
-    }
-
-    let listener = UnixListener::bind(&path)
-        .map_err(|err| format!("cannot bind daemon socket {}: {err}", path.display()))?;
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
-        .map_err(|err| format!("cannot protect daemon socket {}: {err}", path.display()))?;
-    let socket_metadata = std::fs::symlink_metadata(&path)
-        .map_err(|err| format!("cannot inspect daemon socket owner: {err}"))?;
-    if !socket_metadata.file_type().is_socket() || socket_metadata.uid() != effective_uid {
-        return Err(format!("daemon socket identity changed during startup: {}", path.display()));
-    }
-    let socket_owner = socket_metadata.uid();
-    let socket_identity = (socket_metadata.dev(), socket_metadata.ino());
-    tracing::info!(socket = %path.display(), "daemon listening");
-
-    let (mut supervisor, mut stopped) = DaemonSupervisor::new();
-    let global_slots =
-        Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_TASK_RUNS_PER_USER_DAEMON));
-    let scheduler_state = Arc::clone(&state);
-    supervisor.spawn_scheduler(move |shutdown| {
-        Scheduler::new(Arc::clone(&scheduler_state), Arc::clone(&global_slots)).run(shutdown)
-    });
-    if exit_on_stdin_close {
-        watch_owner_pipe(supervisor.shutdown_sender())?;
-    }
-    let mut terminate =
-        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-            .map_err(|error| format!("cannot listen for service-manager shutdown: {error}"))?;
-    loop {
-        tokio::select! {
-            changed = stopped.changed() => {
-                if changed.is_err() || *stopped.borrow() {
-                    break;
-                }
-            }
-            signal = tokio::signal::ctrl_c() => {
-                signal.map_err(|error| format!("cannot listen for daemon shutdown: {error}"))?;
-                supervisor.request_shutdown();
-                break;
-            }
-            _ = terminate.recv() => {
-                supervisor.request_shutdown();
-                break;
-            }
-            _ = supervisor.wait_for_completion() => {}
-            accepted = listener.accept() => {
-                let (stream, _) = accepted.map_err(|err| format!("daemon accept failed: {err}"))?;
-                let shutdown = supervisor.shutdown_sender();
-                let state = Arc::clone(&state);
-                supervisor.spawn_connection(async move {
-                    if let Err(err) = handle_unix_connection(stream, socket_owner, shutdown, state).await {
-                        tracing::debug!(error = %err, "daemon client disconnected with an error");
-                    }
-                });
-            }
-        }
-    }
-    supervisor.drain().await;
-    state.shutdown_workspaces().await;
-    drop(listener);
-    let current_socket = std::fs::symlink_metadata(&path)
-        .map_err(|err| format!("cannot inspect daemon socket during shutdown: {err}"))?;
-    if !current_socket.file_type().is_socket()
-        || (current_socket.dev(), current_socket.ino()) != socket_identity
-    {
-        return Err(format!("refusing to remove replaced daemon socket {}", path.display()));
-    }
-    std::fs::remove_file(&path)
-        .map_err(|err| format!("cannot remove daemon socket {}: {err}", path.display()))?;
-    Ok(())
+    supervisor::serve_owned(exit_on_stdin_close).await
 }
 
 /// Runs the administrator-installed multi-user daemon. The service manager
@@ -6056,7 +5902,7 @@ pub async fn serve_owned(exit_on_stdin_close: bool) -> Result<(), String> {
         Scheduler::new(Arc::clone(&scheduler_state), Arc::clone(&global_slots)).run(shutdown)
     });
     if exit_on_stdin_close {
-        watch_owner_pipe(supervisor.shutdown_sender())?;
+        supervisor::watch_owner_pipe(supervisor.shutdown_sender())?;
     }
     loop {
         tokio::select! {
