@@ -137,6 +137,6 @@ ACP, workspace CLI operations, and headless run paths pass one host-selected
 operations pinned to that selection. Embedding applications can use
 `WorkspaceClient::with_ipc` or the engine-independent RPC handles without
 implementing Picogent's daemon command or unexpectedly starting a background
-process. `WorkspaceClient::new` and `UiRuntime::with_endpoint_policy` remain
-compatibility adapters for existing consumers and will be retired after those
-consumers migrate.
+process. `WorkspaceClient::new` remains a compatibility adapter for existing
+consumers and will be retired after those consumers migrate. `UiRuntime` is a
+TUI-owned presentation type exported by `picogent-tui`, not this SDK.

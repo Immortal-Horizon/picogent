@@ -63,10 +63,3 @@ pub mod daemon {
     #[cfg(any(unix, windows))]
     pub use picogent_engine::daemon::{schedule_reload_data, schedule_status_data};
 }
-
-/// Frontend-only workspace state. It does not open the daemon's session store.
-#[cfg(feature = "engine-compat")]
-pub mod runtime {
-    mod ui;
-    pub use ui::UiRuntime;
-}

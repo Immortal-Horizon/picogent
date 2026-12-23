@@ -2,8 +2,8 @@
 
 pub use picogent_engine::*;
 pub mod runtime {
-    pub use picogent_client::runtime::UiRuntime;
     pub use picogent_engine::runtime::*;
+    pub use picogent_tui::runtime::UiRuntime;
 }
 pub use picogent_tui::tui;
 

@@ -422,7 +422,9 @@ and control, model discovery, and usage reports use that client. The remaining
 engine compatibility references in the TUI are shared request and result types,
 not direct daemon calls. Configuration edits remain on the client side and are
 activated by sending the resulting validated snapshot over the selected IPC
-connection.
+connection. `UiRuntime` is owned by `picogent-tui`, where frontend configuration,
+settings, skills, commands, and model-catalog presentation state belong; the SDK
+owns transport and client operations.
 ACP retains a client per protocol session and routes prompt, follow, mode,
 permission, question, and basic session lifecycle operations through the typed
 API. `picogent-client`'s default build contains only IPC/protocol and serialization

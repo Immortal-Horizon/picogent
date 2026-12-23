@@ -6,7 +6,8 @@ pub use picogent_client::{
 };
 
 pub mod runtime {
-    pub use picogent_client::runtime::UiRuntime;
+    mod ui;
+    pub use ui::UiRuntime;
 }
 
 pub mod tui;

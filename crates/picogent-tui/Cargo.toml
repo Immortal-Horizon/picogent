@@ -16,6 +16,7 @@ ignore.workspace = true
 lopdf.workspace = true
 neurust.workspace = true
 neurust-store.workspace = true
+picogent-engine.workspace = true
 picogent-client = { workspace = true, features = ["engine-compat"] }
 picogent-audio = { path = "../picogent-audio" }
 picogent-stt.workspace = true

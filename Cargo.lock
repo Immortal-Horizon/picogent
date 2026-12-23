@@ -5426,6 +5426,7 @@ dependencies = [
  "neurust-store",
  "picogent-audio",
  "picogent-client",
+ "picogent-engine",
  "picogent-stt",
  "picogent-stt-sherpa",
  "picogent-tts",

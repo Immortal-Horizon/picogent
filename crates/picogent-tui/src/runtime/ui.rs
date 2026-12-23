@@ -1,10 +1,8 @@
-use crate::DaemonEndpointPolicy;
-use crate::IpcClient;
-use crate::WorkspaceClient;
 use neurust::command::Command;
 use neurust::config::Config;
 use neurust::session::{discover_commands, discover_skills};
 use neurust::skill::Skill;
+use picogent_client::{DaemonEndpointPolicy, IpcClient, WorkspaceClient};
 use picogent_engine::config_model::ConfigWalk;
 use picogent_engine::settings::Settings;
 use std::path::PathBuf;
