@@ -983,6 +983,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn concurrent_workspace_initialization_finishes_before_revoke_and_cannot_restore_access()
+    {
+        let home = tempfile::tempdir().expect("user home");
+        let data = tempfile::tempdir().expect("daemon state");
+        let workspace = tempfile::tempdir().expect("workspace");
+        let identity = Arc::new(crate::identity::system_user_identity_at(
+            home.path().to_path_buf(),
+            data.path().to_path_buf(),
+        ));
+        let state = Arc::new(UserHost::new_with_identity(identity).expect("daemon state"));
+        let workspace_string = workspace.path().to_string_lossy().into_owned();
+        let workspace_path = canonical_workspace_path(&workspace_string).expect("canonical path");
+        let gate = state.workspace_hosts.gate_for(&workspace_path).await;
+        let initialization_guard = gate.read().await;
+
+        let (first, second) = tokio::join!(
+            state.runtime(&workspace_string, "terminal"),
+            state.runtime(&workspace_string, "terminal"),
+        );
+        let first = first.expect("first runtime initialization");
+        let second = second.expect("second runtime initialization");
+        assert!(Arc::ptr_eq(&first, &second), "runtime initialization must be single-flight");
+
+        let revoking_state = Arc::clone(&state);
+        let revoking_workspace = workspace_string.clone();
+        let revocation =
+            tokio::spawn(async move { revoking_state.revoke_workspace(&revoking_workspace).await });
+        tokio::task::yield_now().await;
+        assert!(!revocation.is_finished(), "revocation waits for active workspace access");
+        drop(initialization_guard);
+        revocation.await.expect("revocation task").expect("workspace revoke");
+
+        assert!(
+            state.runtime(&workspace_string, "terminal").await.is_err(),
+            "a runtime request after revocation cannot restore workspace access"
+        );
+    }
+
+    #[tokio::test]
     async fn run_service_rejects_a_session_from_another_workspace() {
         let home = tempfile::tempdir().expect("user home");
         let data = tempfile::tempdir().expect("daemon state");
