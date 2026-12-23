@@ -10587,10 +10587,7 @@ impl App {
     }
 
     fn context_manifest(&mut self, runtime: &UiRuntime) {
-        let manifest = match self
-            .tokio
-            .block_on(picogent_client::daemon::project_manifest(&runtime.cwd))
-        {
+        let manifest = match self.tokio.block_on(runtime.workspace_client().project_manifest()) {
             Ok(manifest) => manifest,
             Err(error) => {
                 self.push_row(Row::Notice { text: format!("could not inspect manifest: {error}") });

@@ -3,7 +3,7 @@
 //! The per-user local RPC endpoint. Requests and responses use length-prefixed
 //! JSON frames so later operations can share the same transport.
 
-pub use picogent_protocol::DaemonEndpointPolicy;
+pub use picogent_protocol::{AgentSummary, CheckOutput, DaemonEndpointPolicy, SessionSearchHit};
 use picogent_protocol::{ClientWorkspaceConfig, Request, Response};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -51,29 +51,11 @@ struct StoredWorkspaceConfig {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct AgentSummary {
-    pub id: String,
-    pub name: String,
-    pub selectable: bool,
-    pub tools: std::collections::HashMap<String, bool>,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ShellChunk {
     pub text: String,
     pub cursor: u64,
     pub remaining: u64,
     pub outcome: neurust::shell::Outcome,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-pub struct SessionSearchHit {
-    pub session_id: String,
-    pub session_title: Option<String>,
-    pub message_id: String,
-    pub role: String,
-    pub created_at: i64,
-    pub excerpt: String,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -5778,94 +5760,6 @@ pub async fn status() -> Result<(), String> {
     Ok(())
 }
 
-/// Builds a read-only diagnostic report for one workspace.
-pub async fn doctor_report(workspace: &std::path::Path) -> serde_json::Value {
-    let mut checks = Vec::new();
-    let canonical_workspace = match std::fs::canonicalize(workspace) {
-        Ok(path) if path.is_dir() => {
-            checks.push(serde_json::json!({
-                "name": "workspace",
-                "status": "ok",
-                "detail": path.display().to_string(),
-            }));
-            Some(path)
-        }
-        Ok(path) => {
-            checks.push(serde_json::json!({
-                "name": "workspace",
-                "status": "error",
-                "detail": format!("{} is not a directory", path.display()),
-            }));
-            None
-        }
-        Err(error) => {
-            checks.push(serde_json::json!({
-                "name": "workspace",
-                "status": "error",
-                "detail": format!("cannot resolve workspace: {error}"),
-            }));
-            None
-        }
-    };
-
-    if let Some(workspace) = canonical_workspace.as_deref() {
-        match crate::config_model::ConfigWalk::load_client(&crate::identity::identity(), workspace)
-        {
-            Ok(config) => checks.push(serde_json::json!({
-                "name": "config",
-                "status": "ok",
-                "detail": format!(
-                    "{} config layers; credential backend: {:?}",
-                    config.layers.len(), config.credential_backend
-                ),
-            })),
-            Err(error) => checks.push(serde_json::json!({
-                "name": "config",
-                "status": "error",
-                "detail": error,
-            })),
-        }
-    }
-
-    match probe().await {
-        Ok(response) if response.status == "ok" => {
-            checks.push(serde_json::json!({
-                "name": "daemon",
-                "status": "ok",
-                "detail": format!("{} daemon reachable (pid {})", if response.data["system_service"].as_bool() == Some(true) { "system" } else { "per-user" }, response.pid),
-            }));
-            if response.data["worker_sandbox_available"].as_bool() == Some(true) {
-                checks.push(serde_json::json!({
-                    "name": "worker_sandbox",
-                    "status": "ok",
-                    "detail": "verified worker sandbox is available",
-                }));
-            } else {
-                checks.push(serde_json::json!({
-                    "name": "worker_sandbox",
-                    "status": "warning",
-                    "detail": response.data["worker_sandbox_warning"]
-                        .as_str()
-                        .unwrap_or("verified worker sandbox is unavailable"),
-                }));
-            }
-        }
-        Ok(response) => checks.push(serde_json::json!({
-            "name": "daemon",
-            "status": "error",
-            "detail": format!("daemon returned status `{}`", response.status),
-        })),
-        Err(error) => checks.push(serde_json::json!({
-            "name": "daemon",
-            "status": "error",
-            "detail": error,
-        })),
-    }
-
-    let ok = checks.iter().all(|check| check["status"] != "error");
-    serde_json::json!({ "ok": ok, "checks": checks })
-}
-
 #[cfg(unix)]
 pub async fn stop() -> Result<(), String> {
     let response =
@@ -8598,16 +8492,6 @@ pub async fn expand_command_with_id(
     .await?;
     let data = successful_data(response, "command.expand")?;
     serde_json::from_value(data).map_err(|error| format!("invalid command expansion: {error}"))
-}
-
-/// Bounded process result from an interactive `/check` command.
-#[derive(Clone, Debug, serde::Deserialize, serde::Serialize, PartialEq, Eq)]
-pub struct CheckOutput {
-    pub exit_code: Option<i32>,
-    pub timed_out: bool,
-    pub truncated: bool,
-    pub stdout: String,
-    pub stderr: String,
 }
 
 /// Runs one interactive check command through the session's normal shell policy.

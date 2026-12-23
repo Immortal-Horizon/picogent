@@ -113,10 +113,12 @@ pub fn dispatch(args: Cli) -> Result<(), String> {
             return Ok(());
         }
         Some(cli::Commands::Init { manifest, dry_run, json }) => {
-            return run_project_init(&args, &tokio, *manifest, *dry_run, *json);
+            let policy = tokio.block_on(daemon::ensure_running_endpoint_policy())?;
+            return run_project_init(&args, &tokio, policy, *manifest, *dry_run, *json);
         }
         Some(cli::Commands::Context { command }) => {
-            return run_context_command(&args, &tokio, command);
+            let policy = tokio.block_on(daemon::ensure_running_endpoint_policy())?;
+            return run_context_command(&args, &tokio, policy, command);
         }
         Some(cli::Commands::Worktree { reference, path, detach }) => {
             return create_worktree(&args.cwd()?, reference, path.as_deref(), *detach);
@@ -135,7 +137,8 @@ pub fn dispatch(args: Cli) -> Result<(), String> {
         Some(cli::Commands::DaemonStatus {}) => return tokio.block_on(daemon::status()),
         Some(cli::Commands::Doctor { format }) => {
             let workspace = args.cwd()?;
-            let report = tokio.block_on(daemon::doctor_report(&workspace));
+            let client = picogent_client::WorkspaceClient::new(&workspace);
+            let report = tokio.block_on(doctor_report(&workspace, &client));
             match format {
                 cli::DoctorFormat::Json => println!(
                     "{}",
@@ -579,6 +582,7 @@ pub fn dispatch(args: Cli) -> Result<(), String> {
         return tokio.block_on(run_client::run(
             &cwd,
             "auto",
+            endpoint_policy,
             picogent_client::HeadlessRunRequest {
                 text,
                 session: session.clone(),
@@ -596,7 +600,7 @@ pub fn dispatch(args: Cli) -> Result<(), String> {
             picogent_client::WorkspaceClient::new(&cwd).with_endpoint_policy(endpoint_policy);
         match command {
             cli::McpCommands::Auth { command } => {
-                return run_mcp_oauth_command(command, &cwd, &tokio);
+                return run_mcp_oauth_command(command, &cwd, endpoint_policy, &tokio);
             }
             cli::McpCommands::Status { format } => {
                 let status = tokio.block_on(client.mcp_status(None))?;
@@ -1023,20 +1027,36 @@ pub fn dispatch(args: Cli) -> Result<(), String> {
         return Ok(());
     }
     if let Some(cli::Commands::Credentials { command }) = &args.command {
+        let client =
+            picogent_client::WorkspaceClient::new(&cwd).with_endpoint_policy(endpoint_policy);
         return match command {
             cli::CredentialCommands::Status {} => {
-                tokio.block_on(daemon::credential_backend_status())
+                let status = tokio.block_on(client.credential_backend_status())?;
+                println!(
+                    "provider credential backend: {}",
+                    status["backend"].as_str().unwrap_or("unknown")
+                );
+                Ok(())
             }
             cli::CredentialCommands::Backend { backend } => {
                 let backend = match backend {
                     cli::CredentialBackend::Config => credential_store::Backend::Config,
                     cli::CredentialBackend::Keyring => credential_store::Backend::Keyring,
                 };
-                tokio.block_on(daemon::credential_backend_set(backend))
+                let status = tokio.block_on(client.set_credential_backend(backend))?;
+                println!(
+                    "provider credential backend: {}",
+                    status["backend"].as_str().unwrap_or("unknown")
+                );
+                Ok(())
             }
-            cli::CredentialCommands::Migrate {} => tokio.block_on(daemon::credential_migrate(&cwd)),
+            cli::CredentialCommands::Migrate {} => {
+                let migrated = tokio.block_on(client.migrate_credentials())?;
+                println!("migrated {migrated} provider credential(s) to the OS keyring");
+                Ok(())
+            }
             cli::CredentialCommands::Chatgpt { command } => {
-                run_chatgpt_auth_command(command, &cwd, &tokio)
+                run_chatgpt_auth_command(command, &cwd, endpoint_policy, &tokio)
             }
             cli::CredentialCommands::ChatgptBackgroundUsage { action } => {
                 let allow = matches!(action, cli::ChatgptBackgroundUsageAction::Allow);
@@ -1072,6 +1092,7 @@ pub fn dispatch(args: Cli) -> Result<(), String> {
         return tokio.block_on(run_client::run(
             &cwd,
             mode,
+            endpoint_policy,
             picogent_client::HeadlessRunRequest {
                 text: message.join(" "),
                 session: session.clone(),
@@ -1096,6 +1117,95 @@ pub fn dispatch(args: Cli) -> Result<(), String> {
         }
         FrontEnd::Headless(_) => Err("headless command was not routed through the daemon".into()),
     }
+}
+
+async fn doctor_report(
+    workspace: &std::path::Path,
+    client: &picogent_client::WorkspaceClient,
+) -> serde_json::Value {
+    let mut checks = Vec::new();
+    let canonical_workspace = match std::fs::canonicalize(workspace) {
+        Ok(path) if path.is_dir() => {
+            checks.push(serde_json::json!({
+                "name": "workspace",
+                "status": "ok",
+                "detail": path.display().to_string(),
+            }));
+            Some(path)
+        }
+        Ok(path) => {
+            checks.push(serde_json::json!({
+                "name": "workspace",
+                "status": "error",
+                "detail": format!("{} is not a directory", path.display()),
+            }));
+            None
+        }
+        Err(error) => {
+            checks.push(serde_json::json!({
+                "name": "workspace",
+                "status": "error",
+                "detail": format!("cannot resolve workspace: {error}"),
+            }));
+            None
+        }
+    };
+
+    if let Some(workspace) = canonical_workspace.as_deref() {
+        match config_model::ConfigWalk::load_client(&identity::identity(), workspace) {
+            Ok(config) => checks.push(serde_json::json!({
+                "name": "config",
+                "status": "ok",
+                "detail": format!(
+                    "{} config layers; credential backend: {:?}",
+                    config.layers.len(), config.credential_backend
+                ),
+            })),
+            Err(error) => checks.push(serde_json::json!({
+                "name": "config",
+                "status": "error",
+                "detail": error,
+            })),
+        }
+    }
+
+    match client.health().await {
+        Ok(health) => {
+            let kind = if health.data["system_service"].as_bool() == Some(true) {
+                "system"
+            } else {
+                "per-user"
+            };
+            checks.push(serde_json::json!({
+                "name": "daemon",
+                "status": "ok",
+                "detail": format!("{kind} daemon reachable (pid {})", health.pid),
+            }));
+            if health.data["worker_sandbox_available"].as_bool() == Some(true) {
+                checks.push(serde_json::json!({
+                    "name": "worker_sandbox",
+                    "status": "ok",
+                    "detail": "verified worker sandbox is available",
+                }));
+            } else {
+                checks.push(serde_json::json!({
+                    "name": "worker_sandbox",
+                    "status": "warning",
+                    "detail": health.data["worker_sandbox_warning"]
+                        .as_str()
+                        .unwrap_or("verified worker sandbox is unavailable"),
+                }));
+            }
+        }
+        Err(error) => checks.push(serde_json::json!({
+            "name": "daemon",
+            "status": "error",
+            "detail": error,
+        })),
+    }
+
+    let ok = checks.iter().all(|check| check["status"] != "error");
+    serde_json::json!({ "ok": ok, "checks": checks })
 }
 
 fn run_model_discovery(
@@ -1834,12 +1944,15 @@ fn provider_records(tree: &serde_json::Value) -> Vec<serde_json::Value> {
 fn run_mcp_oauth_command(
     command: &cli::McpAuthCommands,
     workspace: &std::path::Path,
+    endpoint_policy: picogent_client::DaemonEndpointPolicy,
     tokio: &tokio::runtime::Runtime,
 ) -> Result<(), String> {
     let identity = identity::identity();
     let config_dir = identity.paths().config_dir.clone();
     let backend = credential_store::backend(&config_dir)?;
     let config = config_model::ConfigWalk::load_client(&identity, workspace)?.structured;
+    let client =
+        picogent_client::WorkspaceClient::new(workspace).with_endpoint_policy(endpoint_policy);
     match command {
         cli::McpAuthCommands::Connect { server } => {
             let server_config = config
@@ -1852,7 +1965,12 @@ fn run_mcp_oauth_command(
                 .ok_or_else(|| format!("MCP server `{server}` is not a remote HTTP server"))?;
             let client_metadata_url = server_config.oauth_client_metadata_url.as_deref();
             tokio.block_on(async {
-                daemon::require_per_user_daemon_for_mcp_oauth().await?;
+                if client.is_system_daemon().await? {
+                    return Err(
+                        "remote MCP OAuth is disabled in shared system-daemon mode; use a per-user daemon"
+                            .into(),
+                    );
+                }
                 let profile = mcp_oauth::connect(
                     &config_dir,
                     backend,
@@ -1863,14 +1981,12 @@ fn run_mcp_oauth_command(
                     confirm_mcp_oauth_origin,
                 )
                 .await?;
-                daemon::workspace_config_set(
-                    workspace,
+                client.set_config(
                     config_model::ConfigArea::Project,
                     &format!("mcp.{server}.oauth_enabled"),
                     serde_json::json!(true),
                 )
                 .await?;
-                daemon::workspace_config_reload(workspace).await?;
                 println!(
                     "Saved OAuth credentials for MCP server `{server}` ({} scopes)",
                     profile.scopes.len()
@@ -1899,16 +2015,20 @@ fn run_mcp_oauth_command(
             Ok(())
         }
         cli::McpAuthCommands::Disconnect { server } => {
-            mcp_oauth_profile::delete(&config_dir, backend, server, workspace)?;
             tokio.block_on(async {
-                daemon::workspace_config_set(
-                    workspace,
+                if client.is_system_daemon().await? {
+                    return Err(
+                        "remote MCP OAuth is disabled in shared system-daemon mode; use a per-user daemon"
+                            .into(),
+                    );
+                }
+                mcp_oauth_profile::delete(&config_dir, backend, server, workspace)?;
+                client.set_config(
                     config_model::ConfigArea::Project,
                     &format!("mcp.{server}.oauth_enabled"),
                     serde_json::json!(false),
                 )
                 .await?;
-                daemon::workspace_config_reload(workspace).await?;
                 Ok::<(), String>(())
             })?;
             println!("Removed MCP OAuth credentials for `{server}` in this workspace");
@@ -1938,6 +2058,7 @@ fn confirm_mcp_oauth_origin(origin: &str) -> Result<bool, String> {
 fn run_chatgpt_auth_command(
     command: &cli::ChatgptAuthCommands,
     workspace: &std::path::Path,
+    endpoint_policy: picogent_client::DaemonEndpointPolicy,
     tokio: &tokio::runtime::Runtime,
 ) -> Result<(), String> {
     use cli::ChatgptAuthCommands as AuthCommand;
@@ -1945,15 +2066,21 @@ fn run_chatgpt_auth_command(
     let identity = identity::identity();
     let config_dir = identity.paths().config_dir.clone();
     let backend = credential_store::backend(&config_dir)?;
+    let client =
+        picogent_client::WorkspaceClient::new(workspace).with_endpoint_policy(endpoint_policy);
     tokio.block_on(async {
-        daemon::require_per_user_daemon_for_chatgpt().await?;
+        if client.is_system_daemon().await? {
+            return Err(
+                "ChatGPT Plan sign-in is disabled in shared system-daemon mode; use a per-user daemon"
+                    .into(),
+            );
+        }
         match command {
             AuthCommand::Connect {} => {
                 let profile = chatgpt_oauth::connect(&config_dir, backend).await?;
                 let key = "extensions.picogent.auth.openai";
                 if profile.can_use_chatgpt_plan() {
-                    daemon::workspace_config_set(
-                        workspace,
+                    client.set_config(
                         config_model::ConfigArea::Global,
                         key,
                         serde_json::json!("chatgpt"),
@@ -1962,7 +2089,7 @@ fn run_chatgpt_auth_command(
                     println!("ChatGPT Plan account connected for {}", profile.email.as_deref().unwrap_or(&profile.subject));
                 } else {
                     for area in [config_model::ConfigArea::Global, config_model::ConfigArea::Project] {
-                        daemon::workspace_config_remove(workspace, area, key).await?;
+                        client.remove_config(area, key).await?;
                     }
                     println!("ChatGPT account connected, but ChatGPT Plan use was not granted; provider use remains disabled");
                 }
@@ -1999,12 +2126,7 @@ fn run_chatgpt_auth_command(
             }
             AuthCommand::Disconnect {} => {
                 for area in [config_model::ConfigArea::Global, config_model::ConfigArea::Project] {
-                    daemon::workspace_config_remove(
-                        workspace,
-                        area,
-                        "extensions.picogent.auth.openai",
-                    )
-                    .await?;
+                    client.remove_config(area, "extensions.picogent.auth.openai").await?;
                 }
                 let status = chatgpt_oauth::disconnect(&config_dir, backend).await?;
                 match status {
@@ -2044,6 +2166,7 @@ fn confirm_chatgpt_background_usage() -> Result<bool, String> {
 fn run_project_init(
     args: &Cli,
     tokio: &tokio::runtime::Runtime,
+    endpoint_policy: picogent_client::DaemonEndpointPolicy,
     manifest_only: bool,
     dry_run: bool,
     json: bool,
@@ -2051,12 +2174,13 @@ fn run_project_init(
     use std::io::{BufRead, Write};
 
     let workspace = args.cwd()?;
+    let client =
+        picogent_client::WorkspaceClient::new(&workspace).with_endpoint_policy(endpoint_policy);
     if manifest_only {
         if dry_run {
             return Err("--manifest and --dry-run cannot be combined".into());
         }
-        tokio.block_on(daemon::ensure_running())?;
-        let manifest = tokio.block_on(daemon::project_manifest(&workspace))?;
+        let manifest = tokio.block_on(client.project_manifest())?;
         if json {
             println!(
                 "{}",
@@ -2075,8 +2199,7 @@ fn run_project_init(
             target.display()
         ));
     }
-    tokio.block_on(daemon::ensure_running())?;
-    let draft = tokio.block_on(daemon::project_init_draft(&workspace))?;
+    let draft = tokio.block_on(client.project_instruction_draft())?;
     if dry_run {
         if json {
             println!("{}", serde_json::json!({"workspace": workspace, "draft": draft}));
@@ -2115,13 +2238,15 @@ fn run_project_init(
 fn run_context_command(
     args: &Cli,
     tokio: &tokio::runtime::Runtime,
+    endpoint_policy: picogent_client::DaemonEndpointPolicy,
     command: &cli::ContextCommands,
 ) -> Result<(), String> {
     let workspace = args.cwd()?;
-    tokio.block_on(daemon::ensure_running())?;
+    let client =
+        picogent_client::WorkspaceClient::new(&workspace).with_endpoint_policy(endpoint_policy);
     match command {
         cli::ContextCommands::Manifest { json } => {
-            let manifest = tokio.block_on(daemon::project_manifest(&workspace))?;
+            let manifest = tokio.block_on(client.project_manifest())?;
             if *json {
                 println!(
                     "{}",

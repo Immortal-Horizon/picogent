@@ -212,6 +212,50 @@ impl WorkspaceClient {
         self.mode
     }
 
+    /// Reads health information from the daemon selected for this client.
+    pub async fn health(&self) -> Result<crate::protocol::Response, String> {
+        let response = self
+            .ipc
+            .request(&crate::protocol::Request {
+                protocol: crate::protocol::PROTOCOL_VERSION,
+                operation: "health".to_owned(),
+                workspace: None,
+                mode: None,
+                limit: None,
+                session: None,
+                after: None,
+                data: serde_json::Value::Null,
+                client_config: None,
+                client_configs: Vec::new(),
+            })
+            .await
+            .map_err(|error| error.to_string())?;
+        if response.protocol != crate::protocol::PROTOCOL_VERSION {
+            return Err(format!(
+                "daemon protocol mismatch (server protocol {})",
+                response.protocol
+            ));
+        }
+        if response.status != "ok" {
+            return Err(format!("daemon health check failed: {}", response.status));
+        }
+        Ok(response)
+    }
+
+    /// Reports whether the selected daemon is a shared system service.
+    ///
+    /// The query uses the same pinned endpoint as every other operation on
+    /// this client, so authorization decisions cannot silently inspect a
+    /// different daemon than the one that will receive subsequent writes.
+    pub async fn is_system_daemon(&self) -> Result<bool, String> {
+        let response = self.health().await?;
+        response
+            .data
+            .get("system_service")
+            .and_then(serde_json::Value::as_bool)
+            .ok_or_else(|| "daemon health response omitted system_service".to_owned())
+    }
+
     /// Reloads this workspace's validated client configuration in the daemon.
     pub async fn reload(&self) -> Result<(), String> {
         self.reload_report().await.map(|_| ())
@@ -385,6 +429,92 @@ impl WorkspaceClient {
         self.activate_config().await
     }
 
+    /// Checks the configured credential backend through the authenticated daemon.
+    pub async fn credential_backend_status(&self) -> Result<serde_json::Value, String> {
+        let backend = picogent_engine::credential_store::backend(
+            &picogent_engine::identity::identity().paths().config_dir,
+        )?;
+        self.validate_credential_backend(backend).await
+    }
+
+    /// Changes the user's credential backend and rolls the local selection back
+    /// if the selected daemon cannot validate it.
+    pub async fn set_credential_backend(
+        &self,
+        backend: picogent_engine::credential_store::Backend,
+    ) -> Result<serde_json::Value, String> {
+        let config_dir = picogent_engine::identity::identity().paths().config_dir.clone();
+        let previous = picogent_engine::credential_store::backend(&config_dir)?;
+        if previous == backend {
+            return self.validate_credential_backend(backend).await;
+        }
+
+        picogent_engine::credential_store::set_backend(&config_dir, backend)?;
+        match self.validate_credential_backend(backend).await {
+            Ok(result) => Ok(result),
+            Err(error) => {
+                if let Err(rollback_error) =
+                    picogent_engine::credential_store::set_backend(&config_dir, previous)
+                {
+                    return Err(format!(
+                        "credential backend validation failed ({error}) and selection rollback failed: {rollback_error}"
+                    ));
+                }
+                Err(error)
+            }
+        }
+    }
+
+    /// Copies configured provider secrets to the daemon's credential broker,
+    /// switches to keyring storage, then removes source copies and activates.
+    pub async fn migrate_credentials(&self) -> Result<usize, String> {
+        let identity = picogent_engine::identity::identity();
+        let mut walk =
+            picogent_engine::config_model::ConfigWalk::load_client(&identity, &self.workspace)?;
+        let secrets = walk.provider_secrets();
+        for (source, provider, field, value) in &secrets {
+            rpc(
+                &self.ipc,
+                "credentials.migrate.store",
+                Some(&self.workspace),
+                Some(self.mode.as_str()),
+                None,
+                None,
+                serde_json::json!({
+                    "source": source,
+                    "provider": provider,
+                    "field": field,
+                    "value": value,
+                }),
+            )
+            .await?;
+        }
+
+        self.set_credential_backend(picogent_engine::credential_store::Backend::Keyring).await?;
+        for (source, provider, field, _) in &secrets {
+            walk.remove_provider_secret_at(source, provider, field)
+                .map_err(|error| error.to_string())?;
+        }
+        self.activate_config().await?;
+        Ok(secrets.len())
+    }
+
+    async fn validate_credential_backend(
+        &self,
+        backend: picogent_engine::credential_store::Backend,
+    ) -> Result<serde_json::Value, String> {
+        rpc(
+            &self.ipc,
+            "credentials.backend.status",
+            None,
+            None,
+            None,
+            None,
+            serde_json::json!({"backend": backend}),
+        )
+        .await
+    }
+
     /// Reads the daemon's validated, redacted workspace configuration snapshot.
     pub async fn config_snapshot(&self) -> Result<serde_json::Value, String> {
         rpc(
@@ -430,7 +560,7 @@ impl WorkspaceClient {
     }
 
     /// Lists the agents exposed by the active workspace runtime.
-    pub async fn agents(&self) -> Result<Vec<crate::daemon::AgentSummary>, String> {
+    pub async fn agents(&self) -> Result<Vec<crate::protocol::AgentSummary>, String> {
         let value = rpc(
             &self.ipc,
             "workspace.agents",
@@ -481,6 +611,39 @@ impl WorkspaceClient {
             serde_json::json!({"tool": tool, "grant": grant}),
         )
         .await
+    }
+
+    /// Returns a deterministic, bounded manifest of the current project.
+    pub async fn project_manifest(&self) -> Result<serde_json::Value, String> {
+        rpc(
+            &self.ipc,
+            "project.manifest",
+            Some(&self.workspace),
+            Some(ClientMode::Deny.as_str()),
+            None,
+            None,
+            serde_json::Value::Null,
+        )
+        .await
+    }
+
+    /// Generates a project instruction draft from the daemon's configured model.
+    pub async fn project_instruction_draft(&self) -> Result<String, String> {
+        let value = rpc(
+            &self.ipc,
+            "project.init.draft",
+            Some(&self.workspace),
+            Some(self.mode.as_str()),
+            None,
+            None,
+            serde_json::Value::Null,
+        )
+        .await?;
+        value
+            .get("draft")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned)
+            .ok_or_else(|| "daemon returned an invalid project instruction draft".to_owned())
     }
 
     /// Reads MCP server health, optionally including a session's permission view.
@@ -664,7 +827,7 @@ impl WorkspaceClient {
         &self,
         query: &str,
         limit: usize,
-    ) -> Result<Vec<crate::daemon::SessionSearchHit>, String> {
+    ) -> Result<Vec<crate::protocol::SessionSearchHit>, String> {
         let value = rpc(
             &self.ipc,
             "sessions.search",
@@ -1321,7 +1484,7 @@ impl SessionClient {
     }
 
     /// Runs an interactive check command through the session shell policy.
-    pub async fn check(&self, command: &str) -> Result<crate::daemon::CheckOutput, String> {
+    pub async fn check(&self, command: &str) -> Result<crate::protocol::CheckOutput, String> {
         let value = rpc(
             &self.ipc,
             "session.check",
@@ -1772,5 +1935,59 @@ mod tests {
             validate_resume_transcript(&json!({"session": {"id": "ses_other"}}), "ses_1").is_err()
         );
         assert!(validate_resume_transcript(&json!({"session": {}}), "ses_1").is_err());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn daemon_classification_uses_the_automatically_selected_system_endpoint() {
+        use crate::protocol::{PROTOCOL_VERSION, Response};
+        use std::time::{SystemTime, UNIX_EPOCH};
+        use tokio::net::UnixListener;
+
+        let unique = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let directory = std::env::temp_dir().join(format!("picogent-client-health-{unique}"));
+        std::fs::create_dir(&directory).unwrap();
+        let user_endpoint = directory.join("user.sock");
+        let system_endpoint = directory.join("system.sock");
+        let user_listener = UnixListener::bind(&user_endpoint).unwrap();
+        let system_listener = UnixListener::bind(&system_endpoint).unwrap();
+        let system_server = tokio::spawn(async move {
+            let (mut stream, _) = system_listener.accept().await.unwrap();
+            let request = crate::protocol::read_request(&mut stream).await.unwrap();
+            assert_eq!(request.operation, "health");
+            crate::protocol::write_response(
+                &mut stream,
+                &Response {
+                    protocol: PROTOCOL_VERSION,
+                    status: "ok".into(),
+                    version: "test".into(),
+                    pid: 1,
+                    data: json!({"system_service": true}),
+                },
+            )
+            .await
+            .unwrap();
+        });
+        let user_server = tokio::spawn(async move {
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_millis(50), user_listener.accept())
+                    .await
+                    .is_err()
+            );
+        });
+        let client = WorkspaceClient {
+            workspace: directory.clone(),
+            mode: ClientMode::Interactive,
+            ipc: std::sync::Arc::new(crate::ipc::IpcClient::new(
+                user_endpoint,
+                Some(system_endpoint),
+                crate::protocol::DaemonEndpointPolicy::Automatic,
+            )),
+        };
+
+        assert!(client.is_system_daemon().await.unwrap());
+        system_server.await.unwrap();
+        user_server.await.unwrap();
+        std::fs::remove_dir_all(directory).unwrap();
     }
 }

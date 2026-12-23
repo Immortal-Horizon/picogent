@@ -7,10 +7,10 @@ use std::path::Path;
 pub async fn run(
     workspace: &Path,
     mode: &str,
+    endpoint_policy: picogent_client::DaemonEndpointPolicy,
     input: HeadlessRunRequest,
     format: Format,
 ) -> Result<(), String> {
-    let policy = picogent_engine::daemon::ensure_running_endpoint_policy().await?;
     let client_mode = match mode {
         "deny" => ClientMode::Deny,
         "auto" => ClientMode::Auto,
@@ -19,7 +19,7 @@ pub async fn run(
     };
     let client = WorkspaceClient::new(workspace.to_path_buf())
         .with_mode(client_mode)
-        .with_endpoint_policy(policy);
+        .with_endpoint_policy(endpoint_policy);
     let prepared = client.prepare_run(input).await?;
     let mut session_id = None;
     let mut run_started = false;

@@ -95,6 +95,36 @@ pub struct Response {
     pub data: Value,
 }
 
+/// Agent metadata returned by workspace discovery operations.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AgentSummary {
+    pub id: String,
+    pub name: String,
+    pub selectable: bool,
+    pub tools: std::collections::HashMap<String, bool>,
+}
+
+/// A bounded transcript search match returned by the daemon.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct SessionSearchHit {
+    pub session_id: String,
+    pub session_title: Option<String>,
+    pub message_id: String,
+    pub role: String,
+    pub created_at: i64,
+    pub excerpt: String,
+}
+
+/// Bounded process result for a client-requested check operation.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct CheckOutput {
+    pub exit_code: Option<i32>,
+    pub timed_out: bool,
+    pub truncated: bool,
+    pub stdout: String,
+    pub stderr: String,
+}
+
 pub fn encode_request(request: &Request) -> Result<Vec<u8>, String> {
     encode(request, MAX_REQUEST_BYTES, "request")
 }
@@ -270,5 +300,38 @@ mod tests {
         assert_eq!(response.protocol, PROTOCOL_VERSION);
         assert_eq!(response.status, "incompatible");
         assert_eq!(response.data["supported_protocols"], serde_json::json!([1]));
+    }
+
+    #[test]
+    fn shared_operation_types_round_trip_without_engine_types() {
+        let agent = AgentSummary {
+            id: "build".to_owned(),
+            name: "Build".to_owned(),
+            selectable: true,
+            tools: std::collections::HashMap::from([("shell".to_owned(), true)]),
+        };
+        let agent_json = serde_json::to_value(&agent).unwrap();
+        assert_eq!(serde_json::from_value::<AgentSummary>(agent_json).unwrap(), agent);
+
+        let search_hit = SessionSearchHit {
+            session_id: "ses_1".to_owned(),
+            session_title: Some("Session".to_owned()),
+            message_id: "msg_1".to_owned(),
+            role: "assistant".to_owned(),
+            created_at: 42,
+            excerpt: "result".to_owned(),
+        };
+        let search_json = serde_json::to_value(&search_hit).unwrap();
+        assert_eq!(serde_json::from_value::<SessionSearchHit>(search_json).unwrap(), search_hit);
+
+        let check = CheckOutput {
+            exit_code: Some(0),
+            timed_out: false,
+            truncated: false,
+            stdout: "ok".to_owned(),
+            stderr: String::new(),
+        };
+        let check_json = serde_json::to_value(&check).unwrap();
+        assert_eq!(serde_json::from_value::<CheckOutput>(check_json).unwrap(), check);
     }
 }

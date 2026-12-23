@@ -408,10 +408,18 @@ API. The CLI's configuration read, edit, and reload commands also use the
 typed workspace client while keeping output rendering in the executable. MCP
 status, reconnect, and configuration commands use that same pinned client;
 provider configuration, health, and credential updates do too. Interactive
-OAuth remains in its specialized CLI flow. Model discovery and refresh also use
+OAuth remains in its specialized CLI flow, with daemon ownership checks and
+configuration activation sent through the same pinned workspace client before
+credential mutations. Model discovery and refresh also use
 the pinned workspace client, as do agent-profile listing and changes and
 workspace revoke/restore operations. Voice configuration and ChatGPT background
-usage settings use the same client path.
+usage settings use the same client path. Headless run/review operations reuse
+the endpoint policy selected by the executable, and project manifest and
+instruction-draft requests go through the pinned workspace client. Credential
+backend status, validation, and migration use the workspace client so backend
+selection and keyring writes stay bound to that endpoint. Doctor checks and TUI
+project-manifest inspection also use the typed client API, keeping diagnostic
+and workspace requests out of the daemon implementation module.
 Headless retries keep the selected daemon and submission ID fixed, and retry
 only transport failures. Shell-backed slash-command expansion records a durable
 preflight marker before running; completed output is reused for a retry, while
@@ -1083,7 +1091,9 @@ resolved versions recorded in `Cargo.lock`.
 
 The local daemon wire contract is isolated in `picogent-protocol`, which has
 no engine, database, or sandbox dependency. It owns the v1 JSON envelopes,
-length-prefixed framing, compatibility response, and frame limits. The
+length-prefixed framing, compatibility response, frame limits, and shared
+engine-independent response DTOs for agent discovery, transcript search, and
+check results. The
 `picogent-client` SDK exposes this protocol contract. Its default
 feature set is engine-independent. Existing frontend APIs still opt into the
 `engine-compat` feature while migration proceeds. Applications that need only
