@@ -10,7 +10,7 @@ pub use picogent_protocol::{
 use picogent_protocol::{ClientWorkspaceConfig, Request, Response};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
-#[cfg(any(unix, test))]
+#[cfg(test)]
 use std::sync::Arc;
 
 mod execution;
