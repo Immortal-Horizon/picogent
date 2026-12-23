@@ -465,6 +465,24 @@ impl WorkspaceClient {
             .map_err(|error| format!("invalid configured agent list: {error}"))
     }
 
+    /// Changes the saved exact executable permission for one extension command tool.
+    pub async fn set_command_tool_permission(
+        &self,
+        tool: &str,
+        grant: bool,
+    ) -> Result<serde_json::Value, String> {
+        rpc(
+            &self.ipc,
+            "workspace.command_tool_permission",
+            Some(&self.workspace),
+            Some(self.mode.as_str()),
+            None,
+            None,
+            serde_json::json!({"tool": tool, "grant": grant}),
+        )
+        .await
+    }
+
     /// Reads MCP server health, optionally including a session's permission view.
     pub async fn mcp_status(&self, session_id: Option<&str>) -> Result<serde_json::Value, String> {
         rpc(

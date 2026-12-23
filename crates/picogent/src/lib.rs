@@ -547,8 +547,9 @@ pub fn dispatch(args: Cli) -> Result<(), String> {
         };
         let store = extension_store(&cwd, local)?;
         let tool_name = extensions::installed_command_tool_name(&store, id, tool)?;
-        let result =
-            tokio.block_on(daemon::workspace_command_tool_permission(&cwd, &tool_name, grant))?;
+        let client =
+            picogent_client::WorkspaceClient::new(&cwd).with_endpoint_policy(endpoint_policy);
+        let result = tokio.block_on(client.set_command_tool_permission(&tool_name, grant))?;
         let changed = result["changed"].as_bool().unwrap_or(false);
         let resource = result["resource"].as_str().unwrap_or("unknown executable");
         match (grant, changed) {
