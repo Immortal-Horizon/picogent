@@ -63,7 +63,35 @@ impl DaemonSupervisor {
                     return;
                 }
 
-                let mut task = tokio::spawn(factory(shutdown.clone()));
+                let future = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    factory(shutdown.clone())
+                }));
+                let mut task = match future {
+                    Ok(future) => tokio::spawn(future),
+                    Err(payload) => {
+                        let message = payload
+                            .downcast_ref::<&str>()
+                            .copied()
+                            .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                            .unwrap_or("scheduler factory panicked");
+                        tracing::error!(
+                            target: "picogent::scheduler",
+                            error = message,
+                            "scheduler factory failed; restarting it"
+                        );
+                        tokio::select! {
+                            _ = tokio::time::sleep(restart_delay) => {}
+                            changed = shutdown.changed() => {
+                                if changed.is_err() || *shutdown.borrow() {
+                                    return;
+                                }
+                            }
+                        }
+                        restart_delay =
+                            restart_delay.saturating_mul(2).min(SCHEDULER_RESTART_MAX_DELAY);
+                        continue;
+                    }
+                };
                 tokio::select! {
                     result = &mut task => match result {
                         Ok(()) => tracing::warn!(
@@ -234,6 +262,38 @@ async fn supervisor_restarts_a_panicked_scheduler_and_stops_it_on_shutdown() {
     })
     .await
     .expect("scheduler restarted after a panic");
+
+    supervisor.request_shutdown();
+    tokio::time::timeout(Duration::from_secs(1), supervisor.drain())
+        .await
+        .expect("scheduler supervisor stopped within the deadline");
+    assert!(supervisor.schedulers.is_empty());
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn supervisor_restarts_a_scheduler_factory_that_panics_synchronously() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let (mut supervisor, _receiver) = DaemonSupervisor::new();
+    let starts = Arc::new(AtomicUsize::new(0));
+    let observed_starts = Arc::clone(&starts);
+    supervisor.spawn_scheduler(move |mut shutdown| {
+        let attempt = observed_starts.fetch_add(1, Ordering::AcqRel);
+        assert_ne!(attempt, 0, "exercise synchronous scheduler factory panic");
+        async move {
+            let _ = shutdown.changed().await;
+        }
+    });
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while starts.load(Ordering::Acquire) < 2 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("scheduler factory restarted after a synchronous panic");
 
     supervisor.request_shutdown();
     tokio::time::timeout(Duration::from_secs(1), supervisor.drain())
