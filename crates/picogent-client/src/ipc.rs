@@ -103,6 +103,64 @@ impl IpcClient {
         self.policy
     }
 
+    /// Reads health information from the daemon selected for this client.
+    pub async fn health(&self) -> Result<Response, String> {
+        let response = self
+            .request(&Request {
+                protocol: protocol::PROTOCOL_VERSION,
+                operation: "health".to_owned(),
+                workspace: None,
+                mode: None,
+                limit: None,
+                session: None,
+                after: None,
+                data: serde_json::Value::Null,
+                client_config: None,
+                client_configs: Vec::new(),
+            })
+            .await
+            .map_err(|error| error.to_string())?;
+        if response.protocol != protocol::PROTOCOL_VERSION {
+            return Err(format!(
+                "daemon protocol mismatch (server protocol {})",
+                response.protocol
+            ));
+        }
+        if response.status != "ok" {
+            return Err(format!("daemon health check failed: {}", response.status));
+        }
+        Ok(response)
+    }
+
+    /// Requests a graceful shutdown from the daemon selected for this client.
+    pub async fn shutdown(&self) -> Result<Response, String> {
+        let response = self
+            .request(&Request {
+                protocol: protocol::PROTOCOL_VERSION,
+                operation: "shutdown".to_owned(),
+                workspace: None,
+                mode: None,
+                limit: None,
+                session: None,
+                after: None,
+                data: serde_json::Value::Null,
+                client_config: None,
+                client_configs: Vec::new(),
+            })
+            .await
+            .map_err(|error| error.to_string())?;
+        if response.protocol != protocol::PROTOCOL_VERSION {
+            return Err(format!(
+                "daemon protocol mismatch (server protocol {})",
+                response.protocol
+            ));
+        }
+        if response.status != "stopping" {
+            return Err(format!("daemon refused shutdown (status {})", response.status));
+        }
+        Ok(response)
+    }
+
     #[must_use]
     pub fn with_policy(&self, policy: DaemonEndpointPolicy) -> Self {
         Self::new(self.user_endpoint.clone(), self.system_endpoint.clone(), policy)

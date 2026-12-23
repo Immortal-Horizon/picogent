@@ -432,7 +432,10 @@ instruction-draft requests go through the pinned workspace client. Credential
 backend status, validation, and migration use the workspace client so backend
 selection and keyring writes stay bound to that endpoint. Doctor checks and TUI
 project-manifest inspection also use the typed client API, keeping diagnostic
-and workspace requests out of the daemon implementation module.
+and workspace requests out of the daemon implementation module. Daemon status
+and shutdown now use the client crate's selected-endpoint health and shutdown
+operations, with presentation and sandbox capability notices owned by the CLI
+frontend; daemon launch remains executable-specific.
 Headless retries keep the selected daemon and submission ID fixed, and retry
 only transport failures. Shell-backed slash-command expansion records a durable
 preflight marker before running; completed output is reused for a retry, while

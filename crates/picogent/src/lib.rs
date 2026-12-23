@@ -9,6 +9,7 @@ pub use picogent_tui::tui;
 
 #[cfg(any(target_os = "linux", windows))]
 pub mod browser_worker;
+mod daemon_control;
 mod run_client;
 mod voice_models;
 
@@ -144,8 +145,14 @@ pub fn dispatch(args: Cli) -> Result<(), String> {
             ));
         }
         Some(cli::Commands::DaemonStart {}) => return tokio.block_on(daemon::start()),
-        Some(cli::Commands::DaemonStop {}) => return tokio.block_on(daemon::stop()),
-        Some(cli::Commands::DaemonStatus {}) => return tokio.block_on(daemon::status()),
+        Some(cli::Commands::DaemonStop {}) => {
+            let policy = daemon_endpoint_policy_from_env()?;
+            return tokio.block_on(daemon_control::stop(daemon_ipc(policy)));
+        }
+        Some(cli::Commands::DaemonStatus {}) => {
+            let policy = daemon_endpoint_policy_from_env()?;
+            return tokio.block_on(daemon_control::status(daemon_ipc(policy)));
+        }
         Some(cli::Commands::Doctor { format }) => {
             let workspace = args.cwd()?;
             let client =
@@ -1386,6 +1393,31 @@ fn daemon_ipc(policy: picogent_client::DaemonEndpointPolicy) -> picogent_client:
     ipc
 }
 
+fn daemon_endpoint_policy_from_env() -> Result<picogent_client::DaemonEndpointPolicy, String> {
+    let value = std::env::var("PICOGENT_DAEMON_ENDPOINT");
+    match value.as_deref() {
+        Ok(value) => daemon_endpoint_policy(value),
+        Err(std::env::VarError::NotPresent) => Ok(picogent_client::DaemonEndpointPolicy::Automatic),
+        Err(error) => Err(format!("cannot read PICOGENT_DAEMON_ENDPOINT: {error}")),
+    }
+}
+
+fn daemon_endpoint_policy(value: &str) -> Result<picogent_client::DaemonEndpointPolicy, String> {
+    match value {
+        "auto" => Ok(picogent_client::DaemonEndpointPolicy::Automatic),
+        "user" => Ok(picogent_client::DaemonEndpointPolicy::PerUser),
+        "system" => {
+            #[cfg(windows)]
+            return Err("system daemon endpoint selection is not supported on Windows".into());
+            #[cfg(not(windows))]
+            return Ok(picogent_client::DaemonEndpointPolicy::System);
+        }
+        value => Err(format!(
+            "invalid PICOGENT_DAEMON_ENDPOINT `{value}` (expected auto, user, or system)"
+        )),
+    }
+}
+
 fn workspace_client(
     workspace: impl Into<std::path::PathBuf>,
     policy: picogent_client::DaemonEndpointPolicy,
@@ -2558,12 +2590,32 @@ fn extension_store(workspace: &std::path::Path, local: bool) -> Result<std::path
 #[cfg(test)]
 mod agent_profile_tests {
     use super::{
-        agent_profile_updates, agent_profile_value, matches_terms, mcp_status_text,
-        parse_provider_headers, provider_records, query_terms, require_configured_agent,
-        worktree_slug,
+        agent_profile_updates, agent_profile_value, daemon_endpoint_policy, matches_terms,
+        mcp_status_text, parse_provider_headers, provider_records, query_terms,
+        require_configured_agent, worktree_slug,
     };
     use crate::cli::AgentProfileMode;
     use serde_json::json;
+
+    #[test]
+    fn daemon_endpoint_policy_parser_rejects_unsupported_or_ambiguous_values() {
+        assert_eq!(
+            daemon_endpoint_policy("auto").unwrap(),
+            picogent_client::DaemonEndpointPolicy::Automatic
+        );
+        assert_eq!(
+            daemon_endpoint_policy("user").unwrap(),
+            picogent_client::DaemonEndpointPolicy::PerUser
+        );
+        #[cfg(not(windows))]
+        assert_eq!(
+            daemon_endpoint_policy("system").unwrap(),
+            picogent_client::DaemonEndpointPolicy::System
+        );
+        #[cfg(windows)]
+        assert!(daemon_endpoint_policy("system").is_err());
+        assert!(daemon_endpoint_policy("typo").is_err());
+    }
 
     #[test]
     fn custom_agent_profiles_include_only_requested_overrides() {
