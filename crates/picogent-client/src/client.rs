@@ -311,6 +311,52 @@ impl WorkspaceClient {
         self.activate_config().await
     }
 
+    /// Saves provider credentials through the configured credential backend.
+    ///
+    /// Config-file credentials are written by the client before snapshot
+    /// activation. Keyring credentials are sent to the daemon broker first;
+    /// only after that succeeds does the client persist nonsecret source
+    /// markers and activate the new snapshot.
+    pub async fn set_provider_secrets(
+        &self,
+        area: crate::config_model::ConfigArea,
+        provider: &str,
+        secrets: &[(String, String)],
+    ) -> Result<serde_json::Value, String> {
+        let mut walk = self.config_walk()?;
+        if walk.credential_backend == picogent_engine::credential_store::Backend::Config {
+            for (field, value) in secrets {
+                walk.set_provider_secret(area, provider, field, value)
+                    .map_err(|error| error.to_string())?;
+            }
+            return self.activate_config().await;
+        }
+
+        let secret_values = secrets
+            .iter()
+            .map(|(field, value)| serde_json::json!({"field": field, "value": value}))
+            .collect::<Vec<_>>();
+        rpc(
+            &self.ipc,
+            "provider.secrets.set",
+            Some(&self.workspace),
+            Some(self.mode.as_str()),
+            None,
+            None,
+            serde_json::json!({
+                "area": area,
+                "provider": provider,
+                "secrets": secret_values,
+            }),
+        )
+        .await?;
+        for (field, _) in secrets {
+            walk.set_provider_secret(area, provider, field, "")
+                .map_err(|error| error.to_string())?;
+        }
+        self.activate_config().await
+    }
+
     /// Reads the daemon's validated, redacted workspace configuration snapshot.
     pub async fn config_snapshot(&self) -> Result<serde_json::Value, String> {
         rpc(

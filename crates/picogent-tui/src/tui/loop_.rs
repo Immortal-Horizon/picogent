@@ -1391,12 +1391,8 @@ fn persist_config_setting(
     key: &str,
     value: serde_json::Value,
 ) -> Result<(), String> {
-    let result = tokio.block_on(crate::daemon::workspace_config_set(
-        &runtime.cwd,
-        app.settings_area,
-        key,
-        value,
-    ))?;
+    let result =
+        tokio.block_on(runtime.workspace_client().set_config(app.settings_area, key, value))?;
     let snapshot: crate::config_model::ConfigSnapshot = serde_json::from_value(
         result.get("snapshot").cloned().ok_or("daemon omitted config snapshot")?,
     )
@@ -1418,8 +1414,7 @@ fn persist_provider_secrets(
     provider: &str,
     secrets: &[(String, String)],
 ) -> Result<(), String> {
-    let result = tokio.block_on(crate::daemon::provider_secrets_set(
-        &runtime.cwd,
+    let result = tokio.block_on(runtime.workspace_client().set_provider_secrets(
         app.settings_area,
         provider,
         secrets,
@@ -1452,8 +1447,7 @@ fn handle_config_recovery_key(
         }
         KeyCode::Char('y') | KeyCode::Char('Y') => {
             let Some(edit) = app.pending_config_edit.clone() else { return };
-            let result = tokio.block_on(crate::daemon::workspace_config_restore(
-                &runtime.cwd,
+            let result = tokio.block_on(runtime.workspace_client().restore_config(
                 edit.area,
                 &edit.key,
                 edit.value.clone(),

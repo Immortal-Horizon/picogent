@@ -481,7 +481,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn automatic_client_pins_system_when_both_daemons_are_available() {
+    async fn automatic_client_pins_system_for_requests_and_streams() {
         let unique = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
         let directory = std::env::temp_dir().join(format!("picogent-ipc-{unique}"));
         std::fs::create_dir(&directory).unwrap();
@@ -492,48 +492,65 @@ mod tests {
 
         let system_server = tokio::spawn(async move {
             let mut responses = 0;
-            for _ in 0..2 {
+            for index in 0..2 {
                 let (mut stream, _) = system_listener.accept().await.unwrap();
                 let Ok(request) = protocol::read_request(&mut stream).await else {
                     continue;
                 };
-                assert_eq!(request.operation, "health");
-                protocol::write_response(
-                    &mut stream,
-                    &Response {
-                        protocol: protocol::PROTOCOL_VERSION,
-                        status: "system".into(),
-                        version: "test".into(),
-                        pid: 1,
-                        data: serde_json::Value::Null,
-                    },
-                )
-                .await
-                .unwrap();
+                if index == 0 {
+                    assert_eq!(request.operation, "health");
+                    protocol::write_response(
+                        &mut stream,
+                        &Response {
+                            protocol: protocol::PROTOCOL_VERSION,
+                            status: "system".into(),
+                            version: "test".into(),
+                            pid: 1,
+                            data: serde_json::Value::Null,
+                        },
+                    )
+                    .await
+                    .unwrap();
+                } else {
+                    assert_eq!(request.operation, "session.follow");
+                    for (status, data) in [
+                        ("attached", serde_json::Value::Null),
+                        ("replay_event", serde_json::json!({"seq": 1})),
+                    ] {
+                        protocol::write_response(
+                            &mut stream,
+                            &Response {
+                                protocol: protocol::PROTOCOL_VERSION,
+                                status: status.into(),
+                                version: "test".into(),
+                                pid: 1,
+                                data,
+                            },
+                        )
+                        .await
+                        .unwrap();
+                    }
+                }
                 responses += 1;
             }
             assert_eq!(responses, 2);
         });
 
         let client = IpcClient::new(user_path, Some(system_path), DaemonEndpointPolicy::Automatic);
-        for _ in 0..2 {
-            let response = client
-                .request(&Request {
-                    protocol: protocol::PROTOCOL_VERSION,
-                    operation: "health".into(),
-                    workspace: None,
-                    mode: None,
-                    limit: None,
-                    session: None,
-                    after: None,
-                    data: serde_json::Value::Null,
-                    client_config: None,
-                    client_configs: Vec::new(),
-                })
-                .await
-                .unwrap();
-            assert_eq!(response.status, "system");
-        }
+        let response = client.request(&request()).await.unwrap();
+        assert_eq!(response.status, "system");
+        let mut statuses = Vec::new();
+        client
+            .stream_request(
+                &Request { operation: "session.follow".into(), ..request() },
+                |response| {
+                    statuses.push(response.status.clone());
+                    response.status != "replay_event"
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(statuses, ["attached", "replay_event"]);
         system_server.await.unwrap();
         assert!(
             tokio::time::timeout(std::time::Duration::from_millis(30), user_listener.accept())
@@ -581,6 +598,51 @@ mod tests {
                 .await
                 .is_err(),
             "a selected system client must not switch to per-user storage"
+        );
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[tokio::test]
+    async fn automatic_client_does_not_fall_back_after_system_protocol_mismatch() {
+        let unique = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let directory = std::env::temp_dir().join(format!("picogent-ipc-incompatible-{unique}"));
+        std::fs::create_dir(&directory).unwrap();
+        let user_path = directory.join("user.sock");
+        let system_path = directory.join("system.sock");
+        let user_listener = UnixListener::bind(&user_path).unwrap();
+        let system_listener = UnixListener::bind(&system_path).unwrap();
+
+        let system_server = tokio::spawn(async move {
+            let (mut stream, _) = system_listener.accept().await.unwrap();
+            let _request = protocol::read_request(&mut stream).await.unwrap();
+            protocol::write_response(
+                &mut stream,
+                &Response {
+                    protocol: protocol::PROTOCOL_VERSION + 1,
+                    status: "incompatible".into(),
+                    version: "test".into(),
+                    pid: 1,
+                    data: serde_json::json!({
+                        "requested_protocol": protocol::PROTOCOL_VERSION,
+                        "supported_protocols": [protocol::PROTOCOL_VERSION + 1]
+                    }),
+                },
+            )
+            .await
+            .unwrap();
+        });
+
+        let client = IpcClient::new(user_path, Some(system_path), DaemonEndpointPolicy::Automatic);
+        assert!(matches!(
+            client.request(&request()).await,
+            Err(IpcError::IncompatibleProtocol { .. })
+        ));
+        system_server.await.unwrap();
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(30), user_listener.accept())
+                .await
+                .is_err(),
+            "a protocol failure from the selected system daemon must not switch storage"
         );
         std::fs::remove_dir_all(directory).unwrap();
     }
