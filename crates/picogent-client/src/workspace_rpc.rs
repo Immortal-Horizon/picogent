@@ -207,6 +207,30 @@ impl SessionRpcClient {
         self.workspace.workspace()
     }
 
+    /// Reads session metadata and a bounded recent message history.
+    pub async fn read(
+        &self,
+        client_config: Option<serde_json::Value>,
+    ) -> Result<serde_json::Value, RpcError> {
+        self.call("session.read", None, serde_json::Value::Null, client_config).await
+    }
+
+    /// Reads one oldest-first page of the durable transcript.
+    pub async fn transcript_page(
+        &self,
+        offset: usize,
+        limit: usize,
+        client_config: Option<serde_json::Value>,
+    ) -> Result<serde_json::Value, RpcError> {
+        self.call(
+            "session.transcript",
+            Some(limit),
+            serde_json::json!({"offset": offset}),
+            client_config,
+        )
+        .await
+    }
+
     /// Submits a prompt using this session's fixed workspace and permission mode.
     pub async fn submit(
         &self,
@@ -214,6 +238,74 @@ impl SessionRpcClient {
         client_config: Option<serde_json::Value>,
     ) -> Result<serde_json::Value, RpcError> {
         self.workspace.submit_prompt(&self.mode, &self.session, prompt, client_config).await
+    }
+
+    /// Changes the durable permission mode for future turns in this session.
+    pub async fn set_permission_mode(
+        &mut self,
+        mode: impl Into<String>,
+        client_config: Option<serde_json::Value>,
+    ) -> Result<(), RpcError> {
+        let mode = mode.into();
+        self.call(
+            "session.permission_mode.set",
+            None,
+            serde_json::json!({"permission_mode": mode}),
+            client_config,
+        )
+        .await?;
+        self.mode = mode;
+        Ok(())
+    }
+
+    /// Interrupts active work in this session.
+    pub async fn interrupt(
+        &self,
+        client_config: Option<serde_json::Value>,
+    ) -> Result<(), RpcError> {
+        self.call("session.interrupt", None, serde_json::Value::Null, client_config)
+            .await
+            .map(|_| ())
+    }
+
+    /// Stops current session resources while preserving the transcript.
+    pub async fn close(&self, client_config: Option<serde_json::Value>) -> Result<(), RpcError> {
+        self.call("session.close", None, serde_json::Value::Null, client_config).await.map(|_| ())
+    }
+
+    /// Renames this session.
+    pub async fn rename(
+        &self,
+        title: &str,
+        client_config: Option<serde_json::Value>,
+    ) -> Result<(), RpcError> {
+        self.call(
+            "session.mutate",
+            None,
+            serde_json::json!({"action": "rename", "value": {"title": title}}),
+            client_config,
+        )
+        .await
+        .map(|_| ())
+    }
+
+    /// Deletes this session and its durable transcript.
+    pub async fn delete(&self, client_config: Option<serde_json::Value>) -> Result<(), RpcError> {
+        self.call("session.mutate", None, serde_json::json!({"action": "delete"}), client_config)
+            .await
+            .map(|_| ())
+    }
+
+    async fn call(
+        &self,
+        operation: &str,
+        limit: Option<usize>,
+        data: serde_json::Value,
+        client_config: Option<serde_json::Value>,
+    ) -> Result<serde_json::Value, RpcError> {
+        self.workspace
+            .call(operation, Some(&self.mode), Some(&self.session), limit, data, client_config)
+            .await
     }
 
     /// Follows replay and live events from a durable event cursor.

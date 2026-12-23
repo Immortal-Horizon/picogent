@@ -1102,9 +1102,10 @@ feature set is engine-independent. Existing frontend APIs still opt into the
 `engine-compat` feature while migration proceeds. Applications that need only
 IPC can build without the engine, database, or platform sandbox crates. The
 default SDK now includes injected `WorkspaceRpcClient` and `SessionRpcClient`
-handles for health, session creation/listing, prompt submission, and durable
-event following; they accept host-provided config snapshots and do not launch
-the daemon. The executable and frontends still use compatibility operations
+handles for health, session creation/listing, prompt submission, transcript
+reads, permission-mode changes, rename, interruption, close, delete, and
+durable event following; they accept host-provided config snapshots and do not
+launch the daemon. The executable and frontends still use compatibility operations
 that construct snapshots from local configuration. Headless
 `run` and `review` prepare and stream submissions through `WorkspaceClient`;
 the executable owns presentation and keeps daemon startup separate from the
