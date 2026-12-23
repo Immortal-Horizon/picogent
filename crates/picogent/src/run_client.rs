@@ -1,13 +1,14 @@
 //! Headless run transport and presentation for the `picogent` executable.
 
-use picogent_client::{ClientMode, HeadlessRunRequest, WorkspaceClient};
+use picogent_client::{ClientMode, HeadlessRunRequest, IpcClient, WorkspaceClient};
 use picogent_engine::cli::Format;
 use std::path::Path;
+use std::sync::Arc;
 
 pub async fn run(
     workspace: &Path,
     mode: &str,
-    endpoint_policy: picogent_client::DaemonEndpointPolicy,
+    ipc: Arc<IpcClient>,
     input: HeadlessRunRequest,
     format: Format,
 ) -> Result<(), String> {
@@ -17,9 +18,7 @@ pub async fn run(
         "bypass" => ClientMode::Bypass,
         _ => ClientMode::Interactive,
     };
-    let client = WorkspaceClient::new(workspace.to_path_buf())
-        .with_mode(client_mode)
-        .with_endpoint_policy(endpoint_policy);
+    let client = WorkspaceClient::with_ipc(workspace.to_path_buf(), ipc).with_mode(client_mode);
     let prepared = client.prepare_run(input).await?;
     let mut session_id = None;
     let mut run_started = false;

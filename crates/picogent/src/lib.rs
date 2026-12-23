@@ -580,7 +580,7 @@ pub fn dispatch(args: Cli) -> Result<(), String> {
         return tokio.block_on(run_client::run(
             &cwd,
             "auto",
-            endpoint_policy,
+            std::sync::Arc::new(daemon_ipc(endpoint_policy)),
             picogent_client::HeadlessRunRequest {
                 text,
                 session: session.clone(),
@@ -1061,7 +1061,7 @@ pub fn dispatch(args: Cli) -> Result<(), String> {
         return tokio.block_on(run_client::run(
             &cwd,
             mode,
-            endpoint_policy,
+            std::sync::Arc::new(daemon_ipc(endpoint_policy)),
             picogent_client::HeadlessRunRequest {
                 text: message.join(" "),
                 session: session.clone(),
