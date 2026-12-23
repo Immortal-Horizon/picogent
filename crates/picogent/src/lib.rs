@@ -874,6 +874,8 @@ pub fn dispatch(args: Cli) -> Result<(), String> {
         ..
     }) = &args.command
     {
+        let client =
+            picogent_client::WorkspaceClient::new(&cwd).with_endpoint_policy(endpoint_policy);
         let agent = agent_profile_value(
             id,
             system_prompt,
@@ -882,28 +884,20 @@ pub fn dispatch(args: Cli) -> Result<(), String> {
             *subagent,
             disabled_tools,
         )?;
-        let existing = tokio.block_on(daemon::configured_agents(&cwd))?;
+        let existing = tokio.block_on(client.configured_agents())?;
         if existing
             .iter()
             .any(|agent| agent.get("id").and_then(serde_json::Value::as_str) == Some(id))
         {
             return Err(format!("agent `{id}` already exists; choose a new id"));
         }
-        tokio.block_on(daemon::workspace_config_set_many(
-            &cwd,
-            agent_config_area(*local),
-            vec![(format!("agent.{id}"), agent)],
-        ))?;
-        match tokio.block_on(daemon::workspace_config_reload(&cwd)) {
-            Ok(_) if *local => {
-                println!("created workspace agent `{id}` and activated it for future turns")
-            }
-            Ok(_) => println!("created user agent `{id}` and activated it for future turns"),
-            Err(error) => {
-                return Err(format!(
-                    "agent `{id}` was saved, but config activation failed: {error}"
-                ));
-            }
+        tokio.block_on(
+            client.set_config_many(agent_config_area(*local), vec![(format!("agent.{id}"), agent)]),
+        )?;
+        if *local {
+            println!("created workspace agent `{id}` and activated it for future turns");
+        } else {
+            println!("created user agent `{id}` and activated it for future turns");
         }
         return Ok(());
     }
@@ -923,7 +917,9 @@ pub fn dispatch(args: Cli) -> Result<(), String> {
     }) = &args.command
     {
         validate_agent_profile_id(id)?;
-        let existing = tokio.block_on(daemon::configured_agents(&cwd))?;
+        let client =
+            picogent_client::WorkspaceClient::new(&cwd).with_endpoint_policy(endpoint_policy);
+        let existing = tokio.block_on(client.configured_agents())?;
         require_configured_agent(&existing, id)?;
         let updates = agent_profile_updates(
             id,
@@ -935,15 +931,8 @@ pub fn dispatch(args: Cli) -> Result<(), String> {
             enabled_tools,
         )?;
         let area = agent_config_area(*local);
-        tokio.block_on(daemon::workspace_config_set_many(&cwd, area, updates))?;
-        match tokio.block_on(daemon::workspace_config_reload(&cwd)) {
-            Ok(_) => println!("updated agent `{id}` and activated it for future turns"),
-            Err(error) => {
-                return Err(format!(
-                    "agent `{id}` was updated, but config activation failed: {error}"
-                ));
-            }
-        }
+        tokio.block_on(client.set_config_many(area, updates))?;
+        println!("updated agent `{id}` and activated it for future turns");
         return Ok(());
     }
     if let Some(cli::Commands::Agent {
@@ -952,10 +941,12 @@ pub fn dispatch(args: Cli) -> Result<(), String> {
     }) = &args.command
     {
         validate_agent_profile_id(id)?;
-        let existing = tokio.block_on(daemon::configured_agents(&cwd))?;
+        let client =
+            picogent_client::WorkspaceClient::new(&cwd).with_endpoint_policy(endpoint_policy);
+        let existing = tokio.block_on(client.configured_agents())?;
         require_configured_agent(&existing, id)?;
         let area = agent_config_area(*local);
-        tokio.block_on(daemon::workspace_config_remove(&cwd, area, &format!("agent.{id}")))?;
+        tokio.block_on(client.remove_config(area, &format!("agent.{id}")))?;
         println!(
             "removed agent profile `{id}` from {} config",
             if *local { "workspace" } else { "user" }
@@ -963,7 +954,9 @@ pub fn dispatch(args: Cli) -> Result<(), String> {
         return Ok(());
     }
     if let Some(cli::Commands::Agent { command: None, id, list, format }) = &args.command {
-        let agents = tokio.block_on(daemon::configured_agents(&cwd))?;
+        let client =
+            picogent_client::WorkspaceClient::new(&cwd).with_endpoint_policy(endpoint_policy);
+        let agents = tokio.block_on(client.configured_agents())?;
         return commands::print_agents(&agents, id.clone(), *list, *format);
     }
     if let Some(cli::Commands::Config { reload, agent, model, show }) = &args.command {
