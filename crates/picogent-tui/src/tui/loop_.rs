@@ -86,10 +86,12 @@ fn event_loop(
     app.set_voice_synthesis_sender(voice_synthesis_tx);
     let (vad_event_tx, mut vad_event_rx) = tokio::sync::mpsc::channel::<VoiceVadEvent>(16);
     app.set_vad_event_sender(vad_event_tx);
-    let (follow_tx, mut follow_rx) = tokio::sync::mpsc::unbounded_channel();
+    const FOLLOW_QUEUE_CAPACITY: usize = 256;
+    let (follow_tx, mut follow_rx) = tokio::sync::mpsc::channel(FOLLOW_QUEUE_CAPACITY);
     let mut followed_session: Option<String> = None;
     let mut follow_task: Option<tokio::task::JoinHandle<()>> = None;
     let mut follow_retry_at: Option<Instant> = None;
+    let mut follow_cursor = 0_i64;
     // Draw once before accepting input so transcript-dependent keys have a
     // measured viewport and wrapped content height from the start.
     let mut last_redraw = Instant::now() - TICK;
@@ -110,18 +112,26 @@ fn event_loop(
             if let Some(session_id) = followed_session.clone() {
                 let sender = follow_tx.clone();
                 let session = runtime.workspace_client().attach_session(session_id);
-                let after = tokio.block_on(session.cursor()).unwrap_or_default();
+                let after = if session_changed {
+                    let cursor = tokio.block_on(session.cursor()).unwrap_or_default();
+                    follow_cursor = cursor;
+                    cursor
+                } else {
+                    follow_cursor
+                };
                 follow_task = Some(tokio.spawn(async move {
                     let sender_on_end = sender.clone();
                     let result = session
                         .follow(after, move |status, data| {
-                            sender.send((status.to_string(), data.clone())).is_ok()
+                            sender.try_send((status.to_string(), data.clone())).is_ok()
                         })
                         .await;
                     let message =
                         result.err().unwrap_or_else(|| "session.follow ended".to_string());
-                    let _ = sender_on_end
-                        .send(("follow_ended".to_string(), serde_json::json!({"error": message})));
+                    let _ = sender_on_end.try_send((
+                        "follow_ended".to_string(),
+                        serde_json::json!({"error": message}),
+                    ));
                 }));
             } else {
                 follow_retry_at = None;
@@ -144,7 +154,7 @@ fn event_loop(
         }
 
         // Drain events from the daemon-owned durable follow stream.
-        dirty |= drain_follow_events(&mut app, runtime, &mut follow_rx);
+        dirty |= drain_follow_events(&mut app, runtime, tokio, &mut follow_rx, &mut follow_cursor);
 
         while let Ok(result) = command_expansion_rx.try_recv() {
             app.finish_command_expansion(runtime, tokio, result);
@@ -184,7 +194,15 @@ fn event_loop(
         dirty |= app.update_voice_playback(tokio);
 
         while let Ok(request) = terminal_command_rx.try_recv() {
-            match run_terminal_command(terminal, runtime, &mut app, &mut follow_rx, &request)? {
+            match run_terminal_command(
+                terminal,
+                runtime,
+                tokio,
+                &mut app,
+                &mut follow_rx,
+                &mut follow_cursor,
+                &request,
+            )? {
                 Ok(status) if status.success() => {
                     if request.refreshes_settings() {
                         match tokio.block_on(runtime.refresh()) {
@@ -242,18 +260,25 @@ fn event_loop(
 fn drain_follow_events(
     app: &mut App,
     runtime: &UiRuntime,
-    follow_rx: &mut tokio::sync::mpsc::UnboundedReceiver<(String, serde_json::Value)>,
+    tokio: &tokio::runtime::Handle,
+    follow_rx: &mut tokio::sync::mpsc::Receiver<(String, serde_json::Value)>,
+    cursor: &mut i64,
 ) -> bool {
     let mut changed = false;
     while let Ok((status, data)) = follow_rx.try_recv() {
         match status.as_str() {
             "replay_event" | "live_event" => {
                 if let Some(event) = followed_event(&data) {
-                    app.on_event(runtime, &event);
-                    changed = true;
+                    let matches_session = app.session_id.as_deref() == event.session_id.as_deref();
+                    if matches_session && follow_event_is_new(*cursor, &event) {
+                        app.on_event(runtime, &event);
+                        advance_follow_cursor(cursor, &status, &data);
+                        changed = true;
+                    }
                 }
             }
             "attached" => {
+                advance_follow_cursor(cursor, &status, &data);
                 let session_id = app.session_id.clone();
                 if let Some(session_id) = session_id.as_deref() {
                     app.set_session_running(session_id, data["running"].as_bool().unwrap_or(false));
@@ -282,6 +307,12 @@ fn drain_follow_events(
             }
             "gap" => {
                 app.reload_transcript(runtime);
+                if let Some(session_id) = app.session_id.as_deref()
+                    && let Ok(latest) = tokio
+                        .block_on(runtime.workspace_client().attach_session(session_id).cursor())
+                {
+                    *cursor = latest;
+                }
                 changed = true;
             }
             "follow_ended" => {
@@ -297,11 +328,28 @@ fn drain_follow_events(
     changed
 }
 
+fn advance_follow_cursor(cursor: &mut i64, status: &str, data: &serde_json::Value) {
+    let sequence = match status {
+        "attached" => data.get("cursor").and_then(serde_json::Value::as_i64),
+        "replay_event" | "live_event" => data.get("seq").and_then(serde_json::Value::as_i64),
+        _ => None,
+    };
+    if let Some(sequence) = sequence {
+        *cursor = (*cursor).max(sequence);
+    }
+}
+
+fn follow_event_is_new(cursor: i64, event: &neurust::bus::Event) -> bool {
+    event.seq.is_none_or(|sequence| sequence > cursor)
+}
+
 fn run_terminal_command(
     terminal: &mut Terminal<CrosstermBackend<Stdout>>,
     runtime: &UiRuntime,
+    tokio: &tokio::runtime::Handle,
     app: &mut App,
-    follow_rx: &mut tokio::sync::mpsc::UnboundedReceiver<(String, serde_json::Value)>,
+    follow_rx: &mut tokio::sync::mpsc::Receiver<(String, serde_json::Value)>,
+    follow_cursor: &mut i64,
     request: &TerminalCommandRequest,
 ) -> std::io::Result<Result<ExitStatus, String>> {
     let mut suspended = SuspendedTerminal::new(terminal, runtime.settings().mouse)?;
@@ -321,7 +369,7 @@ fn run_terminal_command(
                 match child.try_wait() {
                     Ok(Some(status)) => break Ok(status),
                     Ok(None) => {
-                        drain_follow_events(app, runtime, follow_rx);
+                        drain_follow_events(app, runtime, tokio, follow_rx, follow_cursor);
                         std::thread::sleep(TICK);
                     }
                     Err(error) => {
@@ -1715,6 +1763,26 @@ mod tests {
     #[test]
     fn malformed_followed_events_are_ignored() {
         assert!(followed_event(&serde_json::json!({"type": "session.text.delta"})).is_none());
+    }
+
+    #[test]
+    fn follow_cursor_never_moves_backwards_and_duplicate_events_are_rejected() {
+        let mut cursor = 7;
+        advance_follow_cursor(&mut cursor, "attached", &serde_json::json!({"cursor": 7}));
+        advance_follow_cursor(&mut cursor, "replay_event", &serde_json::json!({"seq": 9}));
+        advance_follow_cursor(&mut cursor, "live_event", &serde_json::json!({"seq": 8}));
+        assert_eq!(cursor, 9);
+
+        let duplicate = neurust::bus::Event {
+            id: "evt_old".into(),
+            created: 0,
+            kind: "session.text.delta".into(),
+            session_id: Some("ses_1".into()),
+            data: serde_json::Value::Null,
+            seq: Some(9),
+            durable: true,
+        };
+        assert!(!follow_event_is_new(cursor, &duplicate));
     }
 }
 
