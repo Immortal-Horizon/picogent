@@ -72,21 +72,23 @@ impl WorkspaceRpcClient {
         self.validate_response(response)
     }
 
-    /// Creates a session and returns the daemon's serialized session record.
-    ///
-    /// The record remains opaque so the client crate does not depend on
-    /// Neurust's storage model. Hosts may deserialize it into their own type.
+    /// Creates a session and returns stable, engine-independent metadata.
     pub async fn create_session(
         &self,
         mode: &str,
         options: protocol::CreateSessionRequest,
         client_config: Option<serde_json::Value>,
-    ) -> Result<serde_json::Value, RpcError> {
+    ) -> Result<protocol::SessionSummary, RpcError> {
         let data = serde_json::to_value(options).map_err(|error| RpcError::Rejected {
             status: "invalid_request".to_owned(),
             message: error.to_string(),
         })?;
-        self.call("session.create", Some(mode), None, None, data, client_config).await
+        let value =
+            self.call("session.create", Some(mode), None, None, data, client_config).await?;
+        serde_json::from_value(value).map_err(|error| RpcError::Rejected {
+            status: "invalid_response".to_owned(),
+            message: format!("daemon returned an invalid created session: {error}"),
+        })
     }
 
     /// Submits a prompt to an existing session.
@@ -111,16 +113,21 @@ impl WorkspaceRpcClient {
         limit: usize,
         offset: usize,
         client_config: Option<serde_json::Value>,
-    ) -> Result<serde_json::Value, RpcError> {
-        self.call(
-            "sessions.list",
-            Some(mode),
-            None,
-            Some(limit),
-            serde_json::json!({"offset": offset}),
-            client_config,
-        )
-        .await
+    ) -> Result<Vec<protocol::SessionSummary>, RpcError> {
+        let value = self
+            .call(
+                "sessions.list",
+                Some(mode),
+                None,
+                Some(limit),
+                serde_json::json!({"offset": offset}),
+                client_config,
+            )
+            .await?;
+        serde_json::from_value(value).map_err(|error| RpcError::Rejected {
+            status: "invalid_response".to_owned(),
+            message: format!("daemon returned an invalid session list: {error}"),
+        })
     }
 
     /// Calls a workspace-scoped operation for host-specific protocol extensions.

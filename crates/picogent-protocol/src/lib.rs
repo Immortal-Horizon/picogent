@@ -115,6 +115,30 @@ pub struct SessionSearchHit {
     pub excerpt: String,
 }
 
+/// Stable session metadata returned by list and create operations.
+///
+/// Daemons may include additional runtime/storage fields in v1 responses;
+/// clients intentionally ignore those fields so this DTO does not depend on
+/// Neurust's persistence model.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+pub struct SessionSummary {
+    pub id: String,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub agent_id: Option<String>,
+    #[serde(default)]
+    pub model_ref: Option<String>,
+    #[serde(default)]
+    pub permission_mode: String,
+    #[serde(default)]
+    pub pinned: bool,
+    #[serde(default)]
+    pub created_at: i64,
+    #[serde(default)]
+    pub updated_at: i64,
+}
+
 /// Bounded process result for a client-requested check operation.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct CheckOutput {
@@ -407,6 +431,25 @@ mod tests {
         };
         let search_json = serde_json::to_value(&search_hit).unwrap();
         assert_eq!(serde_json::from_value::<SessionSearchHit>(search_json).unwrap(), search_hit);
+
+        let session: SessionSummary = serde_json::from_value(serde_json::json!({
+            "id": "ses_123",
+            "title": "review",
+            "agent_id": "build",
+            "model_ref": "provider/model",
+            "permission_mode": "ask",
+            "pinned": true,
+            "created_at": 10,
+            "updated_at": 20,
+            "project_id": "project-1",
+            "tokens": {"input": 2, "output": 3},
+            "cost": 0.01
+        }))
+        .expect("session summary ignores storage-specific fields");
+        assert_eq!(session.id, "ses_123");
+        assert_eq!(session.title.as_deref(), Some("review"));
+        assert_eq!(session.permission_mode, "ask");
+        assert!(session.pinned);
 
         let check = CheckOutput {
             exit_code: Some(0),

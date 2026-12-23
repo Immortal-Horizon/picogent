@@ -28,8 +28,7 @@ async fn inspect(workspace: String, user_socket: String) -> Result<(), Box<dyn s
     let ipc = Arc::new(IpcClient::new(user_socket, None, DaemonEndpointPolicy::PerUser));
     let client = WorkspaceRpcClient::new(workspace, ipc);
     let session = client.create_session("interactive", Default::default(), None).await?;
-    let session_id = session["id"].as_str().ok_or("daemon omitted session ID")?;
-    let attached = client.attach_session("interactive", session_id);
+    let attached = client.attach_session("interactive", &session.id);
     let _ = attached;
     Ok(())
 }
