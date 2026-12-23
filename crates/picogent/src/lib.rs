@@ -130,7 +130,8 @@ pub fn dispatch(args: Cli) -> Result<(), String> {
         }
         Some(cli::Commands::Acp {}) => {
             let policy = tokio.block_on(daemon::ensure_running_endpoint_policy())?;
-            return tokio.block_on(picogent_acp::serve_with_endpoint_policy(policy));
+            return tokio
+                .block_on(picogent_acp::serve_with_ipc(std::sync::Arc::new(daemon_ipc(policy))));
         }
         Some(cli::Commands::DaemonStart {}) => return tokio.block_on(daemon::start()),
         Some(cli::Commands::DaemonStop {}) => return tokio.block_on(daemon::stop()),

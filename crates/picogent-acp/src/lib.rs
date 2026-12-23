@@ -16,7 +16,7 @@ use agent_client_protocol::v1::schema::{
 };
 use agent_client_protocol::{Agent, Client, Error, Stdio, schema::ProtocolVersion};
 use base64::Engine as _;
-use picogent_client::{ClientMode, DaemonEndpointPolicy, WorkspaceClient, daemon};
+use picogent_client::{ClientMode, DaemonEndpointPolicy, IpcClient, WorkspaceClient, daemon};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -44,6 +44,11 @@ pub async fn serve() -> Result<(), String> {
 pub async fn serve_with_endpoint_policy(
     endpoint_policy: DaemonEndpointPolicy,
 ) -> Result<(), String> {
+    serve_with_ipc(Arc::new(current_ipc_client(endpoint_policy))).await
+}
+
+/// Serve ACP using a daemon connection selected and pinned by the host.
+pub async fn serve_with_ipc(ipc: Arc<IpcClient>) -> Result<(), String> {
     let sessions: Sessions = Arc::default();
     let supports_question_forms = Arc::new(AtomicBool::new(false));
     Agent
@@ -76,6 +81,7 @@ pub async fn serve_with_endpoint_policy(
         .on_receive_request(
             {
                 let sessions = sessions.clone();
+                let ipc = Arc::clone(&ipc);
                 async move |request: ListSessionsRequest, responder, _connection| {
                     let offset = match parse_session_list_cursor(request.cursor.as_deref()) {
                         Ok(offset) => offset,
@@ -98,8 +104,7 @@ pub async fn serve_with_endpoint_policy(
                             );
                         }
                     };
-                    let client = WorkspaceClient::new(workspace.clone())
-                        .with_endpoint_policy(endpoint_policy);
+                    let client = WorkspaceClient::with_ipc(workspace.clone(), Arc::clone(&ipc));
                     match client.sessions_page(SESSION_LIST_PAGE_SIZE + 1, offset).await {
                         Ok(mut rows) => {
                             let has_more = rows.len() > SESSION_LIST_PAGE_SIZE;
@@ -241,6 +246,7 @@ pub async fn serve_with_endpoint_policy(
         .on_receive_request(
             {
                 let sessions = sessions.clone();
+                let ipc = Arc::clone(&ipc);
                 async move |request: NewSessionRequest, responder, _connection| {
                     if !request.additional_directories.is_empty()
                         || !request.mcp_servers.is_empty()
@@ -254,8 +260,7 @@ pub async fn serve_with_endpoint_policy(
                         Ok(path) => path,
                         Err(error) => return responder.respond_with_error(Error::invalid_params().data(error)),
                     };
-                    let client = WorkspaceClient::new(workspace.clone())
-                        .with_endpoint_policy(endpoint_policy);
+                    let client = WorkspaceClient::with_ipc(workspace.clone(), Arc::clone(&ipc));
                     if let Err(error) = client.reload().await {
                         return responder.respond_with_error(Error::internal_error().data(error));
                     }
@@ -286,6 +291,7 @@ pub async fn serve_with_endpoint_policy(
         .on_receive_request(
             {
                 let sessions = sessions.clone();
+                let ipc = Arc::clone(&ipc);
                 async move |request: LoadSessionRequest, responder, connection: ConnectionTo<Client>| {
                     if !request.additional_directories.is_empty()
                         || !request.mcp_servers.is_empty()
@@ -299,8 +305,8 @@ pub async fn serve_with_endpoint_policy(
                         Ok(path) => path,
                         Err(error) => return responder.respond_with_error(Error::invalid_params().data(error)),
                     };
-                    let workspace_client = WorkspaceClient::new(workspace.clone())
-                        .with_endpoint_policy(endpoint_policy);
+                    let workspace_client =
+                        WorkspaceClient::with_ipc(workspace.clone(), Arc::clone(&ipc));
                     if let Err(error) = workspace_client.reload().await {
                         return responder.respond_with_error(Error::internal_error().data(error));
                     }
@@ -354,6 +360,7 @@ pub async fn serve_with_endpoint_policy(
         .on_receive_request(
             {
                 let sessions = sessions.clone();
+                let ipc = Arc::clone(&ipc);
                 async move |request: ResumeSessionRequest, responder, _connection| {
                     if !request.additional_directories.is_empty()
                         || !request.mcp_servers.is_empty()
@@ -371,8 +378,8 @@ pub async fn serve_with_endpoint_policy(
                             );
                         }
                     };
-                    let workspace_client = WorkspaceClient::new(workspace.clone())
-                        .with_endpoint_policy(endpoint_policy);
+                    let workspace_client =
+                        WorkspaceClient::with_ipc(workspace.clone(), Arc::clone(&ipc));
                     if let Err(error) = workspace_client.reload().await {
                         return responder.respond_with_error(Error::internal_error().data(error));
                     }
@@ -599,6 +606,30 @@ fn acp_mode_state(mode: &str) -> SessionModeState {
 
 fn negotiate_protocol_version(requested: ProtocolVersion) -> ProtocolVersion {
     if requested == ProtocolVersion::V1 { requested } else { ProtocolVersion::V1 }
+}
+
+fn current_ipc_client(policy: DaemonEndpointPolicy) -> IpcClient {
+    #[cfg(unix)]
+    {
+        IpcClient::new(
+            picogent_client::paths::state_dir().join("runtime").join("daemon.sock"),
+            Some(picogent_client::paths::system_socket_path()),
+            policy,
+        )
+    }
+    #[cfg(windows)]
+    {
+        use std::hash::{Hash, Hasher};
+
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        picogent_client::paths::state_dir().hash(&mut hasher);
+        let pipe = format!(r"\\.\pipe\picogent-{:016x}", hasher.finish());
+        IpcClient::new(pipe, None, policy)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        IpcClient::new("daemon.sock", None, DaemonEndpointPolicy::PerUser)
+    }
 }
 
 fn canonical_workspace(path: &Path) -> Result<PathBuf, String> {
