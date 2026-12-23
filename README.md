@@ -442,8 +442,11 @@ operation dispatch, and streaming handlers live under `daemon/rpc/`. The RPC
 root handles framing and connection-level validation; session dispatch and the
 `session.run`/`session.follow` streams live in `daemon/rpc/session.rs`, workspace
 and project operations live in `daemon/rpc/workspace.rs`, and health, scheduler
-control, and credential operations live in `daemon/rpc/control.rs`. Socket
-ownership and OS peer authentication remain in `daemon.rs`. The legacy client
+control, and credential operations live in `daemon/rpc/control.rs`. Listener
+startup, endpoint and lock ownership, peer admission, and coordinated process
+shutdown live in `daemon/supervisor.rs`; connection-level peer verification
+remains in `daemon.rs`. The per-user keyring helper service and its wire client
+live in `credential_broker.rs`. The legacy client
 compatibility API is isolated behind the opt-in `engine-compat` feature; the
 default `picogent-client` build now depends only on the protocol crate and its
 transport dependencies. The ACP crate uses typed client APIs by default, and
