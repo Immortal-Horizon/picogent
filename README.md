@@ -363,11 +363,12 @@ revocation cannot remove the host midway through a reload. The runtime also
 owns extension-hook observers and stale MCP cleanup tasks in a bounded `JoinSet`;
 shutdown stops the observer, drains those tasks, then closes the session manager
 and sandbox services. A runtime that has entered shutdown rejects later reloads.
-RPC framing and operation dispatch live under `daemon/rpc/`; workspace model,
-agent, MCP, LSP, and prompt-layer operations are grouped in
-`daemon/workspace_operations.rs` instead of the daemon entry module. Engines
-still run as Tokio tasks in the daemon; worker processes and platform sandbox
-backends remain the OS isolation boundary.
+RPC framing and operation dispatch live under `daemon/rpc/`; session admission,
+interaction, inspection, and mutation operations are grouped in
+`daemon/session_operations.rs`. Workspace model, agent, MCP, LSP, and
+prompt-layer operations are grouped in `daemon/workspace_operations.rs` instead
+of the daemon entry module. Engines still run as Tokio tasks in the daemon;
+worker processes and platform sandbox backends remain the OS isolation boundary.
 
 Each user host runs its own durable scheduler component. It records deterministic
 occurrences and advances schedule cursors transactionally, then claims queued
