@@ -135,8 +135,28 @@ impl WorkspaceRpcClient {
             client_config,
         );
         let mut last_error = None;
+        let mut started_seen = false;
+        let mut last_event_sequence = None;
         for attempt in 0..3 {
-            match self.ipc.stream_request(&request, &mut on_response).await {
+            let mut filtered_response = |response: &protocol::Response| {
+                match response.status.as_str() {
+                    "started" if started_seen => return true,
+                    "started" => started_seen = true,
+                    "event" => {
+                        if let Some(sequence) =
+                            response.data.get("seq").and_then(serde_json::Value::as_i64)
+                        {
+                            if last_event_sequence.is_some_and(|last| sequence <= last) {
+                                return true;
+                            }
+                            last_event_sequence = Some(sequence);
+                        }
+                    }
+                    _ => {}
+                }
+                on_response(response)
+            };
+            match self.ipc.stream_request(&request, &mut filtered_response).await {
                 Ok(()) => return Ok(()),
                 Err(error @ (IpcError::Unavailable(_) | IpcError::Transport(_))) => {
                     last_error = Some(error);
@@ -544,6 +564,30 @@ mod interaction_tests {
             let (mut first_stream, _) = listener.accept().await.unwrap();
             let first = protocol::read_request(&mut first_stream).await.unwrap();
             assert_eq!(first.operation, "session.run");
+            protocol::write_response(
+                &mut first_stream,
+                &protocol::Response {
+                    protocol: protocol::PROTOCOL_VERSION,
+                    status: "started".to_owned(),
+                    version: "test".to_owned(),
+                    pid: 1,
+                    data: serde_json::json!({"session_id": "ses_stable"}),
+                },
+            )
+            .await
+            .unwrap();
+            protocol::write_response(
+                &mut first_stream,
+                &protocol::Response {
+                    protocol: protocol::PROTOCOL_VERSION,
+                    status: "event".to_owned(),
+                    version: "test".to_owned(),
+                    pid: 1,
+                    data: serde_json::json!({"seq": 1, "type": "text.delta"}),
+                },
+            )
+            .await
+            .unwrap();
             drop(first_stream);
 
             let (mut second, _) = listener.accept().await.unwrap();
@@ -552,18 +596,25 @@ mod interaction_tests {
             assert_eq!(retry.data["submission_id"], "sub_stable");
             assert_eq!(retry.data["new_session_id"], "ses_stable");
             assert_eq!(retry.client_config.unwrap()["marker"], "same-snapshot");
-            protocol::write_response(
-                &mut second,
-                &protocol::Response {
-                    protocol: protocol::PROTOCOL_VERSION,
-                    status: "finished".to_owned(),
-                    version: "test".to_owned(),
-                    pid: 1,
-                    data: serde_json::json!({"session_id": "ses_stable"}),
-                },
-            )
-            .await
-            .unwrap();
+            for (status, data) in [
+                ("started", serde_json::json!({"session_id": "ses_stable"})),
+                ("event", serde_json::json!({"seq": 1, "type": "text.delta"})),
+                ("event", serde_json::json!({"seq": 2, "type": "text.delta"})),
+                ("finished", serde_json::json!({"session_id": "ses_stable"})),
+            ] {
+                protocol::write_response(
+                    &mut second,
+                    &protocol::Response {
+                        protocol: protocol::PROTOCOL_VERSION,
+                        status: status.to_owned(),
+                        version: "test".to_owned(),
+                        pid: 1,
+                        data,
+                    },
+                )
+                .await
+                .unwrap();
+            }
         });
 
         let client = WorkspaceRpcClient::new(
@@ -586,13 +637,21 @@ mod interaction_tests {
                 &run,
                 Some(serde_json::json!({"marker": "same-snapshot"})),
                 |response| {
-                    responses.push(response.status.clone());
-                    false
+                    responses.push((response.status.clone(), response.data["seq"].as_i64()));
+                    response.status != "finished"
                 },
             )
             .await
             .unwrap();
-        assert_eq!(responses, vec!["finished"]);
+        assert_eq!(
+            responses,
+            vec![
+                ("started".to_owned(), None),
+                ("event".to_owned(), Some(1)),
+                ("event".to_owned(), Some(2)),
+                ("finished".to_owned(), None)
+            ]
+        );
         server.await.unwrap();
     }
 }
