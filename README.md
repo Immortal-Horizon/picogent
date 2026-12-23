@@ -1107,9 +1107,10 @@ reads, permission-mode changes, rename, interruption, close, delete, and
 durable event following; they accept host-provided config snapshots and do not
 launch the daemon. The executable and frontends still use compatibility operations
 that construct snapshots from local configuration. Headless
-`run` and `review` prepare and stream submissions through `WorkspaceClient`;
-the executable owns presentation and keeps daemon startup separate from the
-generic SDK. The daemon handles the
+`run` and `review` prepare and stream submissions through a `WorkspaceClient`
+that receives the executable's selected IPC connection. TUI, ACP, and the
+workspace CLI use the same host-injection boundary; the executable owns daemon
+startup and presentation. The daemon handles the
 same request through `RunService`, which also serves interactive and scheduled
 execution. Remaining engine-compat operations are being migrated incrementally.
 

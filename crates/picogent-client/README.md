@@ -131,8 +131,12 @@ transport failures, malformed frames, and protocol mismatches as distinct
 `IpcError` variants, so callers can retry transport failures without treating
 authorization or protocol errors as daemon absence.
 
-`UiRuntime::new` connects using automatic endpoint discovery but does not start
-the daemon. The Picogent executable owns startup and passes the selected policy
-to `UiRuntime::with_endpoint_policy`; embedding applications can use the client
-without implementing Picogent's daemon command or unexpectedly starting a
-background process.
+The Picogent executable owns daemon startup and endpoint discovery. Its TUI,
+ACP, workspace CLI operations, and headless run paths pass one host-selected
+`Arc<IpcClient>` into their workspace handles, keeping reconnects and session
+operations pinned to that selection. Embedding applications can use
+`WorkspaceClient::with_ipc` or the engine-independent RPC handles without
+implementing Picogent's daemon command or unexpectedly starting a background
+process. `WorkspaceClient::new` and `UiRuntime::with_endpoint_policy` remain
+compatibility adapters for existing consumers and will be retired after those
+consumers migrate.
