@@ -22,6 +22,8 @@ pub use client::{
 mod ipc;
 pub use ipc::{IpcClient, IpcError};
 pub use protocol::DaemonEndpointPolicy;
+mod workspace_rpc;
+pub use workspace_rpc::{RpcError, SessionRpcClient, WorkspaceRpcClient};
 mod scheduler;
 #[cfg(feature = "engine-compat")]
 pub use neurust::session::PromptInput;

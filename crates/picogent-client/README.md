@@ -14,16 +14,37 @@ use the standalone client with:
 picogent-client = { version = "2" }
 ```
 
-It can use `IpcClient` and `picogent_client::protocol` directly. Existing typed
-workspace/session helpers and legacy exports still require the temporary
-compatibility feature:
+It can use `IpcClient`, the engine-independent `WorkspaceRpcClient` and
+`SessionRpcClient`, and `picogent_client::protocol` directly. The RPC handles
+take a host-configured `Arc<IpcClient>` and caller-supplied validated config
+snapshots; they do not locate local config files or start the daemon. For
+example:
+
+```rust
+use std::sync::Arc;
+use picogent_client::{DaemonEndpointPolicy, IpcClient, WorkspaceRpcClient};
+
+async fn inspect(workspace: String, user_socket: String) -> Result<(), Box<dyn std::error::Error>> {
+    let ipc = Arc::new(IpcClient::new(user_socket, None, DaemonEndpointPolicy::PerUser));
+    let client = WorkspaceRpcClient::new(workspace, ipc);
+    let session = client.create_session("interactive", Default::default(), None).await?;
+    let session_id = session["id"].as_str().ok_or("daemon omitted session ID")?;
+    let attached = client.attach_session("interactive", session_id);
+    let _ = attached;
+    Ok(())
+}
+```
+
+Existing richer workspace/session helpers and legacy exports still require the
+temporary compatibility feature:
 
 ```toml
 picogent-client = { version = "2", features = ["engine-compat"] }
 ```
 
-Typed engine-independent operations will replace that feature over subsequent
-client migration slices.
+The compatibility layer will be migrated operation by operation; it remains
+available while frontends need engine-backed config construction and Neurust
+storage types.
 
 ```rust
 use picogent_client::{ClientMode, PromptInput, WorkspaceClient};
