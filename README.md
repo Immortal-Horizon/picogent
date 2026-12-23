@@ -374,6 +374,8 @@ interactive prompt RPC, and scheduled runs share `RunService` for session
 resolution, prompt admission, policy installation, interruption, and durable
 terminal-event reconciliation. Live broadcasts keep output responsive; the
 event log is checked so a dropped terminal broadcast does not strand a run.
+The daemon supervisor restarts a scheduler that panics or exits unexpectedly
+with bounded backoff, and cancels and reaps its child on coordinated shutdown.
 The daemon's `session.run` handler enters this service directly; it does not
 invoke the CLI command implementation. The CLI keeps recovery notices and
 terminal rendering in its frontend layer. If a scheduled prompt was durably

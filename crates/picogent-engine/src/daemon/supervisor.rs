@@ -7,6 +7,8 @@ use tokio::task::{JoinError, JoinSet};
 
 const CONNECTION_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 const SCHEDULER_DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
+const SCHEDULER_RESTART_INITIAL_DELAY: Duration = Duration::from_millis(250);
+const SCHEDULER_RESTART_MAX_DELAY: Duration = Duration::from_secs(10);
 const MAX_CONNECTION_TASKS: usize = 256;
 
 pub(super) struct DaemonSupervisor {
@@ -48,11 +50,58 @@ impl DaemonSupervisor {
         self.connections.spawn(task);
     }
 
-    pub(super) fn spawn_scheduler<F>(&mut self, task: F)
+    pub(super) fn spawn_scheduler<F, Fut>(&mut self, factory: F)
     where
-        F: Future<Output = ()> + Send + 'static,
+        F: Fn(watch::Receiver<bool>) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
     {
-        self.schedulers.spawn(task);
+        let mut shutdown = self.subscribe();
+        self.schedulers.spawn(async move {
+            let mut restart_delay = SCHEDULER_RESTART_INITIAL_DELAY;
+            loop {
+                if *shutdown.borrow() {
+                    return;
+                }
+
+                let mut task = tokio::spawn(factory(shutdown.clone()));
+                tokio::select! {
+                    result = &mut task => match result {
+                        Ok(()) => tracing::warn!(
+                            target: "picogent::scheduler",
+                            "scheduler task exited unexpectedly; restarting it"
+                        ),
+                        Err(error) => tracing::error!(
+                            target: "picogent::scheduler",
+                            %error,
+                            "scheduler task failed; restarting it"
+                        ),
+                    },
+                    changed = shutdown.changed() => {
+                        if changed.is_err() || *shutdown.borrow() {
+                            // Keep child ownership explicit. Aborting and awaiting
+                            // the worker prevents shutdown from detaching a scheduler.
+                            // The task has already received the same shutdown signal.
+                            task.abort();
+                            let _ = task.await;
+                            return;
+                        }
+                    }
+                }
+
+                if *shutdown.borrow() {
+                    return;
+                }
+                tokio::select! {
+                    _ = tokio::time::sleep(restart_delay) => {}
+                    changed = shutdown.changed() => {
+                        if changed.is_err() || *shutdown.borrow() {
+                            return;
+                        }
+                    }
+                }
+                restart_delay = restart_delay.saturating_mul(2).min(SCHEDULER_RESTART_MAX_DELAY);
+            }
+        });
     }
 
     pub(super) async fn wait_for_completion(&mut self) {
@@ -145,4 +194,38 @@ async fn supervisor_bounds_slow_connection_tasks() {
     }
 
     assert_eq!(supervisor.connections.len(), MAX_CONNECTION_TASKS);
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn supervisor_restarts_a_panicked_scheduler_and_stops_it_on_shutdown() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let (mut supervisor, _receiver) = DaemonSupervisor::new();
+    let starts = Arc::new(AtomicUsize::new(0));
+    let observed_starts = Arc::clone(&starts);
+    supervisor.spawn_scheduler(move |mut shutdown| {
+        let attempt = observed_starts.fetch_add(1, Ordering::AcqRel);
+        async move {
+            if attempt == 0 {
+                panic!("exercise scheduler restart");
+            }
+            let _ = shutdown.changed().await;
+        }
+    });
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while starts.load(Ordering::Acquire) < 2 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("scheduler restarted after a panic");
+
+    supervisor.request_shutdown();
+    tokio::time::timeout(Duration::from_secs(1), supervisor.drain())
+        .await
+        .expect("scheduler supervisor stopped within the deadline");
+    assert!(supervisor.schedulers.is_empty());
 }

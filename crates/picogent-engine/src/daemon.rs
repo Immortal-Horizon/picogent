@@ -586,9 +586,10 @@ pub async fn serve_owned(exit_on_stdin_close: bool) -> Result<(), String> {
     let (mut supervisor, mut stopped) = DaemonSupervisor::new();
     let global_slots =
         Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_TASK_RUNS_PER_USER_DAEMON));
-    let scheduler_shutdown = supervisor.subscribe();
-    supervisor
-        .spawn_scheduler(Scheduler::new(Arc::clone(&state), global_slots).run(scheduler_shutdown));
+    let scheduler_state = Arc::clone(&state);
+    supervisor.spawn_scheduler(move |shutdown| {
+        Scheduler::new(Arc::clone(&scheduler_state), Arc::clone(&global_slots)).run(shutdown)
+    });
     if exit_on_stdin_close {
         watch_owner_pipe(supervisor.shutdown_sender())?;
     }
@@ -736,10 +737,9 @@ pub async fn serve_system() -> Result<(), String> {
             if let Err(error) = crate::container_sandbox::recover_orphaned_containers(&home).await {
                 tracing::warn!(target: "picogent::sandbox", uid, %error, "container recovery failed for user");
             }
-            let scheduler_shutdown = supervisor.subscribe();
-            supervisor.spawn_scheduler(
-                Scheduler::new(state, Arc::clone(&global_slots)).run(scheduler_shutdown),
-            );
+            supervisor.spawn_scheduler(move |shutdown| {
+                Scheduler::new(Arc::clone(&state), Arc::clone(&global_slots)).run(shutdown)
+            });
         }
     }
     let mut terminate =
@@ -796,11 +796,14 @@ pub async fn serve_system() -> Result<(), String> {
                     if let Err(error) = crate::container_sandbox::recover_orphaned_containers(&home).await {
                         tracing::warn!(target: "picogent::sandbox", uid, %error, "container recovery failed for user");
                     }
-                    let scheduler_shutdown = supervisor.subscribe();
-                    supervisor.spawn_scheduler(
-                        Scheduler::new(state.clone(), Arc::clone(&global_slots))
-                            .run(scheduler_shutdown),
-                    );
+                    supervisor.spawn_scheduler({
+                        let state = Arc::clone(&state);
+                        let global_slots = Arc::clone(&global_slots);
+                        move |shutdown| {
+                            Scheduler::new(Arc::clone(&state), Arc::clone(&global_slots))
+                                .run(shutdown)
+                        }
+                    });
                 }
                 let shutdown_for_client = supervisor.shutdown_sender();
                 let can_shutdown = uid == service_uid || uid == 0;
@@ -6149,9 +6152,10 @@ pub async fn serve_owned(exit_on_stdin_close: bool) -> Result<(), String> {
     let (mut supervisor, mut stopped) = DaemonSupervisor::new();
     let global_slots =
         Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_TASK_RUNS_PER_USER_DAEMON));
-    let scheduler_shutdown = supervisor.subscribe();
-    supervisor
-        .spawn_scheduler(Scheduler::new(Arc::clone(&state), global_slots).run(scheduler_shutdown));
+    let scheduler_state = Arc::clone(&state);
+    supervisor.spawn_scheduler(move |shutdown| {
+        Scheduler::new(Arc::clone(&scheduler_state), Arc::clone(&global_slots)).run(shutdown)
+    });
     if exit_on_stdin_close {
         watch_owner_pipe(supervisor.shutdown_sender())?;
     }
