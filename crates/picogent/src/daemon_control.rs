@@ -102,6 +102,9 @@ fn start_per_user_daemon() -> Result<(), String> {
     let mut command = Command::new(executable);
     command.arg("__daemon").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
 
+    #[cfg(windows)]
+    let inherited_handles = prevent_inheriting_standard_handles()?;
+
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -125,10 +128,72 @@ fn start_per_user_daemon() -> Result<(), String> {
         );
     }
 
-    command
-        .spawn()
-        .map(|_child| ())
-        .map_err(|error| format!("cannot start picogent daemon: {error}"))
+    let child = command.spawn().map_err(|error| format!("cannot start picogent daemon: {error}"));
+    #[cfg(windows)]
+    drop(inherited_handles);
+    child.map(|_child| ())
+}
+
+#[cfg(windows)]
+struct StandardHandleInheritance(Vec<(windows_sys::Win32::Foundation::HANDLE, u32)>);
+
+#[cfg(windows)]
+#[allow(unsafe_code)]
+impl Drop for StandardHandleInheritance {
+    fn drop(&mut self) {
+        use windows_sys::Win32::Foundation::{HANDLE_FLAG_INHERIT, SetHandleInformation};
+
+        for &(handle, flags) in &self.0 {
+            // SAFETY: each handle was returned by GetStdHandle and its original
+            // inheritance flags were recorded before the guard was created.
+            unsafe {
+                SetHandleInformation(handle, HANDLE_FLAG_INHERIT, flags & HANDLE_FLAG_INHERIT);
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn prevent_inheriting_standard_handles() -> Result<StandardHandleInheritance, String> {
+    use windows_sys::Win32::Foundation::{
+        GetHandleInformation, HANDLE_FLAG_INHERIT, SetHandleInformation,
+    };
+    use windows_sys::Win32::System::Console::{
+        GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
+    };
+
+    let mut changed = StandardHandleInheritance(Vec::new());
+    for standard in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+        // SAFETY: GetStdHandle accepts these documented standard-handle IDs.
+        let handle = unsafe { GetStdHandle(standard) };
+        if handle.is_null() || handle as isize == -1 {
+            continue;
+        }
+
+        let mut flags = 0;
+        // SAFETY: `handle` is a non-null standard handle and `flags` is writable.
+        if unsafe { GetHandleInformation(handle, &mut flags) } == 0 {
+            return Err(format!(
+                "cannot inspect a standard handle before daemon startup: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        if flags & HANDLE_FLAG_INHERIT == 0 {
+            continue;
+        }
+
+        // SAFETY: this only changes the inheritance bit on the current process's
+        // standard handle. The guard restores its original bit after spawn.
+        if unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0) } == 0 {
+            return Err(format!(
+                "cannot prevent a standard handle from reaching the daemon: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        changed.0.push((handle, flags));
+    }
+    Ok(changed)
 }
 
 fn print_capability_notice(response: &picogent_client::protocol::Response) {
