@@ -35,8 +35,7 @@ pub use scheduler::{
 #[cfg(feature = "engine-compat")]
 pub mod daemon {
     pub use picogent_engine::daemon::{
-        AgentSummary, CheckOutput, CreateSessionRequest, DelegationStatus, DelegationSummary,
-        InteractionAnswer, SessionSearchHit, ShellChunk, answer_interaction, checkpoint_apply,
+        DelegationStatus, DelegationSummary, answer_interaction, checkpoint_apply,
         checkpoint_create, checkpoint_list, close_session, configured_agents, create_session,
         expand_command, expand_command_with_id, follow, interrupt_session, mutate_session,
         project_manifest, prompt_session, provider_secrets_set, reply_permission,
@@ -55,6 +54,10 @@ pub mod daemon {
         workspace_mcp_reconnect, workspace_mcp_remove, workspace_mcp_set_enabled,
         workspace_mcp_status, workspace_mcp_status_for_session, workspace_mcp_tool_egress_set,
         workspace_prompt_layers, workspace_provider_health, workspace_reload,
+    };
+    pub use picogent_protocol::{
+        AgentSummary, CheckOutput, CreateSessionRequest, InteractionAnswer, SessionSearchHit,
+        ShellChunk,
     };
 
     #[cfg(any(unix, windows))]

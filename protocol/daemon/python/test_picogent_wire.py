@@ -21,6 +21,16 @@ class WireContractTests(unittest.TestCase):
         self.assertEqual(request_fixture["operation"], "health")
         self.assertEqual(response_fixture["status"], "ok")
 
+    def test_session_list_fixture_uses_stable_summary_fields(self):
+        response = self.fixture("session-list-response.json")
+        self.assertEqual(response["protocol"], 1)
+        self.assertEqual(response["status"], "ok")
+        session = response["data"][0]
+        self.assertEqual(session["id"], "ses_123")
+        self.assertEqual(session["permission_mode"], "ask")
+        self.assertIn("agent_id", session)
+        self.assertIn("model_ref", session)
+
     def test_client_writes_request_and_reads_response(self):
         client, server = socket.socketpair()
         response = self.fixture("health-response.json")

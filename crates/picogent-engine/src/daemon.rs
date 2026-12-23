@@ -5,7 +5,7 @@
 
 pub use picogent_protocol::{
     AgentSummary, CheckOutput, CreateSessionRequest, DaemonEndpointPolicy, InteractionAnswer,
-    RunRequest, SessionPromptRequest, SessionSearchHit,
+    RunRequest, SessionPromptRequest, SessionSearchHit, ShellChunk,
 };
 use picogent_protocol::{ClientWorkspaceConfig, Request, Response};
 use serde::{Deserialize, Serialize};
@@ -51,14 +51,6 @@ struct StoredWorkspaceConfig {
     version: u8,
     workspace: PathBuf,
     snapshot: crate::config_model::ConfigSnapshot,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct ShellChunk {
-    pub text: String,
-    pub cursor: u64,
-    pub remaining: u64,
-    pub outcome: neurust::shell::Outcome,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]

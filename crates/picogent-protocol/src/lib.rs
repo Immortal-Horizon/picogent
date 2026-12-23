@@ -451,6 +451,15 @@ mod tests {
         assert_eq!(session.permission_mode, "ask");
         assert!(session.pinned);
 
+        let fixture_response: Response = serde_json::from_str(include_str!(
+            "../../../protocol/daemon/fixtures/v1/session-list-response.json"
+        ))
+        .unwrap();
+        let fixture: Vec<SessionSummary> =
+            serde_json::from_value(fixture_response.data).expect("fixture session array");
+        assert_eq!(fixture.len(), 1);
+        assert_eq!(fixture[0].id, "ses_123");
+
         let check = CheckOutput {
             exit_code: Some(0),
             timed_out: false,

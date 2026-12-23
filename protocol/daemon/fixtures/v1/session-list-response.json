@@ -1,0 +1,21 @@
+{
+  "protocol": 1,
+  "status": "ok",
+  "version": "2.0.0",
+  "pid": 1234,
+  "data": [
+    {
+      "id": "ses_123",
+      "title": "Architecture review",
+      "agent_id": "build",
+      "model_ref": "provider/model",
+      "permission_mode": "ask",
+      "pinned": false,
+      "created_at": 1735689600000,
+      "updated_at": 1735689660000,
+      "project_id": "project-1",
+      "tokens": {"input": 120, "output": 240},
+      "cost": 0.0024
+    }
+  ]
+}
