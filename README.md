@@ -367,8 +367,10 @@ RPC framing and operation dispatch live under `daemon/rpc/`; session admission,
 interaction, inspection, and mutation operations are grouped in
 `daemon/session_operations.rs`. Workspace model, agent, MCP, LSP, and
 prompt-layer operations are grouped in `daemon/workspace_operations.rs` instead
-of the daemon entry module. Engines still run as Tokio tasks in the daemon;
-worker processes and platform sandbox backends remain the OS isolation boundary.
+of the daemon entry module. Snapshot activation, workspace edits, and credential
+backend operations live in `daemon/config_operations.rs`. Engines still run as
+Tokio tasks in the daemon; worker processes and platform sandbox backends remain
+the OS isolation boundary.
 
 Each user host runs its own durable scheduler component. It records deterministic
 occurrences and advances schedule cursors transactionally, then claims queued
