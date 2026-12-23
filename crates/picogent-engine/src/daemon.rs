@@ -10,12 +10,11 @@ pub use picogent_protocol::{
 use picogent_protocol::{ClientWorkspaceConfig, Request, Response};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
+#[cfg(any(unix, test))]
 use std::sync::Arc;
 
-mod supervisor;
-#[cfg(windows)]
-use supervisor::DaemonSupervisor;
 mod execution;
+mod supervisor;
 #[cfg(test)]
 use execution::{
     execute_claimed_task, recovered_task_outcome, shutdown_task_outcome, task_terminal_result,
@@ -24,10 +23,9 @@ mod scheduler;
 #[cfg(test)]
 use scheduler::task_occurrence_id;
 use scheduler::{
-    MAX_CONCURRENT_TASK_RUNS_PER_USER_DAEMON, Scheduler, TASK_RUN_HEARTBEAT_SECONDS,
-    TASK_RUN_LEASE_SECONDS, TaskSnapshot, load_live_task_instructions, same_task_configuration,
-    stored_task_from_json, task_definitions, task_run_status_rows, task_snapshot_from_generation,
-    task_status_rows,
+    TASK_RUN_HEARTBEAT_SECONDS, TASK_RUN_LEASE_SECONDS, TaskSnapshot, load_live_task_instructions,
+    same_task_configuration, stored_task_from_json, task_definitions, task_run_status_rows,
+    task_snapshot_from_generation, task_status_rows,
 };
 mod workspace;
 #[cfg(test)]
@@ -468,8 +466,7 @@ pub async fn serve() -> Result<(), String> {
     serve_owned(false).await
 }
 
-#[cfg(unix)]
-/// Runs the per-user daemon listener on the current Unix platform.
+/// Runs the per-user daemon listener on the current platform.
 pub async fn serve_owned(exit_on_stdin_close: bool) -> Result<(), String> {
     supervisor::serve_owned(exit_on_stdin_close).await
 }
@@ -5002,12 +4999,12 @@ mod tests {
             .expect("system clock")
             .as_nanos();
         let name = format!(r"\\.\pipe\picogent-test-{}-{nonce}", std::process::id());
-        let server = create_user_pipe(&name, true).expect("restricted pipe");
+        let server = supervisor::create_user_pipe(&name, true).expect("restricted pipe");
         assert!(
-            create_user_pipe(&name, true).is_err(),
+            supervisor::create_user_pipe(&name, true).is_err(),
             "a second daemon cannot claim first-instance ownership"
         );
-        let _concurrent_instance = create_user_pipe(&name, false)
+        let _concurrent_instance = supervisor::create_user_pipe(&name, false)
             .expect("the owning daemon may create additional concurrent instances");
         let _client = ClientOptions::new().open(&name).expect("same-user pipe client");
         server.connect().await.expect("client connects");
@@ -5695,122 +5692,6 @@ fn pipe_name() -> String {
 #[cfg(windows)]
 fn windows_daemon_unavailable(error: &str) -> bool {
     error.starts_with("picogent daemon is unavailable at ")
-}
-
-#[cfg(windows)]
-pub async fn serve_owned(exit_on_stdin_close: bool) -> Result<(), String> {
-    let name = pipe_name();
-    let state = Arc::new(UserHost::new()?);
-    let mut server = create_user_pipe(&name, true)?;
-    tracing::info!(pipe = %name, "daemon listening");
-    let (mut supervisor, mut stopped) = DaemonSupervisor::new();
-    let global_slots =
-        Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_TASK_RUNS_PER_USER_DAEMON));
-    let scheduler_state = Arc::clone(&state);
-    supervisor.spawn_scheduler(move |shutdown| {
-        Scheduler::new(Arc::clone(&scheduler_state), Arc::clone(&global_slots)).run(shutdown)
-    });
-    if exit_on_stdin_close {
-        supervisor::watch_owner_pipe(supervisor.shutdown_sender())?;
-    }
-    loop {
-        tokio::select! {
-            changed = stopped.changed() => {
-                if changed.is_err() || *stopped.borrow() {
-                    break;
-                }
-            }
-            signal = tokio::signal::ctrl_c() => {
-                signal.map_err(|error| format!("cannot listen for daemon shutdown: {error}"))?;
-                supervisor.request_shutdown();
-                break;
-            }
-            _ = supervisor.wait_for_completion() => {}
-            connected = server.connect() => {
-                connected.map_err(|err| format!("daemon pipe accept failed: {err}"))?;
-                let shutdown = supervisor.shutdown_sender();
-                let state = Arc::clone(&state);
-                let connected = server;
-                supervisor.spawn_connection(async move {
-                    if let Err(err) = handle_connection(connected, shutdown, state, true, None).await {
-                        tracing::debug!(error = %err, "daemon client disconnected with an error");
-                    }
-                });
-                server = create_user_pipe(&name, false)?;
-            }
-        }
-    }
-    supervisor.drain().await;
-    state.shutdown_workspaces().await;
-    Ok(())
-}
-
-#[cfg(windows)]
-fn create_user_pipe(
-    name: &str,
-    first_instance: bool,
-) -> Result<tokio::net::windows::named_pipe::NamedPipeServer, String> {
-    use std::ffi::c_void;
-    use std::mem::size_of;
-    use std::ptr::{self, NonNull};
-    use tokio::net::windows::named_pipe::ServerOptions;
-    use windows_sys::Win32::Foundation::LocalFree;
-    use windows_sys::Win32::Security::Authorization::{
-        ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
-    };
-    use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
-
-    struct SecurityDescriptor(NonNull<c_void>);
-
-    impl Drop for SecurityDescriptor {
-        fn drop(&mut self) {
-            // SAFETY: ConvertStringSecurityDescriptorToSecurityDescriptorW allocated this
-            // descriptor with LocalAlloc, and this owner frees it exactly once after pipe
-            // creation has synchronously consumed the SECURITY_ATTRIBUTES pointer.
-            unsafe { LocalFree(self.0.as_ptr()) };
-        }
-    }
-
-    // A protected DACL granting generic access only to the pipe object's owner.
-    // The pipe owner is the daemon's token owner, so other OS users have no ACE.
-    let sddl: Vec<u16> = "D:P(A;;GA;;;OW)\0".encode_utf16().collect();
-    let mut descriptor_ptr = ptr::null_mut();
-    // SAFETY: `sddl` is NUL-terminated and remains alive for the call; the API
-    // writes an allocated security descriptor pointer to `descriptor_ptr`.
-    let converted = unsafe {
-        ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            sddl.as_ptr(),
-            SDDL_REVISION_1,
-            &mut descriptor_ptr,
-            ptr::null_mut(),
-        )
-    };
-    if converted == 0 {
-        return Err(format!(
-            "cannot build daemon pipe security descriptor: {}",
-            std::io::Error::last_os_error()
-        ));
-    }
-    let descriptor = NonNull::new(descriptor_ptr)
-        .map(SecurityDescriptor)
-        .ok_or_else(|| "Windows returned an empty daemon pipe security descriptor".to_string())?;
-    let mut attributes = SECURITY_ATTRIBUTES {
-        nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
-        lpSecurityDescriptor: descriptor.0.as_ptr(),
-        bInheritHandle: 0,
-    };
-    let mut options = ServerOptions::new();
-    options.first_pipe_instance(first_instance).reject_remote_clients(true);
-    // SAFETY: `attributes` and its descriptor remain valid through the synchronous
-    // CreateNamedPipe call made by Tokio; neither pointer escapes this function.
-    unsafe {
-        options
-            .create_with_security_attributes_raw(
-                name,
-                (&mut attributes as *mut SECURITY_ATTRIBUTES).cast(),
-            )
-            .map_err(|err| format!("cannot create user-restricted daemon pipe: {err}"))
-    }
 }
 
 #[cfg(windows)]
@@ -8777,11 +8658,6 @@ fn render_remote_transcript(
         _ => {}
     }
     Ok(())
-}
-
-#[cfg(not(any(unix, windows)))]
-pub async fn serve_owned(_exit_on_stdin_close: bool) -> Result<(), String> {
-    Err("the daemon server is not implemented for this platform yet".to_string())
 }
 
 #[cfg(not(any(unix, windows)))]
