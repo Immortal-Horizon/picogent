@@ -549,6 +549,9 @@ fn a_permission_asked_while_watching_is_still_visible() {
         action: "run this command".into(),
         resources: vec!["rm -rf build".into()],
         message: None,
+        source: None,
+        metadata: None,
+        policy: None,
     });
 
     let screen = render(&mut app, 100, 24).join("\n");

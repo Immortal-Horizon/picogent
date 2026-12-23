@@ -4,6 +4,27 @@
 workspace and session handles over the local daemon IPC API. The daemon remains
 the owner of session execution and durable state.
 
+The default feature set contains only the IPC transport and v1 wire contract;
+it does not depend on `picogent-engine`, `neurust-store`, or sandbox backends.
+Existing Picogent frontends explicitly enable `engine-compat` for remaining
+engine-backed operations and legacy re-exports. An embedding application can
+use the standalone client with:
+
+```toml
+picogent-client = { version = "2" }
+```
+
+It can use `IpcClient` and `picogent_client::protocol` directly. Existing typed
+workspace/session helpers and legacy exports still require the temporary
+compatibility feature:
+
+```toml
+picogent-client = { version = "2", features = ["engine-compat"] }
+```
+
+Typed engine-independent operations will replace that feature over subsequent
+client migration slices.
+
 ```rust
 use picogent_client::{ClientMode, PromptInput, WorkspaceClient};
 
@@ -34,6 +55,22 @@ and persist it in the calling application. Session handles also expose the
 durable coding task list, per-capability sandbox selections, and the interactive
 shell's host/port allowlist for policy-aware clients.
 
+The `engine-compat` feature also exposes `HeadlessRunRequest`,
+`WorkspaceClient::prepare_run`, and `WorkspaceClient::run_stream`. Preparation
+resolves `--continue` and assigns session/submission IDs before a request is
+sent. A caller can persist and reuse the resulting `PreparedRun` after an
+uncertain disconnect within the current process; streaming retries only
+unavailable or transport failures and reuses the same request and IDs. For
+deduplication across application restarts, callers should persist the request's
+`session`, `new_session_id`, and `submission_id` and pass them back on retry.
+Rendering remains the frontend's job.
+
+Workspace clients can also reload and inspect workspace configuration. Session
+handles expose durable cursors, event following, permission replies, and
+question answers, event replay, pinning, rename, fork, and sharing. Cloning a
+workspace or session handle shares the same pinned IPC client, which frontends
+should retain for the lifetime of a logical session.
+
 Use `UserClient` for per-user scheduled tasks. It reads the current task
 generation and recent outcomes as typed status records; `reload_schedules`
 explicitly activates the current `tasks.toml` snapshot, matching the daemon's
@@ -54,6 +91,28 @@ async fn inspect_schedules() -> Result<(), String> {
 ```
 
 The `daemon` module also re-exports the lower-level operations for frontends
-that need less common RPCs or want to manage workspace routing themselves.
+that need less common RPCs. `WorkspaceClient` and every session handle created
+from it share one IPC client; discovery selects one daemon and reconnects,
+session operations, and event following remain on that daemon. Unix clients
+default to `DaemonEndpointPolicy::Automatic` (system first, then per-user only
+when the system endpoint is absent), and can select `PerUser` or `System`
+explicitly with `with_endpoint_policy`.
+
 The language-neutral framing and operation contract, plus a small Python wire
 client fixture, live in [`protocol/daemon/v1.md`](../../protocol/daemon/v1.md).
+The Rust envelope and frame types are available through
+`picogent_client::protocol`, backed by the engine-independent
+`picogent-protocol` crate. The generic IPC transport, streaming RPC loop, and
+core typed session operations now live in `picogent-client`; lower-level
+compatibility helpers and several less common typed operations still delegate
+through the engine and will move in later refactoring increments. Unary and
+streaming IPC calls report unavailable endpoints, OS authorization failures,
+transport failures, malformed frames, and protocol mismatches as distinct
+`IpcError` variants, so callers can retry transport failures without treating
+authorization or protocol errors as daemon absence.
+
+`UiRuntime::new` connects using automatic endpoint discovery but does not start
+the daemon. The Picogent executable owns startup and passes the selected policy
+to `UiRuntime::with_endpoint_policy`; embedding applications can use the client
+without implementing Picogent's daemon command or unexpectedly starting a
+background process.

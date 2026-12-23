@@ -9,11 +9,45 @@ pub use picogent_tui::tui;
 
 #[cfg(any(target_os = "linux", windows))]
 pub mod browser_worker;
+mod run_client;
 mod voice_models;
 
 use clap::CommandFactory;
 use picogent_engine::cli::Cli;
 use picogent_engine::runtime::FrontEnd;
+
+fn print_revert_report(report: &neurust::session::RevertReport) {
+    match &report.at {
+        Some(from) => println!(
+            "reverted {} from {from}: {} message(s) and {} part(s) removed",
+            report.session, report.removed_messages, report.removed_parts
+        ),
+        None => println!(
+            "emptied {}: {} message(s) and {} part(s) removed",
+            report.session, report.removed_messages, report.removed_parts
+        ),
+    }
+    if report.pending_prompts > 0 {
+        println!(
+            "{} prompt(s) still waiting were composed for the removed transcript; \
+             they will run as written",
+            report.pending_prompts
+        );
+    }
+    if report.undoable {
+        println!(
+            "this can be taken back with `picogent undo {}` until something else is sent",
+            report.session
+        );
+    } else {
+        println!(
+            "warning: once you send anything else, this cannot be taken back — \
+             right now you can still run `picogent undo {}`",
+            report.session
+        );
+    }
+}
+
 /// Routes CLI requests to the per-user daemon or starts a UI client.
 ///
 /// # Examples
@@ -93,8 +127,8 @@ pub fn dispatch(args: Cli) -> Result<(), String> {
             return tokio.block_on(daemon::serve_credential_broker());
         }
         Some(cli::Commands::Acp {}) => {
-            tokio.block_on(daemon::ensure_running())?;
-            return tokio.block_on(picogent_acp::serve());
+            let policy = tokio.block_on(daemon::ensure_running_endpoint_policy())?;
+            return tokio.block_on(picogent_acp::serve_with_endpoint_policy(policy));
         }
         Some(cli::Commands::DaemonStart {}) => return tokio.block_on(daemon::start()),
         Some(cli::Commands::DaemonStop {}) => return tokio.block_on(daemon::stop()),
@@ -464,7 +498,7 @@ pub fn dispatch(args: Cli) -> Result<(), String> {
         _ => {}
     }
 
-    tokio.block_on(daemon::ensure_running())?;
+    let endpoint_policy = tokio.block_on(daemon::ensure_running_endpoint_policy())?;
 
     let front_end = args.front_end();
     let cwd = args.cwd()?;
@@ -521,10 +555,10 @@ pub fn dispatch(args: Cli) -> Result<(), String> {
                 "Review the requested scope `{scope}` for correctness, security, and regressions. Inspect relevant files and report severity-ordered findings with precise paths and line numbers. Do not modify files."
             )
         };
-        return tokio.block_on(daemon::run(
+        return tokio.block_on(run_client::run(
             &cwd,
             "auto",
-            daemon::RunRequest {
+            picogent_client::HeadlessRunRequest {
                 text,
                 session: session.clone(),
                 continue_last: false,
@@ -716,22 +750,30 @@ pub fn dispatch(args: Cli) -> Result<(), String> {
         return Ok(());
     }
     if let Some(cli::Commands::Sessions { limit, pinned, format }) = &args.command {
-        let mut sessions = tokio.block_on(daemon::sessions(&cwd, *limit))?;
+        let client =
+            picogent_client::WorkspaceClient::new(&cwd).with_endpoint_policy(endpoint_policy);
+        let mut sessions = tokio.block_on(client.sessions(*limit))?;
         if *pinned {
             sessions.retain(|session| session.pinned);
         }
         return commands::sessions::list_rows(&sessions, *format);
     }
     if let Some(cli::Commands::Session { id, format }) = &args.command {
-        let session = tokio.block_on(daemon::session(&cwd, id))?;
+        let client = picogent_client::WorkspaceClient::new(&cwd)
+            .with_endpoint_policy(endpoint_policy)
+            .attach_session(id.clone());
+        let session = tokio.block_on(client.read())?;
         return commands::sessions::show_data(&session, *format);
     }
     if let Some(cli::Commands::Share { id, format, output, no_redact }) = &args.command {
-        let format_name = match format {
-            cli::ShareFormat::Html => "html",
-            cli::ShareFormat::Json => "json",
+        let (format_name, client_format) = match format {
+            cli::ShareFormat::Html => ("html", picogent_client::ShareFormat::Html),
+            cli::ShareFormat::Json => ("json", picogent_client::ShareFormat::Json),
         };
-        let content = tokio.block_on(daemon::session_share(&cwd, id, format_name, !no_redact))?;
+        let client = picogent_client::WorkspaceClient::new(&cwd)
+            .with_endpoint_policy(endpoint_policy)
+            .attach_session(id.clone());
+        let content = tokio.block_on(client.share(client_format, !no_redact))?;
         let output =
             output.clone().unwrap_or_else(|| cwd.join(format!("session-{id}-share.{format_name}")));
         let output = if output.is_absolute() { output } else { cwd.join(output) };
@@ -751,32 +793,59 @@ pub fn dispatch(args: Cli) -> Result<(), String> {
         return Ok(());
     }
     if let Some(cli::Commands::Replay { id, after, format }) = &args.command {
-        let page = tokio.block_on(daemon::replay(&cwd, id, *after))?;
+        let session = picogent_client::WorkspaceClient::new(&cwd)
+            .with_endpoint_policy(endpoint_policy)
+            .attach_session(id.clone());
+        let page = tokio.block_on(session.replay(*after))?;
         return commands::sessions::replay_data(id, *after, &page, *format);
     }
     if let Some(cli::Commands::Fork { id, at }) = &args.command {
-        return tokio.block_on(commands::ops::fork_through_daemon(&cwd, id, at.as_deref()));
+        let session = picogent_client::WorkspaceClient::new(&cwd)
+            .with_endpoint_policy(endpoint_policy)
+            .attach_session(id.clone());
+        let fork = tokio.block_on(session.fork(at.as_deref()))?;
+        println!("{}", fork.id());
+        return Ok(());
     }
     if let Some(cli::Commands::Revert { id, from }) = &args.command {
-        return tokio.block_on(commands::ops::revert_through_daemon(&cwd, id, from.as_deref()));
+        let session = picogent_client::WorkspaceClient::new(&cwd)
+            .with_endpoint_policy(endpoint_policy)
+            .attach_session(id.clone());
+        let report: neurust::session::RevertReport = serde_json::from_value(
+            tokio.block_on(session.mutate("revert", serde_json::json!({"from": from})))?,
+        )
+        .map_err(|error| format!("invalid revert response: {error}"))?;
+        print_revert_report(&report);
+        return Ok(());
     }
     if let Some(cli::Commands::Undo { id }) = &args.command {
-        return tokio.block_on(commands::ops::undo_through_daemon(&cwd, id));
+        let session = picogent_client::WorkspaceClient::new(&cwd)
+            .with_endpoint_policy(endpoint_policy)
+            .attach_session(id.clone());
+        let report: neurust::session::UndoReport = serde_json::from_value(
+            tokio.block_on(session.mutate("undo_revert", serde_json::Value::Null))?,
+        )
+        .map_err(|error| format!("invalid undo response: {error}"))?;
+        println!(
+            "restored {} message(s) and {} part(s) back in {}",
+            report.restored_messages, report.restored_parts, report.session
+        );
+        return Ok(());
     }
     if let Some(cli::Commands::Rename { id, title }) = &args.command {
-        return tokio.block_on(commands::ops::rename_through_daemon(&cwd, id, title));
+        let session = picogent_client::WorkspaceClient::new(&cwd)
+            .with_endpoint_policy(endpoint_policy)
+            .attach_session(id.clone());
+        let renamed = tokio.block_on(session.rename(title))?;
+        println!("{} · {}", renamed.id, renamed.title.as_deref().unwrap_or("(untitled)"));
+        return Ok(());
     }
     if let Some(cli::Commands::Pin { id, unpin }) = &args.command {
         let pinned = !unpin;
-        let result = tokio.block_on(daemon::mutate_session(
-            &cwd,
-            id,
-            "set_pinned",
-            serde_json::json!(pinned),
-        ))?;
-        if result.get("pinned").and_then(serde_json::Value::as_bool) != Some(pinned) {
-            return Err("daemon returned an invalid session pin result".into());
-        }
+        let session = picogent_client::WorkspaceClient::new(&cwd)
+            .with_endpoint_policy(endpoint_policy)
+            .attach_session(id.clone());
+        tokio.block_on(session.set_pinned(pinned))?;
         println!("{} session {id}", if pinned { "pinned" } else { "unpinned" });
         return Ok(());
     }
@@ -787,7 +856,10 @@ pub fn dispatch(args: Cli) -> Result<(), String> {
         return commands::ops::print_stats_report(&report, *days, *format);
     }
     if let Some(cli::Commands::Tasks { id }) = &args.command {
-        let children = tokio.block_on(daemon::session_delegations(&cwd, id))?;
+        let session = picogent_client::WorkspaceClient::new(&cwd)
+            .with_endpoint_policy(endpoint_policy)
+            .attach_session(id.clone());
+        let children = tokio.block_on(session.delegations())?;
         return commands::ops::print_delegations(id, &children);
     }
     if let Some(cli::Commands::Agent {
@@ -984,10 +1056,10 @@ pub fn dispatch(args: Cli) -> Result<(), String> {
             FrontEnd::Headless(_) => unreachable!("run selects a known headless permission mode"),
             FrontEnd::Terminal => unreachable!("run always selects a headless front end"),
         };
-        return tokio.block_on(daemon::run(
+        return tokio.block_on(run_client::run(
             &cwd,
             mode,
-            daemon::RunRequest {
+            picogent_client::HeadlessRunRequest {
                 text: message.join(" "),
                 session: session.clone(),
                 continue_last: *r#continue,
@@ -1001,8 +1073,12 @@ pub fn dispatch(args: Cli) -> Result<(), String> {
     }
     match front_end {
         FrontEnd::Terminal => {
-            let runtime =
-                tokio.block_on(runtime::UiRuntime::new(cwd)).map_err(|err| err.to_string())?;
+            let endpoint_policy = tokio
+                .block_on(daemon::ensure_running_endpoint_policy())
+                .map_err(|error| format!("cannot start or select the Picogent daemon: {error}"))?;
+            let runtime = tokio
+                .block_on(runtime::UiRuntime::with_endpoint_policy(cwd, endpoint_policy))
+                .map_err(|err| err.to_string())?;
             tui::run(&runtime, tokio.handle()).map_err(|err| err.to_string())
         }
         FrontEnd::Headless(_) => Err("headless command was not routed through the daemon".into()),

@@ -28,7 +28,7 @@ crossterm = "0.27"
 neurust.workspace = true
 neurust-tools.workspace = true
 picogent-engine.workspace = true
-picogent-client.workspace = true
+picogent-client = { workspace = true, features = ["engine-compat"] }
 picogent-tui.workspace = true
 picogent-browser = { workspace = true, features = ["servo-engine"] }
 picogent-acp.workspace = true

@@ -7,12 +7,19 @@ license.workspace = true
 repository.workspace = true
 description = "Client-side workspace state and daemon IPC API for Picogent frontends"
 
+[features]
+default = []
+engine-compat = ["dep:neurust", "dep:neurust-store", "dep:picogent-engine", "dep:toml"]
+
 [dependencies]
-neurust.workspace = true
-neurust-store.workspace = true
-picogent-engine.workspace = true
+neurust = { workspace = true, optional = true }
+neurust-store = { workspace = true, optional = true }
+picogent-engine = { workspace = true, optional = true }
+picogent-protocol.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+tokio.workspace = true
+toml = { workspace = true, optional = true }
 
 [lints]
 workspace = true

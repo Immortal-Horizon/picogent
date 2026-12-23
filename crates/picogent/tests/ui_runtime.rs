@@ -116,4 +116,8 @@ command = ["picogent-command-that-must-not-start"]"#,
         "daemon config edit dropped another provider's secret"
     );
     daemon.shutdown();
+    assert!(
+        UiRuntime::new(workspace.clone()).await.is_err(),
+        "the generic UI client must not start a replacement daemon"
+    );
 }

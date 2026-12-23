@@ -323,6 +323,123 @@ scheduled runs fail closed when credentials cannot be retrieved.
 The normal per-user daemon starts on the first Picogent command and stays up
 until `picogent daemon-stop`. No service installation is needed for that mode.
 
+On Unix, Picogent clients use automatic endpoint discovery by default. They
+prefer the system daemon when its socket accepts a connection, then use the
+per-user daemon only when the system endpoint is absent or refuses connection.
+The chosen endpoint remains fixed for a workspace client and its attached
+session handles, including streams, reconnects and transcript reads. Protocol,
+authorization and daemon failures
+are reported without switching storage. Set `PICOGENT_DAEMON_ENDPOINT=user`
+or `system` to select one explicitly; `auto` restores discovery. A system
+selection never starts a private daemon when the system service is unavailable.
+If automatic discovery finds no daemon, the per-user daemon started by the
+first command is pinned before startup returns. Authorization and protocol
+failures do not trigger a private-daemon fallback.
+Windows currently supports the per-user named pipe only.
+
+Daemon shutdown stops new accepts first, signals schedulers, drains tracked RPC
+connections for up to five seconds, and gives scheduler tasks up to ten seconds
+to record their outcomes. Remaining tasks are aborted before workspace runtimes
+are stopped. Workspace and sandbox-service shutdown share a thirty-second
+deadline per user host, with ten-second limits for each shutdown stage; a timed
+out runtime is logged and sandbox cleanup is still attempted while time remains.
+The system daemon stops user hosts concurrently under one shared thirty-second
+deadline rather than multiplying the limit by the number of users.
+The owned socket is removed after an inode check. Durable scheduler leases
+remain the recovery authority when an occurrence cannot save a terminal result
+before the daemon exits.
+
+The daemon remains a modular monolith in one process. Its listener owns peer
+authentication and process shutdown; the system daemon resolves a peer UID to a
+single-flight `UserHost` containing that user's store, policies, scheduler
+snapshot, credential broker, and workspace registry. Each `WorkspaceHost` owns
+its canonical path, event bus, and single-flight runtime cell. Workspace runtime
+initialization and revocation use registry-managed per-path lifecycle gates, so
+one workspace's teardown does not block another workspace. Configuration reload
+holds the same workspace read gate through the full asynchronous apply, so
+revocation cannot remove the host midway through a reload. The runtime also
+owns extension-hook observers and stale MCP cleanup tasks in a bounded `JoinSet`;
+shutdown stops the observer, drains those tasks, then closes the session manager
+and sandbox services. A runtime that has entered shutdown rejects later reloads.
+Engines still run as Tokio tasks in the daemon; worker processes and platform
+sandbox backends remain the OS isolation boundary.
+
+Each user host runs its own durable scheduler component. It records deterministic
+occurrences and advances schedule cursors transactionally, then claims queued
+runs under renewable, fenced leases. System-daemon user schedulers share the
+administrator's process-wide concurrency cap. Scheduling and execution now have
+separate modules: the scheduler claims occurrences, while the execution routine
+resolves the task's runtime and applies its persisted policy. Headless runs,
+interactive prompt RPC, and scheduled runs share `RunService` for session
+resolution, prompt admission, policy installation, interruption, and durable
+terminal-event reconciliation. Live broadcasts keep output responsive; the
+event log is checked so a dropped terminal broadcast does not strand a run.
+The daemon's `session.run` handler enters this service directly; it does not
+invoke the CLI command implementation. The CLI keeps recovery notices and
+terminal rendering in its frontend layer. If a scheduled prompt was durably
+delivered before a crash, recovery uses only a later durable terminal event;
+when event and delivery timestamps collide at millisecond precision, the run
+remains `OutcomeUnknown` so an earlier occurrence cannot be mistaken for the
+current result. `UiRuntime` pins one typed client to
+the endpoint selected at startup; TUI session listing and creation, prompts,
+transcript reads, event following, interruption, interaction replies, inbox and
+revert state, delegations, shell jobs, mutations, session policy, task lists,
+coding plans, shell egress, prompt overlays, command expansion, tool preflight,
+checks, export/share, checkpoints, workspace reload, agent discovery, prompt
+layer reports, session search, workspace configuration edits, MCP/LSP status
+and control, model discovery, and usage reports use that client. The remaining
+engine compatibility references in the TUI are shared request and result types,
+not direct daemon calls. Configuration edits remain on the client side and are
+activated by sending the resulting validated snapshot over the selected IPC
+connection.
+ACP retains a client per protocol session and routes prompt, follow, mode,
+permission, question, and basic session lifecycle operations through the typed
+API.
+Headless retries keep the selected daemon and submission ID fixed, and retry
+only transport failures. Shell-backed slash-command expansion records a durable
+preflight marker before running; completed output is reused for a retry, while
+an interrupted preflight remains uncertain and is never repeated automatically.
+Unix and Windows daemon listeners both register connection and scheduler tasks
+with the supervisor and drain them before workspace services are stopped.
+
+This is an incremental boundary. Runtime acquisition and task-specific lease,
+timeout, and recovery decisions remain in the daemon execution routine, and ACP
+still reaches execution through the daemon's existing RPC path. The `UserHost`
+implementation and registry live in `daemon/user_host.rs`; request validation,
+operation dispatch, and streaming handlers live under `daemon/rpc/`. The RPC
+root handles framing and connection-level validation; session dispatch and the
+`session.run`/`session.follow` streams live in `daemon/rpc/session.rs`, workspace
+and project operations live in `daemon/rpc/workspace.rs`, and health, scheduler
+control, and credential operations live in `daemon/rpc/control.rs`. Socket
+ownership and OS peer authentication remain in `daemon.rs`. The legacy client
+compatibility API is isolated behind the opt-in `engine-compat` feature; the
+default `picogent-client` build now depends only on the protocol crate and its
+transport dependencies. Existing TUI, ACP, and executable frontends enable that
+feature until their remaining engine-backed calls move to typed client APIs.
+A few connection-level operations still need smaller ownership boundaries.
+
+### Engine process isolation assessment
+
+System-daemon user hosts currently share one address space. Separate stores and
+peer-UID checks prevent ordinary cross-user request routing, but they do not
+contain an engine panic, memory corruption, or a compromised engine component
+from affecting the supervisor and other users. Sandbox workers still provide
+their own operating-system isolation for tool execution.
+
+If stronger failure isolation becomes necessary, a supervised engine process
+per OS user is the smallest useful next boundary: the supervisor can restart one
+user's engine without losing other hosts. A child running as the service account
+would improve crash containment but would not provide OS-identity separation or
+make another user's credentials inaccessible by itself. Stronger credential
+separation would need a user-owned process identity or a strictly scoped
+per-user credential broker channel. The process boundary also adds private IPC,
+worker cleanup, restart recovery, and memory overhead; the existing per-UID
+database can remain in place. A process per workspace would further limit
+workspace failures, but would duplicate provider, MCP, and runtime state and is
+not justified by the current failure model. Picogent therefore keeps execution
+in-process for now and should first stabilize the `UserHost`/`WorkspaceHost`
+ownership seams and recovery contracts.
+
 ### Linux multi-user daemon
 
 The supplied system unit runs as the unprivileged `picogent` account. Create
@@ -946,6 +1063,20 @@ the other.
 The engine, toolbox and store are the published `neurust`, `neurust-tools` and
 `neurust-store` crates. Picogent depends on their crates.io releases, with the
 resolved versions recorded in `Cargo.lock`.
+
+The local daemon wire contract is isolated in `picogent-protocol`, which has
+no engine, database, or sandbox dependency. It owns the v1 JSON envelopes,
+length-prefixed framing, compatibility response, and frame limits. The
+`picogent-client` SDK exposes this protocol contract. Its default
+feature set is engine-independent. Existing frontend APIs still opt into the
+`engine-compat` feature while migration proceeds. Applications that need only
+IPC can build without the engine, database, or platform sandbox crates. Typed
+engine-independent operations and frontend migrations are underway. Headless
+`run` and `review` prepare and stream submissions through `WorkspaceClient`;
+the executable owns presentation and keeps daemon startup separate from the
+generic SDK. The daemon handles the
+same request through `RunService`, which also serves interactive and scheduled
+execution. Remaining engine-compat operations are being migrated incrementally.
 
 ### The four ports
 

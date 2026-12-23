@@ -5,6 +5,7 @@ use crate::runtime::UiRuntime;
 use neurust::bus::{Event, kind};
 use neurust::session::{Attachment, AttachmentKind, PromptInput};
 use neurust_store::{PartKind, Role};
+use picogent_client::ClientMode;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt::Write;
 
@@ -551,30 +552,22 @@ fn review_rows_from_transcript(value: &serde_json::Value) -> Result<Vec<Row>, St
 }
 
 fn load_review_turns(
-    workspace: &std::path::Path,
-    session_id: &str,
+    session: &picogent_client::SessionClient,
     tokio: &tokio::runtime::Handle,
 ) -> Result<(Vec<ReviewTurn>, bool), String> {
     let message_count = tokio
-        .block_on(crate::daemon::session_transcript_page(workspace, session_id, 0, 1))?
+        .block_on(session.transcript_page(0, 1))?
         .get("message_count")
         .and_then(serde_json::Value::as_u64)
         .unwrap_or_default()
         .min(usize::MAX as u64) as usize;
     let start_offset = message_count.saturating_sub(REVIEW_HISTORY_MESSAGE_LIMIT);
     let scanned_count = message_count.saturating_sub(start_offset);
-    let first = tokio.block_on(crate::daemon::session_transcript_page(
-        workspace,
-        session_id,
-        start_offset,
-        REVIEW_PAGE_SIZE,
-    ))?;
+    let first = tokio.block_on(session.transcript_page(start_offset, REVIEW_PAGE_SIZE))?;
     let mut rows = review_rows_from_transcript(&first)?;
     let mut page_offset = rows_message_count(&first);
     while page_offset < scanned_count {
-        let page = tokio.block_on(crate::daemon::session_transcript_page(
-            workspace,
-            session_id,
+        let page = tokio.block_on(session.transcript_page(
             start_offset.saturating_add(page_offset),
             REVIEW_PAGE_SIZE.min(scanned_count - page_offset),
         ))?;
@@ -1407,7 +1400,7 @@ pub struct App {
     command_expansion_tx: Option<tokio::sync::mpsc::UnboundedSender<CommandExpansionResult>>,
     terminal_command_tx: Option<tokio::sync::mpsc::UnboundedSender<TerminalCommandRequest>>,
     pending_command_expansion: bool,
-    ready_command_expansion: Option<(String, String, Option<neurust::command::Expansion>)>,
+    ready_command_expansion: Option<(String, String, String, Option<neurust::command::Expansion>)>,
     check_tx: Option<tokio::sync::mpsc::UnboundedSender<CheckResult>>,
     pending_check: bool,
     review_restore_tx: Option<tokio::sync::mpsc::UnboundedSender<ReviewRestoreResult>>,
@@ -1661,6 +1654,7 @@ fn default_voice_language() -> String {
 pub struct CommandExpansionResult {
     pub typed: String,
     pub session_id: String,
+    pub submission_id: String,
     pub result: Result<Option<neurust::command::Expansion>, String>,
 }
 
@@ -2959,7 +2953,7 @@ impl App {
     pub fn new(runtime: &UiRuntime, tokio: tokio::runtime::Handle) -> Self {
         let settings = runtime.settings();
         let (sessions, session_error) =
-            match tokio.block_on(crate::daemon::sessions(&runtime.cwd, settings.sessions)) {
+            match tokio.block_on(runtime.workspace_client().sessions(settings.sessions)) {
                 Ok(sessions) => (sessions, None),
                 Err(error) => (Vec::new(), Some(format!("could not load sessions: {error}"))),
             };
@@ -3575,8 +3569,16 @@ impl App {
         }
         match result.result {
             Ok(expansion) => {
-                self.ready_command_expansion =
-                    Some((result.typed.clone(), result.session_id, expansion));
+                if expansion.is_none() {
+                    let fingerprint = format!("command-expansion:{}", result.typed);
+                    let _ = super::pending_prompts::clear(&result.session_id, &fingerprint);
+                }
+                self.ready_command_expansion = Some((
+                    result.typed.clone(),
+                    result.session_id,
+                    result.submission_id,
+                    expansion,
+                ));
                 self.submit(runtime, tokio);
             }
             Err(error) => self.push_row(Row::Notice { text: error }),
@@ -3716,16 +3718,9 @@ impl App {
         let label = if whole_turn { "reviewed turn".to_owned() } else { changes[0].path.clone() };
         self.pending_review_restore = true;
         self.set_status(format!("restoring {}…", single_line_detail(&label, 160)));
-        let workspace = runtime.cwd.clone();
+        let session_client = runtime.workspace_client().attach_session(session_id.clone());
         tokio.spawn(async move {
-            let result = crate::daemon::session_tool_preflight(
-                &workspace,
-                "terminal",
-                &session_id,
-                "patch",
-                input,
-            )
-            .await;
+            let result = session_client.tool_preflight("patch", input).await;
             let restored = if result.is_ok() { total } else { 0 };
             let _ = sender.send(ReviewRestoreResult { session_id, label, restored, total, result });
         });
@@ -3798,12 +3793,10 @@ impl App {
                 return;
             }
         };
-        let workspace = runtime.cwd.clone();
-        let requested_session = session_id.clone();
+        let client = runtime.workspace_client().attach_session(session_id.clone());
         self.set_status(format!("exporting session {}…", single_line_detail(&session_id, 80)));
         tokio.spawn(async move {
-            let result =
-                crate::daemon::session_export(&workspace, &requested_session, format).await;
+            let result = client.export(format).await;
             let _ = sender.send(ExportResult {
                 session_id,
                 output_path,
@@ -3831,16 +3824,18 @@ impl App {
                     return;
                 }
             };
-        let workspace = runtime.cwd.clone();
-        let requested_session = session_id.clone();
+        let client = runtime.workspace_client().attach_session(session_id.clone());
+        let format = if format == "json" {
+            picogent_client::ShareFormat::Json
+        } else {
+            picogent_client::ShareFormat::Html
+        };
         self.set_status(format!(
             "preparing share for session {}…",
             single_line_detail(&session_id, 80)
         ));
         tokio.spawn(async move {
-            let result =
-                crate::daemon::session_share(&workspace, &requested_session, format, !no_redact)
-                    .await;
+            let result = client.share(format, !no_redact).await;
             let _ = sender.send(ExportResult {
                 session_id,
                 output_path,
@@ -3871,13 +3866,13 @@ impl App {
             return;
         }
         if self.session_id.is_none() {
-            match tokio.block_on(crate::daemon::create_session(
-                &runtime.cwd,
-                "terminal",
-                crate::daemon::CreateSessionRequest::default(),
-            )) {
+            match tokio.block_on(
+                runtime
+                    .workspace_client()
+                    .create_session(crate::daemon::CreateSessionRequest::default()),
+            ) {
                 Ok(session) => {
-                    self.session_id = Some(session.id.clone());
+                    self.session_id = Some(session.id().to_owned());
                     self.load_sessions(runtime, 20);
                 }
                 Err(error) => {
@@ -3893,13 +3888,12 @@ impl App {
             return;
         };
         let Some(session_id) = self.session_id.clone() else { return };
-        let workspace = runtime.cwd.clone();
+        let client = runtime.workspace_client().attach_session(session_id.clone());
         let command = command.to_owned();
         self.pending_check = true;
         self.set_status("running workspace check…".to_owned());
         tokio.spawn(async move {
-            let result =
-                crate::daemon::run_check(&workspace, "terminal", &session_id, &command).await;
+            let result = client.check(&command).await;
             let _ = sender.send(CheckResult {
                 command,
                 session_id,
@@ -3940,7 +3934,7 @@ impl App {
         let Some(session_id) = self.session_id.clone() else { return };
         let pending = self
             .tokio
-            .block_on(crate::daemon::session_inbox(&runtime.cwd, &session_id))
+            .block_on(runtime.workspace_client().attach_session(session_id.clone()).inbox())
             .ok()
             .and_then(|items| items.as_array().cloned())
             .is_some_and(|items| {
@@ -3952,11 +3946,10 @@ impl App {
         if pending {
             return;
         }
-        let Ok(mut tasks) = self.tokio.block_on(crate::daemon::session_tasks(
-            &runtime.cwd,
-            "terminal",
-            &session_id,
-        )) else {
+        let Ok(mut tasks) = self
+            .tokio
+            .block_on(runtime.workspace_client().attach_session(session_id.clone()).tasks())
+        else {
             return;
         };
         let Some(task) = tasks.tasks.iter().find(|task| {
@@ -3967,11 +3960,9 @@ impl App {
         };
         let id = task.id;
         let prompt = coding_task_prompt(id, &task.text);
-        if let Ok(transcript) = self.tokio.block_on(crate::daemon::session_transcript(
-            &runtime.cwd,
-            &session_id,
-            TRANSCRIPT_LIMIT,
-        )) && let Some((user_id, assistant_ids)) = task_run_message_ids(&transcript, &prompt)
+        if let Ok(transcript) = self.tokio.block_on(
+            runtime.workspace_client().attach_session(&session_id).transcript(TRANSCRIPT_LIMIT),
+        ) && let Some((user_id, assistant_ids)) = task_run_message_ids(&transcript, &prompt)
         {
             let _ = tasks.record_run_message(&submission_id, &user_id, false);
             for message_id in assistant_ids {
@@ -3984,12 +3975,9 @@ impl App {
                 picogent_client::coding_tasks::TaskRunOutcome::NeedsReview,
             )
             .is_ok()
-            && let Err(error) = self.tokio.block_on(crate::daemon::set_session_tasks(
-                &runtime.cwd,
-                "terminal",
-                &session_id,
-                &tasks,
-            ))
+            && let Err(error) = self.tokio.block_on(
+                runtime.workspace_client().attach_session(session_id.clone()).set_tasks(&tasks),
+            )
         {
             self.push_row(Row::Notice {
                 text: format!("could not save the recovered coding task result: {error}"),
@@ -3999,7 +3987,7 @@ impl App {
     }
 
     fn load_sessions(&mut self, runtime: &UiRuntime, limit: usize) {
-        match self.tokio.block_on(crate::daemon::sessions(&runtime.cwd, limit)) {
+        match self.tokio.block_on(runtime.workspace_client().sessions(limit)) {
             Ok(sessions) => self.sessions = sessions,
             Err(error) => {
                 self.set_status(format!("could not load sessions from the daemon: {error}"))
@@ -4184,27 +4172,22 @@ impl App {
             self.set_status("no session".to_string());
             return;
         };
-        let modes = self.tokio.block_on(crate::daemon::session_sandbox_modes(
-            &runtime.cwd,
-            "terminal",
-            &session_id,
-        ));
-        let egress = self.tokio.block_on(crate::daemon::session_shell_egress(
-            &runtime.cwd,
-            "terminal",
-            &session_id,
-        ));
+        let modes = self.tokio.block_on(
+            runtime.workspace_client().attach_session(session_id.clone()).sandbox_modes(),
+        );
+        let egress = self
+            .tokio
+            .block_on(runtime.workspace_client().attach_session(session_id.clone()).shell_egress());
         self.policy_snapshot = match (modes, egress) {
             (Ok(sandbox_modes), Ok(shell_egress)) => {
                 Some(SessionPolicySnapshot { sandbox_modes, shell_egress })
             }
             _ => None,
         };
-        match self.tokio.block_on(crate::daemon::session_plan(
-            &runtime.cwd,
-            "terminal",
-            &session_id,
-        )) {
+        match self
+            .tokio
+            .block_on(runtime.workspace_client().attach_session(session_id.clone()).plan())
+        {
             Ok(Some(plan)) => {
                 self.plan_task = plan.task;
                 self.plan_approved = plan.approved;
@@ -4229,8 +4212,9 @@ impl App {
                 text: format!("could not load the session plan: {error}"),
             }),
         }
-        if let Ok(tasks) =
-            self.tokio.block_on(crate::daemon::session_tasks(&runtime.cwd, "terminal", &session_id))
+        if let Ok(tasks) = self
+            .tokio
+            .block_on(runtime.workspace_client().attach_session(session_id.clone()).tasks())
         {
             self.active_task_submission_id = tasks.tasks.iter().find_map(|task| {
                 task.last_run.as_ref().and_then(|run| {
@@ -4245,14 +4229,14 @@ impl App {
         }
         self.can_undo = self
             .tokio
-            .block_on(crate::daemon::session_revert_state(&runtime.cwd, &session_id, None))
+            .block_on(
+                runtime.workspace_client().attach_session(session_id.to_owned()).revert_state(None),
+            )
             .ok()
             .is_some_and(|state| !state["undoable_revert"].is_null());
-        let transcript = self.tokio.block_on(crate::daemon::session_transcript(
-            &runtime.cwd,
-            &session_id,
-            TRANSCRIPT_LIMIT,
-        ));
+        let transcript = self.tokio.block_on(
+            runtime.workspace_client().attach_session(&session_id).transcript(TRANSCRIPT_LIMIT),
+        );
         let Ok(transcript) = transcript else {
             self.set_status("could not read the transcript from the daemon".to_string());
             return;
@@ -4792,7 +4776,7 @@ impl App {
             self.push_row(Row::Notice { text: "usage: /search <text>".into() });
             return;
         }
-        match tokio.block_on(crate::daemon::search_sessions(&runtime.cwd, query, 20)) {
+        match tokio.block_on(runtime.workspace_client().search_sessions(query, 20)) {
             Ok(hits) if hits.is_empty() => {
                 self.push_row(Row::Notice {
                     text: format!("no session messages match {:?}", single_line_detail(query, 256)),
@@ -4824,11 +4808,9 @@ impl App {
         let mut words = argument.splitn(2, char::is_whitespace);
         let action = words.next().unwrap_or_default();
         let detail = words.next().unwrap_or_default().trim();
-        let mut tasks = match tokio.block_on(crate::daemon::session_tasks(
-            &runtime.cwd,
-            "terminal",
-            &session_id,
-        )) {
+        let mut tasks = match tokio
+            .block_on(runtime.workspace_client().attach_session(session_id.clone()).tasks())
+        {
             Ok(tasks) => tasks,
             Err(error) => {
                 self.push_row(Row::Notice {
@@ -4838,9 +4820,9 @@ impl App {
             }
         };
         if action == "dashboard" {
-            let children = match tokio
-                .block_on(crate::daemon::session_delegations(&runtime.cwd, &session_id))
-            {
+            let children = match tokio.block_on(
+                runtime.workspace_client().attach_session(session_id.clone()).delegations(),
+            ) {
                 Ok(children) => children,
                 Err(error) => {
                     self.push_row(Row::Notice {
@@ -5005,12 +4987,9 @@ impl App {
             }
         };
         match result {
-            Ok(Some(id)) => match tokio.block_on(crate::daemon::set_session_tasks(
-                &runtime.cwd,
-                "terminal",
-                &session_id,
-                &tasks,
-            )) {
+            Ok(Some(id)) => match tokio.block_on(
+                runtime.workspace_client().attach_session(session_id.clone()).set_tasks(&tasks),
+            ) {
                 Ok(()) => self.push_row(Row::Notice {
                     text: format!("task {id} updated · /tasks to review"),
                 }),
@@ -5040,25 +5019,24 @@ impl App {
             });
             return;
         };
-        let children =
-            match tokio.block_on(crate::daemon::session_delegations(&runtime.cwd, &session_id)) {
-                Ok(children) => children,
-                Err(error) => {
-                    self.push_row(Row::Notice {
-                        text: format!(
-                            "could not load delegated sessions: {}",
-                            single_line_detail(&error, 512)
-                        ),
-                    });
-                    return;
-                }
-            };
+        let children = match tokio
+            .block_on(runtime.workspace_client().attach_session(session_id.clone()).delegations())
+        {
+            Ok(children) => children,
+            Err(error) => {
+                self.push_row(Row::Notice {
+                    text: format!(
+                        "could not load delegated sessions: {}",
+                        single_line_detail(&error, 512)
+                    ),
+                });
+                return;
+            }
+        };
         if child_id == "dashboard" {
-            let tasks = match tokio.block_on(crate::daemon::session_tasks(
-                &runtime.cwd,
-                "terminal",
-                &session_id,
-            )) {
+            let tasks = match tokio
+                .block_on(runtime.workspace_client().attach_session(session_id.clone()).tasks())
+            {
                 Ok(tasks) => tasks,
                 Err(error) => {
                     self.push_row(Row::Notice {
@@ -5119,11 +5097,7 @@ impl App {
             return;
         }
         if stop.is_some() {
-            match tokio.block_on(crate::daemon::interrupt_session(
-                &runtime.cwd,
-                "terminal",
-                target_id,
-            )) {
+            match tokio.block_on(runtime.workspace_client().attach_session(target_id).interrupt()) {
                 Ok(()) => self.push_row(Row::Notice {
                     text: format!(
                         "interrupt requested for delegated session `{}`",
@@ -5139,7 +5113,7 @@ impl App {
             }
             return;
         }
-        match tokio.block_on(crate::daemon::session_transcript(&runtime.cwd, target_id, 100)) {
+        match tokio.block_on(runtime.workspace_client().attach_session(target_id).transcript(100)) {
             Ok(transcript) => {
                 let result = last_assistant_text(&transcript)
                     .map(|text| single_line_detail(&text, 3000))
@@ -5168,11 +5142,9 @@ impl App {
             });
             return;
         };
-        let modes = match tokio.block_on(crate::daemon::session_sandbox_modes(
-            &runtime.cwd,
-            "terminal",
-            &session_id,
-        )) {
+        let modes = match tokio
+            .block_on(runtime.workspace_client().attach_session(session_id.clone()).sandbox_modes())
+        {
             Ok(modes) => modes,
             Err(error) => {
                 self.push_row(Row::Notice {
@@ -5184,11 +5156,9 @@ impl App {
                 return;
             }
         };
-        let egress = match tokio.block_on(crate::daemon::session_shell_egress(
-            &runtime.cwd,
-            "terminal",
-            &session_id,
-        )) {
+        let egress = match tokio
+            .block_on(runtime.workspace_client().attach_session(session_id.clone()).shell_egress())
+        {
             Ok(egress) => egress,
             Err(error) => {
                 self.push_row(Row::Notice {
@@ -5216,9 +5186,9 @@ impl App {
         };
         let result = self.tokio.block_on(async {
             let mut tasks =
-                crate::daemon::session_tasks(&runtime.cwd, "terminal", &session_id).await?;
+                runtime.workspace_client().attach_session(session_id.clone()).tasks().await?;
             tasks.record_run_message(&submission_id, message_id, assistant)?;
-            crate::daemon::set_session_tasks(&runtime.cwd, "terminal", &session_id, &tasks).await
+            runtime.workspace_client().attach_session(session_id.clone()).set_tasks(&tasks).await
         });
         if let Err(error) = result {
             self.push_row(Row::Notice {
@@ -5239,9 +5209,9 @@ impl App {
         };
         let result = self.tokio.block_on(async {
             let mut tasks =
-                crate::daemon::session_tasks(&runtime.cwd, "terminal", &session_id).await?;
+                runtime.workspace_client().attach_session(session_id.clone()).tasks().await?;
             tasks.set_run_outcome(&submission_id, outcome)?;
-            crate::daemon::set_session_tasks(&runtime.cwd, "terminal", &session_id, &tasks).await
+            runtime.workspace_client().attach_session(session_id.clone()).set_tasks(&tasks).await
         });
         match result {
             Ok(())
@@ -5489,8 +5459,14 @@ impl App {
         let id = form.id.clone();
         if is_last {
             self.question = None;
-            let answer = crate::daemon::InteractionAnswer::Answered { answers };
-            match tokio.block_on(crate::daemon::answer_interaction(&runtime.cwd, &id, answer)) {
+            let outcome = serde_json::json!({"kind": "answered", "answers": answers});
+            let Some(session_id) = self.session_id.as_deref() else { return };
+            match tokio.block_on(
+                runtime
+                    .workspace_client()
+                    .attach_session(session_id)
+                    .answer_interaction(&id, outcome),
+            ) {
                 Ok(true) => self.set_status("answered".to_string()),
                 Ok(false) => self.set_status("another attached UI already answered".to_string()),
                 Err(error) => self.set_status(format!("could not send answer: {error}")),
@@ -5542,11 +5518,13 @@ impl App {
     pub fn cancel_question(&mut self, runtime: &UiRuntime, tokio: &tokio::runtime::Handle) {
         let Some(form) = self.question.take() else { return };
         let id = form.id.clone();
-        match tokio.block_on(crate::daemon::answer_interaction(
-            &runtime.cwd,
-            &id,
-            crate::daemon::InteractionAnswer::Cancelled,
-        )) {
+        let Some(session_id) = self.session_id.as_deref() else { return };
+        match tokio.block_on(
+            runtime
+                .workspace_client()
+                .attach_session(session_id)
+                .answer_interaction(&id, serde_json::json!({"kind": "cancelled"})),
+        ) {
             Ok(true) => self.set_status(
                 "question dismissed — the model was told you did not answer".to_string(),
             ),
@@ -5648,13 +5626,13 @@ impl App {
             return;
         }
         if self.session_id.is_none() {
-            match tokio.block_on(crate::daemon::create_session(
-                &runtime.cwd,
-                "terminal",
-                crate::daemon::CreateSessionRequest::default(),
-            )) {
+            match tokio.block_on(
+                runtime
+                    .workspace_client()
+                    .create_session(crate::daemon::CreateSessionRequest::default()),
+            ) {
                 Ok(session) => {
-                    self.session_id = Some(session.id.clone());
+                    self.session_id = Some(session.id().to_owned());
                     self.load_sessions(runtime, 20);
                 }
                 Err(err) => {
@@ -5670,11 +5648,12 @@ impl App {
         if self.pending_check {
             return;
         }
-        let expansion = match self.ready_command_expansion.take() {
-            Some((ready_text, ready_session, expansion))
+        let (expansion, command_submission_id) = match self.ready_command_expansion.take() {
+            Some((ready_text, ready_session, submission_id, expansion))
                 if ready_text == typed && ready_session == session_id =>
             {
-                expansion
+                let command_submission_id = expansion.as_ref().map(|_| submission_id);
+                (expansion, command_submission_id)
             }
             _ => {
                 let Some(sender) = self.command_expansion_tx.clone() else {
@@ -5683,19 +5662,27 @@ impl App {
                 };
                 self.pending_command_expansion = true;
                 self.set_status("checking command permissions…".to_string());
-                let workspace = runtime.cwd.clone();
+                let client = runtime.workspace_client().attach_session(session_id.clone());
                 let request_session = session_id.clone();
+                let preflight_fingerprint = format!("command-expansion:{typed}");
+                let submission_id =
+                    match super::pending_prompts::id(&request_session, &preflight_fingerprint) {
+                        Ok(id) => id,
+                        Err(error) => {
+                            self.pending_command_expansion = false;
+                            self.set_status(format!(
+                                "could not persist command retry identity: {error}"
+                            ));
+                            return;
+                        }
+                    };
+                let request_submission_id = submission_id.clone();
                 tokio.spawn(async move {
-                    let result = crate::daemon::expand_command(
-                        &workspace,
-                        "terminal",
-                        &request_session,
-                        &typed,
-                    )
-                    .await;
+                    let result = client.expand_command(&typed, &request_submission_id).await;
                     let _ = sender.send(CommandExpansionResult {
                         typed,
                         session_id: request_session,
+                        submission_id,
                         result,
                     });
                 });
@@ -5717,12 +5704,12 @@ impl App {
         // agent-then-model so the model's resolution sees the agent it belongs to.
         if let Some(expansion) = &expansion {
             if let Some(agent) = &expansion.agent {
-                if let Err(err) = tokio.block_on(crate::daemon::mutate_session(
-                    &runtime.cwd,
-                    &session_id,
-                    "switch_agent",
-                    serde_json::json!({"agent": agent}),
-                )) {
+                if let Err(err) = tokio.block_on(
+                    runtime
+                        .workspace_client()
+                        .attach_session(session_id.to_owned())
+                        .mutate("switch_agent", serde_json::json!({"agent": agent})),
+                ) {
                     self.push_row(Row::Notice {
                         text: format!(
                             "command `{name}` wants agent `{agent}`: {err}",
@@ -5734,12 +5721,12 @@ impl App {
                 self.set_status(format!("agent: {agent}"));
             }
             if let Some(model) = &expansion.model {
-                if let Err(err) = tokio.block_on(crate::daemon::mutate_session(
-                    &runtime.cwd,
-                    &session_id,
-                    "switch_model",
-                    serde_json::json!({"model": model}),
-                )) {
+                if let Err(err) = tokio.block_on(
+                    runtime
+                        .workspace_client()
+                        .attach_session(session_id.to_owned())
+                        .mutate("switch_model", serde_json::json!({"model": model})),
+                ) {
                     self.push_row(Row::Notice {
                         text: format!(
                             "command `{name}` wants model `{model}`: {err}",
@@ -5805,8 +5792,12 @@ impl App {
                 return;
             }
         };
-        let pending_key = (session_id.clone(), fingerprint);
-        let inbox_id = if let Some(id) = self.pending_prompt_ids.get(&pending_key) {
+        let prompt_fingerprint =
+            if expansion.is_some() { format!("command-expansion:{typed}") } else { fingerprint };
+        let pending_key = (session_id.clone(), prompt_fingerprint);
+        let inbox_id = if let Some(id) = command_submission_id {
+            id
+        } else if let Some(id) = self.pending_prompt_ids.get(&pending_key) {
             id.clone()
         } else {
             match super::pending_prompts::id(&pending_key.0, &pending_key.1) {
@@ -5822,11 +5813,9 @@ impl App {
         };
         input.id = Some(inbox_id.clone());
         if let Some(task_id) = self.pending_task_run {
-            let mut tasks = match tokio.block_on(crate::daemon::session_tasks(
-                &runtime.cwd,
-                "terminal",
-                &session_id,
-            )) {
+            let mut tasks = match tokio
+                .block_on(runtime.workspace_client().attach_session(session_id.clone()).tasks())
+            {
                 Ok(tasks) => tasks,
                 Err(error) => {
                     self.set_status(format!("could not prepare coding task run: {error}"));
@@ -5838,12 +5827,9 @@ impl App {
                 self.pending_task_run = None;
                 return;
             }
-            if let Err(error) = tokio.block_on(crate::daemon::set_session_tasks(
-                &runtime.cwd,
-                "terminal",
-                &session_id,
-                &tasks,
-            )) {
+            if let Err(error) = tokio.block_on(
+                runtime.workspace_client().attach_session(session_id.clone()).set_tasks(&tasks),
+            ) {
                 self.set_status(format!("could not save coding task run: {error}"));
                 return;
             }
@@ -5856,13 +5842,15 @@ impl App {
                 neurust::permission::Mode::DenyAll => "deny",
                 neurust::permission::Mode::Bypass => "bypass",
             });
-        let result = tokio.block_on(crate::daemon::prompt_session(
-            &runtime.cwd,
-            mode,
-            &session_id,
-            input,
-            queued,
-        ));
+        let client_mode = match mode {
+            "deny" => ClientMode::Deny,
+            "auto" => ClientMode::Auto,
+            "bypass" => ClientMode::Bypass,
+            _ => ClientMode::Interactive,
+        };
+        let session =
+            runtime.workspace_client().with_mode(client_mode).attach_session(session_id.clone());
+        let result = tokio.block_on(session.prompt(input, queued));
         if let Err(err) = result {
             self.set_status(format!(
                 "prompt acceptance was not confirmed; retrying unchanged text is safe: {err}"
@@ -5899,11 +5887,7 @@ impl App {
 
     pub fn interrupt(&mut self, runtime: &UiRuntime, tokio: &tokio::runtime::Handle) {
         let Some(session_id) = self.session_id.clone() else { return };
-        match tokio.block_on(crate::daemon::interrupt_session(
-            &runtime.cwd,
-            "terminal",
-            &session_id,
-        )) {
+        match tokio.block_on(runtime.workspace_client().attach_session(session_id).interrupt()) {
             Ok(()) => self.set_status("interrupt requested · stopping turn…"),
             Err(err) => self.set_status(format!("could not interrupt: {err}")),
         }
@@ -5916,7 +5900,10 @@ impl App {
         reply: &str,
     ) {
         let Some(ask) = self.ask.take() else { return };
-        match tokio.block_on(crate::daemon::reply_permission(&runtime.cwd, &ask.id, reply)) {
+        let Some(session_id) = self.session_id.as_deref() else { return };
+        match tokio.block_on(
+            runtime.workspace_client().attach_session(session_id).reply_permission(&ask.id, reply),
+        ) {
             Ok(true) => {}
             Ok(false) => self.set_status("another attached UI already answered".to_string()),
             Err(err) => self.set_status(format!("could not reply: {err}")),
@@ -5924,13 +5911,13 @@ impl App {
     }
 
     pub fn new_session(&mut self, runtime: &UiRuntime, tokio: &tokio::runtime::Handle) {
-        match tokio.block_on(crate::daemon::create_session(
-            &runtime.cwd,
-            "terminal",
-            crate::daemon::CreateSessionRequest::default(),
-        )) {
+        match tokio.block_on(
+            runtime
+                .workspace_client()
+                .create_session(crate::daemon::CreateSessionRequest::default()),
+        ) {
             Ok(session) => {
-                self.session_id = Some(session.id.clone());
+                self.session_id = Some(session.id().to_owned());
                 self.clear_rows();
                 self.composer.clear();
                 self.set_status("new session".to_string());
@@ -6118,11 +6105,7 @@ impl App {
                     return;
                 };
                 if argument.is_empty() {
-                    match tokio.block_on(crate::daemon::session_shell_egress(
-                        &runtime.cwd,
-                        "terminal",
-                        &session_id,
-                    )) {
+                    match tokio.block_on(runtime.workspace_client().attach_session(session_id.clone()).shell_egress()) {
                         Ok(destinations) => {
                             let rendered = destinations
                                 .iter()
@@ -6145,12 +6128,7 @@ impl App {
                 } else {
                     match parse_shell_egress(argument) {
                         Ok(destinations) => {
-                            match tokio.block_on(crate::daemon::set_session_shell_egress(
-                                &runtime.cwd,
-                                "terminal",
-                                &session_id,
-                                destinations.clone(),
-                            )) {
+                            match tokio.block_on(runtime.workspace_client().attach_session(session_id.clone()).set_shell_egress(destinations.clone())) {
                                 Ok(()) => self.push_row(Row::Notice {
                                     text: format!(
                                         "saved {} session egress destination(s)",
@@ -6170,11 +6148,7 @@ impl App {
                     return;
                 };
                 if argument.is_empty() {
-                    match tokio.block_on(crate::daemon::session_sandbox_modes(
-                        &runtime.cwd,
-                        "terminal",
-                        &session_id,
-                    )) {
+                    match tokio.block_on(runtime.workspace_client().attach_session(session_id.clone()).sandbox_modes()) {
                         Ok(modes) => {
                             let capabilities = [
                                 crate::security_policy::SandboxCapability::WorkspaceFs,
@@ -6229,11 +6203,7 @@ impl App {
                 } else {
                     match parse_sandbox_mode_selection(argument) {
                         Ok((capability, selection)) => {
-                            let current = tokio.block_on(crate::daemon::session_sandbox_modes(
-                                &runtime.cwd,
-                                "terminal",
-                                &session_id,
-                            ));
+                            let current = tokio.block_on(runtime.workspace_client().attach_session(session_id.clone()).sandbox_modes());
                             match current {
                                 Ok(mut modes) => {
                                     let selection = modes
@@ -6246,12 +6216,7 @@ impl App {
                                         })
                                         .unwrap_or(selection);
                                     modes.insert(capability, selection);
-                                    match tokio.block_on(crate::daemon::set_session_sandbox_modes(
-                                        &runtime.cwd,
-                                        "terminal",
-                                        &session_id,
-                                        modes,
-                                    )) {
+                                    match tokio.block_on(runtime.workspace_client().attach_session(session_id.clone()).set_sandbox_modes(modes)) {
                                         Ok(()) => self.push_row(Row::Notice {
                                             text: format!(
                                                 "saved {} sandbox mode for {}{}. {}",
@@ -6282,11 +6247,7 @@ impl App {
                 };
                 match parse_browser_network_scope(argument) {
                     Ok((scope, acknowledged)) => {
-                        match tokio.block_on(crate::daemon::session_sandbox_modes(
-                            &runtime.cwd,
-                            "terminal",
-                            &session_id,
-                        )) {
+                        match tokio.block_on(runtime.workspace_client().attach_session(session_id.clone()).sandbox_modes()) {
                             Ok(mut modes) => {
                                 let capability = crate::security_policy::SandboxCapability::Browser;
                                 let mut selection =
@@ -6294,12 +6255,7 @@ impl App {
                                 selection.network_scope = Some(scope);
                                 selection.network_scope_acknowledged = acknowledged;
                                 modes.insert(capability, selection);
-                                match tokio.block_on(crate::daemon::set_session_sandbox_modes(
-                                    &runtime.cwd,
-                                    "terminal",
-                                    &session_id,
-                                    modes,
-                                )) {
+                                match tokio.block_on(runtime.workspace_client().attach_session(session_id.clone()).set_sandbox_modes(modes)) {
                                     Ok(()) => self.push_row(Row::Notice {
                                         text: format!(
                                             "saved browser network scope {}{}. {}",
@@ -6497,7 +6453,8 @@ impl App {
             self.enter(Mode::Jobs);
             return;
         };
-        self.jobs = match tokio.block_on(crate::daemon::session_shell_jobs(&runtime.cwd, &session))
+        self.jobs = match tokio
+            .block_on(runtime.workspace_client().attach_session(session.clone()).shell_jobs())
         {
             Ok(jobs) => jobs,
             Err(error) => {
@@ -6551,13 +6508,13 @@ impl App {
     pub fn open_job(&mut self, runtime: &UiRuntime, tokio: &tokio::runtime::Handle) {
         let Some(job) = self.jobs.get(self.jobs_index).cloned() else { return };
         let mut view = crate::tui::jobs::OutputView::open(&job);
-        let chunk = tokio.block_on(crate::daemon::session_shell_output(
-            &runtime.cwd,
-            &job.session_id,
-            &job.id,
-            0,
-            256 * 1024,
-        ));
+        let chunk = tokio.block_on(
+            runtime.workspace_client().attach_session(job.session_id.clone()).shell_output(
+                &job.id,
+                0,
+                256 * 1024,
+            ),
+        );
         view.refresh(chunk);
         // The list is how you choose one; the view is what you chose. One mode,
         // so choosing replaces rather than stacks.
@@ -6614,7 +6571,10 @@ impl App {
 
     pub fn show_review(&mut self, runtime: &UiRuntime, tokio: &tokio::runtime::Handle) {
         let turns = match self.session_id.as_deref() {
-            Some(session_id) => match load_review_turns(&runtime.cwd, session_id, tokio) {
+            Some(session_id) => match load_review_turns(
+                &runtime.workspace_client().attach_session(session_id),
+                tokio,
+            ) {
                 Ok((turns, truncated)) => {
                     if truncated {
                         self.push_row(Row::Notice {
@@ -6660,7 +6620,10 @@ impl App {
             });
             return;
         };
-        let (turns, truncated) = match load_review_turns(&runtime.cwd, &parent_id, tokio) {
+        let (turns, truncated) = match load_review_turns(
+            &runtime.workspace_client().attach_session(&parent_id),
+            tokio,
+        ) {
             Ok(result) => result,
             Err(error) => {
                 self.push_row(Row::Notice {
@@ -6693,9 +6656,7 @@ impl App {
         } else {
             paths
         };
-        let session = match tokio.block_on(crate::daemon::create_session(
-            &runtime.cwd,
-            "terminal",
+        let session = match tokio.block_on(runtime.workspace_client().create_session(
             crate::daemon::CreateSessionRequest {
                 title: Some(focus.as_ref().map_or_else(
                     || "Review current changes".to_owned(),
@@ -6718,21 +6679,17 @@ impl App {
             text: review_agent_prompt(&paths, focus.as_ref()),
             ..Default::default()
         };
-        match tokio.block_on(crate::daemon::prompt_session(
-            &runtime.cwd,
-            "terminal",
-            &session.id,
-            prompt,
-            false,
-        )) {
+        let session_id = session.id().to_owned();
+        let session_client = runtime.workspace_client().attach_session(&session_id);
+        match tokio.block_on(session_client.prompt(prompt, false)) {
             Ok(()) => self.push_row(Row::Notice {
                 text: format!(
                     "review agent started in child session {} · use /delegations {} to inspect its result",
-                    session.id, session.id
+                    session_id, session_id
                 ),
             }),
             Err(error) => self.push_row(Row::Notice {
-                text: format!("review agent session {} was created but prompt failed: {error}", session.id),
+                text: format!("review agent session {session_id} was created but prompt failed: {error}"),
             }),
         }
     }
@@ -6871,13 +6828,12 @@ impl App {
         }) else {
             return;
         };
-        let chunk = tokio.block_on(crate::daemon::session_shell_output(
-            &runtime.cwd,
-            &session_id,
-            &job_id,
-            cursor,
-            256 * 1024,
-        ));
+        let chunk =
+            tokio.block_on(runtime.workspace_client().attach_session(session_id).shell_output(
+                &job_id,
+                cursor,
+                256 * 1024,
+            ));
         if let Some(view) = self.output_mut() {
             view.refresh(chunk);
         }
@@ -6891,13 +6847,13 @@ impl App {
     pub fn stop_job(&mut self, runtime: &UiRuntime, tokio: &tokio::runtime::Handle) {
         let Some(id) = self.output().map(|view| view.id.clone()) else { return };
         let session_id = self.session_id.clone().unwrap_or_default();
-        self.status =
-            match tokio.block_on(crate::daemon::session_shell_kill(&runtime.cwd, &session_id, &id))
-            {
-                Ok(true) => "stopping".to_string(),
-                Ok(false) => "it had already finished".to_string(),
-                Err(error) => format!("could not stop job: {error}"),
-            };
+        self.status = match tokio
+            .block_on(runtime.workspace_client().attach_session(session_id).kill_shell_job(&id))
+        {
+            Ok(true) => "stopping".to_string(),
+            Ok(false) => "it had already finished".to_string(),
+            Err(error) => format!("could not stop job: {error}"),
+        };
         self.refresh_output(runtime, tokio);
     }
 
@@ -7065,12 +7021,10 @@ impl App {
     pub fn persist_plan(&mut self, runtime: &UiRuntime) {
         let Some(session_id) = self.session_id.as_deref() else { return };
         let plan = self.current_plan();
-        if let Err(error) = self.tokio.block_on(crate::daemon::set_session_plan(
-            &runtime.cwd,
-            "terminal",
-            session_id,
-            &plan,
-        )) {
+        if let Err(error) = self
+            .tokio
+            .block_on(runtime.workspace_client().attach_session(session_id).set_plan(&plan))
+        {
             self.push_row(Row::Notice { text: format!("could not save session plan: {error}") });
         }
     }
@@ -7105,8 +7059,7 @@ impl App {
         name: &str,
         mut approvals: crate::checkpoints::WriteApprovals,
     ) {
-        match self.tokio.block_on(crate::daemon::checkpoint_create(&runtime.cwd, name, &approvals))
-        {
+        match self.tokio.block_on(runtime.workspace_client().create_checkpoint(name, &approvals)) {
             Ok(checkpoint) => self.push_row(Row::Notice {
                 text: format!(
                     "checkpoint `{}` saved · {} untracked file(s) included · /checkpoints to apply",
@@ -7148,11 +7101,10 @@ impl App {
         checkpoint: &crate::checkpoints::Checkpoint,
         mut approvals: crate::checkpoints::WriteApprovals,
     ) {
-        match self.tokio.block_on(crate::daemon::checkpoint_apply(
-            &runtime.cwd,
-            checkpoint,
-            &approvals,
-        )) {
+        match self
+            .tokio
+            .block_on(runtime.workspace_client().apply_checkpoint(checkpoint, &approvals))
+        {
             Ok(()) => self.push_row(Row::Notice {
                 text: format!("checkpoint `{}` applied", checkpoint.name),
             }),
@@ -7192,7 +7144,7 @@ impl App {
         runtime: &UiRuntime,
         mut approvals: crate::checkpoints::WriteApprovals,
     ) {
-        match self.tokio.block_on(crate::daemon::checkpoint_list(&runtime.cwd, &approvals)) {
+        match self.tokio.block_on(runtime.workspace_client().checkpoints(&approvals)) {
             Ok(checkpoints) if checkpoints.is_empty() => self.push_row(Row::Notice {
                 text: "no checkpoints yet · use /checkpoint [name]".into(),
             }),
@@ -7536,11 +7488,12 @@ impl App {
                         return;
                     }
                 };
-                let revert_state = match tokio.block_on(crate::daemon::session_revert_state(
-                    &runtime.cwd,
-                    &session,
-                    Some(&menu.message),
-                )) {
+                let revert_state = match tokio.block_on(
+                    runtime
+                        .workspace_client()
+                        .attach_session(session.to_owned())
+                        .revert_state(Some(&menu.message)),
+                ) {
                     Ok(state) => state,
                     Err(error) => {
                         self.push_row(Row::Notice {
@@ -7622,12 +7575,12 @@ impl App {
                 }
             }
             ConfirmKind::DeleteSession { session, title } => {
-                if let Err(err) = tokio.block_on(crate::daemon::mutate_session(
-                    &runtime.cwd,
-                    session,
-                    "delete",
-                    serde_json::Value::Null,
-                )) {
+                if let Err(err) = tokio.block_on(
+                    runtime
+                        .workspace_client()
+                        .attach_session(session.to_owned())
+                        .mutate("delete", serde_json::Value::Null),
+                ) {
                     self.push_row(Row::Notice { text: format!("delete failed: {err}") });
                     return;
                 }
@@ -7645,7 +7598,7 @@ impl App {
             ConfirmKind::DeleteProviderProfile { id, name, area } => {
                 let key = format!("provider.{id}");
                 let result = tokio
-                    .block_on(crate::daemon::workspace_config_remove(&runtime.cwd, *area, &key))
+                    .block_on(runtime.workspace_client().remove_config(*area, &key))
                     .and_then(|response| {
                         let _snapshot: crate::config_model::ConfigSnapshot =
                             serde_json::from_value(response["snapshot"].clone())
@@ -7747,12 +7700,12 @@ impl App {
             return Err("interrupt the turn before forking".to_string());
         }
         let fork: neurust_store::Session = tokio
-            .block_on(crate::daemon::mutate_session(
-                &runtime.cwd,
-                &session,
-                "fork",
-                serde_json::json!({"at": message}),
-            ))
+            .block_on(
+                runtime
+                    .workspace_client()
+                    .attach_session(session.to_owned())
+                    .mutate("fork", serde_json::json!({"at": message})),
+            )
             .and_then(|value| serde_json::from_value(value).map_err(|err| err.to_string()))
             .map_err(|err| format!("fork failed: {err}"))?;
         self.session_id = Some(fork.id.clone());
@@ -7776,12 +7729,12 @@ impl App {
             return Err("interrupt the turn before reverting".to_string());
         }
         let report: neurust::session::RevertReport = tokio
-            .block_on(crate::daemon::mutate_session(
-                &runtime.cwd,
-                session,
-                "revert",
-                serde_json::json!({"from": message}),
-            ))
+            .block_on(
+                runtime
+                    .workspace_client()
+                    .attach_session(session.to_owned())
+                    .mutate("revert", serde_json::json!({"from": message})),
+            )
             .and_then(|value| serde_json::from_value(value).map_err(|err| err.to_string()))
             .map_err(|err| format!("revert failed: {err}"))?;
         self.clear_rows();
@@ -7810,15 +7763,15 @@ impl App {
                 return;
             }
         };
-        let undoable =
-            match tokio.block_on(crate::daemon::session_revert_state(&runtime.cwd, &session, None))
-            {
-                Ok(state) => state.get("undoable_revert").filter(|value| !value.is_null()).cloned(),
-                Err(error) => {
-                    self.push_row(Row::Notice { text: format!("undo inspection failed: {error}") });
-                    return;
-                }
-            };
+        let undoable = match tokio.block_on(
+            runtime.workspace_client().attach_session(session.to_owned()).revert_state(None),
+        ) {
+            Ok(state) => state.get("undoable_revert").filter(|value| !value.is_null()).cloned(),
+            Err(error) => {
+                self.push_row(Row::Notice { text: format!("undo inspection failed: {error}") });
+                return;
+            }
+        };
         let Some(_undoable) = undoable else {
             // The two reasons are different problems, so name both rather than
             // leaving the user to guess which one they hit.
@@ -7833,12 +7786,12 @@ impl App {
             return;
         }
         match tokio
-            .block_on(crate::daemon::mutate_session(
-                &runtime.cwd,
-                &session,
-                "undo_revert",
-                serde_json::Value::Null,
-            ))
+            .block_on(
+                runtime
+                    .workspace_client()
+                    .attach_session(session.to_owned())
+                    .mutate("undo_revert", serde_json::Value::Null),
+            )
             .and_then(|value| {
                 serde_json::from_value::<neurust::session::UndoReport>(value)
                     .map_err(|err| err.to_string())
@@ -7873,12 +7826,12 @@ impl App {
             }
         };
         match tokio
-            .block_on(crate::daemon::mutate_session(
-                &runtime.cwd,
-                &session,
-                "rename",
-                serde_json::json!({"title": title}),
-            ))
+            .block_on(
+                runtime
+                    .workspace_client()
+                    .attach_session(session.to_owned())
+                    .mutate("rename", serde_json::json!({"title": title})),
+            )
             .and_then(|value| {
                 serde_json::from_value::<neurust_store::Session>(value)
                     .map_err(|err| err.to_string())
@@ -7911,12 +7864,12 @@ impl App {
         };
         let current_pinned = session.pinned;
         let pinned = !current_pinned;
-        match tokio.block_on(crate::daemon::mutate_session(
-            &runtime.cwd,
-            &session_id,
-            "set_pinned",
-            serde_json::Value::Bool(pinned),
-        )) {
+        match tokio.block_on(
+            runtime
+                .workspace_client()
+                .attach_session(session_id.to_owned())
+                .mutate("set_pinned", serde_json::Value::Bool(pinned)),
+        ) {
             Ok(_) => {
                 let limit = if self.session_tree { 1000 } else { self.settings.sessions };
                 self.load_sessions(runtime, limit);
@@ -7947,12 +7900,12 @@ impl App {
             }
         };
         match tokio
-            .block_on(crate::daemon::mutate_session(
-                &runtime.cwd,
-                &session,
-                "fork",
-                serde_json::Value::Null,
-            ))
+            .block_on(
+                runtime
+                    .workspace_client()
+                    .attach_session(session.to_owned())
+                    .mutate("fork", serde_json::Value::Null),
+            )
             .and_then(|value| {
                 serde_json::from_value::<neurust_store::Session>(value)
                     .map_err(|err| err.to_string())
@@ -7992,12 +7945,12 @@ impl App {
             return;
         }
         match tokio
-            .block_on(crate::daemon::mutate_session(
-                &runtime.cwd,
-                &session,
-                "revert",
-                serde_json::Value::Null,
-            ))
+            .block_on(
+                runtime
+                    .workspace_client()
+                    .attach_session(session.to_owned())
+                    .mutate("revert", serde_json::Value::Null),
+            )
             .and_then(|value| {
                 serde_json::from_value::<neurust::session::RevertReport>(value)
                     .map_err(|err| err.to_string())
@@ -8024,7 +7977,7 @@ impl App {
 
     /// Spend for this project, pushed as a notice rather than a new screen.
     fn stats(&mut self, runtime: &UiRuntime, tokio: &tokio::runtime::Handle) {
-        let report = match tokio.block_on(crate::daemon::usage_report(&runtime.cwd, 30, false)) {
+        let report = match tokio.block_on(runtime.workspace_client().usage_report(30)) {
             Ok(report) => report,
             Err(err) => {
                 self.push_row(Row::Notice { text: format!("stats failed: {err}") });
@@ -8073,7 +8026,7 @@ impl App {
             AgentCommand::Select(id) => Some(id),
             _ => unreachable!(),
         };
-        let agents = match tokio.block_on(crate::daemon::workspace_agents(&runtime.cwd)) {
+        let agents = match tokio.block_on(runtime.workspace_client().agents()) {
             Ok(agents) => agents,
             Err(error) => {
                 self.push_row(Row::Notice { text: format!("could not list agents: {error}") });
@@ -8114,7 +8067,7 @@ impl App {
             return;
         }
 
-        let profiles = match tokio.block_on(crate::daemon::configured_agents(&runtime.cwd)) {
+        let profiles = match tokio.block_on(runtime.workspace_client().configured_agents()) {
             Ok(profiles) => profiles,
             Err(error) => {
                 self.push_row(Row::Notice {
@@ -8383,8 +8336,7 @@ impl App {
                     });
                     return;
                 };
-                let result = tokio.block_on(crate::daemon::workspace_config_set(
-                    &runtime.cwd,
+                let result = tokio.block_on(runtime.workspace_client().set_config(
                     crate::config_model::ConfigArea::Global,
                     &key,
                     serde_json::json!({"model": model}),
@@ -8427,8 +8379,7 @@ impl App {
                         text: format!("could not read model profiles: {error}"),
                     }),
                     Ok(true) => {
-                        let result = tokio.block_on(crate::daemon::workspace_config_restore(
-                            &runtime.cwd,
+                        let result = tokio.block_on(runtime.workspace_client().restore_config(
                             crate::config_model::ConfigArea::Global,
                             &key,
                             None,
@@ -8457,7 +8408,7 @@ impl App {
         {
             let filter = chatgpt_query.trim();
             let current = self.open_session().and_then(|session| session.model_ref.as_deref());
-            match tokio.block_on(crate::daemon::workspace_chatgpt_models(&runtime.cwd)) {
+            match tokio.block_on(runtime.workspace_client().chatgpt_models()) {
                 Ok(models) => {
                     let mut text = String::new();
                     let mut shown = 0;
@@ -8504,7 +8455,7 @@ impl App {
         {
             let provider = local_query.trim();
             let provider = (!provider.is_empty()).then_some(provider);
-            match tokio.block_on(crate::daemon::workspace_local_models(&runtime.cwd, provider)) {
+            match tokio.block_on(runtime.workspace_client().local_models(provider)) {
                 Ok(result) => {
                     let mut text = String::new();
                     if let Some(providers) =
@@ -8548,7 +8499,7 @@ impl App {
             return;
         }
         if query.trim().eq_ignore_ascii_case("refresh") {
-            match tokio.block_on(crate::daemon::workspace_catalog_refresh(&runtime.cwd)) {
+            match tokio.block_on(runtime.workspace_client().refresh_catalog()) {
                 Ok(result) => {
                     match serde_json::from_value::<neurust::catalog::Catalog>(
                         result["catalog"].clone(),
@@ -8639,12 +8590,12 @@ impl App {
     ) -> Result<(), String> {
         let session = self.current()?;
         tokio
-            .block_on(crate::daemon::mutate_session(
-                &runtime.cwd,
-                &session,
-                "switch_agent",
-                serde_json::json!({"agent": agent}),
-            ))
+            .block_on(
+                runtime
+                    .workspace_client()
+                    .attach_session(session.to_owned())
+                    .mutate("switch_agent", serde_json::json!({"agent": agent})),
+            )
             .map(|_| ())
     }
 
@@ -8656,12 +8607,12 @@ impl App {
     ) -> Result<(), String> {
         let session = self.current()?;
         tokio
-            .block_on(crate::daemon::mutate_session(
-                &runtime.cwd,
-                &session,
-                "switch_model",
-                serde_json::json!({"model": model}),
-            ))
+            .block_on(
+                runtime
+                    .workspace_client()
+                    .attach_session(session.to_owned())
+                    .mutate("switch_model", serde_json::json!({"model": model})),
+            )
             .map(|_| ())
     }
 
@@ -8681,12 +8632,12 @@ impl App {
             self.push_row(Row::Notice { text: "interrupt the turn before compacting".into() });
             return;
         }
-        match tokio.block_on(crate::daemon::mutate_session(
-            &runtime.cwd,
-            &session,
-            "compact",
-            serde_json::Value::Null,
-        )) {
+        match tokio.block_on(
+            runtime
+                .workspace_client()
+                .attach_session(session.to_owned())
+                .mutate("compact", serde_json::Value::Null),
+        ) {
             Ok(_) => self.push_row(Row::Notice { text: "compacted".into() }),
             Err(err) => self.push_row(Row::Notice { text: format!("compact failed: {err}") }),
         }
@@ -8726,25 +8677,26 @@ impl App {
                 _ => short_id(&session.id),
             },
         );
-        let counts =
-            match self.tokio.block_on(crate::daemon::session_transcript(&runtime.cwd, &session, 0))
-            {
-                Ok(transcript) => match (
-                    transcript.get("message_count").and_then(serde_json::Value::as_u64),
-                    transcript.get("part_count").and_then(serde_json::Value::as_u64),
-                ) {
-                    (Some(messages), Some(parts)) => {
-                        usize::try_from(messages).ok().zip(usize::try_from(parts).ok())
-                    }
-                    _ => None,
-                },
-                Err(error) => {
-                    self.push_row(Row::Notice {
-                        text: format!("could not inspect session from daemon: {error}"),
-                    });
-                    return;
+        let counts = match self
+            .tokio
+            .block_on(runtime.workspace_client().attach_session(&session).transcript(0))
+        {
+            Ok(transcript) => match (
+                transcript.get("message_count").and_then(serde_json::Value::as_u64),
+                transcript.get("part_count").and_then(serde_json::Value::as_u64),
+            ) {
+                (Some(messages), Some(parts)) => {
+                    usize::try_from(messages).ok().zip(usize::try_from(parts).ok())
                 }
-            };
+                _ => None,
+            },
+            Err(error) => {
+                self.push_row(Row::Notice {
+                    text: format!("could not inspect session from daemon: {error}"),
+                });
+                return;
+            }
+        };
         let Some((messages, parts)) = counts else {
             self.push_row(Row::Notice { text: "daemon returned invalid session counts".into() });
             return;
@@ -8771,7 +8723,7 @@ impl App {
                 return;
             }
         };
-        match tokio.block_on(crate::daemon::session_inbox(&runtime.cwd, &session)) {
+        match tokio.block_on(runtime.workspace_client().attach_session(session.clone()).inbox()) {
             Ok(items) => {
                 let Some(items) = items.as_array() else {
                     self.push_row(Row::Notice { text: "daemon returned an invalid queue".into() });
@@ -8805,11 +8757,7 @@ impl App {
             return;
         }
         let session_id = self.open_session().map(|session| session.id.clone());
-        let result = if let Some(session_id) = session_id.as_deref() {
-            crate::daemon::workspace_lsp_status_for_session(&runtime.cwd, session_id).await
-        } else {
-            crate::daemon::workspace_lsp_status(&runtime.cwd).await
-        };
+        let result = runtime.workspace_client().lsp_status(session_id.as_deref()).await;
         match result {
             Ok(status) => {
                 let servers = status["servers"].as_array().cloned().unwrap_or_default();
@@ -8914,14 +8862,10 @@ impl App {
                 crate::config_model::ConfigArea::Global
             };
             let local_flag = if parsed.local { " --local" } else { "" };
-            match crate::daemon::workspace_mcp_add_stdio(
-                &runtime.cwd,
-                &parsed.server,
-                &parsed.command,
-                parsed.cwd.as_deref(),
-                area,
-            )
-            .await
+            match runtime
+                .workspace_client()
+                .add_mcp_stdio(&parsed.server, &parsed.command, parsed.cwd.as_deref(), area)
+                .await
             {
                 Ok(_) => self.push_row(Row::Notice {
                     text: format!(
@@ -8971,8 +8915,7 @@ impl App {
             } else {
                 crate::config_model::ConfigArea::Global
             };
-            match crate::daemon::workspace_mcp_add_http(
-                &runtime.cwd,
+            match runtime.workspace_client().add_mcp_http(
                 fields[1],
                 fields[2],
                 client_metadata_url,
@@ -9017,27 +8960,24 @@ impl App {
                         .collect::<Result<Vec<_>, _>>();
                     match parsed {
                         Ok(destinations) => {
-                            crate::daemon::workspace_mcp_tool_egress_set(
-                                &runtime.cwd,
-                                fields[2],
-                                fields[3],
-                                Some(&destinations),
-                                area,
-                            )
-                            .await
+                            runtime
+                                .workspace_client()
+                                .set_mcp_tool_egress(
+                                    fields[2],
+                                    fields[3],
+                                    Some(&destinations),
+                                    area,
+                                )
+                                .await
                         }
                         Err(error) => Err(error),
                     }
                 }
                 "clear" if end == 4 => {
-                    crate::daemon::workspace_mcp_tool_egress_set(
-                        &runtime.cwd,
-                        fields[2],
-                        fields[3],
-                        None,
-                        area,
-                    )
-                    .await
+                    runtime
+                        .workspace_client()
+                        .set_mcp_tool_egress(fields[2], fields[3], None, area)
+                        .await
                 }
                 _ => {
                     self.push_row(Row::Notice {
@@ -9071,7 +9011,7 @@ impl App {
                 crate::config_model::ConfigArea::Global
             };
             let server = fields[1];
-            match crate::daemon::workspace_mcp_remove(&runtime.cwd, server, area).await {
+            match runtime.workspace_client().remove_mcp(server, area).await {
                 Ok(_) => self.push_row(Row::Notice {
                     text: format!("removed MCP server `{server}` for future turns"),
                 }),
@@ -9102,9 +9042,7 @@ impl App {
                 crate::config_model::ConfigArea::Global
             };
             let server = fields[1];
-            match crate::daemon::workspace_mcp_set_enabled(&runtime.cwd, server, area, enabled)
-                .await
-            {
+            match runtime.workspace_client().set_mcp_enabled(server, area, enabled).await {
                 Ok(result) => {
                     let failure = result["activation"]["failed"]
                         .as_array()
@@ -9141,9 +9079,7 @@ impl App {
                 });
                 return;
             }
-            match crate::daemon::workspace_mcp_permission_revoke(&runtime.cwd, fields[0], fields[1])
-                .await
-            {
+            match runtime.workspace_client().revoke_mcp_permission(fields[0], fields[1]).await {
                 Ok(result) if result["revoked"].as_bool() == Some(true) => {
                     self.push_row(Row::Notice {
                         text: format!(
@@ -9171,7 +9107,7 @@ impl App {
                 self.push_row(Row::Notice { text: "usage: /mcp reconnect <server>".into() });
                 return;
             }
-            match crate::daemon::workspace_mcp_reconnect(&runtime.cwd, server).await {
+            match runtime.workspace_client().reconnect_mcp(server).await {
                 Ok(result) => {
                     let name =
                         Self::mcp_status_text(result["server"].as_str().unwrap_or(server), 64);
@@ -9207,11 +9143,7 @@ impl App {
             return;
         }
         let session_id = self.open_session().map(|session| session.id.clone());
-        let result = if let Some(session_id) = session_id.as_deref() {
-            crate::daemon::workspace_mcp_status_for_session(&runtime.cwd, session_id).await
-        } else {
-            crate::daemon::workspace_mcp_status(&runtime.cwd).await
-        };
+        let result = runtime.workspace_client().mcp_status(session_id.as_deref()).await;
         match result {
             Ok(status) => {
                 let names = status["servers"].as_array().cloned().unwrap_or_default();
@@ -9455,7 +9387,7 @@ impl App {
             ["show"] => match if session_scope {
                 self.session_prompt_layers(runtime, tokio)
             } else {
-                tokio.block_on(crate::daemon::workspace_prompt_layers(&runtime.cwd))
+                tokio.block_on(runtime.workspace_client().prompt_layer_report())
             } {
                 Ok(data) => {
                     let effective = data.get("effective").unwrap_or(&data);
@@ -9509,7 +9441,7 @@ impl App {
     }
 
     fn begin_prompts(&mut self, runtime: &UiRuntime, tokio: &tokio::runtime::Handle) {
-        match tokio.block_on(crate::daemon::workspace_prompt_layers(&runtime.cwd)) {
+        match tokio.block_on(runtime.workspace_client().prompt_layer_report()) {
             Ok(data) => {
                 self.prompt_layers_view = data;
                 self.prompts_index = 0;
@@ -9578,7 +9510,7 @@ impl App {
         tokio: &tokio::runtime::Handle,
     ) -> Result<(), String> {
         self.prompt_layers_view =
-            tokio.block_on(crate::daemon::workspace_prompt_layers(&runtime.cwd))?;
+            tokio.block_on(runtime.workspace_client().prompt_layer_report())?;
         let walk = crate::config_model::ConfigWalk::load_client(&runtime.identity, &runtime.cwd)?;
         *runtime.config_walk.lock().map_err(|_| "config lock is unavailable".to_string())? = walk;
         let count = self.prompt_editor_keys().len();
@@ -9595,8 +9527,7 @@ impl App {
             crate::prompt_layers::key(key.strip_prefix("tool_overlays."))
         };
         let Ok(prompt_key) = prompt_key else { return };
-        let result = tokio.block_on(crate::daemon::workspace_config_set(
-            &runtime.cwd,
+        let result = tokio.block_on(runtime.workspace_client().set_config(
             self.prompts_area,
             &prompt_key,
             serde_json::Value::String(text),
@@ -9621,8 +9552,7 @@ impl App {
             crate::prompt_layers::key(key.strip_prefix("tool_overlays."))
         };
         let Ok(prompt_key) = prompt_key else { return };
-        match tokio.block_on(crate::daemon::workspace_config_restore(
-            &runtime.cwd,
+        match tokio.block_on(runtime.workspace_client().restore_config(
             self.prompts_area,
             &prompt_key,
             None,
@@ -9656,8 +9586,7 @@ impl App {
                 return;
             }
         };
-        match tokio.block_on(crate::daemon::workspace_config_set(
-            &runtime.cwd,
+        match tokio.block_on(runtime.workspace_client().set_config(
             area,
             &key,
             serde_json::Value::String(text.to_owned()),
@@ -9686,12 +9615,7 @@ impl App {
                 return;
             }
         };
-        match tokio.block_on(crate::daemon::workspace_config_restore(
-            &runtime.cwd,
-            area,
-            &key,
-            None,
-        )) {
+        match tokio.block_on(runtime.workspace_client().restore_config(area, &key, None)) {
             Ok(_) => self.push_row(Row::Notice {
                 text: format!(
                     "reset {} prompt overlay; it applies to future turns",
@@ -9711,12 +9635,9 @@ impl App {
             .session_id
             .as_deref()
             .ok_or_else(|| "open a session before using --session prompt overlays".to_owned())?;
-        let layers = tokio.block_on(crate::daemon::session_prompt_layers(
-            &runtime.cwd,
-            "terminal",
-            session_id,
-        ))?;
-        Ok(serde_json::to_value(layers).map_err(|error| error.to_string())?)
+        let layers = tokio
+            .block_on(runtime.workspace_client().attach_session(session_id).prompt_layers())?;
+        serde_json::to_value(layers).map_err(|error| error.to_string())
     }
 
     fn update_session_prompt_overlay(
@@ -9736,11 +9657,9 @@ impl App {
             self.push_row(Row::Notice { text: "prompt overlay exceeds the 64 KiB limit".into() });
             return;
         }
-        let mut layers = match tokio.block_on(crate::daemon::session_prompt_layers(
-            &runtime.cwd,
-            "terminal",
-            session_id,
-        )) {
+        let mut layers = match tokio
+            .block_on(runtime.workspace_client().attach_session(session_id).prompt_layers())
+        {
             Ok(layers) => layers,
             Err(error) => {
                 self.push_row(Row::Notice { text: error });
@@ -9752,12 +9671,9 @@ impl App {
         } else {
             layers.system_overlay = text.to_owned();
         }
-        match tokio.block_on(crate::daemon::set_session_prompt_layers(
-            &runtime.cwd,
-            "terminal",
-            session_id,
-            &layers,
-        )) {
+        match tokio.block_on(
+            runtime.workspace_client().attach_session(session_id).set_prompt_layers(&layers),
+        ) {
             Ok(()) => self.push_row(Row::Notice {
                 text: format!(
                     "saved session {} prompt overlay; it applies to future turns",
@@ -9780,11 +9696,9 @@ impl App {
             });
             return;
         };
-        let mut layers = match tokio.block_on(crate::daemon::session_prompt_layers(
-            &runtime.cwd,
-            "terminal",
-            session_id,
-        )) {
+        let mut layers = match tokio
+            .block_on(runtime.workspace_client().attach_session(session_id).prompt_layers())
+        {
             Ok(layers) => layers,
             Err(error) => {
                 self.push_row(Row::Notice { text: error });
@@ -9797,18 +9711,13 @@ impl App {
             layers.system_overlay.clear();
         }
         let result = if layers.system_overlay.is_empty() && layers.tool_overlays.is_empty() {
-            tokio.block_on(crate::daemon::reset_session_prompt_layers(
-                &runtime.cwd,
-                "terminal",
-                session_id,
-            ))
+            tokio.block_on(
+                runtime.workspace_client().attach_session(session_id).reset_prompt_layers(),
+            )
         } else {
-            tokio.block_on(crate::daemon::set_session_prompt_layers(
-                &runtime.cwd,
-                "terminal",
-                session_id,
-                &layers,
-            ))
+            tokio.block_on(
+                runtime.workspace_client().attach_session(session_id).set_prompt_layers(&layers),
+            )
         };
         match result {
             Ok(()) => self.push_row(Row::Notice {
@@ -10226,7 +10135,7 @@ impl App {
             self.push_row(Row::Notice { text: error });
             return;
         }
-        let configured = match tokio.block_on(crate::daemon::configured_agents(&runtime.cwd)) {
+        let configured = match tokio.block_on(runtime.workspace_client().configured_agents()) {
             Ok(agents) => agents,
             Err(error) => {
                 self.push_row(Row::Notice {
@@ -10312,8 +10221,7 @@ impl App {
                     }
                 }
                 tokio
-                    .block_on(crate::daemon::workspace_config_set_many(
-                        &runtime.cwd,
+                    .block_on(runtime.workspace_client().set_config_many(
                         if local {
                             crate::config_model::ConfigArea::Project
                         } else {
@@ -10377,8 +10285,7 @@ impl App {
                     }
                 }
                 tokio
-                    .block_on(crate::daemon::workspace_config_set_many(
-                        &runtime.cwd,
+                    .block_on(runtime.workspace_client().set_config_many(
                         if local {
                             crate::config_model::ConfigArea::Project
                         } else {
@@ -10389,8 +10296,7 @@ impl App {
                     .map(|_| format!("updated agent `{id}` and activated it for future turns"))
             }
             AgentCommand::Delete { id, local } => tokio
-                .block_on(crate::daemon::workspace_config_remove(
-                    &runtime.cwd,
+                .block_on(runtime.workspace_client().remove_config(
                     if local {
                         crate::config_model::ConfigArea::Project
                     } else {
@@ -10565,11 +10471,9 @@ impl App {
             self.push_row(Row::Notice { text: "open a session to inspect its context".into() });
             return;
         };
-        let transcript = match self.tokio.block_on(crate::daemon::session_transcript(
-            &runtime.cwd,
-            &session_id,
-            TRANSCRIPT_LIMIT,
-        )) {
+        let transcript = match self.tokio.block_on(
+            runtime.workspace_client().attach_session(&session_id).transcript(TRANSCRIPT_LIMIT),
+        ) {
             Ok(transcript) => transcript,
             Err(error) => {
                 self.push_row(Row::Notice { text: format!("could not inspect context: {error}") });
@@ -10787,7 +10691,7 @@ impl App {
 
     fn reload(&mut self, runtime: &UiRuntime, tokio: &tokio::runtime::Handle) {
         // Workspace settings belong to the daemon runtime shared by every UI.
-        match tokio.block_on(crate::daemon::workspace_reload(&runtime.cwd)) {
+        match tokio.block_on(runtime.workspace_client().reload_report()) {
             Ok(report) => {
                 match tokio.block_on(runtime.refresh()) {
                     Ok(settings) => {

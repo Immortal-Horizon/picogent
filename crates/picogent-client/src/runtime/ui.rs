@@ -1,4 +1,5 @@
-use crate::daemon::workspace_config_snapshot;
+use crate::DaemonEndpointPolicy;
+use crate::WorkspaceClient;
 use neurust::command::Command;
 use neurust::config::Config;
 use neurust::session::{discover_commands, discover_skills};
@@ -16,6 +17,7 @@ const MODEL_CATALOG_MAX_AGE_SECS: u64 = 7 * 24 * 60 * 60;
 /// MCP connection. Those remain owned by the daemon.
 pub struct UiRuntime {
     pub cwd: PathBuf,
+    client: WorkspaceClient,
     pub identity: Arc<neurust::Identity>,
     pub config_walk: std::sync::Mutex<ConfigWalk>,
     settings: std::sync::RwLock<Settings>,
@@ -33,8 +35,25 @@ impl UiRuntime {
     /// Returns an error if the daemon cannot provide configuration or local
     /// workspace metadata cannot be read.
     pub async fn new(cwd: PathBuf) -> Result<Self, String> {
+        Self::with_endpoint_policy(cwd, DaemonEndpointPolicy::Automatic).await
+    }
+
+    /// Builds a frontend workspace view against an already selected daemon.
+    ///
+    /// Daemon startup belongs to the Picogent executable or service manager;
+    /// an embedding application can construct this client without invoking an
+    /// internal Picogent daemon command.
+    pub async fn with_endpoint_policy(
+        cwd: PathBuf,
+        endpoint_policy: DaemonEndpointPolicy,
+    ) -> Result<Self, String> {
         let identity = Arc::new(picogent_engine::identity::identity());
-        let snapshot = workspace_config_snapshot(&cwd).await?;
+        let client = WorkspaceClient::new(cwd.clone()).with_endpoint_policy(endpoint_policy);
+        let snapshot = client.config_snapshot().await?;
+        let snapshot: picogent_engine::config_model::ConfigSnapshot =
+            serde_json::from_value(snapshot).map_err(|error| {
+                format!("daemon returned an invalid workspace config snapshot: {error}")
+            })?;
         let mut config_walk = ConfigWalk::load_client(&identity, &cwd)?;
         config_walk.merge_daemon_system_layer(&snapshot, &identity)?;
         config_walk.redact_for_presentation()?;
@@ -45,6 +64,7 @@ impl UiRuntime {
         let commands = discover_commands(&cwd, &cwd, &identity);
         Ok(Self {
             cwd,
+            client,
             identity,
             config_walk: std::sync::Mutex::new(config_walk),
             settings: std::sync::RwLock::new(settings),
@@ -53,6 +73,12 @@ impl UiRuntime {
             skills: std::sync::RwLock::new(skills),
             commands: std::sync::RwLock::new(commands),
         })
+    }
+
+    /// Returns a handle pinned to the daemon selected during runtime startup.
+    #[must_use]
+    pub fn workspace_client(&self) -> WorkspaceClient {
+        self.client.clone()
     }
 
     #[must_use]
@@ -106,7 +132,11 @@ impl UiRuntime {
     ///
     /// Returns an error if the daemon snapshot or local metadata cannot be read.
     pub async fn refresh(&self) -> Result<Settings, String> {
-        let snapshot = workspace_config_snapshot(&self.cwd).await?;
+        let snapshot = self.client.config_snapshot().await?;
+        let snapshot: picogent_engine::config_model::ConfigSnapshot =
+            serde_json::from_value(snapshot).map_err(|error| {
+                format!("daemon returned an invalid workspace config snapshot: {error}")
+            })?;
         let mut walk = ConfigWalk::load_client(&self.identity, &self.cwd)?;
         walk.merge_daemon_system_layer(&snapshot, &self.identity)?;
         walk.redact_for_presentation()?;

@@ -1,6 +1,93 @@
 //! Typed convenience API for daemon-backed workspace and session operations.
 
+use crate::ipc::{IpcClient, IpcError};
+use crate::protocol::DaemonEndpointPolicy;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+fn client_config_snapshot(workspace: &Path) -> Result<serde_json::Value, String> {
+    let identity = picogent_engine::identity::identity();
+    serde_json::to_value(picogent_engine::config_model::ConfigWalk::client_snapshot(
+        &identity, workspace,
+    )?)
+    .map_err(|error| error.to_string())
+}
+
+async fn rpc(
+    ipc: &IpcClient,
+    operation: &str,
+    workspace: Option<&Path>,
+    mode: Option<&str>,
+    session: Option<&str>,
+    limit: Option<usize>,
+    data: serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    let workspace_text = workspace.map(|path| path.to_string_lossy().into_owned());
+    let client_config = match (workspace, operation) {
+        (Some(_), "workspace.revoke" | "workspace.restore") => None,
+        (Some(path), _) => Some(client_config_snapshot(path)?),
+        (None, _) => None,
+    };
+    let response = ipc
+        .request(&crate::protocol::Request {
+            protocol: crate::protocol::PROTOCOL_VERSION,
+            operation: operation.to_owned(),
+            workspace: workspace_text,
+            mode: mode.map(str::to_owned),
+            limit,
+            session: session.map(str::to_owned),
+            after: None,
+            data,
+            client_config,
+            client_configs: Vec::new(),
+        })
+        .await
+        .map_err(|error| error.to_string())?;
+    if response.protocol != crate::protocol::PROTOCOL_VERSION {
+        return Err(format!("daemon protocol mismatch (server protocol {})", response.protocol));
+    }
+    if response.status == "incompatible" {
+        return Err(response
+            .data
+            .get("error")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("daemon protocol is incompatible")
+            .to_owned());
+    }
+    if response.status == "error" {
+        return Err(response
+            .data
+            .get("error")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("daemon rejected the request")
+            .to_owned());
+    }
+    Ok(response.data)
+}
+
+fn current_ipc_client() -> Arc<IpcClient> {
+    #[cfg(unix)]
+    {
+        Arc::new(IpcClient::new(
+            picogent_engine::paths::state_dir().join("runtime").join("daemon.sock"),
+            Some(picogent_engine::paths::system_socket_path()),
+            DaemonEndpointPolicy::Automatic,
+        ))
+    }
+    #[cfg(windows)]
+    {
+        use std::hash::{Hash, Hasher};
+
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        picogent_engine::paths::state_dir().hash(&mut hasher);
+        let pipe = format!(r"\\.\pipe\picogent-{:016x}", hasher.finish());
+        Arc::new(IpcClient::new(pipe, None, DaemonEndpointPolicy::Automatic))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        Arc::new(IpcClient::new(PathBuf::from("daemon.sock"), None, DaemonEndpointPolicy::PerUser))
+    }
+}
 
 /// Permission behavior used when a workspace client creates or prompts sessions.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -24,6 +111,44 @@ pub enum ShareFormat {
     Html,
     /// A deterministic JSON payload.
     Json,
+}
+
+/// Inputs for one headless daemon run.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct HeadlessRunRequest {
+    pub text: String,
+    #[serde(default)]
+    pub session: Option<String>,
+    #[serde(default)]
+    pub continue_last: bool,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub agent: Option<String>,
+    #[serde(default)]
+    pub new_session_id: Option<String>,
+    #[serde(default)]
+    pub submission_id: Option<String>,
+}
+
+/// A run request prepared once so every retry uses the same session and
+/// submission identities and the same client configuration snapshot.
+#[derive(Clone, Debug)]
+pub struct PreparedRun {
+    request: crate::protocol::Request,
+    session_id: Option<String>,
+}
+
+impl PreparedRun {
+    /// Returns the selected or newly assigned session ID, if one is known.
+    pub fn session_id(&self) -> Option<&str> {
+        self.session_id.as_deref()
+    }
+
+    /// Returns the durable submission ID used to deduplicate retries.
+    pub fn submission_id(&self) -> Option<&str> {
+        self.request.data.get("submission_id").and_then(serde_json::Value::as_str)
+    }
 }
 
 impl ShareFormat {
@@ -54,18 +179,26 @@ impl ClientMode {
 pub struct WorkspaceClient {
     workspace: PathBuf,
     mode: ClientMode,
+    ipc: Arc<IpcClient>,
 }
 
 impl WorkspaceClient {
     /// Creates a client for `workspace` using interactive permission handling.
     pub fn new(workspace: impl Into<PathBuf>) -> Self {
-        Self { workspace: workspace.into(), mode: ClientMode::default() }
+        Self { workspace: workspace.into(), mode: ClientMode::default(), ipc: current_ipc_client() }
     }
 
     /// Sets the permission behavior used for session creation and prompts.
     #[must_use]
     pub fn with_mode(mut self, mode: ClientMode) -> Self {
         self.mode = mode;
+        self
+    }
+
+    /// Selects the daemon endpoint policy used by this workspace and its sessions.
+    #[must_use]
+    pub fn with_endpoint_policy(mut self, policy: DaemonEndpointPolicy) -> Self {
+        self.ipc = Arc::new(self.ipc.with_policy(policy));
         self
     }
 
@@ -79,9 +212,564 @@ impl WorkspaceClient {
         self.mode
     }
 
+    /// Reloads this workspace's validated client configuration in the daemon.
+    pub async fn reload(&self) -> Result<(), String> {
+        self.reload_report().await.map(|_| ())
+    }
+
+    /// Reloads daemon-owned workspace services and returns the reload report.
+    pub async fn reload_report(&self) -> Result<serde_json::Value, String> {
+        rpc(
+            &self.ipc,
+            "workspace.reload",
+            Some(&self.workspace),
+            Some(self.mode.as_str()),
+            None,
+            None,
+            serde_json::Value::Null,
+        )
+        .await
+    }
+
+    fn config_walk(&self) -> Result<picogent_engine::config_model::ConfigWalk, String> {
+        picogent_engine::config_model::ConfigWalk::load_client(
+            &picogent_engine::identity::identity(),
+            &self.workspace,
+        )
+    }
+
+    async fn activate_config(&self) -> Result<serde_json::Value, String> {
+        rpc(
+            &self.ipc,
+            "workspace.config.activate",
+            Some(&self.workspace),
+            Some(self.mode.as_str()),
+            None,
+            None,
+            serde_json::Value::Null,
+        )
+        .await
+    }
+
+    /// Writes one validated setting to client-owned TOML and activates its snapshot.
+    pub async fn set_config(
+        &self,
+        area: crate::config_model::ConfigArea,
+        key: &str,
+        value: serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        let mut walk = self.config_walk()?;
+        if let Some(provider_id) = key.strip_prefix("provider.") {
+            if provider_id.is_empty() || provider_id.contains('.') {
+                return Err("provider config update requires a provider id".into());
+            }
+            walk.set_provider(area, provider_id, value).map_err(|error| error.to_string())?;
+        } else {
+            walk.set(area, key, value).map_err(|error| error.to_string())?;
+        }
+        self.activate_config().await
+    }
+
+    /// Restores or removes a setting in client-owned TOML and activates its snapshot.
+    pub async fn restore_config(
+        &self,
+        area: crate::config_model::ConfigArea,
+        key: &str,
+        value: Option<serde_json::Value>,
+    ) -> Result<serde_json::Value, String> {
+        let mut walk = self.config_walk()?;
+        if let Some(value) = value {
+            walk.set(area, key, value).map_err(|error| error.to_string())?;
+        } else {
+            walk.remove(area, key).map_err(|error| error.to_string())?;
+        }
+        self.activate_config().await
+    }
+
+    /// Applies validated settings together, then activates one resulting snapshot.
+    pub async fn set_config_many(
+        &self,
+        area: crate::config_model::ConfigArea,
+        updates: Vec<(String, serde_json::Value)>,
+    ) -> Result<serde_json::Value, String> {
+        let mut walk = self.config_walk()?;
+        walk.set_many(area, &updates).map_err(|error| error.to_string())?;
+        self.activate_config().await
+    }
+
+    /// Removes one setting, reporting `removed: false` when it was already absent.
+    pub async fn remove_config(
+        &self,
+        area: crate::config_model::ConfigArea,
+        key: &str,
+    ) -> Result<serde_json::Value, String> {
+        let mut walk = self.config_walk()?;
+        if !walk.contains_in(area, key) {
+            return Ok(serde_json::json!({"removed": false}));
+        }
+        walk.remove(area, key).map_err(|error| error.to_string())?;
+        self.activate_config().await
+    }
+
+    /// Reads the daemon's validated, redacted workspace configuration snapshot.
+    pub async fn config_snapshot(&self) -> Result<serde_json::Value, String> {
+        rpc(
+            &self.ipc,
+            "workspace.config.snapshot",
+            Some(&self.workspace),
+            Some(self.mode.as_str()),
+            None,
+            None,
+            serde_json::Value::Null,
+        )
+        .await
+    }
+
+    /// Reads the effective prompt layers for this workspace.
+    pub async fn prompt_layers(&self) -> Result<neurust::prompt::PromptLayers, String> {
+        let value = rpc(
+            &self.ipc,
+            "workspace.prompt_layers",
+            Some(&self.workspace),
+            Some(self.mode.as_str()),
+            None,
+            None,
+            serde_json::Value::Null,
+        )
+        .await?;
+        serde_json::from_value(value)
+            .map_err(|error| format!("invalid workspace prompt layers: {error}"))
+    }
+
+    /// Reads the full prompt-layer report, including the UI-oriented diff.
+    pub async fn prompt_layer_report(&self) -> Result<serde_json::Value, String> {
+        rpc(
+            &self.ipc,
+            "workspace.prompt_layers",
+            Some(&self.workspace),
+            Some(self.mode.as_str()),
+            None,
+            None,
+            serde_json::Value::Null,
+        )
+        .await
+    }
+
+    /// Lists the agents exposed by the active workspace runtime.
+    pub async fn agents(&self) -> Result<Vec<crate::daemon::AgentSummary>, String> {
+        let value = rpc(
+            &self.ipc,
+            "workspace.agents",
+            Some(&self.workspace),
+            Some(self.mode.as_str()),
+            None,
+            None,
+            serde_json::Value::Null,
+        )
+        .await?;
+        let agents = value
+            .get("agents")
+            .cloned()
+            .ok_or_else(|| "daemon returned an invalid workspace agent list".to_owned())?;
+        serde_json::from_value(agents)
+            .map_err(|error| format!("invalid workspace agent list: {error}"))
+    }
+
+    /// Lists configured agent definitions for workspace configuration screens.
+    pub async fn configured_agents(&self) -> Result<Vec<serde_json::Value>, String> {
+        let value = rpc(
+            &self.ipc,
+            "workspace.agent.configured",
+            Some(&self.workspace),
+            Some(self.mode.as_str()),
+            None,
+            None,
+            serde_json::Value::Null,
+        )
+        .await?;
+        serde_json::from_value(value)
+            .map_err(|error| format!("invalid configured agent list: {error}"))
+    }
+
+    /// Reads MCP server health, optionally including a session's permission view.
+    pub async fn mcp_status(&self, session_id: Option<&str>) -> Result<serde_json::Value, String> {
+        rpc(
+            &self.ipc,
+            "workspace.mcp_status",
+            Some(&self.workspace),
+            Some(self.mode.as_str()),
+            None,
+            None,
+            session_id.map_or(serde_json::Value::Null, |id| serde_json::json!({"session_id": id})),
+        )
+        .await
+    }
+
+    /// Reads language-server health, optionally for one session.
+    pub async fn lsp_status(&self, session_id: Option<&str>) -> Result<serde_json::Value, String> {
+        rpc(
+            &self.ipc,
+            "workspace.lsp_status",
+            Some(&self.workspace),
+            Some(self.mode.as_str()),
+            None,
+            None,
+            session_id.map_or(serde_json::Value::Null, |id| serde_json::json!({"session_id": id})),
+        )
+        .await
+    }
+
+    /// Reconnects one enabled MCP server from the active workspace config.
+    pub async fn reconnect_mcp(&self, server: &str) -> Result<serde_json::Value, String> {
+        rpc(
+            &self.ipc,
+            "workspace.mcp_reconnect",
+            Some(&self.workspace),
+            Some(self.mode.as_str()),
+            None,
+            None,
+            serde_json::json!({"server": server}),
+        )
+        .await
+    }
+
+    /// Revokes one exact saved MCP action/resource permission.
+    pub async fn revoke_mcp_permission(
+        &self,
+        action: &str,
+        resource: &str,
+    ) -> Result<serde_json::Value, String> {
+        rpc(
+            &self.ipc,
+            "workspace.mcp_permission_revoke",
+            Some(&self.workspace),
+            Some(self.mode.as_str()),
+            None,
+            None,
+            serde_json::json!({"action": action, "resource": resource}),
+        )
+        .await
+    }
+
+    /// Adds a disabled local stdio MCP server and activates the saved config.
+    pub async fn add_mcp_stdio(
+        &self,
+        server: &str,
+        command: &[String],
+        cwd: Option<&str>,
+        area: crate::config_model::ConfigArea,
+    ) -> Result<serde_json::Value, String> {
+        crate::config_model::mcp_server_enabled_updates(server, false)?;
+        let config = self.config_walk()?;
+        if config.structured.mcp.contains_key(server) {
+            return Err(format!("MCP server `{server}` is already configured"));
+        }
+        let cwd = cwd
+            .map(|cwd| crate::config_model::validate_mcp_cwd(&self.workspace, cwd))
+            .transpose()?;
+        let value = crate::config_model::mcp_stdio_server_config(command, cwd.as_deref())?;
+        self.set_config(area, &format!("mcp.{server}"), value).await
+    }
+
+    /// Adds a disabled remote HTTP MCP server and activates the saved config.
+    pub async fn add_mcp_http(
+        &self,
+        server: &str,
+        endpoint: &str,
+        client_metadata_url: Option<&str>,
+        area: crate::config_model::ConfigArea,
+    ) -> Result<serde_json::Value, String> {
+        crate::config_model::mcp_server_enabled_updates(server, false)?;
+        let config = self.config_walk()?;
+        if config.structured.mcp.contains_key(server) {
+            return Err(format!("MCP server `{server}` is already configured"));
+        }
+        let value = crate::config_model::mcp_http_server_config_with_client_metadata(
+            endpoint,
+            client_metadata_url,
+        )?;
+        self.set_config(area, &format!("mcp.{server}"), value).await
+    }
+
+    /// Enables or disables an MCP server already present in the active config.
+    pub async fn set_mcp_enabled(
+        &self,
+        server: &str,
+        area: crate::config_model::ConfigArea,
+        enabled: bool,
+    ) -> Result<serde_json::Value, String> {
+        let status = self.mcp_status(None).await?;
+        let configured = status["configured_servers"]
+            .as_array()
+            .ok_or_else(|| "daemon returned invalid configured MCP server status".to_owned())?;
+        if !configured.iter().any(|entry| entry["name"].as_str() == Some(server)) {
+            return Err(format!("MCP server `{server}` is not present in the active config"));
+        }
+        let updates = crate::config_model::mcp_server_enabled_updates(server, enabled)?;
+        let activation = self.set_config_many(area, updates).await?;
+        Ok(serde_json::json!({"server": server, "enabled": enabled, "activation": activation}))
+    }
+
+    /// Removes a configured MCP server and activates the resulting config.
+    pub async fn remove_mcp(
+        &self,
+        server: &str,
+        area: crate::config_model::ConfigArea,
+    ) -> Result<serde_json::Value, String> {
+        crate::config_model::mcp_server_enabled_updates(server, false)?;
+        let status = self.mcp_status(None).await?;
+        let configured = status["configured_servers"]
+            .as_array()
+            .ok_or_else(|| "daemon returned invalid configured MCP server status".to_owned())?;
+        if !configured.iter().any(|entry| entry["name"].as_str() == Some(server)) {
+            return Err(format!("MCP server `{server}` is not present in the active config"));
+        }
+        self.remove_config(area, &format!("mcp.{server}")).await
+    }
+
+    /// Replaces or clears one configured MCP tool's brokered destinations.
+    pub async fn set_mcp_tool_egress(
+        &self,
+        server: &str,
+        tool: &str,
+        destinations: Option<&[neurust::tool::NetworkDestination]>,
+        area: crate::config_model::ConfigArea,
+    ) -> Result<serde_json::Value, String> {
+        let config = self.config_walk()?;
+        let server_config = config
+            .structured
+            .mcp
+            .get(server)
+            .ok_or_else(|| format!("MCP server `{server}` is not configured"))?;
+        let target = config.target_for(area);
+        let current_egress: std::collections::HashMap<
+            String,
+            Vec<neurust::tool::NetworkDestination>,
+        > = config
+            .layers
+            .iter()
+            .find(|layer| layer.path == target)
+            .and_then(|layer| layer.values.get("mcp"))
+            .and_then(|servers| servers.get(server))
+            .and_then(|server| server.get("tool_egress"))
+            .cloned()
+            .map(toml::Value::try_into)
+            .transpose()
+            .map_err(|error| format!("invalid MCP egress config: {error}"))?
+            .unwrap_or_default();
+        let (key, value) = crate::config_model::mcp_tool_egress_update(
+            server_config,
+            &current_egress,
+            server,
+            tool,
+            destinations,
+        )?;
+        self.set_config(area, &key, value).await
+    }
+
+    /// Searches session transcripts visible in this workspace.
+    pub async fn search_sessions(
+        &self,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<crate::daemon::SessionSearchHit>, String> {
+        let value = rpc(
+            &self.ipc,
+            "sessions.search",
+            Some(&self.workspace),
+            Some(self.mode.as_str()),
+            None,
+            Some(limit),
+            serde_json::json!({"query": query}),
+        )
+        .await?;
+        serde_json::from_value(value).map_err(|error| format!("invalid session search: {error}"))
+    }
+
+    /// Lists account-specific ChatGPT models available to this user.
+    pub async fn chatgpt_models(
+        &self,
+    ) -> Result<Vec<picogent_engine::chatgpt_oauth::ChatGptModel>, String> {
+        let value = rpc(
+            &self.ipc,
+            "workspace.chatgpt_models",
+            Some(&self.workspace),
+            Some(self.mode.as_str()),
+            None,
+            None,
+            serde_json::Value::Null,
+        )
+        .await?;
+        serde_json::from_value(value)
+            .map_err(|error| format!("invalid ChatGPT model list: {error}"))
+    }
+
+    /// Discovers models exposed by configured loopback OpenAI-compatible providers.
+    pub async fn local_models(&self, provider: Option<&str>) -> Result<serde_json::Value, String> {
+        rpc(
+            &self.ipc,
+            "workspace.local_models",
+            Some(&self.workspace),
+            Some(self.mode.as_str()),
+            None,
+            None,
+            provider.map_or(
+                serde_json::Value::Null,
+                |provider| serde_json::json!({"provider": provider}),
+            ),
+        )
+        .await
+    }
+
+    /// Refreshes the bundled provider/model catalog through the daemon.
+    pub async fn refresh_catalog(&self) -> Result<serde_json::Value, String> {
+        rpc(
+            &self.ipc,
+            "workspace.catalog_refresh",
+            Some(&self.workspace),
+            Some(self.mode.as_str()),
+            None,
+            None,
+            serde_json::Value::Null,
+        )
+        .await
+    }
+
+    /// Reads usage and cost data for this workspace over the requested period.
+    pub async fn usage_report(&self, days: usize) -> Result<serde_json::Value, String> {
+        let value = rpc(
+            &self.ipc,
+            "usage.report",
+            Some(&self.workspace),
+            Some(self.mode.as_str()),
+            None,
+            Some(days),
+            serde_json::json!({"all": false}),
+        )
+        .await?;
+        Ok(value)
+    }
+
+    /// Lists checkpoints available in this workspace.
+    pub async fn checkpoints(
+        &self,
+        approvals: &crate::checkpoints::WriteApprovals,
+    ) -> Result<Vec<crate::checkpoints::Checkpoint>, String> {
+        let value = rpc(
+            &self.ipc,
+            "checkpoint.list",
+            Some(&self.workspace),
+            Some(self.mode.as_str()),
+            None,
+            None,
+            serde_json::json!({"approvals": approvals}),
+        )
+        .await?;
+        serde_json::from_value(value).map_err(|error| format!("invalid checkpoint list: {error}"))
+    }
+
+    /// Creates a checkpoint through the daemon's isolated Git worker.
+    pub async fn create_checkpoint(
+        &self,
+        name: &str,
+        approvals: &crate::checkpoints::WriteApprovals,
+    ) -> Result<crate::checkpoints::Checkpoint, String> {
+        let value = rpc(
+            &self.ipc,
+            "checkpoint.create",
+            Some(&self.workspace),
+            Some(self.mode.as_str()),
+            None,
+            None,
+            serde_json::json!({"name": name, "approvals": approvals}),
+        )
+        .await?;
+        serde_json::from_value(value).map_err(|error| format!("invalid checkpoint: {error}"))
+    }
+
+    /// Applies a checkpoint after the UI has confirmed the operation.
+    pub async fn apply_checkpoint(
+        &self,
+        checkpoint: &crate::checkpoints::Checkpoint,
+        approvals: &crate::checkpoints::WriteApprovals,
+    ) -> Result<(), String> {
+        rpc(
+            &self.ipc,
+            "checkpoint.apply",
+            Some(&self.workspace),
+            Some(self.mode.as_str()),
+            None,
+            None,
+            serde_json::json!({"checkpoint": checkpoint, "approvals": approvals}),
+        )
+        .await
+        .map(|_| ())
+    }
+
+    /// Resolves continuation and assigns durable IDs before any run attempt.
+    /// The resulting request and workspace configuration are reused verbatim
+    /// across retries.
+    pub async fn prepare_run(&self, mut input: HeadlessRunRequest) -> Result<PreparedRun, String> {
+        if !input.text.trim().is_empty() {
+            if input.session.is_none() && input.continue_last {
+                input.session = self.sessions_page(1, 0).await?.into_iter().next().map(|s| s.id);
+                input.continue_last = false;
+            }
+            if input.session.is_none() {
+                input.new_session_id.get_or_insert_with(neurust::id::session);
+            }
+            input.submission_id.get_or_insert_with(neurust::id::inbox);
+        }
+        let session_id = input.session.clone().or_else(|| input.new_session_id.clone());
+        let request = crate::protocol::Request {
+            protocol: crate::protocol::PROTOCOL_VERSION,
+            operation: "session.run".to_owned(),
+            workspace: Some(self.workspace.to_string_lossy().into_owned()),
+            mode: Some(self.mode.as_str().to_owned()),
+            limit: None,
+            session: None,
+            after: None,
+            data: serde_json::to_value(input).map_err(|error| error.to_string())?,
+            client_config: Some(client_config_snapshot(&self.workspace)?),
+            client_configs: Vec::new(),
+        };
+        Ok(PreparedRun { request, session_id })
+    }
+
+    /// Sends a prepared run and streams daemon frames to the frontend.
+    ///
+    /// Only unavailable endpoints and transport errors are retried. The
+    /// prepared submission ID and configuration snapshot stay fixed, allowing
+    /// the daemon's durable inbox to deduplicate a retry after a lost reply.
+    pub async fn run_stream<F>(
+        &self,
+        prepared: &PreparedRun,
+        mut on_response: F,
+    ) -> Result<(), IpcError>
+    where
+        F: FnMut(&crate::protocol::Response) -> bool,
+    {
+        let mut last_error = None;
+        for attempt in 0..3 {
+            match self.ipc.stream_request(&prepared.request, &mut on_response).await {
+                Ok(()) => return Ok(()),
+                Err(error)
+                    if matches!(&error, IpcError::Unavailable(_) | IpcError::Transport(_)) =>
+                {
+                    last_error = Some(error);
+                }
+                Err(error) => return Err(error),
+            }
+            if attempt < 2 {
+                tokio::time::sleep(std::time::Duration::from_millis(100 * (attempt + 1))).await;
+            }
+        }
+        Err(last_error.expect("every failed run attempt records its error"))
+    }
+
     /// Lists sessions belonging to this workspace.
     pub async fn sessions(&self, limit: usize) -> Result<Vec<neurust_store::Session>, String> {
-        crate::daemon::sessions(&self.workspace, limit).await
+        self.sessions_page(limit, 0).await
     }
 
     /// Reads one bounded page of sessions, ordered by the daemon's session list.
@@ -90,7 +778,17 @@ impl WorkspaceClient {
         limit: usize,
         offset: usize,
     ) -> Result<Vec<neurust_store::Session>, String> {
-        crate::daemon::sessions_page(&self.workspace, limit, offset).await
+        let value = rpc(
+            &self.ipc,
+            "sessions.list",
+            Some(&self.workspace),
+            Some(self.mode.as_str()),
+            None,
+            Some(limit),
+            serde_json::json!({"offset": offset}),
+        )
+        .await?;
+        serde_json::from_value(value).map_err(|error| format!("invalid session list: {error}"))
     }
 
     /// Creates a daemon-owned session in this workspace.
@@ -98,8 +796,18 @@ impl WorkspaceClient {
         &self,
         options: crate::daemon::CreateSessionRequest,
     ) -> Result<SessionClient, String> {
-        let session =
-            crate::daemon::create_session(&self.workspace, self.mode.as_str(), options).await?;
+        let value = rpc(
+            &self.ipc,
+            "session.create",
+            Some(&self.workspace),
+            Some(self.mode.as_str()),
+            None,
+            None,
+            serde_json::to_value(options).map_err(|error| error.to_string())?,
+        )
+        .await?;
+        let session: neurust_store::Session = serde_json::from_value(value)
+            .map_err(|error| format!("invalid created session: {error}"))?;
         Ok(self.attach_session(session.id))
     }
 
@@ -109,6 +817,7 @@ impl WorkspaceClient {
             workspace: self.workspace.clone(),
             mode: self.mode,
             session_id: session_id.into(),
+            ipc: Arc::clone(&self.ipc),
         }
     }
 
@@ -121,7 +830,16 @@ impl WorkspaceClient {
         session_id: impl Into<String>,
     ) -> Result<SessionClient, String> {
         let session_id = session_id.into();
-        let transcript = crate::daemon::session_transcript(&self.workspace, &session_id, 1).await?;
+        let transcript = rpc(
+            &self.ipc,
+            "session.transcript",
+            Some(&self.workspace),
+            Some(self.mode.as_str()),
+            Some(&session_id),
+            Some(1),
+            serde_json::Value::Null,
+        )
+        .await?;
         validate_resume_transcript(&transcript, &session_id)?;
         Ok(self.attach_session(session_id))
     }
@@ -147,6 +865,7 @@ pub struct SessionClient {
     workspace: PathBuf,
     mode: ClientMode,
     session_id: String,
+    ipc: Arc<IpcClient>,
 }
 
 impl SessionClient {
@@ -155,16 +874,33 @@ impl SessionClient {
         &self.session_id
     }
 
+    /// Reads the session metadata and its bounded durable message history.
+    pub async fn read(&self) -> Result<serde_json::Value, String> {
+        rpc(
+            &self.ipc,
+            "session.read",
+            Some(&self.workspace),
+            Some(self.mode.as_str()),
+            Some(&self.session_id),
+            None,
+            serde_json::Value::Null,
+        )
+        .await
+    }
+
     /// Changes the durable permission mode used for future turns in this session.
     ///
     /// Prompts already admitted by the daemon retain the mode captured when
     /// they were submitted.
     pub async fn set_mode(&mut self, mode: ClientMode) -> Result<(), String> {
-        crate::daemon::set_session_permission_mode(
-            &self.workspace,
-            self.mode.as_str(),
-            &self.session_id,
-            mode.as_str(),
+        rpc(
+            &self.ipc,
+            "session.permission_mode.set",
+            Some(&self.workspace),
+            Some(self.mode.as_str()),
+            Some(&self.session_id),
+            None,
+            serde_json::json!({"permission_mode": mode.as_str()}),
         )
         .await?;
         self.mode = mode;
@@ -173,13 +909,32 @@ impl SessionClient {
 
     /// Interrupts active work in this session.
     pub async fn interrupt(&self) -> Result<(), String> {
-        crate::daemon::interrupt_session(&self.workspace, self.mode.as_str(), &self.session_id)
-            .await
+        rpc(
+            &self.ipc,
+            "session.interrupt",
+            Some(&self.workspace),
+            Some(self.mode.as_str()),
+            Some(&self.session_id),
+            None,
+            serde_json::Value::Null,
+        )
+        .await
+        .map(|_| ())
     }
 
     /// Cancels active work and releases session resources while preserving history.
     pub async fn close(&self) -> Result<(), String> {
-        crate::daemon::close_session(&self.workspace, self.mode.as_str(), &self.session_id).await
+        rpc(
+            &self.ipc,
+            "session.close",
+            Some(&self.workspace),
+            Some(self.mode.as_str()),
+            Some(&self.session_id),
+            None,
+            serde_json::Value::Null,
+        )
+        .await
+        .map(|_| ())
     }
 
     /// Submits a prompt to this session.
@@ -187,24 +942,321 @@ impl SessionClient {
     /// Set [`crate::PromptInput::id`] to a stable caller-generated
     /// value when a lost connection may lead to retrying the same submission.
     pub async fn prompt(&self, input: crate::PromptInput, queue: bool) -> Result<(), String> {
-        crate::daemon::prompt_session(
-            &self.workspace,
-            self.mode.as_str(),
-            &self.session_id,
-            input,
-            queue,
+        rpc(
+            &self.ipc,
+            "session.prompt",
+            Some(&self.workspace),
+            Some(self.mode.as_str()),
+            Some(&self.session_id),
+            None,
+            serde_json::json!({"input": input, "queue": queue}),
         )
         .await
+        .map(|_| ())
+    }
+
+    /// Replies to one pending tool permission request.
+    pub async fn reply_permission(&self, id: &str, reply: &str) -> Result<bool, String> {
+        let value = rpc(
+            &self.ipc,
+            "permission.reply",
+            Some(&self.workspace),
+            Some(self.mode.as_str()),
+            Some(&self.session_id),
+            None,
+            serde_json::json!({"id": id, "reply": reply}),
+        )
+        .await?;
+        Ok(value.get("accepted").and_then(serde_json::Value::as_bool).unwrap_or(false))
+    }
+
+    /// Answers or cancels one pending agent question.
+    pub async fn answer_interaction(
+        &self,
+        id: &str,
+        outcome: serde_json::Value,
+    ) -> Result<bool, String> {
+        let value = rpc(
+            &self.ipc,
+            "interaction.answer",
+            Some(&self.workspace),
+            Some(self.mode.as_str()),
+            Some(&self.session_id),
+            None,
+            serde_json::json!({"id": id, "outcome": outcome}),
+        )
+        .await?;
+        Ok(value.get("accepted").and_then(serde_json::Value::as_bool).unwrap_or(false))
     }
 
     /// Reads a bounded transcript page and its session metadata from the daemon.
     pub async fn transcript(&self, limit: usize) -> Result<serde_json::Value, String> {
-        crate::daemon::session_transcript(&self.workspace, &self.session_id, limit).await
+        rpc(
+            &self.ipc,
+            "session.transcript",
+            Some(&self.workspace),
+            Some(self.mode.as_str()),
+            Some(&self.session_id),
+            Some(limit),
+            serde_json::Value::Null,
+        )
+        .await
+    }
+
+    /// Reads one oldest-first transcript page.
+    pub async fn transcript_page(
+        &self,
+        offset: usize,
+        limit: usize,
+    ) -> Result<serde_json::Value, String> {
+        rpc(
+            &self.ipc,
+            "session.transcript",
+            Some(&self.workspace),
+            Some(self.mode.as_str()),
+            Some(&self.session_id),
+            Some(limit),
+            serde_json::json!({"offset": offset}),
+        )
+        .await
+    }
+
+    /// Reads durable session events after `after` for replay or recovery.
+    pub async fn replay(&self, after: i64) -> Result<serde_json::Value, String> {
+        let request = crate::protocol::Request {
+            protocol: crate::protocol::PROTOCOL_VERSION,
+            operation: "session.replay".to_owned(),
+            workspace: Some(self.workspace.to_string_lossy().into_owned()),
+            mode: Some(self.mode.as_str().to_owned()),
+            limit: None,
+            session: Some(self.session_id.clone()),
+            after: Some(after),
+            data: serde_json::Value::Null,
+            client_config: None,
+            client_configs: Vec::new(),
+        };
+        let response = self.ipc.request(&request).await.map_err(|error| error.to_string())?;
+        if response.protocol != crate::protocol::PROTOCOL_VERSION {
+            return Err(format!(
+                "daemon protocol mismatch (server protocol {})",
+                response.protocol
+            ));
+        }
+        match response.status.as_str() {
+            "ok" => Ok(response.data),
+            "incompatible" | "error" => Err(response
+                .data
+                .get("error")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("daemon rejected session replay")
+                .to_owned()),
+            status => Err(format!("unexpected session replay status `{status}`")),
+        }
+    }
+
+    /// Reads the latest durable event cursor for this session.
+    pub async fn cursor(&self) -> Result<i64, String> {
+        let value = rpc(
+            &self.ipc,
+            "session.cursor",
+            Some(&self.workspace),
+            Some(self.mode.as_str()),
+            Some(&self.session_id),
+            None,
+            serde_json::Value::Null,
+        )
+        .await?;
+        value
+            .get("cursor")
+            .and_then(serde_json::Value::as_i64)
+            .ok_or_else(|| "daemon returned an invalid session cursor".to_owned())
+    }
+
+    /// Reads pending permission and question prompts for this session.
+    pub async fn inbox(&self) -> Result<serde_json::Value, String> {
+        rpc(
+            &self.ipc,
+            "session.inbox",
+            Some(&self.workspace),
+            Some(self.mode.as_str()),
+            Some(&self.session_id),
+            None,
+            serde_json::Value::Null,
+        )
+        .await
+    }
+
+    /// Reads the session's undo and revert confirmation state.
+    pub async fn revert_state(&self, from: Option<&str>) -> Result<serde_json::Value, String> {
+        rpc(
+            &self.ipc,
+            "session.revert_state",
+            Some(&self.workspace),
+            Some(self.mode.as_str()),
+            Some(&self.session_id),
+            None,
+            serde_json::json!({"from": from}),
+        )
+        .await
+    }
+
+    /// Applies a daemon-defined session mutation and returns its result.
+    pub async fn mutate(
+        &self,
+        action: &str,
+        value: serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        rpc(
+            &self.ipc,
+            "session.mutate",
+            Some(&self.workspace),
+            Some(self.mode.as_str()),
+            Some(&self.session_id),
+            None,
+            serde_json::json!({"action": action, "value": value}),
+        )
+        .await
+    }
+
+    /// Lists durable child delegation records for this session.
+    pub async fn delegations(&self) -> Result<Vec<crate::daemon::DelegationSummary>, String> {
+        let value = rpc(
+            &self.ipc,
+            "session.delegations",
+            Some(&self.workspace),
+            Some(self.mode.as_str()),
+            Some(&self.session_id),
+            None,
+            serde_json::Value::Null,
+        )
+        .await?;
+        serde_json::from_value(value).map_err(|error| format!("invalid delegation list: {error}"))
+    }
+
+    /// Lists background shell jobs owned by this session.
+    pub async fn shell_jobs(&self) -> Result<Vec<neurust::shell::Job>, String> {
+        let value = rpc(
+            &self.ipc,
+            "session.shell_jobs",
+            Some(&self.workspace),
+            Some(self.mode.as_str()),
+            Some(&self.session_id),
+            None,
+            serde_json::Value::Null,
+        )
+        .await?;
+        let jobs = value.get("jobs").cloned().unwrap_or(value);
+        serde_json::from_value(jobs).map_err(|error| format!("invalid shell job list: {error}"))
+    }
+
+    /// Reads the next bounded output chunk from a background shell job.
+    pub async fn shell_output(
+        &self,
+        job_id: &str,
+        cursor: u64,
+        limit: usize,
+    ) -> Result<crate::daemon::ShellChunk, String> {
+        let value = rpc(
+            &self.ipc,
+            "session.shell_output",
+            Some(&self.workspace),
+            Some(self.mode.as_str()),
+            Some(&self.session_id),
+            None,
+            serde_json::json!({"job_id": job_id, "cursor": cursor, "limit": limit}),
+        )
+        .await?;
+        serde_json::from_value(value).map_err(|error| format!("invalid shell output: {error}"))
+    }
+
+    /// Stops a background shell job owned by this session.
+    pub async fn kill_shell_job(&self, job_id: &str) -> Result<bool, String> {
+        let value = rpc(
+            &self.ipc,
+            "session.shell_kill",
+            Some(&self.workspace),
+            Some(self.mode.as_str()),
+            Some(&self.session_id),
+            None,
+            serde_json::json!({"job_id": job_id}),
+        )
+        .await?;
+        value
+            .get("stopped")
+            .and_then(serde_json::Value::as_bool)
+            .ok_or_else(|| "daemon returned an invalid shell job result".to_owned())
     }
 
     /// Exports the complete transcript in `markdown` or `json` format.
     pub async fn export(&self, format: &str) -> Result<String, String> {
-        crate::daemon::session_export(&self.workspace, &self.session_id, format).await
+        let value = rpc(
+            &self.ipc,
+            "session.export",
+            Some(&self.workspace),
+            Some(self.mode.as_str()),
+            Some(&self.session_id),
+            None,
+            serde_json::json!({"format": format}),
+        )
+        .await?;
+        value
+            .as_str()
+            .map(str::to_owned)
+            .ok_or_else(|| "daemon returned an invalid session export".to_owned())
+    }
+
+    /// Runs an interactive check command through the session shell policy.
+    pub async fn check(&self, command: &str) -> Result<crate::daemon::CheckOutput, String> {
+        let value = rpc(
+            &self.ipc,
+            "session.check",
+            Some(&self.workspace),
+            Some(self.mode.as_str()),
+            Some(&self.session_id),
+            None,
+            serde_json::json!({"command": command}),
+        )
+        .await?;
+        serde_json::from_value(value)
+            .map_err(|error| format!("daemon returned an invalid check result: {error}"))
+    }
+
+    /// Admits a tool operation through this session's interactive policy.
+    pub async fn tool_preflight(&self, name: &str, input: serde_json::Value) -> Result<(), String> {
+        let value = rpc(
+            &self.ipc,
+            "session.tool.preflight",
+            Some(&self.workspace),
+            Some(self.mode.as_str()),
+            Some(&self.session_id),
+            None,
+            serde_json::json!({"name": name, "input": input}),
+        )
+        .await?;
+        if value == serde_json::Value::Bool(true) {
+            Ok(())
+        } else {
+            Err("daemon returned an invalid tool preflight result".to_owned())
+        }
+    }
+
+    /// Expands a slash command using a durable caller-provided submission ID.
+    pub async fn expand_command(
+        &self,
+        text: &str,
+        submission_id: &str,
+    ) -> Result<Option<neurust::command::Expansion>, String> {
+        let value = rpc(
+            &self.ipc,
+            "command.expand",
+            Some(&self.workspace),
+            Some(self.mode.as_str()),
+            Some(&self.session_id),
+            None,
+            serde_json::json!({"text": text, "submission_id": submission_id}),
+        )
+        .await?;
+        serde_json::from_value(value).map_err(|error| format!("invalid command expansion: {error}"))
     }
 
     /// Builds a local HTML or JSON sharing artifact from this session.
@@ -212,29 +1264,56 @@ impl SessionClient {
     /// Redaction is best effort; callers should show the returned warning and
     /// ask people to inspect an artifact before sending it to others.
     pub async fn share(&self, format: ShareFormat, redact: bool) -> Result<String, String> {
-        crate::daemon::session_share(&self.workspace, &self.session_id, format.as_str(), redact)
-            .await
+        let value = rpc(
+            &self.ipc,
+            "session.share",
+            Some(&self.workspace),
+            Some(self.mode.as_str()),
+            Some(&self.session_id),
+            None,
+            serde_json::json!({"format": format.as_str(), "redact": redact}),
+        )
+        .await?;
+        value
+            .as_str()
+            .map(str::to_owned)
+            .ok_or_else(|| "daemon returned an invalid session share artifact".to_owned())
     }
 
     /// Renames this session and returns the daemon's updated session record.
     pub async fn rename(&self, title: &str) -> Result<neurust_store::Session, String> {
-        let value = crate::daemon::mutate_session(
-            &self.workspace,
-            &self.session_id,
-            "rename",
-            serde_json::json!({"title": title}),
+        let value = rpc(
+            &self.ipc,
+            "session.mutate",
+            Some(&self.workspace),
+            Some(self.mode.as_str()),
+            Some(&self.session_id),
+            None,
+            serde_json::json!({"action": "rename", "title": title}),
         )
         .await?;
         serde_json::from_value(value).map_err(|error| format!("invalid renamed session: {error}"))
     }
 
+    /// Marks this session pinned or unpinned in durable workspace state.
+    pub async fn set_pinned(&self, pinned: bool) -> Result<(), String> {
+        let value = self.mutate("set_pinned", serde_json::json!(pinned)).await?;
+        if value.get("pinned").and_then(serde_json::Value::as_bool) != Some(pinned) {
+            return Err("daemon returned an invalid session pin result".to_owned());
+        }
+        Ok(())
+    }
+
     /// Forks this session, optionally through a specific transcript message.
     pub async fn fork(&self, at: Option<&str>) -> Result<SessionClient, String> {
-        let value = crate::daemon::mutate_session(
-            &self.workspace,
-            &self.session_id,
-            "fork",
-            serde_json::json!({"at": at}),
+        let value = rpc(
+            &self.ipc,
+            "session.mutate",
+            Some(&self.workspace),
+            Some(self.mode.as_str()),
+            Some(&self.session_id),
+            None,
+            serde_json::json!({"action": "fork", "at": at}),
         )
         .await?;
         let fork: neurust_store::Session = serde_json::from_value(value)
@@ -243,16 +1322,20 @@ impl SessionClient {
             workspace: self.workspace.clone(),
             mode: self.mode,
             session_id: fork.id,
+            ipc: Arc::clone(&self.ipc),
         })
     }
 
     /// Selects a model for future turns in this session.
     pub async fn set_model(&self, model: &str) -> Result<(), String> {
-        crate::daemon::mutate_session(
-            &self.workspace,
-            &self.session_id,
-            "switch_model",
-            serde_json::json!({"model": model}),
+        rpc(
+            &self.ipc,
+            "session.mutate",
+            Some(&self.workspace),
+            Some(self.mode.as_str()),
+            Some(&self.session_id),
+            None,
+            serde_json::json!({"action": "switch_model", "model": model}),
         )
         .await
         .map(|_| ())
@@ -260,11 +1343,101 @@ impl SessionClient {
 
     /// Selects an agent for future turns in this session.
     pub async fn set_agent(&self, agent: &str) -> Result<(), String> {
-        crate::daemon::mutate_session(
-            &self.workspace,
-            &self.session_id,
-            "switch_agent",
-            serde_json::json!({"agent": agent}),
+        rpc(
+            &self.ipc,
+            "session.mutate",
+            Some(&self.workspace),
+            Some(self.mode.as_str()),
+            Some(&self.session_id),
+            None,
+            serde_json::json!({"action": "switch_agent", "agent": agent}),
+        )
+        .await
+        .map(|_| ())
+    }
+
+    /// Reads the durable coding plan attached to this session.
+    pub async fn plan(&self) -> Result<Option<crate::coding_plan::Plan>, String> {
+        let value = rpc(
+            &self.ipc,
+            "session.plan.get",
+            Some(&self.workspace),
+            Some(self.mode.as_str()),
+            Some(&self.session_id),
+            None,
+            serde_json::Value::Null,
+        )
+        .await?;
+        if value.is_null() {
+            return Ok(None);
+        }
+        let plan: crate::coding_plan::Plan = serde_json::from_value(value)
+            .map_err(|error| format!("invalid session plan: {error}"))?;
+        plan.validate()?;
+        Ok(Some(plan))
+    }
+
+    /// Saves or replaces this session's durable coding plan.
+    pub async fn set_plan(&self, plan: &crate::coding_plan::Plan) -> Result<(), String> {
+        plan.validate()?;
+        rpc(
+            &self.ipc,
+            "session.plan.set",
+            Some(&self.workspace),
+            Some(self.mode.as_str()),
+            Some(&self.session_id),
+            None,
+            serde_json::to_value(plan).map_err(|error| error.to_string())?,
+        )
+        .await
+        .map(|_| ())
+    }
+
+    /// Reads prompt overlays captured for future turns of this session.
+    pub async fn prompt_layers(&self) -> Result<neurust::prompt::PromptLayers, String> {
+        let value = rpc(
+            &self.ipc,
+            "session.prompt_layers.get",
+            Some(&self.workspace),
+            Some(self.mode.as_str()),
+            Some(&self.session_id),
+            None,
+            serde_json::Value::Null,
+        )
+        .await?;
+        serde_json::from_value(value)
+            .map_err(|error| format!("invalid session prompt layers: {error}"))
+    }
+
+    /// Replaces this session's prompt overlays for future turns.
+    pub async fn set_prompt_layers(
+        &self,
+        layers: &neurust::prompt::PromptLayers,
+    ) -> Result<(), String> {
+        layers.validate().map_err(|error| error.to_string())?;
+        rpc(
+            &self.ipc,
+            "session.prompt_layers.set",
+            Some(&self.workspace),
+            Some(self.mode.as_str()),
+            Some(&self.session_id),
+            None,
+            serde_json::to_value(layers).map_err(|error| error.to_string())?,
+        )
+        .await
+        .map(|_| ())
+    }
+
+    /// Clears this session's prompt overlays and returns to workspace layers.
+    pub async fn reset_prompt_layers(&self) -> Result<(), String> {
+        rpc(
+            &self.ipc,
+            "session.prompt_layers.reset",
+            Some(&self.workspace),
+            Some(self.mode.as_str()),
+            Some(&self.session_id),
+            None,
+            serde_json::Value::Null,
         )
         .await
         .map(|_| ())
@@ -280,8 +1453,17 @@ impl SessionClient {
         >,
         String,
     > {
-        crate::daemon::session_sandbox_modes(&self.workspace, self.mode.as_str(), &self.session_id)
-            .await
+        let value = rpc(
+            &self.ipc,
+            "session.sandbox_modes.get",
+            Some(&self.workspace),
+            Some(self.mode.as_str()),
+            Some(&self.session_id),
+            None,
+            serde_json::Value::Null,
+        )
+        .await?;
+        serde_json::from_value(value).map_err(|error| format!("invalid sandbox modes: {error}"))
     }
 
     /// Saves per-capability sandbox selections for future turns.
@@ -292,19 +1474,32 @@ impl SessionClient {
             crate::security_policy::SandboxSelection,
         >,
     ) -> Result<(), String> {
-        crate::daemon::set_session_sandbox_modes(
-            &self.workspace,
-            self.mode.as_str(),
-            &self.session_id,
-            modes,
+        rpc(
+            &self.ipc,
+            "session.sandbox_modes.set",
+            Some(&self.workspace),
+            Some(self.mode.as_str()),
+            Some(&self.session_id),
+            None,
+            serde_json::to_value(modes).map_err(|error| error.to_string())?,
         )
         .await
+        .map(|_| ())
     }
 
     /// Reads the session's interactive shell host/port allowlist.
     pub async fn shell_egress(&self) -> Result<Vec<neurust::tool::NetworkDestination>, String> {
-        crate::daemon::session_shell_egress(&self.workspace, self.mode.as_str(), &self.session_id)
-            .await
+        let value = rpc(
+            &self.ipc,
+            "session.shell_egress.get",
+            Some(&self.workspace),
+            Some(self.mode.as_str()),
+            Some(&self.session_id),
+            None,
+            serde_json::Value::Null,
+        )
+        .await?;
+        serde_json::from_value(value).map_err(|error| format!("invalid shell egress: {error}"))
     }
 
     /// Replaces the session's interactive shell host/port allowlist.
@@ -312,38 +1507,59 @@ impl SessionClient {
         &self,
         destinations: Vec<neurust::tool::NetworkDestination>,
     ) -> Result<(), String> {
-        crate::daemon::set_session_shell_egress(
-            &self.workspace,
-            self.mode.as_str(),
-            &self.session_id,
-            destinations,
+        rpc(
+            &self.ipc,
+            "session.shell_egress.set",
+            Some(&self.workspace),
+            Some(self.mode.as_str()),
+            Some(&self.session_id),
+            None,
+            serde_json::to_value(destinations).map_err(|error| error.to_string())?,
         )
         .await
+        .map(|_| ())
     }
 
     /// Reads this session's durable coding task list.
     pub async fn tasks(&self) -> Result<crate::coding_tasks::TaskList, String> {
-        crate::daemon::session_tasks(&self.workspace, self.mode.as_str(), &self.session_id).await
+        let value = rpc(
+            &self.ipc,
+            "session.tasks.get",
+            Some(&self.workspace),
+            Some(self.mode.as_str()),
+            Some(&self.session_id),
+            None,
+            serde_json::Value::Null,
+        )
+        .await?;
+        serde_json::from_value(value).map_err(|error| format!("invalid session tasks: {error}"))
     }
 
     /// Replaces this session's durable coding task list.
     pub async fn set_tasks(&self, tasks: &crate::coding_tasks::TaskList) -> Result<(), String> {
-        crate::daemon::set_session_tasks(
-            &self.workspace,
-            self.mode.as_str(),
-            &self.session_id,
-            tasks,
+        rpc(
+            &self.ipc,
+            "session.tasks.set",
+            Some(&self.workspace),
+            Some(self.mode.as_str()),
+            Some(&self.session_id),
+            None,
+            serde_json::to_value(tasks).map_err(|error| error.to_string())?,
         )
         .await
+        .map(|_| ())
     }
 
     /// Deletes the session and its durable transcript.
     pub async fn delete(self) -> Result<(), String> {
-        crate::daemon::mutate_session(
-            &self.workspace,
-            &self.session_id,
-            "delete",
-            serde_json::Value::Null,
+        rpc(
+            &self.ipc,
+            "session.mutate",
+            Some(&self.workspace),
+            Some(self.mode.as_str()),
+            Some(&self.session_id),
+            None,
+            serde_json::json!({"action": "delete"}),
         )
         .await
         .map(|_| ())
@@ -354,22 +1570,50 @@ impl SessionClient {
     where
         F: FnMut(&str, &serde_json::Value) -> bool,
     {
-        crate::daemon::follow(
-            &self.workspace,
-            self.mode.as_str(),
-            &self.session_id,
-            cursor,
-            on_update,
-        )
-        .await
+        self.ipc
+            .follow(
+                &self.workspace.to_string_lossy(),
+                self.mode.as_str(),
+                &self.session_id,
+                cursor,
+                on_update,
+            )
+            .await
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{ClientMode, ShareFormat, WorkspaceClient, validate_resume_transcript};
+    use super::{
+        ClientMode, PreparedRun, ShareFormat, WorkspaceClient, validate_resume_transcript,
+    };
     use serde_json::json;
     use std::path::Path;
+
+    #[test]
+    fn prepared_run_exposes_stable_retry_identities() {
+        let prepared = PreparedRun {
+            request: crate::protocol::Request {
+                protocol: crate::protocol::PROTOCOL_VERSION,
+                operation: "session.run".into(),
+                workspace: Some("project".into()),
+                mode: Some("deny".into()),
+                limit: None,
+                session: None,
+                after: None,
+                data: json!({
+                    "session": "ses_existing",
+                    "submission_id": "sub_stable"
+                }),
+                client_config: None,
+                client_configs: Vec::new(),
+            },
+            session_id: Some("ses_existing".into()),
+        };
+
+        assert_eq!(prepared.session_id(), Some("ses_existing"));
+        assert_eq!(prepared.submission_id(), Some("sub_stable"));
+    }
 
     #[test]
     fn workspace_client_keeps_workspace_and_mode() {
@@ -378,6 +1622,20 @@ mod tests {
         assert_eq!(client.workspace(), Path::new("project"));
         assert_eq!(client.mode(), ClientMode::Deny);
         assert_eq!(client.attach_session("session-1").id(), "session-1");
+    }
+
+    #[test]
+    fn cloned_workspace_and_session_handles_share_the_selected_ipc_client() {
+        let client = WorkspaceClient::new("project");
+        let clone = client.clone();
+        let session = client.attach_session("session-1");
+
+        assert!(std::sync::Arc::ptr_eq(&client.ipc, &clone.ipc));
+        assert!(std::sync::Arc::ptr_eq(&client.ipc, &session.ipc));
+        assert!(std::sync::Arc::ptr_eq(
+            &client.ipc,
+            &client.clone().with_mode(ClientMode::Auto).ipc
+        ));
     }
 
     #[test]

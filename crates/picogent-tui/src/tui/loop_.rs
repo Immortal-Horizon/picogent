@@ -108,21 +108,16 @@ fn event_loop(
             followed_session = app.session_id.clone();
             follow_retry_at = Some(Instant::now() + Duration::from_secs(1));
             if let Some(session_id) = followed_session.clone() {
-                let workspace = runtime.cwd.clone();
                 let sender = follow_tx.clone();
-                let after = tokio
-                    .block_on(crate::daemon::session_cursor(&workspace, &session_id))
-                    .unwrap_or_default();
+                let session = runtime.workspace_client().attach_session(session_id);
+                let after = tokio.block_on(session.cursor()).unwrap_or_default();
                 follow_task = Some(tokio.spawn(async move {
                     let sender_on_end = sender.clone();
-                    let result = crate::daemon::follow(
-                        &workspace,
-                        "terminal",
-                        &session_id,
-                        after,
-                        move |status, data| sender.send((status.to_string(), data.clone())).is_ok(),
-                    )
-                    .await;
+                    let result = session
+                        .follow(after, move |status, data| {
+                            sender.send((status.to_string(), data.clone())).is_ok()
+                        })
+                        .await;
                     let message =
                         result.err().unwrap_or_else(|| "session.follow ended".to_string());
                     let _ = sender_on_end

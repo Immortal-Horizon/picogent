@@ -16,7 +16,7 @@ use agent_client_protocol::v1::schema::{
 };
 use agent_client_protocol::{Agent, Client, Error, Stdio, schema::ProtocolVersion};
 use base64::Engine as _;
-use picogent_client::daemon;
+use picogent_client::{ClientMode, DaemonEndpointPolicy, WorkspaceClient, daemon};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -25,9 +25,9 @@ use std::sync::{Arc, Mutex};
 
 #[derive(Clone)]
 struct SessionBinding {
-    workspace: PathBuf,
     daemon_session: String,
     permission_mode: String,
+    client: WorkspaceClient,
 }
 
 type Sessions = Arc<Mutex<HashMap<String, SessionBinding>>>;
@@ -37,6 +37,13 @@ const SESSION_LIST_MAX_OFFSET: usize = 1_000_000;
 
 /// Serve ACP over stdin/stdout. Agent execution remains in the Picogent daemon.
 pub async fn serve() -> Result<(), String> {
+    serve_with_endpoint_policy(DaemonEndpointPolicy::Automatic).await
+}
+
+/// Serve ACP with one daemon endpoint selected by the executable during startup.
+pub async fn serve_with_endpoint_policy(
+    endpoint_policy: DaemonEndpointPolicy,
+) -> Result<(), String> {
     let sessions: Sessions = Arc::default();
     let supports_question_forms = Arc::new(AtomicBool::new(false));
     Agent
@@ -91,7 +98,9 @@ pub async fn serve() -> Result<(), String> {
                             );
                         }
                     };
-                    match daemon::sessions_page(&workspace, SESSION_LIST_PAGE_SIZE + 1, offset).await {
+                    let client = WorkspaceClient::new(workspace.clone())
+                        .with_endpoint_policy(endpoint_policy);
+                    match client.sessions_page(SESSION_LIST_PAGE_SIZE + 1, offset).await {
                         Ok(mut rows) => {
                             let has_more = rows.len() > SESSION_LIST_PAGE_SIZE;
                             rows.truncate(SESSION_LIST_PAGE_SIZE);
@@ -103,9 +112,9 @@ pub async fn serve() -> Result<(), String> {
                                     bindings.insert(
                                         session.id.clone(),
                                         SessionBinding {
-                                            workspace: workspace.clone(),
                                             daemon_session: session.id.clone(),
                                             permission_mode: session.permission_mode.as_str().into(),
+                                            client: client.clone(),
                                         },
                                     );
                                 }
@@ -148,13 +157,10 @@ pub async fn serve() -> Result<(), String> {
                             "unknown ACP session; list or load it from its workspace first",
                         ));
                     };
-                    if let Err(error) = daemon::mutate_session(
-                        &binding.workspace,
-                        &binding.daemon_session,
-                        "delete",
-                        Value::Null,
-                    )
-                    .await
+                    if let Err(error) = binding.client
+                        .attach_session(binding.daemon_session)
+                        .delete()
+                        .await
                     {
                         return responder.respond_with_error(Error::internal_error().data(error));
                     }
@@ -182,9 +188,10 @@ pub async fn serve() -> Result<(), String> {
                             "unknown ACP session",
                         ));
                     };
-                    if let Err(error) =
-                        daemon::close_session(&binding.workspace, "terminal", &binding.daemon_session)
-                            .await
+                    if let Err(error) = binding.client
+                        .attach_session(binding.daemon_session)
+                        .close()
+                        .await
                     {
                         return responder.respond_with_error(Error::internal_error().data(error));
                     }
@@ -218,23 +225,15 @@ pub async fn serve() -> Result<(), String> {
                             "session title cannot be empty",
                         ));
                     }
-                    let renamed = match daemon::mutate_session(
-                        &binding.workspace,
-                        &binding.daemon_session,
-                        "rename",
-                        serde_json::json!({"title": title}),
-                    )
-                    .await
+                    let renamed = match binding.client
+                        .attach_session(binding.daemon_session)
+                        .rename(title)
+                        .await
                     {
                         Ok(session) => session,
                         Err(error) => return responder.respond_with_error(Error::invalid_params().data(error)),
                     };
-                    let Some(stored_title) = renamed.get("title").and_then(Value::as_str) else {
-                        return responder.respond_with_error(Error::internal_error().data(
-                            "daemon rename response did not include a session title",
-                        ));
-                    };
-                    responder.respond(SetSessionTitleResponse::new(stored_title))
+                    responder.respond(SetSessionTitleResponse::new(renamed.title.as_deref().unwrap_or(title)))
                 }
             },
             agent_client_protocol::on_receive_request!(),
@@ -255,22 +254,23 @@ pub async fn serve() -> Result<(), String> {
                         Ok(path) => path,
                         Err(error) => return responder.respond_with_error(Error::invalid_params().data(error)),
                     };
-                    if let Err(error) = daemon::workspace_reload(&workspace).await {
+                    let client = WorkspaceClient::new(workspace.clone())
+                        .with_endpoint_policy(endpoint_policy);
+                    if let Err(error) = client.reload().await {
                         return responder.respond_with_error(Error::internal_error().data(error));
                     }
-                    match daemon::create_session(
-                        &workspace,
-                        "terminal",
-                        daemon::CreateSessionRequest::default(),
-                    ).await {
+                    match client
+                        .create_session(daemon::CreateSessionRequest::default())
+                        .await
+                    {
                         Ok(session) => {
-                            let id = session.id.clone();
+                            let id = session.id().to_owned();
                             sessions.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).insert(
                                 id.clone(),
                                 SessionBinding {
-                                    workspace,
-                                    daemon_session: session.id,
+                                    daemon_session: id.clone(),
                                     permission_mode: "terminal".into(),
+                                    client,
                                 },
                             );
                             responder.respond(
@@ -299,11 +299,13 @@ pub async fn serve() -> Result<(), String> {
                         Ok(path) => path,
                         Err(error) => return responder.respond_with_error(Error::invalid_params().data(error)),
                     };
-                    if let Err(error) = daemon::workspace_reload(&workspace).await {
+                    let workspace_client = WorkspaceClient::new(workspace.clone())
+                        .with_endpoint_policy(endpoint_policy);
+                    if let Err(error) = workspace_client.reload().await {
                         return responder.respond_with_error(Error::internal_error().data(error));
                     }
                     let id = request.session_id.to_string();
-                    let transcript = match daemon::session_transcript(&workspace, &id, 1000).await {
+                    let transcript = match workspace_client.attach_session(id.clone()).transcript(1000).await {
                         Ok(transcript) => transcript,
                         Err(error) => return responder.respond_with_error(Error::invalid_params().data(error)),
                     };
@@ -337,9 +339,9 @@ pub async fn serve() -> Result<(), String> {
                     sessions.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).insert(
                         id.clone(),
                         SessionBinding {
-                            workspace,
                             daemon_session: id,
                             permission_mode: permission_mode.clone(),
+                            client: workspace_client,
                         },
                     );
                     responder.respond(
@@ -369,11 +371,13 @@ pub async fn serve() -> Result<(), String> {
                             );
                         }
                     };
-                    if let Err(error) = daemon::workspace_reload(&workspace).await {
+                    let workspace_client = WorkspaceClient::new(workspace.clone())
+                        .with_endpoint_policy(endpoint_policy);
+                    if let Err(error) = workspace_client.reload().await {
                         return responder.respond_with_error(Error::internal_error().data(error));
                     }
                     let id = request.session_id.to_string();
-                    let transcript = match daemon::session_transcript(&workspace, &id, 1).await {
+                    let transcript = match workspace_client.attach_session(id.clone()).transcript(1).await {
                         Ok(transcript) => transcript,
                         Err(error) => {
                             return responder.respond_with_error(
@@ -400,9 +404,9 @@ pub async fn serve() -> Result<(), String> {
                         .insert(
                             id.clone(),
                             SessionBinding {
-                                workspace,
                                 daemon_session: id,
                                 permission_mode: permission_mode.clone(),
+                                client: workspace_client,
                             },
                         );
                     responder.respond(
@@ -433,14 +437,8 @@ pub async fn serve() -> Result<(), String> {
                             "unknown ACP session",
                         ));
                     };
-                    if let Err(error) = daemon::set_session_permission_mode(
-                        &binding.workspace,
-                        &binding.permission_mode,
-                        &binding.daemon_session,
-                        permission_mode,
-                    )
-                    .await
-                    {
+                    let mut session = binding.client.attach_session(binding.daemon_session.clone());
+                    if let Err(error) = session.set_mode(client_mode(permission_mode)) .await {
                         return responder.respond_with_error(Error::internal_error().data(error));
                     }
                     binding.permission_mode = permission_mode.to_owned();
@@ -501,11 +499,11 @@ pub async fn serve() -> Result<(), String> {
                         .get(&key)
                         .cloned()
                     else { return Ok(()); };
-                    let _ = daemon::interrupt_session(
-                        &binding.workspace,
-                        "terminal",
-                        &binding.daemon_session,
-                    ).await;
+                    let _ = binding
+                        .client
+                        .attach_session(binding.daemon_session)
+                        .interrupt()
+                        .await;
                     Ok(())
                 }
             },
@@ -537,6 +535,15 @@ fn acp_permission_mode(mode_id: &str) -> Option<&'static str> {
         "deny" => Some("deny"),
         "bypass" => Some("bypass"),
         _ => None,
+    }
+}
+
+fn client_mode(mode: &str) -> ClientMode {
+    match mode {
+        "deny" => ClientMode::Deny,
+        "auto" => ClientMode::Auto,
+        "bypass" => ClientMode::Bypass,
+        _ => ClientMode::Interactive,
     }
 }
 
@@ -813,19 +820,22 @@ async fn run_prompt(
     connection: &ConnectionTo<Client>,
     supports_question_forms: bool,
 ) -> Result<PromptResponse, Error> {
-    let after = daemon::session_cursor(&binding.workspace, &binding.daemon_session)
-        .await
-        .map_err(|error| Error::internal_error().data(error))?;
+    let session = binding
+        .client
+        .clone()
+        .with_mode(client_mode(&binding.permission_mode))
+        .attach_session(binding.daemon_session.clone());
+    let after = session.cursor().await.map_err(|error| Error::internal_error().data(error))?;
     let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel::<(String, Value)>();
-    let workspace = binding.workspace.clone();
-    let daemon_session = binding.daemon_session.clone();
+    let follower_session = session.clone();
     let follower = tokio::spawn(async move {
-        daemon::follow(&workspace, "terminal", &daemon_session, after, |status, event| {
-            let terminal = is_terminal_event(event);
-            let sent = sender.send((status.to_string(), event.clone())).is_ok();
-            sent && !terminal
-        })
-        .await
+        follower_session
+            .follow(after, |status, event| {
+                let terminal = is_terminal_event(event);
+                let sent = sender.send((status.to_string(), event.clone())).is_ok();
+                sent && !terminal
+            })
+            .await
     });
     match receiver.recv().await {
         Some((status, _)) if status == "attached" => {}
@@ -844,15 +854,7 @@ async fn run_prompt(
             return Err(Error::internal_error().data("Picogent session event stream closed"));
         }
     }
-    if let Err(error) = daemon::prompt_session(
-        &binding.workspace,
-        &binding.permission_mode,
-        &binding.daemon_session,
-        input,
-        false,
-    )
-    .await
-    {
+    if let Err(error) = session.prompt(input, false).await {
         follower.abort();
         return Err(Error::internal_error().data(error));
     }
@@ -903,16 +905,11 @@ async fn run_prompt(
                 let reply = match request_permission(connection, &acp_session_id, &data).await {
                     Ok(reply) => reply,
                     Err(error) => {
-                        let _ = daemon::reply_permission(&binding.workspace, id, "reject").await;
+                        let _ = session.reply_permission(id, "reject").await;
                         return Err(error);
                     }
                 };
-                let _ = daemon::reply_permission(
-                    &binding.workspace,
-                    id,
-                    daemon_permission_choice(&reply),
-                )
-                .await;
+                let _ = session.reply_permission(id, daemon_permission_choice(&reply)).await;
             }
             neurust::bus::kind::QUESTION_ASKED => {
                 let data = event.get("data").cloned().unwrap_or(Value::Null);
@@ -926,10 +923,9 @@ async fn run_prompt(
                     None
                 };
                 let question_cancelled = answers.is_none();
-                let outcome = answers.map_or(daemon::InteractionAnswer::Cancelled, |answers| {
-                    daemon::InteractionAnswer::Answered { answers }
-                });
-                daemon::answer_interaction(&binding.workspace, interaction_id, outcome)
+                let outcome = interaction_answer_value(answers);
+                session
+                    .answer_interaction(interaction_id, outcome)
                     .await
                     .map_err(|error| Error::internal_error().data(error))?;
                 if !supports_question_forms || question_cancelled {
@@ -1134,14 +1130,21 @@ fn is_terminal_event(event: &Value) -> bool {
     )
 }
 
+fn interaction_answer_value(answers: Option<Vec<String>>) -> Value {
+    answers.map_or_else(
+        || serde_json::json!({"kind": "cancelled"}),
+        |answers| serde_json::json!({"kind": "answered", "answers": answers}),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
         acp_mode_from_persisted, acp_mode_id, acp_mode_state, acp_permission_mode,
-        agent_capabilities, bounded_acp_text, daemon_permission_choice, is_terminal_event,
-        loaded_session_updates, negotiate_protocol_version, next_session_list_cursor,
-        parse_session_list_cursor, prompt_input, question_form_request, tool_call_result_update,
-        tool_call_started_update,
+        agent_capabilities, bounded_acp_text, daemon_permission_choice, interaction_answer_value,
+        is_terminal_event, loaded_session_updates, negotiate_protocol_version,
+        next_session_list_cursor, parse_session_list_cursor, prompt_input, question_form_request,
+        tool_call_result_update, tool_call_started_update,
     };
     use agent_client_protocol::schema::ProtocolVersion;
     use agent_client_protocol::v1::schema::{
@@ -1249,6 +1252,15 @@ mod tests {
         assert!(is_terminal_event(&json!({"type": "session.execution.failed"})));
         assert!(is_terminal_event(&json!({"type": "session.execution.interrupted"})));
         assert!(!is_terminal_event(&json!({"type": "text.delta"})));
+    }
+
+    #[test]
+    fn interaction_answer_uses_the_daemon_wire_shape() {
+        assert_eq!(
+            interaction_answer_value(Some(vec!["yes".into(), "details".into()])),
+            serde_json::json!({"kind": "answered", "answers": ["yes", "details"]})
+        );
+        assert_eq!(interaction_answer_value(None), serde_json::json!({"kind": "cancelled"}));
     }
 
     #[test]
