@@ -4,8 +4,8 @@
 //! JSON frames so later operations can share the same transport.
 
 pub use picogent_protocol::{
-    AgentSummary, CheckOutput, CreateSessionRequest, DaemonEndpointPolicy, RunRequest,
-    SessionPromptRequest, SessionSearchHit,
+    AgentSummary, CheckOutput, CreateSessionRequest, DaemonEndpointPolicy, InteractionAnswer,
+    RunRequest, SessionPromptRequest, SessionSearchHit,
 };
 use picogent_protocol::{ClientWorkspaceConfig, Request, Response};
 use serde::{Deserialize, Serialize};
@@ -3066,13 +3066,6 @@ async fn mutate_session_in_daemon(
         }
         _ => Err(format!("unknown session mutation `{action}`")),
     }
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum InteractionAnswer {
-    Answered { answers: Vec<String> },
-    Cancelled,
 }
 
 async fn interaction_answer(

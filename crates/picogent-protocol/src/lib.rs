@@ -201,6 +201,14 @@ pub struct ShellChunk {
     pub outcome: ShellOutcome,
 }
 
+/// User response to a daemon-owned agent question.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum InteractionAnswer {
+    Answered { answers: Vec<String> },
+    Cancelled,
+}
+
 pub fn encode_request(request: &Request) -> Result<Vec<u8>, String> {
     encode(request, MAX_REQUEST_BYTES, "request")
 }
@@ -449,5 +457,11 @@ mod tests {
         let chunk_json = serde_json::to_value(&chunk).unwrap();
         assert_eq!(chunk_json["outcome"]["exited"], 0);
         assert_eq!(serde_json::from_value::<ShellChunk>(chunk_json).unwrap(), chunk);
+
+        let answer = InteractionAnswer::Answered { answers: vec!["yes".to_owned()] };
+        let answer_json = serde_json::to_value(&answer).unwrap();
+        assert_eq!(answer_json["kind"], "answered");
+        assert_eq!(answer_json["answers"][0], "yes");
+        assert_eq!(serde_json::from_value::<InteractionAnswer>(answer_json).unwrap(), answer);
     }
 }
