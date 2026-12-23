@@ -380,7 +380,7 @@ fn delegation_activity_status(data: &serde_json::Value) -> Option<String> {
     Some(format!("delegation · {description} · {activity}"))
 }
 
-fn search_results_text(hits: &[crate::daemon::SessionSearchHit]) -> String {
+fn search_results_text(hits: &[picogent_client::protocol::SessionSearchHit]) -> String {
     let mut text = format!("{} session message match(es):", hits.len());
     for hit in hits.iter().take(20) {
         let title = single_line_detail(hit.session_title.as_deref().unwrap_or("(untitled)"), 100);
@@ -2026,7 +2026,7 @@ pub struct CheckResult {
     pub session_id: String,
     severity_filter: Option<DiagnosticSeverity>,
     file_filter: Option<String>,
-    pub result: Result<crate::daemon::CheckOutput, String>,
+    pub result: Result<picogent_client::protocol::CheckOutput, String>,
 }
 
 pub struct ReviewRestoreResult {
@@ -2619,7 +2619,7 @@ mod session_search_result_tests {
 
     #[test]
     fn search_result_output_is_one_line_and_strips_terminal_controls() {
-        let hits = vec![crate::daemon::SessionSearchHit {
+        let hits = vec![picogent_client::protocol::SessionSearchHit {
             session_id: "ses_123".into(),
             session_title: Some("Parser\x1b[2J\nfix".into()),
             message_id: "msg_1".into(),
@@ -3874,7 +3874,7 @@ impl App {
             match tokio.block_on(
                 runtime
                     .workspace_client()
-                    .create_session(crate::daemon::CreateSessionRequest::default()),
+                    .create_session(picogent_client::protocol::CreateSessionRequest::default()),
             ) {
                 Ok(session) => {
                     self.session_id = Some(session.id().to_owned());
@@ -5634,7 +5634,7 @@ impl App {
             match tokio.block_on(
                 runtime
                     .workspace_client()
-                    .create_session(crate::daemon::CreateSessionRequest::default()),
+                    .create_session(picogent_client::protocol::CreateSessionRequest::default()),
             ) {
                 Ok(session) => {
                     self.session_id = Some(session.id().to_owned());
@@ -5921,7 +5921,7 @@ impl App {
         match tokio.block_on(
             runtime
                 .workspace_client()
-                .create_session(crate::daemon::CreateSessionRequest::default()),
+                .create_session(picogent_client::protocol::CreateSessionRequest::default()),
         ) {
             Ok(session) => {
                 self.session_id = Some(session.id().to_owned());
@@ -6664,7 +6664,7 @@ impl App {
             paths
         };
         let session = match tokio.block_on(runtime.workspace_client().create_session(
-            crate::daemon::CreateSessionRequest {
+            picogent_client::protocol::CreateSessionRequest {
                 title: Some(focus.as_ref().map_or_else(
                     || "Review current changes".to_owned(),
                     |focus| focus.title.clone(),
