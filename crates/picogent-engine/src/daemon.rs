@@ -4,8 +4,8 @@
 //! JSON frames so later operations can share the same transport.
 
 pub use picogent_protocol::{
-    AgentSummary, CheckOutput, CreateSessionRequest, DaemonEndpointPolicy, SessionPromptRequest,
-    SessionSearchHit,
+    AgentSummary, CheckOutput, CreateSessionRequest, DaemonEndpointPolicy, RunRequest,
+    SessionPromptRequest, SessionSearchHit,
 };
 use picogent_protocol::{ClientWorkspaceConfig, Request, Response};
 use serde::{Deserialize, Serialize};
@@ -3090,23 +3090,6 @@ async fn interaction_answer(
     };
     let runtime = state.runtime(workspace, "terminal").await?;
     Ok(runtime.manager.interaction.answer(id, outcome).await)
-}
-
-#[derive(Clone, Serialize, Deserialize)]
-pub struct RunRequest {
-    pub text: String,
-    #[serde(default)]
-    pub session: Option<String>,
-    #[serde(default)]
-    pub continue_last: bool,
-    #[serde(default)]
-    pub model: Option<String>,
-    #[serde(default)]
-    pub agent: Option<String>,
-    #[serde(default)]
-    pub new_session_id: Option<String>,
-    #[serde(default)]
-    pub submission_id: Option<String>,
 }
 
 #[cfg(test)]

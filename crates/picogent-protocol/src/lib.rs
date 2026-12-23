@@ -157,6 +157,24 @@ pub struct SessionPromptRequest {
     pub queue: bool,
 }
 
+/// Headless interactive run request accepted by `session.run`.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct RunRequest {
+    pub text: String,
+    #[serde(default)]
+    pub session: Option<String>,
+    #[serde(default)]
+    pub continue_last: bool,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub agent: Option<String>,
+    #[serde(default)]
+    pub new_session_id: Option<String>,
+    #[serde(default)]
+    pub submission_id: Option<String>,
+}
+
 pub fn encode_request(request: &Request) -> Result<Vec<u8>, String> {
     encode(request, MAX_REQUEST_BYTES, "request")
 }
@@ -382,5 +400,18 @@ mod tests {
         let prompt_json = serde_json::to_value(&prompt).unwrap();
         assert_eq!(prompt_json["input"]["id"], "sub_1");
         assert_eq!(serde_json::from_value::<SessionPromptRequest>(prompt_json).unwrap(), prompt);
+
+        let run = RunRequest {
+            text: "inspect".to_owned(),
+            session: Some("ses_1".to_owned()),
+            continue_last: false,
+            model: None,
+            agent: Some("review".to_owned()),
+            new_session_id: None,
+            submission_id: Some("sub_1".to_owned()),
+        };
+        let run_json = serde_json::to_value(&run).unwrap();
+        assert_eq!(run_json["submission_id"], "sub_1");
+        assert_eq!(serde_json::from_value::<RunRequest>(run_json).unwrap(), run);
     }
 }
