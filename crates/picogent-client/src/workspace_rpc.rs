@@ -106,6 +106,50 @@ impl WorkspaceRpcClient {
         self.call("session.prompt", Some(mode), Some(session), None, data, client_config).await
     }
 
+    /// Starts a headless run and forwards its streamed daemon responses.
+    ///
+    /// The caller supplies stable session and submission IDs before invoking
+    /// this method. Retries reuse the exact request and configuration snapshot,
+    /// allowing the daemon to deduplicate a response lost in transit.
+    pub async fn run_stream<F>(
+        &self,
+        mode: &str,
+        run: &protocol::RunRequest,
+        client_config: Option<serde_json::Value>,
+        mut on_response: F,
+    ) -> Result<(), RpcError>
+    where
+        F: FnMut(&protocol::Response) -> bool,
+    {
+        let data = serde_json::to_value(run).map_err(|error| RpcError::Rejected {
+            status: "invalid_request".to_owned(),
+            message: error.to_string(),
+        })?;
+        let request = request(
+            "session.run",
+            Some(&self.workspace),
+            Some(mode),
+            None,
+            None,
+            data,
+            client_config,
+        );
+        let mut last_error = None;
+        for attempt in 0..3 {
+            match self.ipc.stream_request(&request, &mut on_response).await {
+                Ok(()) => return Ok(()),
+                Err(error @ (IpcError::Unavailable(_) | IpcError::Transport(_))) => {
+                    last_error = Some(error);
+                }
+                Err(error) => return Err(RpcError::Transport(error)),
+            }
+            if attempt < 2 {
+                tokio::time::sleep(std::time::Duration::from_millis(100 * (attempt + 1))).await;
+            }
+        }
+        Err(RpcError::Transport(last_error.expect("failed run attempt records its error")))
+    }
+
     /// Reads a page of sessions using the wire contract's `sessions.list` operation.
     pub async fn sessions_page(
         &self,
@@ -489,5 +533,66 @@ mod interaction_tests {
 
         server.await.unwrap();
         std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[tokio::test]
+    async fn headless_run_retry_reuses_submission_identity_and_config_snapshot() {
+        let directory = tempfile::tempdir().unwrap();
+        let endpoint = directory.path().join("daemon.sock");
+        let listener = UnixListener::bind(&endpoint).unwrap();
+        let server = tokio::spawn(async move {
+            let (mut first_stream, _) = listener.accept().await.unwrap();
+            let first = protocol::read_request(&mut first_stream).await.unwrap();
+            assert_eq!(first.operation, "session.run");
+            drop(first_stream);
+
+            let (mut second, _) = listener.accept().await.unwrap();
+            let retry = protocol::read_request(&mut second).await.unwrap();
+            assert_eq!(retry.operation, "session.run");
+            assert_eq!(retry.data["submission_id"], "sub_stable");
+            assert_eq!(retry.data["new_session_id"], "ses_stable");
+            assert_eq!(retry.client_config.unwrap()["marker"], "same-snapshot");
+            protocol::write_response(
+                &mut second,
+                &protocol::Response {
+                    protocol: protocol::PROTOCOL_VERSION,
+                    status: "finished".to_owned(),
+                    version: "test".to_owned(),
+                    pid: 1,
+                    data: serde_json::json!({"session_id": "ses_stable"}),
+                },
+            )
+            .await
+            .unwrap();
+        });
+
+        let client = WorkspaceRpcClient::new(
+            "/workspace/project",
+            Arc::new(IpcClient::new(endpoint, None, protocol::DaemonEndpointPolicy::PerUser)),
+        );
+        let run = protocol::RunRequest {
+            text: "run once".to_owned(),
+            session: None,
+            continue_last: false,
+            model: None,
+            agent: None,
+            new_session_id: Some("ses_stable".to_owned()),
+            submission_id: Some("sub_stable".to_owned()),
+        };
+        let mut responses = Vec::new();
+        client
+            .run_stream(
+                "auto",
+                &run,
+                Some(serde_json::json!({"marker": "same-snapshot"})),
+                |response| {
+                    responses.push(response.status.clone());
+                    false
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(responses, vec!["finished"]);
+        server.await.unwrap();
     }
 }

@@ -19,6 +19,7 @@ pub mod event_kind {
     pub const SESSION_EXECUTION_SUCCEEDED: &str = "session.execution.succeeded";
     pub const SESSION_EXECUTION_FAILED: &str = "session.execution.failed";
     pub const SESSION_EXECUTION_INTERRUPTED: &str = "session.execution.interrupted";
+    pub const STEP_STARTED: &str = "session.step.started";
     pub const MESSAGE_PART_UPDATED: &str = "message.part.updated";
     pub const TEXT_DELTA: &str = "session.text.delta";
     pub const TOOL_CALLED: &str = "session.tool.called";

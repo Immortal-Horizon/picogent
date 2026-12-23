@@ -591,7 +591,7 @@ pub fn dispatch(args: Cli) -> Result<(), String> {
             &cwd,
             "auto",
             std::sync::Arc::new(daemon_ipc(endpoint_policy)),
-            picogent_client::HeadlessRunRequest {
+            picogent_client::protocol::RunRequest {
                 text,
                 session: session.clone(),
                 continue_last: false,
@@ -1072,7 +1072,7 @@ pub fn dispatch(args: Cli) -> Result<(), String> {
             &cwd,
             mode,
             std::sync::Arc::new(daemon_ipc(endpoint_policy)),
-            picogent_client::HeadlessRunRequest {
+            picogent_client::protocol::RunRequest {
                 text: message.join(" "),
                 session: session.clone(),
                 continue_last: *r#continue,

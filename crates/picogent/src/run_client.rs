@@ -1,6 +1,6 @@
 //! Headless run transport and presentation for the `picogent` executable.
 
-use picogent_client::{ClientMode, HeadlessRunRequest, IpcClient, WorkspaceClient};
+use picogent_client::{IpcClient, WorkspaceRpcClient};
 use picogent_engine::cli::Format;
 use std::path::Path;
 use std::sync::Arc;
@@ -9,23 +9,34 @@ pub async fn run(
     workspace: &Path,
     mode: &str,
     ipc: Arc<IpcClient>,
-    input: HeadlessRunRequest,
+    mut input: picogent_client::protocol::RunRequest,
     format: Format,
 ) -> Result<(), String> {
-    let client_mode = match mode {
-        "deny" => ClientMode::Deny,
-        "auto" => ClientMode::Auto,
-        "bypass" => ClientMode::Bypass,
-        _ => ClientMode::Interactive,
-    };
-    let client = WorkspaceClient::with_ipc(workspace.to_path_buf(), ipc).with_mode(client_mode);
-    let prepared = client.prepare_run(input).await?;
-    let mut session_id = None;
+    let workspace_identity = workspace.to_string_lossy().into_owned();
+    let client = WorkspaceRpcClient::new(workspace_identity, ipc);
+    if !input.text.trim().is_empty() {
+        if input.session.is_none() && input.continue_last {
+            input.session = client
+                .sessions_page(mode, 1, 0, Some(client_snapshot(workspace)?))
+                .await
+                .map_err(|error| error.to_string())?
+                .into_iter()
+                .next()
+                .map(|session| session.id);
+            input.continue_last = false;
+        }
+        if input.session.is_none() {
+            input.new_session_id.get_or_insert_with(neurust::id::session);
+        }
+        input.submission_id.get_or_insert_with(neurust::id::inbox);
+    }
+    let client_config = Some(client_snapshot(workspace)?);
+    let mut session_id = input.session.clone().or_else(|| input.new_session_id.clone());
     let mut run_started = false;
     let mut turn_error = None;
 
     client
-        .run_stream(&prepared, |response| match response.status.as_str() {
+        .run_stream(mode, &input, client_config.clone(), |response| match response.status.as_str() {
             "started" => {
                 run_started = true;
                 session_id = response
@@ -88,7 +99,11 @@ pub async fn run(
         return Err(turn_error.unwrap_or_default());
     }
     if let Some(id) = session_id {
-        let transcript = client.attach_session(id).transcript(10_000).await?;
+        let transcript = client
+            .attach_session(mode, id)
+            .transcript_page(0, 10_000, client_config)
+            .await
+            .map_err(|error| error.to_string())?;
         render_transcript(&transcript, format)?;
     }
     if let Some(error) = turn_error {
@@ -107,7 +122,7 @@ fn render_event(event: &serde_json::Value, format: Format) {
 }
 
 fn render_human_event(event: &serde_json::Value) {
-    use neurust::bus::kind;
+    use picogent_client::protocol::event_kind as kind;
 
     let event_kind = event
         .get("type")
@@ -163,6 +178,13 @@ fn render_human_event(event: &serde_json::Value) {
         kind::SESSION_EXECUTION_INTERRUPTED => eprintln!("\n── interrupted"),
         _ => {}
     }
+}
+
+fn client_snapshot(workspace: &Path) -> Result<serde_json::Value, String> {
+    let identity = picogent_engine::identity::identity();
+    let snapshot =
+        picogent_engine::config_model::ConfigWalk::client_snapshot(&identity, workspace)?;
+    serde_json::to_value(snapshot).map_err(|error| error.to_string())
 }
 
 fn render_transcript(data: &serde_json::Value, format: Format) -> Result<(), String> {
