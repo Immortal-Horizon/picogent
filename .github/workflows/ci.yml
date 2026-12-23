@@ -47,6 +47,18 @@ jobs:
       - name: Build
         run: cargo build --workspace --locked
 
+      - name: Build standalone IPC client without the engine
+        shell: bash
+        run: cargo check -p picogent-client --no-default-features --locked
+
+      - name: Verify standalone IPC client dependency boundary
+        shell: bash
+        run: |
+          if cargo tree -p picogent-client --no-default-features -e normal,build,dev | grep -q 'picogent-engine'; then
+            echo "standalone IPC client unexpectedly depends on picogent-engine"
+            exit 1
+          fi
+
       - name: Test
         # `--no-fail-fast` so every binary runs even when an earlier one fails.
         # Without it one red binary hides the state of the other forty-four,

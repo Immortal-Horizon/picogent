@@ -1,0 +1,274 @@
+//! Shared wire contract for Picogent local daemon IPC.
+//!
+//! This crate deliberately has no dependency on the engine, store, or sandbox
+//! crates. Client configuration snapshots and operation payloads stay opaque
+//! JSON values at the protocol boundary.
+
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde_json::Value;
+use std::fmt;
+use std::io;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+
+pub const PROTOCOL_VERSION: u16 = 1;
+pub const MAX_REQUEST_BYTES: usize = 3 * 1024 * 1024;
+pub const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+
+#[derive(Debug)]
+pub enum FrameReadError {
+    Transport(io::Error),
+    Invalid(String),
+}
+
+impl fmt::Display for FrameReadError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Transport(error) => error.fmt(formatter),
+            Self::Invalid(message) => formatter.write_str(message),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub enum FrameWriteError {
+    Transport(io::Error),
+    Invalid(String),
+}
+
+impl fmt::Display for FrameWriteError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Transport(error) => error.fmt(formatter),
+            Self::Invalid(message) => formatter.write_str(message),
+        }
+    }
+}
+
+/// Selects the local daemon endpoint a Picogent client uses.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum DaemonEndpointPolicy {
+    /// Prefer the system daemon, then use the per-user daemon if it is absent.
+    #[default]
+    Automatic,
+    /// Connect only to the current user's daemon.
+    PerUser,
+    /// Connect only to the system daemon.
+    System,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Request {
+    pub protocol: u16,
+    pub operation: String,
+    #[serde(default)]
+    pub workspace: Option<String>,
+    #[serde(default)]
+    pub mode: Option<String>,
+    #[serde(default)]
+    pub limit: Option<usize>,
+    #[serde(default)]
+    pub session: Option<String>,
+    #[serde(default)]
+    pub after: Option<i64>,
+    #[serde(default)]
+    pub data: Value,
+    #[serde(default)]
+    pub client_config: Option<Value>,
+    #[serde(default)]
+    pub client_configs: Vec<ClientWorkspaceConfig>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ClientWorkspaceConfig {
+    pub workspace: String,
+    pub snapshot: Value,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Response {
+    pub protocol: u16,
+    pub status: String,
+    pub version: String,
+    pub pid: u32,
+    #[serde(default)]
+    pub data: Value,
+}
+
+pub fn encode_request(request: &Request) -> Result<Vec<u8>, String> {
+    encode(request, MAX_REQUEST_BYTES, "request")
+}
+
+pub fn encode_response(response: &Response) -> Result<Vec<u8>, String> {
+    encode(response, MAX_RESPONSE_BYTES, "response")
+}
+
+fn encode<T: Serialize>(value: &T, limit: usize, label: &str) -> Result<Vec<u8>, String> {
+    let bytes = serde_json::to_vec(value).map_err(|error| error.to_string())?;
+    if bytes.is_empty() || bytes.len() > limit {
+        return Err(format!("daemon {label} exceeds the {limit} byte limit"));
+    }
+    Ok(bytes)
+}
+
+pub async fn read_request<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Request, String> {
+    read_frame(reader, MAX_REQUEST_BYTES, "request").await
+}
+
+pub async fn read_response<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Response, String> {
+    read_response_classified(reader).await.map_err(|error| error.to_string())
+}
+
+pub async fn read_response_classified<R: AsyncRead + Unpin>(
+    reader: &mut R,
+) -> Result<Response, FrameReadError> {
+    let mut prefix = [0_u8; 4];
+    reader.read_exact(&mut prefix).await.map_err(FrameReadError::Transport)?;
+    let length = u32::from_be_bytes(prefix) as usize;
+    if length == 0 || length > MAX_RESPONSE_BYTES {
+        return Err(FrameReadError::Invalid(format!(
+            "invalid daemon response frame size {length}"
+        )));
+    }
+    let mut bytes = vec![0; length];
+    reader.read_exact(&mut bytes).await.map_err(FrameReadError::Transport)?;
+    serde_json::from_slice(&bytes).map_err(|error| FrameReadError::Invalid(error.to_string()))
+}
+
+async fn read_frame<R: AsyncRead + Unpin, T: DeserializeOwned>(
+    reader: &mut R,
+    limit: usize,
+    label: &str,
+) -> Result<T, String> {
+    let mut prefix = [0_u8; 4];
+    reader.read_exact(&mut prefix).await.map_err(|error| error.to_string())?;
+    let length = u32::from_be_bytes(prefix) as usize;
+    if length == 0 || length > limit {
+        return Err(format!("invalid daemon {label} frame size {length}"));
+    }
+    let mut bytes = vec![0; length];
+    reader.read_exact(&mut bytes).await.map_err(|error| error.to_string())?;
+    serde_json::from_slice(&bytes).map_err(|error| error.to_string())
+}
+
+pub async fn write_request<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    request: &Request,
+) -> Result<(), String> {
+    write_encoded(writer, encode_request(request)?).await
+}
+
+pub async fn write_request_classified<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    request: &Request,
+) -> Result<(), FrameWriteError> {
+    let bytes = encode_request(request).map_err(FrameWriteError::Invalid)?;
+    write_encoded_classified(writer, bytes).await
+}
+
+pub async fn write_response<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    response: &Response,
+) -> Result<(), String> {
+    write_encoded(writer, encode_response(response)?).await
+}
+
+async fn write_encoded<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    bytes: Vec<u8>,
+) -> Result<(), String> {
+    writer
+        .write_all(&(bytes.len() as u32).to_be_bytes())
+        .await
+        .map_err(|error| error.to_string())?;
+    writer.write_all(&bytes).await.map_err(|error| error.to_string())
+}
+
+async fn write_encoded_classified<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    bytes: Vec<u8>,
+) -> Result<(), FrameWriteError> {
+    writer
+        .write_all(&(bytes.len() as u32).to_be_bytes())
+        .await
+        .map_err(FrameWriteError::Transport)?;
+    writer.write_all(&bytes).await.map_err(FrameWriteError::Transport)
+}
+
+pub fn incompatible_response(version: &str, pid: u32, requested: u16) -> Response {
+    Response {
+        protocol: PROTOCOL_VERSION,
+        status: "incompatible".to_owned(),
+        version: version.to_owned(),
+        pid,
+        data: serde_json::json!({
+            "requested_protocol": requested,
+            "supported_protocols": [PROTOCOL_VERSION],
+            "error": format!(
+                "daemon protocol {requested} is unsupported; this daemon supports protocol {PROTOCOL_VERSION}"
+            ),
+        }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::duplex;
+
+    #[tokio::test]
+    async fn request_and_response_fixtures_round_trip_with_v1_framing() {
+        let request: Request = serde_json::from_str(include_str!(
+            "../../../protocol/daemon/fixtures/v1/health-request.json"
+        ))
+        .unwrap();
+        let (mut writer, mut reader) = duplex(8192);
+        write_request(&mut writer, &request).await.unwrap();
+        let decoded = read_request(&mut reader).await.unwrap();
+        assert_eq!(decoded.operation, "health");
+        assert_eq!(decoded.protocol, PROTOCOL_VERSION);
+
+        let response: Response = serde_json::from_str(include_str!(
+            "../../../protocol/daemon/fixtures/v1/health-response.json"
+        ))
+        .unwrap();
+        let (mut writer, mut reader) = duplex(8192);
+        write_response(&mut writer, &response).await.unwrap();
+        let decoded = read_response(&mut reader).await.unwrap();
+        assert_eq!(decoded.status, "ok");
+        assert_eq!(decoded.protocol, PROTOCOL_VERSION);
+    }
+
+    #[tokio::test]
+    async fn request_frame_limits_are_checked_before_body_read() {
+        let (mut writer, mut reader) = duplex(4);
+        writer.write_all(&((MAX_REQUEST_BYTES as u32) + 1).to_be_bytes()).await.unwrap();
+        assert!(read_request(&mut reader).await.unwrap_err().contains("frame size"));
+    }
+
+    #[tokio::test]
+    async fn classified_response_read_separates_transport_and_protocol_errors() {
+        let (mut writer, mut reader) = duplex(8);
+        writer.write_all(&[0, 0, 0, 2, b'{', b'}']).await.unwrap();
+        assert!(matches!(
+            read_response_classified(&mut reader).await,
+            Err(FrameReadError::Invalid(_))
+        ));
+
+        let (mut writer, mut reader) = duplex(8);
+        writer.write_all(&[0, 0, 0, 5, b'{']).await.unwrap();
+        drop(writer);
+        assert!(matches!(
+            read_response_classified(&mut reader).await,
+            Err(FrameReadError::Transport(_))
+        ));
+    }
+
+    #[test]
+    fn incompatibility_payload_matches_the_v1_contract() {
+        let response = incompatible_response("2.0.0", 7, 2);
+        assert_eq!(response.protocol, PROTOCOL_VERSION);
+        assert_eq!(response.status, "incompatible");
+        assert_eq!(response.data["supported_protocols"], serde_json::json!([1]));
+    }
+}

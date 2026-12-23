@@ -23,6 +23,7 @@ neurust-store = "1.0.0"
 neurust-tools = "1.0.0"
 picogent-engine = { path = "crates/picogent-engine", version = "2.0.0" }
 picogent-client = { path = "crates/picogent-client", version = "2.0.0" }
+picogent-protocol = { path = "crates/picogent-protocol", version = "2.0.0" }
 picogent-tui = { path = "crates/picogent-tui", version = "2.0.0" }
 picogent-sandbox-windows = { path = "crates/picogent-sandbox-windows", version = "2.0.0" }
 picogent-sandbox = { path = "crates/picogent-sandbox", version = "2.0.0" }
