@@ -24,6 +24,7 @@ path = "src/bin/sandbox_proxy.rs"
 bzip2.workspace = true
 clap.workspace = true
 clap_complete.workspace = true
+chrono.workspace = true
 crossterm = "0.27"
 neurust.workspace = true
 neurust-tools.workspace = true

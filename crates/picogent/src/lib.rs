@@ -491,10 +491,24 @@ pub fn dispatch(args: Cli) -> Result<(), String> {
             return Ok(());
         }
         Some(cli::Commands::Schedule { command: cli::ScheduleCommands::Reload {} }) => {
-            return tokio.block_on(daemon::schedule_reload());
+            let policy = tokio.block_on(daemon::ensure_running_endpoint_policy())?;
+            let client = scheduler_client(policy);
+            let source = read_task_source()?;
+            let result = tokio.block_on(client.reload_schedules(&source))?;
+            println!(
+                "activated task configuration generation {} ({} enabled tasks)",
+                result.generation, result.enabled_tasks
+            );
+            warn_hardlink_override_tasks(&result.hardlink_override_tasks);
+            return Ok(());
         }
         Some(cli::Commands::Schedule { command: cli::ScheduleCommands::Status {} }) => {
-            return tokio.block_on(daemon::schedule_status());
+            let policy = tokio.block_on(daemon::ensure_running_endpoint_policy())?;
+            let client = scheduler_client(policy);
+            let source = read_task_source()?;
+            let status = tokio.block_on(client.schedule_status(&source))?;
+            print_schedule_status(status)?;
+            return Ok(());
         }
         Some(cli::Commands::InternalDaemon { exit_on_stdin_close }) => {
             return tokio.block_on(daemon::serve_owned(*exit_on_stdin_close));
@@ -1246,6 +1260,121 @@ fn query_terms(query: &str) -> Vec<String> {
 
 fn matches_terms(fields: &[&str], terms: &[String]) -> bool {
     terms.iter().all(|term| fields.iter().any(|field| field.to_lowercase().contains(term)))
+}
+
+fn scheduler_client(policy: picogent_client::DaemonEndpointPolicy) -> picogent_client::UserClient {
+    #[cfg(unix)]
+    let ipc = picogent_client::IpcClient::new(
+        picogent_engine::paths::state_dir().join("runtime").join("daemon.sock"),
+        Some(picogent_engine::paths::system_socket_path()),
+        policy,
+    );
+    #[cfg(windows)]
+    let ipc = {
+        use std::hash::{Hash, Hasher};
+
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        picogent_engine::paths::state_dir().hash(&mut hasher);
+        let pipe = format!(r"\\.\pipe\picogent-{:016x}", hasher.finish());
+        picogent_client::IpcClient::new(pipe, None, policy)
+    };
+    #[cfg(not(any(unix, windows)))]
+    let ipc = picogent_client::IpcClient::new(
+        "daemon.sock",
+        None,
+        picogent_client::DaemonEndpointPolicy::PerUser,
+    );
+    picogent_client::UserClient::new(ipc)
+}
+
+fn read_task_source() -> Result<String, String> {
+    use std::io::Read;
+
+    const MAX_TASK_SOURCE_BYTES: u64 = 1024 * 1024;
+    let path = picogent_engine::identity::identity().paths().config_dir.join("tasks.toml");
+    let entry = match std::fs::symlink_metadata(&path) {
+        Ok(entry) => entry,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(String::new()),
+        Err(error) => return Err(format!("cannot inspect {}: {error}", path.display())),
+    };
+    let target = if entry.file_type().is_symlink() {
+        std::fs::metadata(&path)
+            .map_err(|error| format!("cannot resolve {}: {error}", path.display()))?
+    } else {
+        entry
+    };
+    if !target.is_file() {
+        return Err(format!("{} must be a regular file", path.display()));
+    }
+    let file = std::fs::File::open(&path)
+        .map_err(|error| format!("cannot open {}: {error}", path.display()))?;
+    let mut source = String::new();
+    file.take(MAX_TASK_SOURCE_BYTES + 1)
+        .read_to_string(&mut source)
+        .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
+    if source.len() as u64 > MAX_TASK_SOURCE_BYTES {
+        return Err(format!("{} exceeds the 1 MiB limit", path.display()));
+    }
+    Ok(source)
+}
+
+fn print_schedule_status(status: picogent_client::ScheduleStatus) -> Result<(), String> {
+    println!(
+        "task configuration generation {} ({} enabled tasks)",
+        status.generation, status.enabled_tasks
+    );
+    if !status.verified_worker_backend_available {
+        let reason = status
+            .worker_backend_error
+            .as_deref()
+            .unwrap_or("required sandbox controls are unavailable");
+        println!("warning: scheduled AI execution is unavailable; runs fail closed ({reason})");
+    }
+    if status.reload_required {
+        println!(
+            "tasks.toml has unapplied changes; run `picogent schedule reload` to activate them"
+        );
+    }
+    for task in status.tasks {
+        let enabled = if task.enabled { "enabled" } else { "disabled" };
+        let next = task
+            .next_fire_utc_ms
+            .and_then(chrono::DateTime::<chrono::Utc>::from_timestamp_millis)
+            .map(|time| time.to_rfc3339())
+            .unwrap_or_else(|| "none".to_owned());
+        println!("  {}: {enabled}; {} ({}); next {next}", task.id, task.cron, task.timezone);
+        for warning in
+            [task.platform_profile_warning, task.openbsd_profile_warning].into_iter().flatten()
+        {
+            println!("    warning: {warning}");
+        }
+    }
+    for run in status.recent_runs {
+        let occurrence =
+            chrono::DateTime::<chrono::Utc>::from_timestamp_millis(run.occurrence_utc_ms)
+                .map(|time| time.to_rfc3339())
+                .unwrap_or_else(|| "unknown time".to_owned());
+        println!("  run {}: {} at {occurrence}", run.task_id, run.state);
+        if let Some(error) = run.error {
+            println!("    {error}");
+        }
+    }
+    warn_hardlink_override_tasks(&status.hardlink_override_tasks);
+    if let Some(error) = status.candidate_error {
+        return Err(format!("task configuration candidate: {error}"));
+    }
+    if let Some(error) = status.last_error {
+        return Err(format!("task configuration error: {error}"));
+    }
+    Ok(())
+}
+
+fn warn_hardlink_override_tasks(task_ids: &[String]) {
+    if !task_ids.is_empty() {
+        eprintln!(
+            "warning: tasks {task_ids:?} allow writes through workspace hard links; they may modify data reachable outside their workspace"
+        );
+    }
 }
 
 fn create_worktree(

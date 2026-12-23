@@ -22,11 +22,9 @@ pub use client::{
 mod ipc;
 pub use ipc::{IpcClient, IpcError};
 pub use protocol::DaemonEndpointPolicy;
-#[cfg(feature = "engine-compat")]
 mod scheduler;
 #[cfg(feature = "engine-compat")]
 pub use neurust::session::PromptInput;
-#[cfg(feature = "engine-compat")]
 pub use scheduler::{
     ScheduleReload, ScheduleRunStatus, ScheduleStatus, ScheduleTaskStatus, UserClient,
 };

@@ -1,38 +1,81 @@
 //! User-scoped scheduled-task operations over the local daemon.
 
+use crate::{IpcClient, protocol};
 use serde::Deserialize;
 use std::collections::BTreeMap;
+
+const MAX_TASK_SOURCE_BYTES: usize = 1024 * 1024;
 
 /// A client handle for the current OS user's scheduled tasks.
 ///
 /// Task configuration lives in the user's config directory, so scheduler
 /// operations are user-scoped rather than tied to a workspace handle.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct UserClient;
+#[derive(Debug)]
+pub struct UserClient {
+    ipc: IpcClient,
+}
 
 impl UserClient {
-    /// Creates a handle for the current OS user.
+    /// Creates a user-scoped scheduler client on an already selected endpoint.
     #[must_use]
-    pub const fn new() -> Self {
-        Self
+    pub fn new(ipc: IpcClient) -> Self {
+        Self { ipc }
     }
 
     /// Reads active task schedules and recent run outcomes.
     ///
-    /// The response also reports whether `tasks.toml` has unapplied changes.
+    /// `source` is the caller-owned `tasks.toml` snapshot. The daemon validates
+    /// it again and reports whether it differs from the active generation.
     #[cfg(any(unix, windows))]
-    pub async fn schedule_status(&self) -> Result<ScheduleStatus, String> {
-        let value = crate::daemon::schedule_status_data().await?;
+    pub async fn schedule_status(&self, source: &str) -> Result<ScheduleStatus, String> {
+        let value = self.request("schedule.status", source).await?;
         serde_json::from_value(value)
             .map_err(|error| format!("daemon returned invalid schedule status: {error}"))
     }
 
     /// Activates the current user's `tasks.toml` through the daemon.
     #[cfg(any(unix, windows))]
-    pub async fn reload_schedules(&self) -> Result<ScheduleReload, String> {
-        let value = crate::daemon::schedule_reload_data().await?;
+    pub async fn reload_schedules(&self, source: &str) -> Result<ScheduleReload, String> {
+        let value = self.request("schedule.reload", source).await?;
         serde_json::from_value(value)
             .map_err(|error| format!("daemon returned invalid schedule reload result: {error}"))
+    }
+
+    async fn request(&self, operation: &str, source: &str) -> Result<serde_json::Value, String> {
+        if source.len() > MAX_TASK_SOURCE_BYTES {
+            return Err("tasks.toml exceeds the 1 MiB limit".to_owned());
+        }
+        let response = self
+            .ipc
+            .request(&protocol::Request {
+                protocol: protocol::PROTOCOL_VERSION,
+                operation: operation.to_owned(),
+                workspace: None,
+                mode: None,
+                limit: None,
+                session: None,
+                after: None,
+                data: serde_json::json!({"source": source}),
+                client_config: None,
+                client_configs: Vec::new(),
+            })
+            .await
+            .map_err(|error| error.to_string())?;
+        if response.protocol != protocol::PROTOCOL_VERSION {
+            return Err(format!(
+                "daemon protocol mismatch (server protocol {})",
+                response.protocol
+            ));
+        }
+        if response.status != "ok" {
+            return Err(response
+                .data
+                .get("error")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("daemon rejected {operation}: {}", response.status)));
+        }
+        Ok(response.data)
     }
 }
 
@@ -167,5 +210,68 @@ mod tests {
         assert_eq!(reload.generation, 5);
         assert_eq!(reload.enabled_tasks, 2);
         assert_eq!(reload.hardlink_override_tasks, ["nightly"]);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn user_client_sends_the_caller_owned_task_snapshot_over_ipc() {
+        use crate::protocol::{Request, Response};
+        use std::time::{SystemTime, UNIX_EPOCH};
+        use tokio::net::UnixListener;
+
+        let unique = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let endpoint =
+            std::env::temp_dir().join(format!("picogent-scheduler-client-{unique}.sock"));
+        let listener = UnixListener::bind(&endpoint).unwrap();
+        let server = tokio::spawn(async move {
+            for operation in ["schedule.status", "schedule.reload"] {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let request: Request = protocol::read_request(&mut stream).await.unwrap();
+                assert_eq!(request.operation, operation);
+                assert_eq!(request.workspace, None);
+                assert_eq!(request.data["source"], "tasks = []\n");
+                protocol::write_response(
+                    &mut stream,
+                    &Response {
+                        protocol: protocol::PROTOCOL_VERSION,
+                        status: "ok".into(),
+                        version: "test".into(),
+                        pid: 1,
+                        data: if operation == "schedule.status" {
+                            serde_json::json!({
+                                "generation": 1,
+                                "enabled_tasks": 0,
+                                "verified_worker_backend_available": true,
+                                "worker_backend_error": null,
+                                "reload_required": false,
+                                "candidate_error": null,
+                                "hardlink_override_tasks": [],
+                                "last_error": null
+                            })
+                        } else {
+                            serde_json::json!({
+                                "generation": 2,
+                                "enabled_tasks": 0,
+                                "hardlink_override_tasks": []
+                            })
+                        },
+                    },
+                )
+                .await
+                .unwrap();
+            }
+        });
+
+        let client = UserClient::new(IpcClient::new(
+            endpoint.clone(),
+            None,
+            protocol::DaemonEndpointPolicy::PerUser,
+        ));
+        let status = client.schedule_status("tasks = []\n").await.unwrap();
+        assert_eq!(status.generation, 1);
+        let reload = client.reload_schedules("tasks = []\n").await.unwrap();
+        assert_eq!(reload.generation, 2);
+        server.await.unwrap();
+        std::fs::remove_file(endpoint).unwrap();
     }
 }

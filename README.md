@@ -387,7 +387,10 @@ terminal rendering in its frontend layer. If a scheduled prompt was durably
 delivered before a crash, recovery uses only a later durable terminal event;
 when event and delivery timestamps collide at millisecond precision, the run
 remains `OutcomeUnknown` so an earlier occurrence cannot be mistaken for the
-current result. `UiRuntime` pins one typed client to
+current result. Schedule status and reload use the engine-independent
+`UserClient`; the executable reads the caller's bounded `tasks.toml` and sends
+that snapshot over the selected IPC endpoint, where the daemon validates it
+before comparing or activating a generation. `UiRuntime` pins one typed client to
 the endpoint selected at startup; TUI session listing and creation, prompts,
 transcript reads, event following, interruption, interaction replies, inbox and
 revert state, delegations, shell jobs, mutations, session policy, task lists,
