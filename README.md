@@ -446,9 +446,12 @@ control, and credential operations live in `daemon/rpc/control.rs`. Socket
 ownership and OS peer authentication remain in `daemon.rs`. The legacy client
 compatibility API is isolated behind the opt-in `engine-compat` feature; the
 default `picogent-client` build now depends only on the protocol crate and its
-transport dependencies. Existing TUI, ACP, and executable frontends enable that
-feature until their remaining engine-backed calls move to typed client APIs.
-A few connection-level operations still need smaller ownership boundaries.
+transport dependencies. The ACP crate uses typed client APIs by default, and
+the headless CLI run path now uses the same engine-independent RPC layer with
+stable submission IDs and replay filtering across reconnects. The TUI and
+remaining executable operations still enable compatibility APIs for
+engine-backed state and request/result types. A few connection-level
+operations still need smaller ownership boundaries.
 
 ### Engine process isolation assessment
 
