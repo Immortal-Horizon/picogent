@@ -969,8 +969,10 @@ pub fn dispatch(args: Cli) -> Result<(), String> {
         return commands::print_agents(&agents, id.clone(), *list, *format);
     }
     if let Some(cli::Commands::Config { reload, agent, model, show }) = &args.command {
+        let client =
+            picogent_client::WorkspaceClient::new(&cwd).with_endpoint_policy(endpoint_policy);
         if *reload {
-            let response = tokio.block_on(daemon::workspace_config_reload(&cwd))?;
+            let response = tokio.block_on(client.reload_report())?;
             println!(
                 "workspace configuration reloaded ({} tools; {} MCP servers connected; {} removed)",
                 response["tools"].as_array().map_or(0, Vec::len),
@@ -996,13 +998,11 @@ pub fn dispatch(args: Cli) -> Result<(), String> {
             updates.push(("model".to_string(), serde_json::json!(model)));
         }
         let tree = if updates.is_empty() {
-            tokio.block_on(daemon::workspace_config_snapshot(&cwd))?.tree
+            let snapshot = tokio.block_on(client.config_snapshot())?;
+            snapshot.get("tree").cloned().ok_or("daemon omitted configuration tree")?
         } else {
-            let response = tokio.block_on(daemon::workspace_config_set_many(
-                &cwd,
-                config_model::ConfigArea::Global,
-                updates,
-            ))?;
+            let response = tokio
+                .block_on(client.set_config_many(config_model::ConfigArea::Global, updates))?;
             response["snapshot"]["tree"].clone()
         };
         if *show {
