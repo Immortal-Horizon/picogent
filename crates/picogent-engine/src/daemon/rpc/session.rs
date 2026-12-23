@@ -15,6 +15,8 @@ use super::{
 };
 use std::sync::Arc;
 
+const STREAM_WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
 pub(super) async fn dispatch(
     state: Arc<UserHost>,
     request: &mut Request,
@@ -864,7 +866,7 @@ where
                 pid: std::process::id(),
                 data: serde_json::json!({"error": error}),
             };
-            return write_frame(&mut stream, &response).await;
+            return write_stream_frame(&mut stream, &response).await;
         }
     };
 
@@ -876,7 +878,7 @@ where
         "has_turn": started.has_turn,
         "deny_note": started.deny_note,
     });
-    let mut client_connected = write_frame(
+    let mut client_connected = write_stream_frame(
         &mut stream,
         &Response {
             protocol: PROTOCOL_VERSION,
@@ -905,7 +907,7 @@ where
                 };
                 let failed = terminal.kind == neurust::bus::kind::SESSION_EXECUTION_FAILED;
                 if client_connected {
-                    let _ = write_frame(
+                    let _ = write_stream_frame(
                         &mut stream,
                         &Response {
                             protocol: PROTOCOL_VERSION,
@@ -937,7 +939,7 @@ where
                 let reason = event.data.get("error").cloned().unwrap_or(serde_json::Value::Null);
                 let data = serde_json::to_value(event).map_err(|err| err.to_string())?;
                 if client_connected
-                    && write_frame(
+                    && write_stream_frame(
                         &mut stream,
                         &Response {
                             protocol: PROTOCOL_VERSION,
@@ -954,7 +956,7 @@ where
                 }
                 if terminal {
                     if client_connected {
-                        let _ = write_frame(
+                        let _ = write_stream_frame(
                             &mut stream,
                             &Response {
                                 protocol: PROTOCOL_VERSION,
@@ -972,7 +974,7 @@ where
             Ok(Ok(_)) => {}
             Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped))) => {
                 if client_connected
-                    && write_frame(
+                    && write_stream_frame(
                         &mut stream,
                         &Response {
                             protocol: PROTOCOL_VERSION,
@@ -1003,6 +1005,26 @@ where
     S: tokio::io::AsyncWrite + Unpin,
 {
     picogent_protocol::write_response(stream, response).await
+}
+
+async fn write_stream_frame<S>(stream: &mut S, response: &Response) -> Result<(), String>
+where
+    S: tokio::io::AsyncWrite + Unpin,
+{
+    write_stream_frame_with_timeout(stream, response, STREAM_WRITE_TIMEOUT).await
+}
+
+async fn write_stream_frame_with_timeout<S>(
+    stream: &mut S,
+    response: &Response,
+    timeout: std::time::Duration,
+) -> Result<(), String>
+where
+    S: tokio::io::AsyncWrite + Unpin,
+{
+    tokio::time::timeout(timeout, write_frame(stream, response))
+        .await
+        .map_err(|_| "daemon stream write timed out; client is no longer keeping up".to_owned())?
 }
 
 pub(in crate::daemon) async fn handle_follow_connection<S>(
@@ -1040,7 +1062,7 @@ where
     let (_runtime, session, mut events, cursor, after, permissions, questions) = match result {
         Ok(attached) => attached,
         Err(error) => {
-            return write_frame(
+            return write_stream_frame(
                 &mut stream,
                 &Response {
                     protocol: PROTOCOL_VERSION,
@@ -1054,7 +1076,7 @@ where
         }
     };
     let session_id = session.id.clone();
-    write_frame(
+    write_stream_frame(
         &mut stream,
         &Response {
             protocol: PROTOCOL_VERSION,
@@ -1078,7 +1100,7 @@ where
         let page = match _runtime.manager.replay(&session_id, replay_cursor) {
             Ok(page) => page,
             Err(error) => {
-                let _ = write_frame(
+                let _ = write_stream_frame(
                     &mut stream,
                     &Response {
                         protocol: PROTOCOL_VERSION,
@@ -1095,7 +1117,7 @@ where
         let exhausted_page = page.events.len() < 1000;
         for event in page.events {
             replay_cursor = replay_cursor.max(event.seq);
-            write_frame(
+            write_stream_frame(
                 &mut stream,
                 &Response {
                     protocol: PROTOCOL_VERSION,
@@ -1121,7 +1143,7 @@ where
                     }
                     replay_cursor = seq;
                 }
-                write_frame(
+                write_stream_frame(
                     &mut stream,
                     &Response {
                         protocol: PROTOCOL_VERSION,
@@ -1135,7 +1157,7 @@ where
             }
             Ok(_) => {}
             Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
-                let _ = write_frame(
+                let _ = write_stream_frame(
                     &mut stream,
                     &Response {
                         protocol: PROTOCOL_VERSION,
@@ -1150,5 +1172,31 @@ where
             }
             Err(tokio::sync::broadcast::error::RecvError::Closed) => return Ok(()),
         }
+    }
+}
+
+#[cfg(test)]
+mod stream_write_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn slow_client_write_is_bounded() {
+        let (mut daemon, _client) = tokio::io::duplex(1);
+        let response = Response {
+            protocol: PROTOCOL_VERSION,
+            status: "live_event".to_owned(),
+            version: "test".to_owned(),
+            pid: 1,
+            data: serde_json::json!({"payload": "x".repeat(4096)}),
+        };
+
+        let result = write_stream_frame_with_timeout(
+            &mut daemon,
+            &response,
+            std::time::Duration::from_millis(10),
+        )
+        .await;
+
+        assert!(result.unwrap_err().contains("timed out"));
     }
 }

@@ -374,6 +374,11 @@ interactive prompt RPC, and scheduled runs share `RunService` for session
 resolution, prompt admission, policy installation, interruption, and durable
 terminal-event reconciliation. Live broadcasts keep output responsive; the
 event log is checked so a dropped terminal broadcast does not strand a run.
+RPC stream writes have a five-second bound: a stalled or disconnected run
+client is detached while the daemon continues the admitted execution and
+checks its durable terminal state; a stalled `session.follow` closes so the
+client can reconnect from its last durable sequence. A broadcast gap is
+reported explicitly and requires replay from that cursor.
 The daemon supervisor restarts a scheduler that panics or exits unexpectedly
 with bounded backoff, and cancels and reaps its child on coordinated shutdown.
 The daemon's `session.run` handler enters this service directly; it does not
