@@ -89,11 +89,90 @@ impl Drop for ClientProcess {
     }
 }
 
+struct AutoDaemonGuard {
+    cwd: std::path::PathBuf,
+    environment: Vec<(std::ffi::OsString, std::ffi::OsString)>,
+}
+
+impl AutoDaemonGuard {
+    fn stop(&self) -> Output {
+        let mut command = std::process::Command::new(binary());
+        command.args(["daemon-stop"]).current_dir(&self.cwd);
+        for (key, value) in &self.environment {
+            command.env(key, value);
+        }
+        command.output().expect("stop auto-started daemon")
+    }
+}
+
+impl Drop for AutoDaemonGuard {
+    fn drop(&mut self) {
+        let _ = self.stop();
+    }
+}
+
+fn start_client(
+    dir: &tempfile::TempDir,
+    environment: &[(std::ffi::OsString, std::ffi::OsString)],
+) -> ClientProcess {
+    let mut command = std::process::Command::new(binary());
+    command
+        .args(["daemon-start"])
+        .current_dir(dir.path())
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    for (key, value) in environment {
+        command.env(key, value);
+    }
+    ClientProcess(Some(command.spawn().expect("start concurrent daemon client")))
+}
+
 #[test]
 fn version_succeeds() {
     let output = run(&["version"]);
     assert!(output.status.success(), "{}", stderr(&output));
     assert!(stdout(&output).contains("picogent"));
+}
+
+#[test]
+fn concurrent_first_use_clients_converge_on_one_per_user_daemon() {
+    let dir = tempfile::tempdir().expect("temporary daemon state");
+    let data = dir.path().join("data");
+    let config = dir.path().join("config");
+    let state = dir.path().join("state");
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::create_dir_all(&config).unwrap();
+    let environment = test_daemon::environment([
+        ("PICOGENT_DATA", data.into_os_string()),
+        ("PICOGENT_CONFIG", config.into_os_string()),
+        ("PICOGENT_STATE", state.into_os_string()),
+        ("PICOGENT_DB", dir.path().join("picogent.db").into_os_string()),
+        ("PICOGENT_LOG", std::ffi::OsString::new()),
+        ("PICOGENT_DAEMON_ENDPOINT", "user".into()),
+    ]);
+    let _cleanup =
+        AutoDaemonGuard { cwd: dir.path().to_path_buf(), environment: environment.clone() };
+
+    let first = start_client(&dir, &environment);
+    let second = start_client(&dir, &environment);
+    let first = first.wait_with_output();
+    let second = second.wait_with_output();
+
+    assert!(first.status.success(), "first client failed: {}", stderr(&first));
+    assert!(second.status.success(), "second client failed: {}", stderr(&second));
+    assert!(stdout(&first).contains("daemon"), "unexpected first response: {}", stdout(&first));
+    assert_eq!(stdout(&first), stdout(&second), "both clients must reach the same daemon PID");
+
+    let mut status_command = std::process::Command::new(binary());
+    status_command.args(["daemon-status"]).current_dir(dir.path());
+    for (key, value) in &environment {
+        status_command.env(key, value);
+    }
+    let status = status_command.output().expect("check auto-started daemon");
+    assert!(status.status.success(), "daemon did not remain available: {}", stderr(&status));
+    let stopped = _cleanup.stop();
+    assert!(stopped.status.success(), "cannot stop auto-started daemon: {}", stderr(&stopped));
 }
 
 #[test]
