@@ -11470,7 +11470,7 @@ fn coding_task_graph_text(tasks: &picogent_client::coding_tasks::TaskList) -> St
 
 fn task_delegation_dashboard_text(
     tasks: &picogent_client::coding_tasks::TaskList,
-    children: &[picogent_client::daemon::DelegationSummary],
+    children: &[picogent_client::protocol::DelegationSummary],
 ) -> String {
     let mut sections = vec![coding_task_list_text(tasks), coding_task_graph_text(tasks)];
     if children.is_empty() {
