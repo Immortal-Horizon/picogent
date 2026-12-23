@@ -9,10 +9,11 @@ description = "Client-side workspace state and daemon IPC API for Picogent front
 
 [features]
 default = []
-engine-compat = ["dep:neurust", "dep:picogent-engine", "dep:toml"]
+engine-compat = ["dep:neurust", "dep:neurust-store", "dep:picogent-engine", "dep:toml"]
 
 [dependencies]
 neurust = { workspace = true, optional = true }
+neurust-store = { workspace = true, optional = true }
 picogent-engine = { workspace = true, optional = true }
 picogent-protocol.workspace = true
 serde.workspace = true

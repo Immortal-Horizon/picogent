@@ -1552,8 +1552,20 @@ impl SessionClient {
             .ok_or_else(|| "daemon returned an invalid session share artifact".to_owned())
     }
 
-    /// Renames this session and returns the daemon's updated session record.
-    pub async fn rename(&self, title: &str) -> Result<crate::protocol::SessionSummary, String> {
+    /// Renames this session and returns the legacy engine-backed session record.
+    ///
+    /// New clients that do not need Neurust's storage model should use
+    /// [`Self::rename_summary`].
+    pub async fn rename(&self, title: &str) -> Result<neurust_store::Session, String> {
+        let value = self.mutate("rename", serde_json::json!({"title": title})).await?;
+        serde_json::from_value(value).map_err(|error| format!("invalid renamed session: {error}"))
+    }
+
+    /// Renames this session and returns the engine-independent protocol summary.
+    pub async fn rename_summary(
+        &self,
+        title: &str,
+    ) -> Result<crate::protocol::SessionSummary, String> {
         let value = self.mutate("rename", serde_json::json!({"title": title})).await?;
         serde_json::from_value(value).map_err(|error| format!("invalid renamed session: {error}"))
     }

@@ -481,9 +481,11 @@ the headless CLI run path now uses the same engine-independent RPC layer with
 stable submission IDs and replay filtering across reconnects. The TUI and
 remaining executable operations still enable compatibility APIs for
 engine-backed state and request/result types. Session listings and delegation
-results use protocol-owned DTOs, and session creation, rename, and fork now
-return protocol summaries rather than Neurust's persisted session model. The
-compatibility API still exposes engine-backed prompt, shell-job, configuration,
+results use protocol-owned DTOs. Engine-free `WorkspaceRpcClient` session
+operations return protocol summaries; the feature-gated `WorkspaceClient`
+preserves the legacy `SessionClient::rename` return type and adds
+`rename_summary` for callers that only need the protocol DTO. The compatibility
+API still exposes engine-backed prompt, shell-job, configuration,
 and planning types to the TUI and remaining executable operations. A few
 connection-level operations still need smaller ownership boundaries.
 
