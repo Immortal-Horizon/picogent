@@ -66,6 +66,10 @@ async fn rpc(
     Ok(response.data)
 }
 
+fn session_mutation_data(action: &str, value: serde_json::Value) -> serde_json::Value {
+    serde_json::json!({"action": action, "value": value})
+}
+
 fn current_ipc_client() -> Arc<IpcClient> {
     #[cfg(unix)]
     {
@@ -1394,7 +1398,7 @@ impl SessionClient {
             Some(self.mode.as_str()),
             Some(&self.session_id),
             None,
-            serde_json::json!({"action": action, "value": value}),
+            session_mutation_data(action, value),
         )
         .await
     }
@@ -1563,16 +1567,7 @@ impl SessionClient {
 
     /// Renames this session and returns the daemon's updated session record.
     pub async fn rename(&self, title: &str) -> Result<neurust_store::Session, String> {
-        let value = rpc(
-            &self.ipc,
-            "session.mutate",
-            Some(&self.workspace),
-            Some(self.mode.as_str()),
-            Some(&self.session_id),
-            None,
-            serde_json::json!({"action": "rename", "title": title}),
-        )
-        .await?;
+        let value = self.mutate("rename", serde_json::json!({"title": title})).await?;
         serde_json::from_value(value).map_err(|error| format!("invalid renamed session: {error}"))
     }
 
@@ -1587,16 +1582,7 @@ impl SessionClient {
 
     /// Forks this session, optionally through a specific transcript message.
     pub async fn fork(&self, at: Option<&str>) -> Result<SessionClient, String> {
-        let value = rpc(
-            &self.ipc,
-            "session.mutate",
-            Some(&self.workspace),
-            Some(self.mode.as_str()),
-            Some(&self.session_id),
-            None,
-            serde_json::json!({"action": "fork", "at": at}),
-        )
-        .await?;
+        let value = self.mutate("fork", serde_json::json!({"at": at})).await?;
         let fork: neurust_store::Session = serde_json::from_value(value)
             .map_err(|error| format!("invalid forked session: {error}"))?;
         Ok(SessionClient {
@@ -1609,32 +1595,12 @@ impl SessionClient {
 
     /// Selects a model for future turns in this session.
     pub async fn set_model(&self, model: &str) -> Result<(), String> {
-        rpc(
-            &self.ipc,
-            "session.mutate",
-            Some(&self.workspace),
-            Some(self.mode.as_str()),
-            Some(&self.session_id),
-            None,
-            serde_json::json!({"action": "switch_model", "model": model}),
-        )
-        .await
-        .map(|_| ())
+        self.mutate("switch_model", serde_json::json!({"model": model})).await.map(|_| ())
     }
 
     /// Selects an agent for future turns in this session.
     pub async fn set_agent(&self, agent: &str) -> Result<(), String> {
-        rpc(
-            &self.ipc,
-            "session.mutate",
-            Some(&self.workspace),
-            Some(self.mode.as_str()),
-            Some(&self.session_id),
-            None,
-            serde_json::json!({"action": "switch_agent", "agent": agent}),
-        )
-        .await
-        .map(|_| ())
+        self.mutate("switch_agent", serde_json::json!({"agent": agent})).await.map(|_| ())
     }
 
     /// Reads the durable coding plan attached to this session.
@@ -1833,17 +1799,7 @@ impl SessionClient {
 
     /// Deletes the session and its durable transcript.
     pub async fn delete(self) -> Result<(), String> {
-        rpc(
-            &self.ipc,
-            "session.mutate",
-            Some(&self.workspace),
-            Some(self.mode.as_str()),
-            Some(&self.session_id),
-            None,
-            serde_json::json!({"action": "delete"}),
-        )
-        .await
-        .map(|_| ())
+        self.mutate("delete", serde_json::Value::Null).await.map(|_| ())
     }
 
     /// Follows durable session events after `cursor` until `on_update` returns false.
@@ -1866,7 +1822,8 @@ impl SessionClient {
 #[cfg(test)]
 mod tests {
     use super::{
-        ClientMode, PreparedRun, ShareFormat, WorkspaceClient, validate_resume_transcript,
+        ClientMode, PreparedRun, ShareFormat, WorkspaceClient, session_mutation_data,
+        validate_resume_transcript,
     };
     use serde_json::json;
     use std::path::Path;
@@ -1938,6 +1895,12 @@ mod tests {
             validate_resume_transcript(&json!({"session": {"id": "ses_other"}}), "ses_1").is_err()
         );
         assert!(validate_resume_transcript(&json!({"session": {}}), "ses_1").is_err());
+    }
+
+    #[test]
+    fn session_mutations_keep_values_inside_the_v1_envelope() {
+        let request = session_mutation_data("rename", json!({"title": "Review"}));
+        assert_eq!(request, json!({"action": "rename", "value": {"title": "Review"}}));
     }
 
     #[cfg(unix)]
