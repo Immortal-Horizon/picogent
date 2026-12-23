@@ -128,33 +128,9 @@ pub struct SessionSearchHit {
     pub excerpt: String,
 }
 
-/// Stable session metadata returned by list and create operations.
-///
-/// Daemons may include additional runtime/storage fields in v1 responses;
-/// clients intentionally ignore those fields so this DTO does not depend on
-/// Neurust's persistence model.
+/// Token counters returned with session summaries.
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
-pub struct SessionSummary {
-    pub id: String,
-    #[serde(default)]
-    pub title: Option<String>,
-    #[serde(default)]
-    pub agent_id: Option<String>,
-    #[serde(default)]
-    pub model_ref: Option<String>,
-    #[serde(default)]
-    pub permission_mode: String,
-    #[serde(default)]
-    pub pinned: bool,
-    #[serde(default)]
-    pub created_at: i64,
-    #[serde(default)]
-    pub updated_at: i64,
-}
-
-/// Token counters included with a delegated session result.
-#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
-pub struct DelegationTokenUsage {
+pub struct SessionTokenUsage {
     #[serde(default)]
     pub input: u64,
     #[serde(default)]
@@ -167,17 +143,18 @@ pub struct DelegationTokenUsage {
     pub cache_write: u64,
 }
 
-/// Persisted session fields returned for a child delegation.
+/// Session metadata returned by list, create, and delegation operations.
 ///
-/// This intentionally mirrors the stable JSON shape without depending on
-/// Neurust's storage crate.
+/// The fields preserve the existing daemon JSON response while keeping clients
+/// independent of Neurust's persistence model.
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
-pub struct DelegationSessionSummary {
+pub struct SessionSummary {
     pub id: String,
     #[serde(default)]
     pub parent_id: Option<String>,
     #[serde(default)]
     pub forked_from: Option<String>,
+    #[serde(default)]
     pub project_id: String,
     #[serde(default)]
     pub title: Option<String>,
@@ -191,15 +168,21 @@ pub struct DelegationSessionSummary {
     pub policy_generation: u64,
     #[serde(default)]
     pub pinned: bool,
+    #[serde(default)]
     pub created_at: i64,
+    #[serde(default)]
     pub updated_at: i64,
     #[serde(default)]
     pub archived_at: Option<i64>,
     #[serde(default)]
-    pub tokens: DelegationTokenUsage,
+    pub tokens: SessionTokenUsage,
     #[serde(default)]
     pub cost: f64,
 }
+
+/// Compatibility alias for hosts that name the nested delegation summary.
+pub type DelegationSessionSummary = SessionSummary;
+pub type DelegationTokenUsage = SessionTokenUsage;
 
 /// A child session together with its current or most recent execution state.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
@@ -541,11 +524,13 @@ mod tests {
             "tokens": {"input": 2, "output": 3},
             "cost": 0.01
         }))
-        .expect("session summary ignores storage-specific fields");
+        .expect("session summary decodes without an engine storage type");
         assert_eq!(session.id, "ses_123");
         assert_eq!(session.title.as_deref(), Some("review"));
         assert_eq!(session.permission_mode, "ask");
         assert!(session.pinned);
+        assert_eq!(session.tokens.input, 2);
+        assert_eq!(session.cost, 0.01);
 
         let fixture_response: Response = serde_json::from_str(include_str!(
             "../../../protocol/daemon/fixtures/v1/session-list-response.json"

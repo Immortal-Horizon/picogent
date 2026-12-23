@@ -19,12 +19,31 @@ pub fn list(
     if pinned_only {
         sessions.retain(|session| session.pinned);
     }
-    list_rows(&sessions, format)
+    let summaries = sessions.iter().map(session_summary).collect::<Vec<_>>();
+    list_rows(&summaries, format)
 }
 
-pub fn list_rows(sessions: &[neurust_store::Session], format: Format) -> Result<(), String> {
+pub fn list_rows(
+    sessions: &[picogent_protocol::SessionSummary],
+    format: Format,
+) -> Result<(), String> {
     if format == Format::Json {
-        let rows: Vec<_> = sessions.iter().map(session_json).collect();
+        let rows = sessions
+            .iter()
+            .map(|session| {
+                json!({
+                    "id": session.id,
+                    "title": session.title,
+                    "agent": session.agent_id,
+                    "model": session.model_ref,
+                    "pinned": session.pinned,
+                    "created": session.created_at,
+                    "updated": session.updated_at,
+                    "tokens": session.tokens,
+                    "cost": session.cost,
+                })
+            })
+            .collect::<Vec<_>>();
         println!("{}", serde_json::to_string_pretty(&rows).map_err(|err| err.to_string())?);
         return Ok(());
     }
@@ -49,6 +68,32 @@ pub fn list_rows(sessions: &[neurust_store::Session], format: Format) -> Result<
         );
     }
     Ok(())
+}
+
+fn session_summary(session: &neurust_store::Session) -> picogent_protocol::SessionSummary {
+    picogent_protocol::SessionSummary {
+        id: session.id.clone(),
+        parent_id: session.parent_id.clone(),
+        forked_from: session.forked_from.clone(),
+        project_id: session.project_id.clone(),
+        title: session.title.clone(),
+        agent_id: session.agent_id.clone(),
+        model_ref: session.model_ref.clone(),
+        permission_mode: session.permission_mode.as_str().to_owned(),
+        policy_generation: session.policy_generation,
+        pinned: session.pinned,
+        created_at: session.created_at,
+        updated_at: session.updated_at,
+        archived_at: session.archived_at,
+        tokens: picogent_protocol::SessionTokenUsage {
+            input: session.tokens.input,
+            output: session.tokens.output,
+            reasoning: session.tokens.reasoning,
+            cache_read: session.tokens.cache_read,
+            cache_write: session.tokens.cache_write,
+        },
+        cost: session.cost,
+    }
 }
 
 /// Search visible transcript text across sessions in the current workspace.

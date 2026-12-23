@@ -272,7 +272,7 @@ fn confirming_a_delete_removes_the_session_and_rehomes_the_app() {
     let mut app = harness.app();
     let doomed = open_session(&harness, &mut app);
     let other = make_session(&harness, "a bystander");
-    app.sessions = harness.engine.sessions(20);
+    app.sessions = session_summaries(&harness);
     app.session_id = Some(doomed.id.clone());
 
     run(&harness, &mut app, "/delete");
@@ -354,6 +354,7 @@ fn mcp_reports_an_empty_registry_rather_than_saying_nothing() {
 fn context_says_so_when_nothing_has_been_sent() {
     let harness = harness();
     let mut app = harness.app();
+    open_session(&harness, &mut app);
     run(&harness, &mut app, "/context");
     assert!(
         notice(&app).contains("nothing has been sent")
@@ -474,9 +475,21 @@ fn an_empty_toast_leaves_the_status_alone() {
 fn open_session(harness: &support::Harness, app: &mut App) -> neurust_store::Session {
     let session =
         harness.tokio.block_on(harness.engine.manager.create(Default::default())).expect("create");
-    app.sessions = harness.engine.sessions(20);
+    app.sessions = session_summaries(harness);
     app.session_id = Some(session.id.clone());
     session
+}
+
+fn session_summaries(harness: &support::Harness) -> Vec<picogent_client::protocol::SessionSummary> {
+    harness
+        .engine
+        .sessions(20)
+        .iter()
+        .map(|session| {
+            serde_json::from_value(serde_json::to_value(session).expect("serialize session"))
+                .expect("decode protocol session summary")
+        })
+        .collect()
 }
 
 /// A real session, created through the manager.

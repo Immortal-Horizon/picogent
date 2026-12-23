@@ -45,7 +45,7 @@ fn three_sessions(harness: &support::Harness, app: &mut App) -> SessionIds {
     publish_message(&harness.engine.store, &ids[1], &assistant_message, 1);
     app.sessions = harness
         .tokio
-        .block_on(picogent::daemon::sessions(&harness.runtime.cwd, 20))
+        .block_on(harness.runtime.workspace_client().sessions(20))
         .expect("list daemon sessions");
     app.session_id = Some(ids[1].clone());
     app.rows = vec![

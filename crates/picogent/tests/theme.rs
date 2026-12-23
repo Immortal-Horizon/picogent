@@ -354,7 +354,7 @@ fn the_tab_strip_is_legible_in_both_themes() {
         app.sessions = ["alpha".into(), "beta".into(), "gamma".into()]
             .into_iter()
             .enumerate()
-            .map(|(index, title)| neurust_store::Session {
+            .map(|(index, title)| picogent_client::protocol::SessionSummary {
                 id: format!("ses_{index}"),
                 parent_id: None,
                 forked_from: None,
@@ -362,13 +362,13 @@ fn the_tab_strip_is_legible_in_both_themes() {
                 title: Some(title),
                 agent_id: None,
                 model_ref: None,
-                permission_mode: neurust::permission::Mode::Prompt,
+                permission_mode: "prompt".into(),
                 policy_generation: 0,
                 pinned: false,
                 created_at: index as i64,
                 updated_at: index as i64,
                 archived_at: None,
-                tokens: Default::default(),
+                tokens: picogent_client::protocol::SessionTokenUsage::default(),
                 cost: 0.0,
             })
             .collect();

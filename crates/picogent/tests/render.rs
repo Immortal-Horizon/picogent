@@ -171,7 +171,7 @@ fn with_sessions(app: &mut App, titles: &[String], open: usize) {
     app.sessions = titles
         .iter()
         .enumerate()
-        .map(|(index, title)| neurust_store::Session {
+        .map(|(index, title)| picogent_client::protocol::SessionSummary {
             id: format!("ses_{index}"),
             parent_id: None,
             forked_from: None,
@@ -179,13 +179,13 @@ fn with_sessions(app: &mut App, titles: &[String], open: usize) {
             title: Some(title.clone()),
             agent_id: None,
             model_ref: None,
-            permission_mode: neurust::permission::Mode::Prompt,
+            permission_mode: "prompt".to_owned(),
             policy_generation: 0,
             pinned: false,
             created_at: index as i64,
             updated_at: index as i64,
             archived_at: None,
-            tokens: Default::default(),
+            tokens: picogent_client::protocol::SessionTokenUsage::default(),
             cost: 0.0,
         })
         .collect();

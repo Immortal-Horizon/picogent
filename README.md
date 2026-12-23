@@ -480,10 +480,11 @@ transport dependencies. The ACP crate uses typed client APIs by default, and
 the headless CLI run path now uses the same engine-independent RPC layer with
 stable submission IDs and replay filtering across reconnects. The TUI and
 remaining executable operations still enable compatibility APIs for
-engine-backed state and request/result types. Delegation results are now
-protocol-owned DTOs, so the client API no longer exposes Neurust's persisted
-session model. A few connection-level
-operations still need smaller ownership boundaries.
+engine-backed state and request/result types. Session listings and delegation
+results use protocol-owned DTOs, so the TUI picker and those typed operations
+no longer expose Neurust's persisted session model. Some legacy session
+mutation methods still return engine types and remain to be migrated. A few
+connection-level operations still need smaller ownership boundaries.
 
 ### Engine process isolation assessment
 

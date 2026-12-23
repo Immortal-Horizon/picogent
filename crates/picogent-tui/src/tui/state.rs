@@ -1349,7 +1349,7 @@ pub struct App {
     /// visibility and the default reasoning expansion state stay consistent.
     pub settings: crate::settings::Settings,
     /// Sessions available for switching, newest first.
-    pub sessions: Vec<neurust_store::Session>,
+    pub sessions: Vec<picogent_client::protocol::SessionSummary>,
     pub session_index: usize,
     /// Text filter for the session picker. `/` enables typing into it.
     pub session_filter: String,
@@ -2512,7 +2512,10 @@ fn floor_char_boundary(text: &str, mut index: usize) -> usize {
     index
 }
 
-fn session_matches_filter(session: &neurust_store::Session, query: &str) -> bool {
+fn session_matches_filter(
+    session: &picogent_client::protocol::SessionSummary,
+    query: &str,
+) -> bool {
     let query = query.trim();
     if query.is_empty() {
         return true;
@@ -2523,7 +2526,9 @@ fn session_matches_filter(session: &neurust_store::Session, query: &str) -> bool
         || session.agent_id.as_deref().unwrap_or_default().to_lowercase().contains(&query)
 }
 
-fn session_tree_order(sessions: &[neurust_store::Session]) -> Vec<(usize, usize)> {
+fn session_tree_order(
+    sessions: &[picogent_client::protocol::SessionSummary],
+) -> Vec<(usize, usize)> {
     use std::collections::{HashMap, HashSet};
 
     let indexes: HashMap<&str, usize> =
@@ -2568,15 +2573,16 @@ mod session_filter_tests {
 
     #[test]
     fn session_picker_filter_matches_title_id_and_agent_case_insensitively() {
-        let session: neurust_store::Session = serde_json::from_value(serde_json::json!({
-            "id": "ses_abc123",
-            "project_id": "prj_demo",
-            "title": "Fix Parser",
-            "agent_id": "build",
-            "created_at": 1,
-            "updated_at": 2
-        }))
-        .expect("valid session fixture");
+        let session: picogent_client::protocol::SessionSummary =
+            serde_json::from_value(serde_json::json!({
+                "id": "ses_abc123",
+                "project_id": "prj_demo",
+                "title": "Fix Parser",
+                "agent_id": "build",
+                "created_at": 1,
+                "updated_at": 2
+            }))
+            .expect("valid session fixture");
 
         assert!(session_matches_filter(&session, "parser"));
         assert!(session_matches_filter(&session, "ABC123"));
@@ -2587,7 +2593,7 @@ mod session_filter_tests {
 
     #[test]
     fn session_tree_groups_forks_under_their_parent_without_losing_orphans() {
-        let sessions: Vec<neurust_store::Session> = serde_json::from_value(serde_json::json!([
+        let sessions: Vec<picogent_client::protocol::SessionSummary> = serde_json::from_value(serde_json::json!([
             {"id":"child","forked_from":"root","project_id":"p","created_at":2,"updated_at":8},
             {"id":"other","project_id":"p","created_at":1,"updated_at":7},
             {"id":"root","project_id":"p","created_at":1,"updated_at":6},
@@ -3369,9 +3375,8 @@ impl App {
             Ok(transcript) if !transcript.text.trim().is_empty() => {
                 self.voice.phase = picogent_voice::VoicePhase::Idle;
                 self.insert_composer(transcript.text.trim());
-                let bypass = self.open_session().is_some_and(|session| {
-                    session.permission_mode == neurust::permission::Mode::Bypass
-                });
+                let bypass =
+                    self.open_session().is_some_and(|session| session.permission_mode == "bypass");
                 let can_auto_submit = voice_transcript_auto_submission_allowed(
                     self.voice.mode,
                     result.mode,
@@ -5835,13 +5840,15 @@ impl App {
             }
         }
         let queued = self.running();
-        let mode =
-            self.open_session().map_or("terminal", |session| match session.permission_mode {
-                neurust::permission::Mode::Prompt => "terminal",
-                neurust::permission::Mode::AutoAccept => "auto",
-                neurust::permission::Mode::DenyAll => "deny",
-                neurust::permission::Mode::Bypass => "bypass",
-            });
+        let mode = self.open_session().map_or("terminal", |session| {
+            match session.permission_mode.as_str() {
+                "prompt" => "terminal",
+                "auto_accept" => "auto",
+                "deny_all" => "deny",
+                "bypass" => "bypass",
+                _ => "terminal",
+            }
+        });
         let client_mode = match mode {
             "deny" => ClientMode::Deny,
             "auto" => ClientMode::Auto,
@@ -7699,7 +7706,7 @@ impl App {
         if self.is_running(&session) {
             return Err("interrupt the turn before forking".to_string());
         }
-        let fork: neurust_store::Session = tokio
+        let fork: picogent_client::protocol::SessionSummary = tokio
             .block_on(
                 runtime
                     .workspace_client()
@@ -7833,7 +7840,7 @@ impl App {
                     .mutate("rename", serde_json::json!({"title": title})),
             )
             .and_then(|value| {
-                serde_json::from_value::<neurust_store::Session>(value)
+                serde_json::from_value::<picogent_client::protocol::SessionSummary>(value)
                     .map_err(|err| err.to_string())
             }) {
             Ok(renamed) => {
@@ -7907,7 +7914,7 @@ impl App {
                     .mutate("fork", serde_json::Value::Null),
             )
             .and_then(|value| {
-                serde_json::from_value::<neurust_store::Session>(value)
+                serde_json::from_value::<picogent_client::protocol::SessionSummary>(value)
                     .map_err(|err| err.to_string())
             }) {
             Ok(fork) => {
@@ -8226,7 +8233,7 @@ impl App {
     /// Not a fresh read: `sessions` is refreshed on every `session.*` event, so a
     /// session created or switched a moment ago is already here. Re-reading from
     /// the store would be a second source, and the one that can lag.
-    fn open_session(&self) -> Option<&neurust_store::Session> {
+    fn open_session(&self) -> Option<&picogent_client::protocol::SessionSummary> {
         let id = self.session_id.as_ref()?;
         self.sessions.iter().find(|session| &session.id == id)
     }

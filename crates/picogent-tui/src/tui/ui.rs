@@ -582,7 +582,7 @@ fn elapsed_text(duration: std::time::Duration) -> String {
 /// The marker marks a real state — it is read from the running set, not drawn by
 /// habit — and it is the only glyph in the strip, so a `●` on screen means
 /// something is actually working.
-fn tab_cell(session: &neurust_store::Session, app: &App) -> String {
+fn tab_cell(session: &picogent_client::protocol::SessionSummary, app: &App) -> String {
     let name = session
         .title
         .clone()

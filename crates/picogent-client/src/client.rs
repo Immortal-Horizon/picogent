@@ -1035,7 +1035,10 @@ impl WorkspaceClient {
     }
 
     /// Lists sessions belonging to this workspace.
-    pub async fn sessions(&self, limit: usize) -> Result<Vec<neurust_store::Session>, String> {
+    pub async fn sessions(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<crate::protocol::SessionSummary>, String> {
         self.sessions_page(limit, 0).await
     }
 
@@ -1044,7 +1047,7 @@ impl WorkspaceClient {
         &self,
         limit: usize,
         offset: usize,
-    ) -> Result<Vec<neurust_store::Session>, String> {
+    ) -> Result<Vec<crate::protocol::SessionSummary>, String> {
         let value = rpc(
             &self.ipc,
             "sessions.list",
