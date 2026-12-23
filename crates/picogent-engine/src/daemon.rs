@@ -2086,7 +2086,7 @@ async fn session_shell_output_in_daemon(
     job_id: &str,
     cursor: u64,
     limit: usize,
-) -> Result<ShellChunk, String> {
+) -> Result<picogent_protocol::ShellChunk, String> {
     let runtime = state.runtime(workspace, mode).await?;
     let session = session_in_workspace(&runtime, session_id)?;
     let jobs = runtime.manager.shell.list(Some(&session.id)).await;
@@ -2097,11 +2097,17 @@ async fn session_shell_output_in_daemon(
         return Err("shell output limit must be between 1 and 262144 bytes".to_string());
     }
     let chunk = runtime.manager.shell.output(job_id, cursor, limit).await?;
-    Ok(ShellChunk {
+    let outcome = match chunk.outcome {
+        neurust::shell::Outcome::Running => picogent_protocol::ShellOutcome::Running,
+        neurust::shell::Outcome::Exited(code) => picogent_protocol::ShellOutcome::Exited(code),
+        neurust::shell::Outcome::Killed => picogent_protocol::ShellOutcome::Killed,
+        neurust::shell::Outcome::Interrupted => picogent_protocol::ShellOutcome::Interrupted,
+    };
+    Ok(picogent_protocol::ShellChunk {
         text: chunk.text,
         cursor: chunk.cursor,
         remaining: chunk.remaining,
-        outcome: chunk.outcome,
+        outcome,
     })
 }
 
@@ -5731,6 +5737,18 @@ mod tests {
         assert_eq!(request.session.as_deref(), Some("ses_1"));
         assert_eq!(request.data["action"], "rename");
         assert_eq!(request.data["value"]["title"], "Review");
+    }
+
+    #[test]
+    fn shell_outcome_protocol_preserves_neurust_wire_values() {
+        for (wire, neurust) in [
+            (picogent_protocol::ShellOutcome::Running, neurust::shell::Outcome::Running),
+            (picogent_protocol::ShellOutcome::Exited(7), neurust::shell::Outcome::Exited(7)),
+            (picogent_protocol::ShellOutcome::Killed, neurust::shell::Outcome::Killed),
+            (picogent_protocol::ShellOutcome::Interrupted, neurust::shell::Outcome::Interrupted),
+        ] {
+            assert_eq!(serde_json::to_value(wire).unwrap(), serde_json::to_value(neurust).unwrap());
+        }
     }
 }
 

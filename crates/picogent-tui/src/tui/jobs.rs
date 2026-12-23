@@ -269,7 +269,7 @@ impl OutputView {
     }
 
     /// Reads whatever has been written since the last call.
-    pub fn refresh(&mut self, result: Result<crate::daemon::ShellChunk, String>) {
+    pub fn refresh(&mut self, result: Result<picogent_client::protocol::ShellChunk, String>) {
         let Ok(chunk) = result else {
             self.gone = true;
             return;
@@ -278,7 +278,12 @@ impl OutputView {
         self.ingest(&chunk.text, chunk.cursor);
         self.behind = chunk.remaining;
         if finished {
-            self.outcome = Some(chunk.outcome);
+            self.outcome = Some(match chunk.outcome {
+                picogent_client::protocol::ShellOutcome::Running => Outcome::Running,
+                picogent_client::protocol::ShellOutcome::Exited(code) => Outcome::Exited(code),
+                picogent_client::protocol::ShellOutcome::Killed => Outcome::Killed,
+                picogent_client::protocol::ShellOutcome::Interrupted => Outcome::Interrupted,
+            });
             self.flush();
         }
     }

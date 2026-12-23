@@ -1435,7 +1435,7 @@ impl SessionClient {
         job_id: &str,
         cursor: u64,
         limit: usize,
-    ) -> Result<crate::daemon::ShellChunk, String> {
+    ) -> Result<crate::protocol::ShellChunk, String> {
         let value = rpc(
             &self.ipc,
             "session.shell_output",

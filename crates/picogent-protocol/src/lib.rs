@@ -175,6 +175,32 @@ pub struct RunRequest {
     pub submission_id: Option<String>,
 }
 
+/// Terminal or active state of one daemon-owned shell job.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum ShellOutcome {
+    Running,
+    Exited(i32),
+    Killed,
+    Interrupted,
+}
+
+impl ShellOutcome {
+    #[must_use]
+    pub const fn is_running(self) -> bool {
+        matches!(self, Self::Running)
+    }
+}
+
+/// Bounded output returned for a daemon-owned shell job.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct ShellChunk {
+    pub text: String,
+    pub cursor: u64,
+    pub remaining: u64,
+    pub outcome: ShellOutcome,
+}
+
 pub fn encode_request(request: &Request) -> Result<Vec<u8>, String> {
     encode(request, MAX_REQUEST_BYTES, "request")
 }
@@ -413,5 +439,15 @@ mod tests {
         let run_json = serde_json::to_value(&run).unwrap();
         assert_eq!(run_json["submission_id"], "sub_1");
         assert_eq!(serde_json::from_value::<RunRequest>(run_json).unwrap(), run);
+
+        let chunk = ShellChunk {
+            text: "done\n".to_owned(),
+            cursor: 5,
+            remaining: 0,
+            outcome: ShellOutcome::Exited(0),
+        };
+        let chunk_json = serde_json::to_value(&chunk).unwrap();
+        assert_eq!(chunk_json["outcome"]["exited"], 0);
+        assert_eq!(serde_json::from_value::<ShellChunk>(chunk_json).unwrap(), chunk);
     }
 }
