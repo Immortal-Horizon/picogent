@@ -487,6 +487,15 @@ compatibility API still exposes engine-backed prompt, shell-job, configuration,
 and planning types to the TUI and remaining executable operations. A few
 connection-level operations still need smaller ownership boundaries.
 
+The old free-function client helpers remain exported from
+`picogent_engine::daemon` for source compatibility, but production frontends no
+longer call them for RPC work; their only production use is daemon startup and
+shutdown. The headless CLI and ACP use `picogent-client`'s engine-independent
+RPC handles. The TUI uses the feature-gated `WorkspaceClient` adapter because
+it still needs Picogent's local configuration and credential handling. New
+embedders should use `WorkspaceRpcClient` and supply endpoint discovery and
+validated configuration snapshots from their host.
+
 ### Engine process isolation assessment
 
 System-daemon user hosts currently share one address space. Separate stores and
