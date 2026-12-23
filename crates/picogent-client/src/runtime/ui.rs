@@ -1,4 +1,5 @@
 use crate::DaemonEndpointPolicy;
+use crate::IpcClient;
 use crate::WorkspaceClient;
 use neurust::command::Command;
 use neurust::config::Config;
@@ -47,8 +48,20 @@ impl UiRuntime {
         cwd: PathBuf,
         endpoint_policy: DaemonEndpointPolicy,
     ) -> Result<Self, String> {
-        let identity = Arc::new(picogent_engine::identity::identity());
         let client = WorkspaceClient::new(cwd.clone()).with_endpoint_policy(endpoint_policy);
+        Self::with_client(cwd, client).await
+    }
+
+    /// Builds a frontend workspace view using a client supplied by the host.
+    ///
+    /// The executable can select and pin a daemon before constructing UI
+    /// state, while the client crate remains independent of daemon startup.
+    pub async fn with_ipc(cwd: PathBuf, ipc: Arc<IpcClient>) -> Result<Self, String> {
+        Self::with_client(cwd.clone(), WorkspaceClient::with_ipc(cwd, ipc)).await
+    }
+
+    async fn with_client(cwd: PathBuf, client: WorkspaceClient) -> Result<Self, String> {
+        let identity = Arc::new(picogent_engine::identity::identity());
         let snapshot = client.config_snapshot().await?;
         let snapshot: picogent_engine::config_model::ConfigSnapshot =
             serde_json::from_value(snapshot).map_err(|error| {

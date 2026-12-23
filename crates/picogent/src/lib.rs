@@ -1111,7 +1111,10 @@ pub fn dispatch(args: Cli) -> Result<(), String> {
                 .block_on(daemon::ensure_running_endpoint_policy())
                 .map_err(|error| format!("cannot start or select the Picogent daemon: {error}"))?;
             let runtime = tokio
-                .block_on(runtime::UiRuntime::with_endpoint_policy(cwd, endpoint_policy))
+                .block_on(runtime::UiRuntime::with_ipc(
+                    cwd,
+                    std::sync::Arc::new(daemon_ipc(endpoint_policy)),
+                ))
                 .map_err(|err| err.to_string())?;
             tui::run(&runtime, tokio.handle()).map_err(|err| err.to_string())
         }
@@ -1376,6 +1379,10 @@ fn matches_terms(fields: &[&str], terms: &[String]) -> bool {
 }
 
 fn scheduler_client(policy: picogent_client::DaemonEndpointPolicy) -> picogent_client::UserClient {
+    picogent_client::UserClient::new(daemon_ipc(policy))
+}
+
+fn daemon_ipc(policy: picogent_client::DaemonEndpointPolicy) -> picogent_client::IpcClient {
     #[cfg(unix)]
     let ipc = picogent_client::IpcClient::new(
         picogent_engine::paths::state_dir().join("runtime").join("daemon.sock"),
@@ -1397,7 +1404,7 @@ fn scheduler_client(policy: picogent_client::DaemonEndpointPolicy) -> picogent_c
         None,
         picogent_client::DaemonEndpointPolicy::PerUser,
     );
-    picogent_client::UserClient::new(ipc)
+    ipc
 }
 
 fn read_task_source() -> Result<String, String> {

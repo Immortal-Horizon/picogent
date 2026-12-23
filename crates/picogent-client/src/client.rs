@@ -193,6 +193,15 @@ impl WorkspaceClient {
         Self { workspace: workspace.into(), mode: ClientMode::default(), ipc: current_ipc_client() }
     }
 
+    /// Creates a workspace client using an IPC connection selected by its host.
+    ///
+    /// Embedding applications can own daemon discovery and pass the selected
+    /// connection here, keeping endpoint paths and startup policy out of the
+    /// client library.
+    pub fn with_ipc(workspace: impl Into<PathBuf>, ipc: Arc<IpcClient>) -> Self {
+        Self { workspace: workspace.into(), mode: ClientMode::default(), ipc }
+    }
+
     /// Sets the permission behavior used for session creation and prompts.
     #[must_use]
     pub fn with_mode(mut self, mode: ClientMode) -> Self {
@@ -1860,6 +1869,20 @@ mod tests {
         assert_eq!(client.workspace(), Path::new("project"));
         assert_eq!(client.mode(), ClientMode::Deny);
         assert_eq!(client.attach_session("session-1").id(), "session-1");
+    }
+
+    #[test]
+    fn host_supplied_ipc_is_shared_by_workspace_and_session_handles() {
+        let ipc = std::sync::Arc::new(crate::ipc::IpcClient::new(
+            "host-selected.sock",
+            None,
+            crate::protocol::DaemonEndpointPolicy::PerUser,
+        ));
+        let client = WorkspaceClient::with_ipc("project", std::sync::Arc::clone(&ipc));
+        let session = client.attach_session("session-1");
+
+        assert!(std::sync::Arc::ptr_eq(&client.ipc, &ipc));
+        assert!(std::sync::Arc::ptr_eq(&session.ipc, &ipc));
     }
 
     #[test]
