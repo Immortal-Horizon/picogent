@@ -26,6 +26,7 @@ clap.workspace = true
 clap_complete.workspace = true
 chrono.workspace = true
 crossterm = "0.27"
+libc = "0.2"
 neurust.workspace = true
 neurust-tools.workspace = true
 picogent-engine.workspace = true
@@ -63,7 +64,7 @@ unicode-segmentation = "1"
 default = []
 voice-sherpa = ["picogent-tui/voice-sherpa"]
 
-[target.'cfg(windows)'.dev-dependencies]
+[target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_System_Threading"] }
 
 [lints]

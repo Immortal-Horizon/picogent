@@ -114,11 +114,11 @@ pub fn dispatch(args: Cli) -> Result<(), String> {
             return Ok(());
         }
         Some(cli::Commands::Init { manifest, dry_run, json }) => {
-            let policy = tokio.block_on(daemon::ensure_running_endpoint_policy())?;
+            let policy = tokio.block_on(daemon_control::ensure_running_endpoint_policy())?;
             return run_project_init(&args, &tokio, policy, *manifest, *dry_run, *json);
         }
         Some(cli::Commands::Context { command }) => {
-            let policy = tokio.block_on(daemon::ensure_running_endpoint_policy())?;
+            let policy = tokio.block_on(daemon_control::ensure_running_endpoint_policy())?;
             return run_context_command(&args, &tokio, policy, command);
         }
         Some(cli::Commands::Worktree { reference, path, detach }) => {
@@ -130,7 +130,7 @@ pub fn dispatch(args: Cli) -> Result<(), String> {
             return tokio.block_on(daemon::serve_credential_broker());
         }
         Some(cli::Commands::Acp {}) => {
-            let policy = tokio.block_on(daemon::ensure_running_endpoint_policy())?;
+            let policy = tokio.block_on(daemon_control::ensure_running_endpoint_policy())?;
             let snapshots: picogent_acp::ConfigSnapshotProvider =
                 std::sync::Arc::new(|workspace| {
                     let identity = picogent_engine::identity::identity();
@@ -144,7 +144,7 @@ pub fn dispatch(args: Cli) -> Result<(), String> {
                 snapshots,
             ));
         }
-        Some(cli::Commands::DaemonStart {}) => return tokio.block_on(daemon::start()),
+        Some(cli::Commands::DaemonStart {}) => return tokio.block_on(daemon_control::start()),
         Some(cli::Commands::DaemonStop {}) => {
             let policy = daemon_endpoint_policy_from_env()?;
             return tokio.block_on(daemon_control::stop(daemon_ipc(policy)));
@@ -278,7 +278,7 @@ pub fn dispatch(args: Cli) -> Result<(), String> {
                 );
                 return Ok(());
             }
-            let policy = tokio.block_on(daemon::ensure_running_endpoint_policy())?;
+            let policy = tokio.block_on(daemon_control::ensure_running_endpoint_policy())?;
             let client = workspace_client(&workspace, policy);
             let result = tokio
                 .block_on(client.set_config_many(config_model::ConfigArea::Global, updates))?;
@@ -297,7 +297,7 @@ pub fn dispatch(args: Cli) -> Result<(), String> {
         }
         Some(cli::Commands::Voice { command: cli::VoiceCommands::Status { format, verify } }) => {
             let workspace = args.cwd()?;
-            let policy = tokio.block_on(daemon::ensure_running_endpoint_policy())?;
+            let policy = tokio.block_on(daemon_control::ensure_running_endpoint_policy())?;
             let client = workspace_client(&workspace, policy);
             let snapshot = tokio.block_on(client.config_snapshot())?;
             let voice = snapshot
@@ -511,7 +511,7 @@ pub fn dispatch(args: Cli) -> Result<(), String> {
             return Ok(());
         }
         Some(cli::Commands::Schedule { command: cli::ScheduleCommands::Reload {} }) => {
-            let policy = tokio.block_on(daemon::ensure_running_endpoint_policy())?;
+            let policy = tokio.block_on(daemon_control::ensure_running_endpoint_policy())?;
             let client = scheduler_client(policy);
             let source = read_task_source()?;
             let result = tokio.block_on(client.reload_schedules(&source))?;
@@ -523,7 +523,7 @@ pub fn dispatch(args: Cli) -> Result<(), String> {
             return Ok(());
         }
         Some(cli::Commands::Schedule { command: cli::ScheduleCommands::Status {} }) => {
-            let policy = tokio.block_on(daemon::ensure_running_endpoint_policy())?;
+            let policy = tokio.block_on(daemon_control::ensure_running_endpoint_policy())?;
             let client = scheduler_client(policy);
             let source = read_task_source()?;
             let status = tokio.block_on(client.schedule_status(&source))?;
@@ -536,7 +536,7 @@ pub fn dispatch(args: Cli) -> Result<(), String> {
         _ => {}
     }
 
-    let endpoint_policy = tokio.block_on(daemon::ensure_running_endpoint_policy())?;
+    let endpoint_policy = tokio.block_on(daemon_control::ensure_running_endpoint_policy())?;
 
     let front_end = args.front_end();
     let cwd = args.cwd()?;
@@ -1094,7 +1094,7 @@ pub fn dispatch(args: Cli) -> Result<(), String> {
     match front_end {
         FrontEnd::Terminal => {
             let endpoint_policy = tokio
-                .block_on(daemon::ensure_running_endpoint_policy())
+                .block_on(daemon_control::ensure_running_endpoint_policy())
                 .map_err(|error| format!("cannot start or select the Picogent daemon: {error}"))?;
             let runtime = tokio
                 .block_on(runtime::UiRuntime::with_ipc(
