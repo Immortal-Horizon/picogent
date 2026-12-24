@@ -23,24 +23,24 @@ use tokio::io::AsyncWriteExt;
 
 const BACKEND_ID: &str = "windows.appcontainer-workspace-broker";
 const SUPPORTED_WORKERS: &[&str] = &[
-    neurust_tools::worker::READ,
-    neurust_tools::worker::GLOB,
-    neurust_tools::worker::GREP,
-    neurust_tools::worker::WRITE,
-    neurust_tools::worker::EDIT,
-    neurust_tools::worker::PATCH,
-    neurust_tools::worker::FORMATTER,
-    neurust_tools::worker::WEBFETCH,
-    neurust_tools::worker::WEBSEARCH,
-    neurust_tools::worker::SHELL,
-    crate::browser_tool::WORKER_ID,
-    crate::lsp::WORKER_ID,
+    picogent_tools::worker::READ,
+    picogent_tools::worker::GLOB,
+    picogent_tools::worker::GREP,
+    picogent_tools::worker::WRITE,
+    picogent_tools::worker::EDIT,
+    picogent_tools::worker::PATCH,
+    picogent_tools::worker::FORMATTER,
+    picogent_tools::worker::WEBFETCH,
+    picogent_tools::worker::WEBSEARCH,
+    picogent_tools::worker::SHELL,
+    picogent_tools::tool::browser::WORKER_ID,
+    picogent_tools::tool::lsp::WORKER_ID,
 ];
 
 fn worker_entrypoint_argument(worker_id: &str) -> &'static str {
     match worker_id {
-        crate::browser_tool::WORKER_ID => "__browser_worker",
-        crate::lsp::WORKER_ID => "__lsp_worker",
+        picogent_tools::tool::browser::WORKER_ID => "__browser_worker",
+        picogent_tools::tool::lsp::WORKER_ID => "__lsp_worker",
         _ => "__worker",
     }
 }
@@ -133,9 +133,12 @@ impl ToolExecutor for WindowsSandboxExecutor {
             }
             let worker_id = tool.worker_spec().map(|worker| worker.id.clone());
             let direct_workspace = worker_id.as_deref().is_some_and(|worker_id| {
-                matches!(worker_id, neurust_tools::worker::SHELL | crate::lsp::WORKER_ID)
+                matches!(
+                    worker_id,
+                    picogent_tools::worker::SHELL | picogent_tools::tool::lsp::WORKER_ID
+                )
             });
-            if worker_id.as_deref() == Some(neurust_tools::worker::SHELL)
+            if worker_id.as_deref() == Some(picogent_tools::worker::SHELL)
                 && input.get("background").and_then(Value::as_bool).unwrap_or(false)
             {
                 return Err(Error::tool(
@@ -189,7 +192,7 @@ impl ToolExecutor for WindowsSandboxExecutor {
             request.capabilities.workspace_origin = Some(root.clone());
             request.capabilities.external_workspace_roots =
                 external_workspace_roots(&capabilities.approved_external_paths)?;
-            if request.tool.id != neurust_tools::worker::FORMATTER
+            if request.tool.id != picogent_tools::worker::FORMATTER
                 && request.tool.config.get("formatter").is_some_and(formatter_is_enabled)
             {
                 return Err(Error::tool(
@@ -332,7 +335,7 @@ impl WindowsSandboxBackend {
         let direct_workspace = matches!(
             &spec.kind,
             SandboxWorkerKind::Tool { worker, .. }
-                if matches!(worker.id.as_str(), neurust_tools::worker::SHELL | crate::lsp::WORKER_ID)
+                if matches!(worker.id.as_str(), picogent_tools::worker::SHELL | picogent_tools::tool::lsp::WORKER_ID)
         );
         match &spec.kind {
             SandboxWorkerKind::Tool { session_id, worker }
@@ -416,10 +419,10 @@ impl WindowsSandboxBackend {
             SandboxWorkerKind::McpServer { .. } => "",
         };
         let entrypoint = match worker_id {
-            crate::browser_tool::WORKER_ID => {
+            picogent_tools::tool::browser::WORKER_ID => {
                 picogent_sandbox_windows::windows_worker::WorkerEntrypoint::Browser
             }
-            crate::lsp::WORKER_ID => {
+            picogent_tools::tool::lsp::WORKER_ID => {
                 picogent_sandbox_windows::windows_worker::WorkerEntrypoint::Lsp
             }
             _ => picogent_sandbox_windows::windows_worker::WorkerEntrypoint::Standard,
@@ -713,7 +716,7 @@ fn workspace_filesystem(
         .map(neurust::tool::WorkspacePath::new)
         .collect::<Result<Vec<_>, _>>()
         .map_err(|error| format!("invalid sensitive path grant: {error}"))?;
-    neurust_tools::tool::open_workspace_fs(
+    picogent_tools::tool::open_workspace_fs(
         root,
         root,
         request.capabilities.workspace,
@@ -784,8 +787,8 @@ fn validate_egress_runtime(
     destinations: &[neurust::tool::NetworkDestination],
 ) -> Result<(), String> {
     if destinations.is_empty()
-        || tool == crate::browser_tool::WORKER_ID
-        || matches!(tool, neurust_tools::worker::WEBFETCH | neurust_tools::worker::WEBSEARCH)
+        || tool == picogent_tools::tool::browser::WORKER_ID
+        || matches!(tool, picogent_tools::worker::WEBFETCH | picogent_tools::worker::WEBSEARCH)
     {
         Ok(())
     } else {
@@ -1090,24 +1093,24 @@ mod tests {
 
     #[test]
     fn windows_executor_allows_only_direct_broker_stream_egress() {
-        assert!(validate_egress_runtime(neurust_tools::worker::WEBFETCH, &[]).is_ok());
+        assert!(validate_egress_runtime(picogent_tools::worker::WEBFETCH, &[]).is_ok());
         let destination =
             neurust::tool::NetworkDestination { host: "docs.example.com".into(), port: 443 };
         assert!(
             validate_egress_runtime(
-                neurust_tools::worker::WEBFETCH,
+                picogent_tools::worker::WEBFETCH,
                 std::slice::from_ref(&destination)
             )
             .is_ok()
         );
         assert!(
             validate_egress_runtime(
-                neurust_tools::worker::WEBSEARCH,
+                picogent_tools::worker::WEBSEARCH,
                 std::slice::from_ref(&destination)
             )
             .is_ok()
         );
-        let error = validate_egress_runtime(neurust_tools::worker::SHELL, &[destination])
+        let error = validate_egress_runtime(picogent_tools::worker::SHELL, &[destination])
             .expect_err("the built-in runtime still requires worker-local proxy sockets");
         assert!(error.contains("inherited broker streams directly"));
     }

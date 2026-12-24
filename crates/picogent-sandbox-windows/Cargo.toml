@@ -9,7 +9,7 @@ description = "Windows AppContainer worker launcher and broker transport for Pic
 
 [target.'cfg(windows)'.dependencies]
 neurust.workspace = true
-neurust-tools.workspace = true
+picogent-tools.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

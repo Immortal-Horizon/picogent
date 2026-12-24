@@ -1,13 +1,18 @@
 //! Model-facing access to the durable coding-task list for the current session.
 
 use futures_util::future::BoxFuture;
-use neurust::tool::{Tool, ToolContext, ToolOutput};
+use neurust_core::tool::{Tool, ToolContext, ToolOutput};
 use neurust_store::Store;
 use picogent_protocol::coding_tasks::{TaskList, TaskRunOutcome};
 use serde_json::{Value, json};
 use std::sync::Arc;
 
 const MAX_OUTPUT_CHARS: usize = 32 * 1024;
+
+#[must_use]
+pub fn coding_tasks_key(project: &str, session: &str) -> String {
+    format!("picogent.coding_tasks.v1:{project}:{session}")
+}
 
 /// Updates the same session task list exposed by the TUI's `/tasks` command.
 pub struct TodoTool {
@@ -26,7 +31,7 @@ impl TodoTool {
             .session(session_id)
             .map_err(|error| format!("could not load session metadata: {error}"))?
             .ok_or_else(|| "the current session no longer exists".to_owned())?;
-        Ok(crate::session_state::coding_tasks_key(&session.project_id, session_id))
+        Ok(coding_tasks_key(&session.project_id, session_id))
     }
 
     fn load(&self, session_id: &str) -> Result<TaskList, String> {
@@ -158,13 +163,13 @@ impl Tool for TodoTool {
         &'a self,
         ctx: &'a ToolContext,
         input: Value,
-    ) -> BoxFuture<'a, neurust::Result<ToolOutput>> {
+    ) -> BoxFuture<'a, neurust_core::Result<ToolOutput>> {
         Box::pin(async move {
             let tasks = self
                 .apply(&ctx.session_id, &input)
-                .map_err(|error| neurust::Error::tool(self.name(), error))?;
+                .map_err(|error| neurust_core::Error::tool(self.name(), error))?;
             let encoded = serde_json::to_string_pretty(&tasks)
-                .map_err(|error| neurust::Error::tool(self.name(), error.to_string()))?;
+                .map_err(|error| neurust_core::Error::tool(self.name(), error.to_string()))?;
             let text = if encoded.chars().count() > MAX_OUTPUT_CHARS {
                 format!("{}…", encoded.chars().take(MAX_OUTPUT_CHARS - 1).collect::<String>())
             } else {

@@ -88,7 +88,7 @@ image = "python:3.12-slim""#,
     .await;
 
     assert!(
-        with_tool::<neurust_tools::tool::sandbox::SandboxTool, _>(&runtime, "sandbox", |_| ())
+        with_tool::<picogent_tools::tool::sandbox::SandboxTool, _>(&runtime, "sandbox", |_| ())
             .is_none(),
         "an unrouted host container launcher must not be advertised to the model"
     );
@@ -115,7 +115,7 @@ async fn browser_is_offered_only_on_supported_worker_hosts() {
 async fn the_shell_tool_is_built_from_the_configuration() {
     let runtime = runtime_for(FrontEnd::Terminal, "[shell]\npath = 'bash'\nargs = ['-c']").await;
 
-    let read = with_tool::<neurust_tools::tool::shell::ShellTool, _>(&runtime, "shell", |shell| {
+    let read = with_tool::<picogent_tools::tool::shell::ShellTool, _>(&runtime, "shell", |shell| {
         (shell.config().path.clone(), shell.config().args.clone())
     })
     .expect("the shell tool is always offered");
@@ -128,11 +128,12 @@ async fn the_shell_tool_is_built_from_the_configuration() {
 async fn the_tools_section_reaches_the_tools_it_names() {
     let runtime = runtime_for(FrontEnd::Terminal, "[tools]\nwebfetch_timeout_ms = 5000").await;
 
-    let webfetch =
-        with_tool::<neurust_tools::tool::webfetch::WebFetchTool, _>(&runtime, "webfetch", |tool| {
-            tool.timeout_ms()
-        })
-        .expect("the webfetch tool is always offered");
+    let webfetch = with_tool::<picogent_tools::tool::webfetch::WebFetchTool, _>(
+        &runtime,
+        "webfetch",
+        |tool| tool.timeout_ms(),
+    )
+    .expect("the webfetch tool is always offered");
     assert_eq!(webfetch, 5000);
 }
 
@@ -144,7 +145,7 @@ async fn the_tools_section_reaches_the_tools_it_names() {
 async fn the_formatter_section_reaches_the_tools_that_format() {
     let runtime = runtime_for(FrontEnd::Terminal, "formatter = true").await;
 
-    let write = with_tool::<neurust_tools::tool::write::WriteTool, _>(&runtime, "write", |tool| {
+    let write = with_tool::<picogent_tools::tool::write::WriteTool, _>(&runtime, "write", |tool| {
         tool.formatter().is_off()
     })
     .expect("the write tool is always offered");
@@ -215,6 +216,6 @@ fn the_registry_holds_tool_objects() {
     fn takes_a_tool(tool: Arc<dyn Tool>) -> &'static str {
         tool.name()
     }
-    let tool: Arc<dyn Tool> = Arc::new(neurust_tools::tool::read::ReadTool);
+    let tool: Arc<dyn Tool> = Arc::new(picogent_tools::tool::read::ReadTool);
     assert_eq!(takes_a_tool(tool), "read");
 }

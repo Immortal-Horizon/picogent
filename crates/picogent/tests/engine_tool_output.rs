@@ -21,9 +21,9 @@ use neurust::tool::Tool;
 /// is the assertion that says so before that happens.
 #[test]
 fn the_exemption_is_keyed_on_the_read_action() {
-    assert_eq!(neurust_tools::tool::read::ReadTool.permission_action(), "read");
+    assert_eq!(picogent_tools::tool::read::ReadTool.permission_action(), "read");
     assert_ne!(
-        neurust_tools::tool::write::WriteTool::new(Default::default()).permission_action(),
+        picogent_tools::tool::write::WriteTool::new(Default::default()).permission_action(),
         "read",
         "if writes claimed the read action, `is_readable_spill` would exempt them too"
     );

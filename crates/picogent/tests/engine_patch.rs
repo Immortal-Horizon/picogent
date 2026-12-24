@@ -16,7 +16,7 @@
 //! result that tells it so is a single word.
 
 use neurust::tool::{Tool, ToolContext};
-use neurust_tools::tool::patch::PatchTool;
+use picogent_tools::tool::patch::PatchTool;
 use serde_json::json;
 use std::path::Path;
 
@@ -57,8 +57,8 @@ fn envelope(body: &str) -> String {
 /// contain a single quote, and this is the same exposure every shipped built-in
 /// has; it is a property of substituting a path into a command line, not of this
 /// fixture.
-fn upcaser() -> neurust_tools::tool::formatter::Entry {
-    neurust_tools::tool::formatter::Entry {
+fn upcaser() -> picogent_tools::tool::formatter::Entry {
+    picogent_tools::tool::formatter::Entry {
         command: Some(if cfg!(windows) {
             vec![
                 "powershell".into(),
@@ -317,7 +317,7 @@ async fn the_formatter_runs_on_every_written_file() {
         // built-in's — which is the behaviour being relied on here, so the
         // fixture has to respect it.
         entries.insert("gofmt".to_string(), upcaser());
-        neurust_tools::tool::formatter::Config::Named(entries)
+        picogent_tools::tool::formatter::Config::Named(entries)
     };
 
     let output = PatchTool::new(config)
@@ -395,7 +395,7 @@ fn a_move_is_authorised_at_both_ends() {
 fn patch_is_gated_as_edit() {
     assert_eq!(tool().permission_action(), "edit");
     assert_eq!(
-        neurust_tools::tool::edit::EditTool::new(Default::default()).permission_action(),
+        picogent_tools::tool::edit::EditTool::new(Default::default()).permission_action(),
         "edit"
     );
 }
@@ -444,6 +444,6 @@ async fn an_unparseable_patch_writes_nothing_however_few_paths_it_declared() {
 /// tool no model can reach.
 #[test]
 fn the_registry_ships_patch() {
-    let names = neurust_tools::builtin().scope().names();
+    let names = picogent_tools::builtin().scope().names();
     assert!(names.contains(&"patch"), "registered: {names:?}");
 }

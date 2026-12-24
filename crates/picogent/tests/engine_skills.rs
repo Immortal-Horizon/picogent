@@ -95,7 +95,7 @@ async fn a_discovered_skill_is_offered_and_loadable() {
         "the description is the only thing the model has to go on: {prompt}"
     );
 
-    let tool = neurust_tools::tool::skill::SkillTool::new(skills);
+    let tool = picogent_tools::tool::skill::SkillTool::new(skills);
     let output = tool
         .execute(&context(dir.path()), serde_json::json!({"id": "release"}))
         .await

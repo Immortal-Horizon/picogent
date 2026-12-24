@@ -251,8 +251,8 @@ mod tests {
             daemon_for_flagged_input: false,
         };
         let worker = RouteFixture {
-            worker: Some(neurust_tools::worker::spec(
-                neurust_tools::worker::READ,
+            worker: Some(picogent_tools::worker::spec(
+                picogent_tools::worker::READ,
                 serde_json::Value::Null,
                 WorkspaceAccess::ReadOnly,
                 256 * 1024 * 1024,
@@ -266,8 +266,8 @@ mod tests {
             daemon_for_flagged_input: false,
         };
         let dynamic = RouteFixture {
-            worker: Some(neurust_tools::worker::spec(
-                neurust_tools::worker::READ,
+            worker: Some(picogent_tools::worker::spec(
+                picogent_tools::worker::READ,
                 serde_json::Value::Null,
                 WorkspaceAccess::ReadOnly,
                 256 * 1024 * 1024,
@@ -281,8 +281,8 @@ mod tests {
             daemon_for_flagged_input: true,
         };
         let dual_contract = RouteFixture {
-            worker: Some(neurust_tools::worker::spec(
-                neurust_tools::worker::READ,
+            worker: Some(picogent_tools::worker::spec(
+                picogent_tools::worker::READ,
                 serde_json::Value::Null,
                 WorkspaceAccess::ReadOnly,
                 256 * 1024 * 1024,
@@ -296,9 +296,9 @@ mod tests {
             daemon_for_flagged_input: true,
         };
         let websearch = RouteFixture {
-            worker: Some(neurust_tools::worker::spec(
-                neurust_tools::worker::WEBSEARCH,
-                serde_json::to_value(neurust_tools::worker::WebSearchWorkerConfig {
+            worker: Some(picogent_tools::worker::spec(
+                picogent_tools::worker::WEBSEARCH,
+                serde_json::to_value(picogent_tools::worker::WebSearchWorkerConfig {
                     provider: None,
                     providers: std::collections::HashMap::new(),
                     user_agent: "agent-test/1".into(),
@@ -334,7 +334,7 @@ mod tests {
 
     #[test]
     fn preloaded_skill_lookup_uses_the_bounded_daemon_service_route() {
-        let skill = neurust_tools::tool::skill::SkillTool::new(Vec::new());
+        let skill = picogent_tools::tool::skill::SkillTool::new(Vec::new());
         assert_eq!(
             execution_route(&skill, &serde_json::json!({"id": "release"})),
             ToolExecutionRoute::DaemonService
@@ -343,7 +343,7 @@ mod tests {
 
     #[test]
     fn container_sandbox_tool_uses_a_distinct_runtime_service_route() {
-        let sandbox = neurust_tools::tool::sandbox::SandboxTool::default();
+        let sandbox = picogent_tools::tool::sandbox::SandboxTool::default();
         for input in [
             serde_json::json!({"code": "print(1)"}),
             serde_json::json!({"code": "print(1)", "network": true}),

@@ -232,7 +232,7 @@ fn manager(
             Arc::clone(&storage),
             bus.clone(),
             Arc::new(registry),
-            Arc::new(neurust_tools::builtin()),
+            Arc::new(picogent_tools::builtin()),
             permissions,
             workspace.to_path_buf(),
             workspace.to_path_buf(),
@@ -699,7 +699,7 @@ async fn the_offered_task_schema_supports_single_and_parallel_tasks() {
 /// with no context in it.
 #[tokio::test]
 async fn the_task_guidance_warns_that_the_child_cannot_see_the_conversation() {
-    let guidance = neurust_tools::builtin().guidance(&neurust::agent::Agent::fallback());
+    let guidance = picogent_tools::builtin().guidance(&neurust::agent::Agent::fallback());
     let task =
         guidance.iter().find(|entry| entry.name == "task").expect("no guidance for the task tool");
     assert!(

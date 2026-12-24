@@ -198,7 +198,7 @@ fn harness(url: &str) -> Harness {
             Catalog::bundled(),
             &neurust::identity::Identity::anonymous(),
         )),
-        Arc::new(neurust_tools::builtin()),
+        Arc::new(picogent_tools::builtin()),
         permissions,
         std::path::PathBuf::from("/w"),
         std::path::PathBuf::from("/w"),
@@ -469,7 +469,7 @@ async fn a_headless_run_reports_that_nobody_was_there() {
 /// permission prompt puts "may I ask you something?" in front of every question.
 #[test]
 fn the_tool_is_offered_and_ungated() {
-    let registry = neurust_tools::builtin();
+    let registry = picogent_tools::builtin();
     let tool = registry.get("question").expect("`question` is not in the builtin registry");
     assert!(!tool.requires_permission(), "`question` is gated by a permission prompt");
     assert!(!tool.description().is_empty(), "the model has nothing to read");

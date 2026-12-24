@@ -1960,12 +1960,13 @@ mod tests {
             temporary.path().join("state"),
             picogent_config::paths::home(),
         ));
-        let tool = neurust_tools::tool::sandbox::SandboxTool::new(neurust::config::SandboxConfig {
-            image,
-            language: "sh".into(),
-            timeout_ms: 30_000,
-            ..Default::default()
-        });
+        let tool =
+            picogent_tools::tool::sandbox::SandboxTool::new(neurust::config::SandboxConfig {
+                image,
+                language: "sh".into(),
+                timeout_ms: 30_000,
+                ..Default::default()
+            });
         let input = serde_json::json!({
             "code": "test \"$(/bin/busybox cat /workspace/visible.txt)\" = visible || exit 31; if printf x > /workspace/escape 2>/dev/null; then exit 32; fi; test ! -s /workspace/.env || exit 33; test \"$(/bin/busybox cat /sys/fs/cgroup/memory.max)\" = 536870912 || exit 34; test \"$(/bin/busybox cat /sys/fs/cgroup/pids.max)\" = 16 || exit 35; printf isolated",
             "network": false,

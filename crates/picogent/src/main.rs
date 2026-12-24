@@ -46,7 +46,7 @@ fn main() {
                 std::process::exit(1);
             }
         };
-        if let Err(error) = runtime.block_on(picogent_engine::lsp::run_stdio()) {
+        if let Err(error) = runtime.block_on(picogent_tools::tool::lsp::run_stdio()) {
             eprintln!("picogent LSP worker: {error}");
             std::process::exit(1);
         }
@@ -63,7 +63,7 @@ fn main() {
             }
         };
         if let Err(error) =
-            runtime.block_on(neurust_tools::worker_runtime::run_stdio_with_broker_and_host(
+            runtime.block_on(picogent_tools::worker_runtime::run_stdio_with_broker_and_host(
                 std::sync::Arc::new(picogent_engine::PicogentWorkerBrokerConnector),
                 std::sync::Arc::new(picogent_engine::LinuxWorkerRuntimeHost),
             ))
@@ -84,7 +84,7 @@ fn main() {
             }
         };
         if let Err(error) =
-            runtime.block_on(neurust_tools::worker_runtime::run_stdio_with_broker_and_host(
+            runtime.block_on(picogent_tools::worker_runtime::run_stdio_with_broker_and_host(
                 std::sync::Arc::new(picogent_engine::PicogentWorkerBrokerConnector),
                 std::sync::Arc::new(picogent_engine::WindowsWorkerRuntimeHost::new()),
             ))
@@ -105,7 +105,7 @@ fn main() {
             }
         };
         match runtime.block_on(
-            neurust_tools::worker_runtime::run_shell_job_stdio_with_broker_and_host(
+            picogent_tools::worker_runtime::run_shell_job_stdio_with_broker_and_host(
                 std::sync::Arc::new(picogent_engine::PicogentWorkerBrokerConnector),
                 std::sync::Arc::new(picogent_engine::LinuxWorkerRuntimeHost),
             ),
@@ -130,7 +130,7 @@ fn main() {
             }
         };
         if let Err(error) =
-            runtime.block_on(neurust_tools::worker_runtime::run_mcp_stdio_with_broker_and_host(
+            runtime.block_on(picogent_tools::worker_runtime::run_mcp_stdio_with_broker_and_host(
                 std::sync::Arc::new(picogent_engine::PicogentWorkerBrokerConnector),
                 std::sync::Arc::new(picogent_engine::LinuxWorkerRuntimeHost),
             ))
@@ -155,7 +155,7 @@ fn main() {
             }
         };
         if let Err(error) =
-            runtime.block_on(neurust_tools::worker_runtime::run_stdio_with_broker_and_host(
+            runtime.block_on(picogent_tools::worker_runtime::run_stdio_with_broker_and_host(
                 std::sync::Arc::new(picogent_engine::PicogentWorkerBrokerConnector),
                 std::sync::Arc::new(picogent_engine::BsdWorkerRuntimeHost),
             ))
@@ -180,7 +180,7 @@ fn main() {
             }
         };
         if let Err(error) =
-            runtime.block_on(neurust_tools::worker_runtime::run_stdio_with_broker_and_host(
+            runtime.block_on(picogent_tools::worker_runtime::run_stdio_with_broker_and_host(
                 std::sync::Arc::new(picogent_engine::PicogentWorkerBrokerConnector),
                 std::sync::Arc::new(picogent_engine::BsdWorkerRuntimeHost),
             ))

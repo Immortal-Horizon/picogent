@@ -3,7 +3,7 @@ use neurust::tool::worker::{
     PROTOCOL_VERSION, WorkerFailureKind, WorkerOutcome, WorkerRequest, WorkerResponse,
     WorkspaceAccess, read_request, write_response,
 };
-use neurust_tools::worker_runtime::WorkerBrokerConnector;
+use picogent_tools::worker_runtime::WorkerBrokerConnector;
 use serde::Deserialize;
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -239,7 +239,7 @@ async fn retrieve_with_linux_broker(
     timeout_ms: u64,
 ) -> Result<picogent_browser::PageSnapshot, (WorkerFailureKind, String)> {
     let host = picogent_engine::LinuxWorkerRuntimeHost;
-    neurust_tools::worker_runtime::WorkerRuntimeHost::prepare_broker_network(&host)
+    picogent_tools::worker_runtime::WorkerRuntimeHost::prepare_broker_network(&host)
         .map_err(|error| (WorkerFailureKind::Setup, error))?;
     let connector: Arc<dyn WorkerBrokerConnector> =
         Arc::new(picogent_engine::PicogentWorkerBrokerConnector);
@@ -303,7 +303,7 @@ async fn retrieve_with_inherited_broker(
 ) -> Result<picogent_browser::PageSnapshot, (WorkerFailureKind, String)> {
     let connector: Arc<dyn WorkerBrokerConnector> =
         Arc::new(picogent_engine::PicogentWorkerBrokerConnector);
-    let egress = neurust_tools::worker_http::WorkerHttpEgress::new(
+    let egress = picogent_tools::worker_http::WorkerHttpEgress::new(
         connector,
         execution_id.to_owned(),
         fence_generation,
@@ -333,7 +333,7 @@ async fn raw_request_linux(
 ) -> Result<ResourceResponse, (WorkerFailureKind, String)> {
     if scope == neurust::permission::NetworkScope::BrokeredDestinations {
         let host = picogent_engine::LinuxWorkerRuntimeHost;
-        neurust_tools::worker_runtime::WorkerRuntimeHost::prepare_broker_network(&host)
+        picogent_tools::worker_runtime::WorkerRuntimeHost::prepare_broker_network(&host)
             .map_err(|error| (WorkerFailureKind::Setup, error))?;
         let connector: Arc<dyn WorkerBrokerConnector> =
             Arc::new(picogent_engine::PicogentWorkerBrokerConnector);
@@ -428,7 +428,7 @@ async fn raw_request_windows(
     if scope == neurust::permission::NetworkScope::BrokeredDestinations {
         let connector: Arc<dyn WorkerBrokerConnector> =
             Arc::new(picogent_engine::PicogentWorkerBrokerConnector);
-        let egress = neurust_tools::worker_http::WorkerHttpEgress::new(
+        let egress = picogent_tools::worker_http::WorkerHttpEgress::new(
             connector,
             execution_id.to_owned(),
             fence_generation,
@@ -474,7 +474,7 @@ async fn raw_request_windows(
 
 #[cfg(windows)]
 struct InheritedPipeResourceBroker {
-    egress: neurust_tools::worker_http::WorkerHttpEgress,
+    egress: picogent_tools::worker_http::WorkerHttpEgress,
     runtime: Handle,
     timeout_ms: u64,
 }
@@ -483,7 +483,7 @@ struct InheritedPipeResourceBroker {
 impl ResourceBroker for InheritedPipeResourceBroker {
     fn fetch(&mut self, request: ResourceRequest) -> Result<ResourceResponse, String> {
         request.validate()?;
-        let response = self.runtime.block_on(neurust_tools::worker_http::worker_http_resource(
+        let response = self.runtime.block_on(picogent_tools::worker_http::worker_http_resource(
             &self.egress,
             &request.url,
             &request.method,

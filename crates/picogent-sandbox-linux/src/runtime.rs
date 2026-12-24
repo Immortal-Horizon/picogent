@@ -7,7 +7,7 @@ use std::path::PathBuf;
 pub struct LinuxWorkerRuntimeHost;
 
 #[cfg(target_os = "linux")]
-impl neurust_tools::worker_runtime::WorkerRuntimeHost for LinuxWorkerRuntimeHost {
+impl picogent_tools::worker_runtime::WorkerRuntimeHost for LinuxWorkerRuntimeHost {
     fn prepare_broker_network(&self) -> Result<(), String> {
         if std::env::var_os("PICOGENT_SANDBOX_MODE").as_deref() == Some(std::ffi::OsStr::new("off"))
         {

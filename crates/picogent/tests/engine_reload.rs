@@ -117,7 +117,7 @@ async fn a_reload_connects_a_server_that_failed_the_first_time() {
     assert_eq!(second.tools().len(), 1);
 
     // And registering those tools adds them to the registry.
-    let tools = neurust_tools::builtin();
+    let tools = picogent_tools::builtin();
     for tool in second.tools().iter() {
         tools.register(ToolEdit::add(tool));
     }
@@ -134,7 +134,7 @@ async fn a_reload_connects_a_server_that_failed_the_first_time() {
 /// which is a different bug and just as wrong.
 #[tokio::test]
 async fn a_reload_does_not_accumulate_tools() {
-    let tools = neurust_tools::builtin();
+    let tools = picogent_tools::builtin();
 
     // Simulate a state where MCP tools are already registered.
     let fake = neurust::mcp::McpRegistry::connect_all(

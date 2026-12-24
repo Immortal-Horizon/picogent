@@ -9,12 +9,12 @@ pub const READ_WRITE_PROMISES: &CStr = c"stdio rpath wpath cpath";
 pub const READ_ONLY_UNVEIL: &CStr = c"r";
 pub const READ_WRITE_UNVEIL: &CStr = c"rwc";
 pub const SUPPORTED_WORKERS: [&str; 6] = [
-    neurust_tools::worker::READ,
-    neurust_tools::worker::GLOB,
-    neurust_tools::worker::GREP,
-    neurust_tools::worker::WRITE,
-    neurust_tools::worker::EDIT,
-    neurust_tools::worker::PATCH,
+    picogent_tools::worker::READ,
+    picogent_tools::worker::GLOB,
+    picogent_tools::worker::GREP,
+    picogent_tools::worker::WRITE,
+    picogent_tools::worker::EDIT,
+    picogent_tools::worker::PATCH,
 ];
 
 pub fn parse_workspace_access(value: Option<&str>) -> Result<WorkspaceAccess, String> {
@@ -96,12 +96,12 @@ mod tests {
         assert_eq!(
             SUPPORTED_WORKERS,
             [
-                neurust_tools::worker::READ,
-                neurust_tools::worker::GLOB,
-                neurust_tools::worker::GREP,
-                neurust_tools::worker::WRITE,
-                neurust_tools::worker::EDIT,
-                neurust_tools::worker::PATCH,
+                picogent_tools::worker::READ,
+                picogent_tools::worker::GLOB,
+                picogent_tools::worker::GREP,
+                picogent_tools::worker::WRITE,
+                picogent_tools::worker::EDIT,
+                picogent_tools::worker::PATCH,
             ]
         );
     }

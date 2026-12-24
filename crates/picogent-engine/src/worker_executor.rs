@@ -664,7 +664,8 @@ impl LinuxSandboxExecutor {
             Err(error) if error == "there are no workspace changes to checkpoint" => None,
             Err(error) => return Err(format!("LSP edit checkpoint failed: {error}")),
         };
-        let changed = crate::lsp_protocol::apply_workspace_edit(&context.workspace_root, &edit)?;
+        let changed =
+            picogent_tools::lsp_protocol::apply_workspace_edit(&context.workspace_root, &edit)?;
         output.metadata["applied_files"] = serde_json::to_value(
             changed.iter().map(|path| path.to_string_lossy().into_owned()).collect::<Vec<_>>(),
         )
@@ -690,7 +691,7 @@ impl LinuxSandboxExecutor {
             &input,
             &capabilities,
         )?;
-        if tool.worker_spec().is_some_and(|spec| spec.id == neurust_tools::worker::SHELL)
+        if tool.worker_spec().is_some_and(|spec| spec.id == picogent_tools::worker::SHELL)
             && input.get("background").and_then(Value::as_bool).unwrap_or(false)
         {
             return self.start_background_shell(tool, context, input, capabilities).await;
@@ -716,7 +717,7 @@ impl LinuxSandboxExecutor {
             );
         }
         let pinned_executables = pin_shell_executables(&mut request)?;
-        if request.tool.id == crate::lsp::WORKER_ID {
+        if request.tool.id == picogent_tools::tool::lsp::WORKER_ID {
             return self
                 .execute_persistent_lsp(
                     tool.name(),
@@ -729,9 +730,9 @@ impl LinuxSandboxExecutor {
         }
         let formatter_config = if matches!(
             request.tool.id.as_str(),
-            neurust_tools::worker::WRITE
-                | neurust_tools::worker::EDIT
-                | neurust_tools::worker::PATCH
+            picogent_tools::worker::WRITE
+                | picogent_tools::worker::EDIT
+                | picogent_tools::worker::PATCH
         ) {
             request
                 .tool
@@ -875,7 +876,7 @@ impl LinuxSandboxExecutor {
                 _ => continue,
             };
             if !seen.insert(target.clone())
-                || neurust_tools::tool::formatter::for_path(&config, &target).is_none()
+                || picogent_tools::tool::formatter::for_path(&config, &target).is_none()
             {
                 continue;
             }
@@ -917,8 +918,8 @@ impl LinuxSandboxExecutor {
                 fence_generation: request.fence_generation,
                 session_id: request.session_id.clone(),
                 call_id: request.call_id.clone(),
-                tool: neurust_tools::worker::spec(
-                    neurust_tools::worker::FORMATTER,
+                tool: picogent_tools::worker::spec(
+                    picogent_tools::worker::FORMATTER,
                     serde_json::json!({"config": config}),
                     WorkspaceAccess::TargetWrite,
                     512 * 1024 * 1024,
@@ -1872,7 +1873,7 @@ impl neurust::vcs::RepoStateProvider for LinuxSandboxExecutor {
 fn pin_shell_executables(
     request: &mut neurust::tool::worker::WorkerRequest,
 ) -> Result<Vec<PathBuf>, String> {
-    if request.tool.id == crate::lsp::WORKER_ID {
+    if request.tool.id == picogent_tools::tool::lsp::WORKER_ID {
         let executable = request
             .tool
             .config
@@ -1896,7 +1897,7 @@ fn pin_shell_executables(
         }
         return Ok(Vec::new());
     }
-    if request.tool.id != neurust_tools::worker::SHELL {
+    if request.tool.id != picogent_tools::worker::SHELL {
         return Ok(Vec::new());
     }
     let mut config = serde_json::from_value::<neurust::config::ShellConfig>(
@@ -1961,7 +1962,7 @@ fn pin_shell_executables(
 fn worker_entrypoint(worker_id: &str) -> &'static str {
     match worker_id {
         crate::browser_tool::WORKER_ID => "__browser_worker",
-        crate::lsp::WORKER_ID => "__lsp_worker",
+        picogent_tools::tool::lsp::WORKER_ID => "__lsp_worker",
         _ => "__worker",
     }
 }
@@ -1970,7 +1971,7 @@ fn pin_formatter_executable(
     request: &mut WorkerRequest,
     workspace_root: &Path,
 ) -> Result<Vec<PathBuf>, String> {
-    if request.tool.id != neurust_tools::worker::FORMATTER {
+    if request.tool.id != picogent_tools::worker::FORMATTER {
         return Err("formatter executable pinning requires a formatter worker".to_owned());
     }
     let mut config = serde_json::from_value::<neurust::config::FormatterConfig>(
@@ -1983,7 +1984,7 @@ fn pin_formatter_executable(
         .and_then(Value::as_str)
         .ok_or_else(|| "formatter worker target is missing".to_owned())?;
     let target = workspace_root.join(relative);
-    let Some(plan) = neurust_tools::tool::formatter::for_path(&config, &target) else {
+    let Some(plan) = picogent_tools::tool::formatter::for_path(&config, &target) else {
         return Ok(Vec::new());
     };
     let Some(entry) = config.entry(plan.name) else { return Ok(Vec::new()) };
@@ -2909,7 +2910,7 @@ mod tests {
             session_id: "ses_pin".into(),
             call_id: "call_pin".into(),
             tool: WorkerSpec::new(
-                neurust_tools::worker::SHELL,
+                picogent_tools::worker::SHELL,
                 serde_json::json!({
                     "config": neurust::config::ShellConfig { path, ..Default::default() }
                 }),
@@ -2957,7 +2958,7 @@ mod tests {
         assert!(linux_browser_unavailable_controls(&request).is_err());
 
         request.capabilities.sandbox_mode = neurust::permission::SandboxMode::Minimal;
-        request.tool.id = neurust_tools::worker::SHELL.to_owned();
+        request.tool.id = picogent_tools::worker::SHELL.to_owned();
         assert!(linux_browser_unavailable_controls(&request).is_err());
 
         request.tool.id = crate::browser_tool::WORKER_ID.to_owned();
@@ -3093,8 +3094,8 @@ mod tests {
             fence_generation: 1,
             session_id: "session".into(),
             call_id: "call".into(),
-            tool: neurust_tools::worker::spec(
-                neurust_tools::worker::FORMATTER,
+            tool: picogent_tools::worker::spec(
+                picogent_tools::worker::FORMATTER,
                 serde_json::json!({"config": config}),
                 WorkspaceAccess::TargetWrite,
                 512 * 1024 * 1024,

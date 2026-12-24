@@ -6,19 +6,15 @@
 //! live in the executable and application-client crates.
 
 mod agent_profiles;
-mod browser_tool;
-pub use browser_tool::BrowserTool;
 pub mod chatgpt_auth;
 pub mod chatgpt_oauth;
 #[doc(hidden)]
 pub mod checkpoint_worker;
 mod checkpoints;
-mod command_tools;
 #[cfg(target_os = "linux")]
 mod container_proxy;
 #[cfg(any(target_os = "linux", test))]
 mod container_sandbox;
-pub mod context_bundle;
 pub mod credential_broker;
 mod credential_broker_resolution;
 mod session_state;
@@ -28,8 +24,6 @@ mod session_wire;
 pub mod daemon;
 pub mod egress_broker;
 pub mod local_models;
-pub mod lsp;
-pub mod lsp_protocol;
 pub mod mcp_oauth;
 pub mod mcp_oauth_discovery;
 pub mod mcp_oauth_profile;
@@ -47,7 +41,6 @@ mod shell_policy;
 pub use picogent_browser as browser;
 #[cfg(any(unix, test))]
 mod system_daemon;
-mod todo_tool;
 // Worker broker adoption owns the inherited handles provisioned by the Windows launcher.
 #[cfg_attr(windows, allow(unsafe_code))]
 mod worker_broker;

@@ -8,7 +8,7 @@
 /// Runtime host for Picogent's offline FreeBSD Capsicum and OpenBSD workers.
 pub struct BsdWorkerRuntimeHost;
 
-impl neurust_tools::worker_runtime::WorkerRuntimeHost for BsdWorkerRuntimeHost {
+impl picogent_tools::worker_runtime::WorkerRuntimeHost for BsdWorkerRuntimeHost {
     fn prepare_broker_network(&self) -> Result<(), String> {
         Err("Picogent's BSD worker profiles do not provide brokered egress".into())
     }
@@ -29,12 +29,12 @@ pub mod openbsd_worker;
 mod openbsd_policy;
 
 const FILESYSTEM_WORKERS: &[&str] = &[
-    neurust_tools::worker::READ,
-    neurust_tools::worker::GLOB,
-    neurust_tools::worker::GREP,
-    neurust_tools::worker::WRITE,
-    neurust_tools::worker::EDIT,
-    neurust_tools::worker::PATCH,
+    picogent_tools::worker::READ,
+    picogent_tools::worker::GLOB,
+    picogent_tools::worker::GREP,
+    picogent_tools::worker::WRITE,
+    picogent_tools::worker::EDIT,
+    picogent_tools::worker::PATCH,
 ];
 
 /// Whether a tool is supported by the BSD filesystem-only worker profiles.

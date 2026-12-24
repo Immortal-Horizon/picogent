@@ -5,9 +5,9 @@
 //! existing structured shell worker, so the command does not pass through a
 //! shell parser.
 
-use neurust::permission::CommandInvocation;
-use neurust::tool::worker::{DefaultResourceLimits, WorkerSpec, WorkspaceAccess};
-use neurust::tool::{EgressPolicyScope, NetworkAccess, NetworkDestination, Tool, ToolContext};
+use neurust_core::permission::CommandInvocation;
+use neurust_core::tool::worker::{DefaultResourceLimits, WorkerSpec, WorkspaceAccess};
+use neurust_core::tool::{EgressPolicyScope, NetworkAccess, NetworkDestination, Tool, ToolContext};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
@@ -45,8 +45,8 @@ struct CommandTool {
 }
 
 /// Load and validate configured command tools for one workspace runtime.
-pub(crate) fn load(
-    config: &neurust::config::Config,
+pub fn load(
+    config: &neurust_core::config::Config,
 ) -> Result<Vec<std::sync::Arc<dyn Tool>>, String> {
     let mut entries =
         match config.extension("picogent").and_then(|extension| extension.get("command_tools")) {
@@ -247,8 +247,8 @@ impl Tool for CommandTool {
 
     fn worker_spec(&self) -> Option<WorkerSpec> {
         Some(WorkerSpec::new(
-            neurust_tools::worker::SHELL,
-            json!({"config": neurust::config::ShellConfig::default()}),
+            crate::worker::SHELL,
+            json!({"config": neurust_core::config::ShellConfig::default()}),
             WorkspaceAccess::ReadWrite,
             DefaultResourceLimits {
                 memory_bytes: 512 * 1024 * 1024,
@@ -308,9 +308,10 @@ impl Tool for CommandTool {
         &'a self,
         _ctx: &'a ToolContext,
         _input: Value,
-    ) -> futures_util::future::BoxFuture<'a, neurust::Result<neurust::tool::ToolOutput>> {
+    ) -> futures_util::future::BoxFuture<'a, neurust_core::Result<neurust_core::tool::ToolOutput>>
+    {
         Box::pin(async move {
-            Err(neurust::Error::tool(
+            Err(neurust_core::Error::tool(
                 self.name,
                 "command tools require the configured worker executor",
             ))
@@ -397,11 +398,11 @@ mod tests {
             "[[extensions.picogent.command_tools]]\nid = 'echo_json'\ndescription = 'Echo structured input'\nexecutable = {:?}\nargs = ['--json']\ninput_schema = {{ type = 'object', properties = {{ value = {{ type = 'string' }} }}, required = ['value'] }}\n",
             executable
         );
-        let config: neurust::config::Config = toml::from_str(&config_text).unwrap();
+        let config: neurust_core::config::Config = toml::from_str(&config_text).unwrap();
         let tools = load(&config).unwrap();
         assert_eq!(tools.len(), 1);
         assert_eq!(tools[0].name(), "command_echo_json");
-        assert_eq!(tools[0].worker_spec().unwrap().id, neurust_tools::worker::SHELL);
+        assert_eq!(tools[0].worker_spec().unwrap().id, crate::worker::SHELL);
         assert_eq!(tools[0].schema()["required"], json!(["value"]));
         assert!(tools[0].worker_input(&json!({"value": "ok"})).is_ok());
         assert!(tools[0].worker_input(&json!({"value": 4})).is_err());
@@ -421,7 +422,7 @@ mod tests {
             ),
         )
         .unwrap();
-        let mut config: neurust::config::Config = toml::from_str("").unwrap();
+        let mut config: neurust_core::config::Config = toml::from_str("").unwrap();
         config.dirs.push(root.path().join("workspace-config-assets/session"));
 
         let tools = load(&config).unwrap();

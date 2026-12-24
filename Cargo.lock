@@ -4456,33 +4456,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "neurust-tools"
-version = "1.0.0"
-dependencies = [
- "bytes",
- "futures-util",
- "globset",
- "http-body-util",
- "hyper",
- "hyper-util",
- "ignore",
- "libc",
- "neurust-core",
- "regex",
- "reqwest",
- "rustix",
- "rustls",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "tokio",
- "tokio-rustls",
- "tracing",
- "webpki-roots 1.0.12",
- "windows-sys 0.61.2",
-]
-
-[[package]]
 name = "new_debug_unreachable"
 version = "1.0.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5194,7 +5167,6 @@ dependencies = [
  "libc",
  "neurust",
  "neurust-store",
- "neurust-tools",
  "picogent-acp",
  "picogent-app-client",
  "picogent-audio",
@@ -5203,6 +5175,7 @@ dependencies = [
  "picogent-config",
  "picogent-engine",
  "picogent-protocol",
+ "picogent-tools",
  "picogent-tui",
  "png 0.17.16",
  "ratatui",
@@ -5319,7 +5292,6 @@ dependencies = [
  "neurust-core",
  "neurust-providers",
  "neurust-store",
- "neurust-tools",
  "picogent-browser",
  "picogent-config",
  "picogent-protocol",
@@ -5327,6 +5299,7 @@ dependencies = [
  "picogent-sandbox-bsd",
  "picogent-sandbox-linux",
  "picogent-sandbox-windows",
+ "picogent-tools",
  "regex",
  "reqwest",
  "ring",
@@ -5361,7 +5334,7 @@ version = "2.0.0"
 dependencies = [
  "futures-util",
  "neurust",
- "neurust-tools",
+ "picogent-tools",
  "serde_json",
  "tempfile",
 ]
@@ -5374,8 +5347,8 @@ dependencies = [
  "futures-util",
  "libc",
  "neurust",
- "neurust-tools",
  "picogent-sandbox",
+ "picogent-tools",
  "rustix",
  "serde_json",
  "tempfile",
@@ -5390,8 +5363,8 @@ dependencies = [
  "futures-util",
  "libc",
  "neurust",
- "neurust-tools",
  "picogent-sandbox",
+ "picogent-tools",
  "serde_json",
  "sha2 0.10.9",
  "tempfile",
@@ -5404,7 +5377,7 @@ name = "picogent-sandbox-windows"
 version = "2.0.0"
 dependencies = [
  "neurust",
- "neurust-tools",
+ "picogent-tools",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -5428,6 +5401,40 @@ dependencies = [
  "picogent-audio",
  "picogent-stt",
  "sherpa-onnx",
+]
+
+[[package]]
+name = "picogent-tools"
+version = "2.0.0"
+dependencies = [
+ "bytes",
+ "futures-util",
+ "globset",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "ignore",
+ "jsonschema",
+ "libc",
+ "neurust-core",
+ "neurust-providers",
+ "neurust-store",
+ "picogent-protocol",
+ "regex",
+ "reqwest",
+ "rustix",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "tokio",
+ "tokio-rustls",
+ "toml 0.9.12+spec-1.1.0",
+ "tracing",
+ "url",
+ "webpki-roots 1.0.12",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

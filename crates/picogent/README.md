@@ -5,9 +5,9 @@ headless commands. It supports Anthropic, OpenAI, and Gemini providers, records
 sessions in SQLite, and includes file editing, shell, skills,
 and MCP tool support.
 
-This is the product crate. It uses the [`neurust`](https://crates.io/crates/neurust),
-[`neurust-tools`](https://crates.io/crates/neurust-tools) and
-[`neurust-store`](https://crates.io/crates/neurust-store) crates.
+This is the product crate. Neurust supplies the host-neutral agent SDK and
+storage interfaces. Picogent's product tools and worker implementations live
+in the workspace's `picogent-tools` crate.
 
 ## Install
 

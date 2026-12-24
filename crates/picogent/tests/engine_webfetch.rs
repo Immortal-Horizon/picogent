@@ -41,7 +41,7 @@ fn context() -> ToolContext {
 }
 
 async fn fetch(_url: &str, input: serde_json::Value) -> Result<ToolOutput, String> {
-    let tool = neurust_tools::tool::webfetch::WebFetchTool::default();
+    let tool = picogent_tools::tool::webfetch::WebFetchTool::default();
     tool.execute(&context(), input).await.map_err(|err| err.to_string())
 }
 

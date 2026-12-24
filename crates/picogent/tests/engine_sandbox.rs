@@ -2,7 +2,7 @@
 
 use neurust::config::SandboxConfig;
 use neurust::tool::{Tool, ToolContext};
-use neurust_tools::tool::sandbox::SandboxTool;
+use picogent_tools::tool::sandbox::SandboxTool;
 use serde_json::json;
 use std::path::Path;
 
@@ -97,13 +97,13 @@ fn a_configured_relaxation_is_still_asked_for() {
         .map(|(action, _)| action)
         .collect();
     assert!(
-        actions.iter().any(|a| a == neurust_tools::tool::sandbox::ACTION_SANDBOX_NETWORK),
+        actions.iter().any(|a| a == picogent_tools::tool::sandbox::ACTION_SANDBOX_NETWORK),
         "a configured network default must still be asked for: {actions:?}"
     );
     assert!(
         actions
             .iter()
-            .any(|a| a == neurust_tools::tool::sandbox::ACTION_SANDBOX_READ_WRITE_WORKSPACE),
+            .any(|a| a == picogent_tools::tool::sandbox::ACTION_SANDBOX_READ_WRITE_WORKSPACE),
         "a configured writable workspace must still be asked for: {actions:?}"
     );
 }

@@ -1,7 +1,7 @@
 //! Picogent's transport for connecting sandbox workers to its daemon broker.
 
 use futures_util::future::BoxFuture;
-use neurust_tools::worker_runtime::{BoxedWorkerBrokerIo, WorkerBrokerConnector};
+use picogent_tools::worker_runtime::{BoxedWorkerBrokerIo, WorkerBrokerConnector};
 
 /// Socket path mounted into Picogent's Linux worker network namespace.
 /// Opens the private IPC channel Picogent provisions for a worker.

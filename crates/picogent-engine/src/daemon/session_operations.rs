@@ -161,7 +161,7 @@ pub(super) async fn session_tasks_in_daemon(
 ) -> Result<serde_json::Value, String> {
     let runtime = state.runtime(workspace, mode).await?;
     let session = session_in_workspace(&runtime, session_id)?;
-    let key = crate::session_state::coding_tasks_key(&runtime.project, &session.id);
+    let key = picogent_tools::tool::todo::coding_tasks_key(&runtime.project, &session.id);
     if let Some(data) = update {
         let tasks: picogent_protocol::coding_tasks::TaskList = serde_json::from_value(data)
             .map_err(|error| format!("invalid session tasks: {error}"))?;

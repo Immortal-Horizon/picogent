@@ -51,7 +51,7 @@ async fn a_session_runs_with_nothing_persisted() {
             neurust::Catalog::bundled(),
             &neurust::Identity::anonymous(),
         )),
-        Arc::new(neurust_tools::builtin()),
+        Arc::new(picogent_tools::builtin()),
         Arc::new(neurust::Permissions::new(
             &neurust::Config::default(),
             "prj_memory",

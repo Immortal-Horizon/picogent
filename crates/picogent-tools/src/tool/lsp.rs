@@ -1,13 +1,13 @@
 //! Read-only language-server tools and their one-shot worker entry point.
 
 use futures_util::future::BoxFuture;
-use neurust::error::Error;
-use neurust::error::Result as NeurustResult;
-use neurust::tool::worker::{
+use neurust_core::error::Error;
+use neurust_core::error::Result as NeurustResult;
+use neurust_core::tool::worker::{
     DefaultResourceLimits, PROTOCOL_VERSION, WorkerFailureKind, WorkerOutcome, WorkerRequest,
     WorkerResponse, WorkerSpec, WorkspaceAccess, read_request_or_eof, write_response,
 };
-use neurust::tool::{Tool, ToolContext, ToolOutput};
+use neurust_core::tool::{Tool, ToolContext, ToolOutput};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::path::{Component, Path, PathBuf};
@@ -238,8 +238,8 @@ impl Tool for LspTool {
         &self,
         _context: &ToolContext,
         _input: &Value,
-    ) -> neurust::tool::NetworkAccess {
-        neurust::tool::NetworkAccess::None
+    ) -> neurust_core::tool::NetworkAccess {
+        neurust_core::tool::NetworkAccess::None
     }
 
     fn worker_input(&self, input: &Value) -> std::result::Result<Value, String> {

@@ -44,12 +44,12 @@ const WORKSPACE_FD: RawFd = 3;
 const READY_FD: RawFd = 4;
 const WORKSPACE_ACCESS_ENV: &str = "NEURUST_CAPSICUM_WORKSPACE_ACCESS";
 const SUPPORTED_WORKERS: [&str; 6] = [
-    neurust_tools::worker::READ,
-    neurust_tools::worker::GLOB,
-    neurust_tools::worker::GREP,
-    neurust_tools::worker::WRITE,
-    neurust_tools::worker::EDIT,
-    neurust_tools::worker::PATCH,
+    picogent_tools::worker::READ,
+    picogent_tools::worker::GLOB,
+    picogent_tools::worker::GREP,
+    picogent_tools::worker::WRITE,
+    picogent_tools::worker::EDIT,
+    picogent_tools::worker::PATCH,
 ];
 static PID_LIMIT_WARNING_EMITTED: AtomicBool = AtomicBool::new(false);
 static CAPSICUM_PROFILE_WARNING_EMITTED: AtomicBool = AtomicBool::new(false);

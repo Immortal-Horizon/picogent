@@ -48,8 +48,8 @@ use neurust::tool::{ToolContext, ToolRegistry};
 use neurust::tool::{ToolExecutionCapabilities, ToolExecutor, ToolOutput};
 use neurust_providers::provider::registry::Registry;
 use neurust_store::Store;
-use neurust_tools::search::consent::ConsentGate;
 use picogent_config::config_model::ConfigWalk;
+use picogent_tools::search::consent::ConsentGate;
 #[cfg(all(
     not(target_os = "linux"),
     not(target_os = "freebsd"),
@@ -437,11 +437,14 @@ impl Runtime {
         // defaults. The terminal interface used to build the default set and
         // ignore all five.
         let tools =
-            Arc::new(neurust_tools::from_config_with_consent(&config, Some(consent), &identity));
-        tools
-            .register(ToolEdit::Add(Arc::new(crate::todo_tool::TodoTool::new(Arc::clone(&store)))));
-        tools.register(ToolEdit::Add(Arc::new(crate::context_bundle::ContextBundleTool)));
-        let command_tools = crate::command_tools::load(&config)?;
+            Arc::new(picogent_tools::from_config_with_consent(&config, Some(consent), &identity));
+        tools.register(ToolEdit::Add(Arc::new(picogent_tools::tool::todo::TodoTool::new(
+            Arc::clone(&store),
+        ))));
+        tools.register(ToolEdit::Add(Arc::new(
+            picogent_tools::tool::context_bundle::ContextBundleTool,
+        )));
+        let command_tools = picogent_tools::command_tools::load(&config)?;
         let command_tool_names: Vec<&'static str> = command_tools
             .iter()
             .map(|tool| {
@@ -449,7 +452,7 @@ impl Runtime {
                 tool.name()
             })
             .collect();
-        let lsp_tools = crate::lsp::discover()?;
+        let lsp_tools = picogent_tools::tool::lsp::discover()?;
         let lsp_tool_names = lsp_tools
             .iter()
             .map(|tool| {
@@ -463,7 +466,7 @@ impl Runtime {
         )?;
         validate_hook_bindings(&lifecycle_hooks, &command_tool_names)?;
         #[cfg(any(target_os = "linux", windows))]
-        tools.register(ToolEdit::Add(Arc::new(crate::BrowserTool)));
+        tools.register(ToolEdit::Add(Arc::new(picogent_tools::tool::browser::BrowserTool)));
         let system_allowed_tools = Arc::new(std::sync::RwLock::new(
             config_walk.effective_security_policy.allowed_tools.clone(),
         ));
@@ -592,7 +595,7 @@ impl Runtime {
         #[cfg(any(unix, windows))]
         let manager = {
             let workspace_fs =
-                neurust_tools::tool::open_read_only_workspace_fs(&cwd).map_err(|error| {
+                picogent_tools::tool::open_read_only_workspace_fs(&cwd).map_err(|error| {
                     format!("cannot open the project instruction capability: {error}")
                 })?;
             manager.with_instruction_workspace_fs(workspace_fs)
@@ -1030,8 +1033,8 @@ impl Runtime {
                 server.process_count = Some(configured.min(maximum));
             }
         }
-        let replacement_command_tools = crate::command_tools::load(&config)?;
-        let replacement_lsp_tools = crate::lsp::discover()?;
+        let replacement_command_tools = picogent_tools::command_tools::load(&config)?;
+        let replacement_lsp_tools = picogent_tools::tool::lsp::discover()?;
         let lifecycle_hooks = picogent_config::extensions::load_hook_bindings(
             &config.dirs,
             &self.identity.paths().data_dir,
@@ -1669,7 +1672,7 @@ fn register_mcp_tools(tools: &ToolRegistry, mcp: &McpRegistry, skills: &[Skill])
 fn register_skill_tool(tools: &ToolRegistry, skills: &[Skill]) {
     tools.register(ToolEdit::Remove("skill"));
     if !skills.is_empty() {
-        tools.register(ToolEdit::Add(Arc::new(neurust_tools::tool::skill::SkillTool::new(
+        tools.register(ToolEdit::Add(Arc::new(picogent_tools::tool::skill::SkillTool::new(
             skills.to_vec(),
         ))));
     }
@@ -1983,7 +1986,7 @@ mod system_tool_filter_tests {
 
     #[test]
     fn mcp_tool_replacement_keeps_builtin_tools_and_replaces_the_old_set() {
-        let registry = neurust_tools::toolbox::builtin();
+        let registry = picogent_tools::toolbox::builtin();
         let mut set = registry.scope();
         set.add(Arc::new(NamedTool("mcp__old__search")));
         let replacement: Vec<Arc<dyn Tool>> = vec![Arc::new(NamedTool("mcp__new__search"))];
@@ -1998,7 +2001,7 @@ mod system_tool_filter_tests {
 
     #[test]
     fn one_server_reconnect_keeps_other_mcp_tools_and_builtins() {
-        let registry = neurust_tools::toolbox::builtin();
+        let registry = picogent_tools::toolbox::builtin();
         let mut set = registry.scope();
         set.add(Arc::new(NamedTool("mcp__alpha__old")));
         set.add(Arc::new(NamedTool("mcp__beta__keep")));
@@ -2015,7 +2018,7 @@ mod system_tool_filter_tests {
 
     #[test]
     fn administrator_allowlist_filters_tools_from_discovery() {
-        let registry = neurust_tools::toolbox::builtin();
+        let registry = picogent_tools::toolbox::builtin();
         let mut tools = registry.scope();
         let allowed = vec!["read".to_owned()];
 
@@ -2028,7 +2031,7 @@ mod system_tool_filter_tests {
 
     #[test]
     fn absent_administrator_allowlist_keeps_existing_tools() {
-        let registry = neurust_tools::toolbox::builtin();
+        let registry = picogent_tools::toolbox::builtin();
         let mut tools = registry.scope();
         let before = tools.names();
 

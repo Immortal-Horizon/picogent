@@ -14,7 +14,7 @@ tempfile = "3"
 
 [dev-dependencies]
 futures-util.workspace = true
-neurust-tools.workspace = true
+picogent-tools.workspace = true
 
 [lints]
 workspace = true

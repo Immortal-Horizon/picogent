@@ -191,7 +191,7 @@ pub fn verify_launch(sid: &str, workspace: &std::path::Path) -> io::Result<()> {
         256 * 1024 * 1024,
         1,
     )?;
-    let workspace_fs = neurust_tools::tool::open_read_only_workspace_fs(workspace)?;
+    let workspace_fs = picogent_tools::tool::open_read_only_workspace_fs(workspace)?;
     let broker = worker
         .start_workspace_broker(workspace_fs)?
         .ok_or_else(|| io::Error::other("workspace worker did not receive private broker pipes"))?;
@@ -1767,7 +1767,7 @@ mod tests {
             1,
         )
         .expect("start suspended and verified AppContainer worker");
-        let workspace_fs = neurust_tools::tool::open_read_only_workspace_fs(workspace.path())
+        let workspace_fs = picogent_tools::tool::open_read_only_workspace_fs(workspace.path())
             .expect("open daemon-side workspace capability");
         let broker = worker
             .start_workspace_broker(workspace_fs)

@@ -843,8 +843,9 @@ that require OS sandboxing fail closed.
 
 ## Tools
 
-The built-in toolbox is a separate crate, `neurust-tools`, so a host that does
-not want filesystem access does not compile it. Picogent includes it.
+Picogent's built-in toolbox and sandbox worker runtime live in the separate
+`picogent-tools` crate. Neurust remains tool-protocol-only; its small
+`neurust-tools` crate is an SDK example and is not a Picogent dependency.
 
 | Tool | What it does |
 |---|---|
@@ -1156,9 +1157,10 @@ handlers. `picogent-app-client` assembles product configuration snapshots and
 provides application-level client behavior and renders exported transcript
 artifacts. It does not own daemon state.
 
-The engine, toolbox and store are the published `neurust`, `neurust-tools` and
-`neurust-store` crates. Picogent depends on their crates.io releases, with the
-resolved versions recorded in `Cargo.lock`.
+The engine and store are the published `neurust` and `neurust-store` crates.
+Picogent's tools are maintained in this workspace as `picogent-tools`, and
+they depend on Neurust's SDK and storage crates. Resolved dependency versions
+are recorded in `Cargo.lock`.
 
 The local daemon wire contract is isolated in `picogent-protocol`, which has
 no engine, database, or sandbox dependency. It owns the v1 JSON envelopes,
@@ -1364,9 +1366,10 @@ quote a different version in a status line.
 | Change | Repository |
 |---|---|
 | Terminal interface, CLI, product paths, product config | `crates/picogent/` |
-| Agent loop, providers, permissions, MCP, skills, ports | `tmp/neurust/crates/neurust/` |
-| Built-in tools | `tmp/neurust/crates/neurust-tools/` |
-| SQLite schema, queries, conformance suite | `tmp/neurust/crates/neurust-store/` |
+| Agent loop, providers, permissions, MCP, skills, ports | Neurust repository: `crates/neurust/` |
+| Picogent built-in tools and workers | `crates/picogent-tools/` |
+| Neurust sample tools | Neurust repository: `crates/neurust-tools/` |
+| SQLite schema, queries, conformance suite | Neurust repository: `crates/neurust-store/` |
 
 The core is a separate project. A change that belongs there should be made
 there, with its own tests and its own changelog entry.

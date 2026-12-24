@@ -28,10 +28,10 @@
 //! anything in the turn asked for it.
 
 use neurust::tool::{Tool, ToolContext};
-use neurust_tools::tool::edit::EditTool;
-use neurust_tools::tool::patch::PatchTool;
-use neurust_tools::tool::read::ReadTool;
-use neurust_tools::tool::write::WriteTool;
+use picogent_tools::tool::edit::EditTool;
+use picogent_tools::tool::patch::PatchTool;
+use picogent_tools::tool::read::ReadTool;
+use picogent_tools::tool::write::WriteTool;
 use serde_json::json;
 use std::path::{Path, PathBuf};
 
@@ -449,10 +449,10 @@ async fn a_formatter_that_strips_the_marker_has_it_put_back() {
     let dir = tempfile::tempdir().unwrap();
     let path = marked(dir.path(), "main.go", "package main\n");
 
-    let config = neurust_tools::tool::formatter::Config::Named(
+    let config = picogent_tools::tool::formatter::Config::Named(
         [(
             "gofmt".to_string(),
-            neurust_tools::tool::formatter::Entry {
+            picogent_tools::tool::formatter::Entry {
                 // Rewrites the file through a method that does not carry a BOM.
                 command: Some(if cfg!(windows) {
                     vec![
@@ -499,10 +499,10 @@ async fn a_formatter_that_adds_the_marker_to_an_unmarked_file_has_it_removed() {
     let dir = tempfile::tempdir().unwrap();
     let path = plain(dir.path(), "main.go", "package main\n");
 
-    let config = neurust_tools::tool::formatter::Config::Named(
+    let config = picogent_tools::tool::formatter::Config::Named(
         [(
             "gofmt".to_string(),
-            neurust_tools::tool::formatter::Entry {
+            picogent_tools::tool::formatter::Entry {
                 // Rewrites through a path that prepends a marker.
                 command: Some(if cfg!(windows) {
                     vec![

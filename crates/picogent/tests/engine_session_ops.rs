@@ -165,7 +165,7 @@ fn manager(
             Arc::clone(&storage),
             bus.clone(),
             Arc::new(registry),
-            Arc::new(neurust_tools::builtin()),
+            Arc::new(picogent_tools::builtin()),
             permissions,
             workspace.to_path_buf(),
             workspace.to_path_buf(),

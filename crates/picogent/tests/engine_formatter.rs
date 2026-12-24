@@ -19,9 +19,9 @@
 //! succeeded, which is worse than a file that needs formatting.
 
 use neurust::tool::{Tool, ToolContext};
-use neurust_tools::tool::edit::EditTool;
-use neurust_tools::tool::formatter::{self, Config, Entry};
-use neurust_tools::tool::write::WriteTool;
+use picogent_tools::tool::edit::EditTool;
+use picogent_tools::tool::formatter::{self, Config, Entry};
+use picogent_tools::tool::write::WriteTool;
 use serde_json::json;
 use std::path::Path;
 use std::path::PathBuf;

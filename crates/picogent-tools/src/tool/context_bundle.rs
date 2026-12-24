@@ -1,8 +1,8 @@
 //! Bounded, source-attributed workspace context bundles.
 
 use futures_util::future::BoxFuture;
-use neurust::error::Result;
-use neurust::tool::{Tool, ToolContext, ToolOutput, WorkspacePath, object_schema};
+use neurust_core::error::Result;
+use neurust_core::tool::{Tool, ToolContext, ToolOutput, WorkspacePath, object_schema};
 use serde_json::{Value, json};
 use std::path::PathBuf;
 
@@ -89,9 +89,12 @@ impl Tool for ContextBundleTool {
     ) -> BoxFuture<'a, Result<ToolOutput>> {
         Box::pin(async move {
             validate_input(&input)
-                .map_err(|error| neurust::error::Error::tool("context_bundle", error))?;
+                .map_err(|error| neurust_core::error::Error::tool("context_bundle", error))?;
             let fs = context.workspace_fs.as_ref().ok_or_else(|| {
-                neurust::error::Error::tool("context_bundle", "workspace capability is unavailable")
+                neurust_core::error::Error::tool(
+                    "context_bundle",
+                    "workspace capability is unavailable",
+                )
             })?;
             let paths = input["paths"].as_array().expect("validated paths array");
             let mut text = String::new();
@@ -100,13 +103,13 @@ impl Tool for ContextBundleTool {
             for value in paths {
                 let relative = value.as_str().expect("validated path string");
                 let path = WorkspacePath::new(relative).map_err(|error| {
-                    neurust::error::Error::tool(
+                    neurust_core::error::Error::tool(
                         "context_bundle",
                         format!("invalid path `{relative}`: {error}"),
                     )
                 })?;
                 let bytes = fs.read_file(&path).map_err(|error| {
-                    neurust::error::Error::tool(
+                    neurust_core::error::Error::tool(
                         "context_bundle",
                         format!("cannot read `{relative}`: {error}"),
                     )
@@ -127,8 +130,8 @@ impl Tool for ContextBundleTool {
                 }
             }
             if input.get("include_instructions").and_then(Value::as_bool).unwrap_or(true) {
-                let manifest = crate::project_init::scan_manifest(&context.workspace_root)
-                    .map_err(|error| neurust::error::Error::tool("context_bundle", error))?;
+                let manifest = crate::project_manifest::scan_manifest(&context.workspace_root)
+                    .map_err(|error| neurust_core::error::Error::tool("context_bundle", error))?;
                 let mut instruction_sources = Vec::new();
                 for relative in manifest.instruction_files.iter().take(MAX_FILES) {
                     let remaining = MAX_TOTAL_BYTES.saturating_sub(total);
@@ -136,13 +139,13 @@ impl Tool for ContextBundleTool {
                         break;
                     }
                     let path = WorkspacePath::new(relative).map_err(|error| {
-                        neurust::error::Error::tool(
+                        neurust_core::error::Error::tool(
                             "context_bundle",
                             format!("invalid instruction path `{relative}`: {error}"),
                         )
                     })?;
                     let bytes = fs.read_file(&path).map_err(|error| {
-                        neurust::error::Error::tool(
+                        neurust_core::error::Error::tool(
                             "context_bundle",
                             format!("cannot read instruction `{relative}`: {error}"),
                         )
@@ -198,10 +201,10 @@ impl Tool for ContextBundleTool {
                 total = total.saturating_add(diagnostic_bytes);
             }
             if input.get("include_manifest").and_then(Value::as_bool).unwrap_or(true) {
-                let manifest = crate::project_init::scan_manifest(&context.workspace_root)
-                    .map_err(|error| neurust::error::Error::tool("context_bundle", error))?;
+                let manifest = crate::project_manifest::scan_manifest(&context.workspace_root)
+                    .map_err(|error| neurust_core::error::Error::tool("context_bundle", error))?;
                 let manifest_text = serde_json::to_string_pretty(&manifest).map_err(|error| {
-                    neurust::error::Error::tool(
+                    neurust_core::error::Error::tool(
                         "context_bundle",
                         format!("cannot encode project manifest: {error}"),
                     )

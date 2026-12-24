@@ -60,7 +60,7 @@ async fn harness() -> Harness {
             Catalog::bundled(),
             &neurust::identity::Identity::anonymous(),
         )),
-        Arc::new(neurust_tools::builtin()),
+        Arc::new(picogent_tools::builtin()),
         permissions,
         cwd.clone(),
         cwd.clone(),

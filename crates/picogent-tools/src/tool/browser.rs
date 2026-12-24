@@ -1,7 +1,7 @@
 use futures_util::future::BoxFuture;
-use neurust::error::{Error, Result};
-use neurust::tool::worker::{DefaultResourceLimits, WorkerSpec, WorkspaceAccess};
-use neurust::tool::{
+use neurust_core::error::{Error, Result};
+use neurust_core::tool::worker::{DefaultResourceLimits, WorkerSpec, WorkspaceAccess};
+use neurust_core::tool::{
     EgressPolicyScope, NetworkAccess, Tool, ToolContext, ToolOutput, object_schema,
 };
 use serde_json::{Value, json};
@@ -65,7 +65,7 @@ impl Tool for BrowserTool {
     }
 
     fn permission_resources(&self, _context: &ToolContext, input: &Value) -> Vec<String> {
-        input.get("url").and_then(Value::as_str).map(|url| vec![url.to_owned()]).unwrap_or_default()
+        input.get("url").and_then(Value::as_str).map(str::to_owned).into_iter().collect()
     }
 
     fn execute<'a>(

@@ -590,7 +590,7 @@ async fn an_mcp_tool_rejects_a_legacy_unfenced_transport() {
     );
     assert_eq!(registry.server_count(), 1);
 
-    let tools = neurust_tools::builtin();
+    let tools = picogent_tools::builtin();
     for tool in registry.tools() {
         tools.register(neurust::registry::ToolEdit::add(tool));
     }

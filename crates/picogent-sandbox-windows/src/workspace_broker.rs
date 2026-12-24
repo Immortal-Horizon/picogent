@@ -8,7 +8,7 @@
 use neurust::tool::{
     WorkspaceDirEntry, WorkspaceEntryKind, WorkspaceFs, WorkspaceMetadata, WorkspacePath,
 };
-use neurust_tools::worker_runtime::{WorkerRuntimeHost, WorkspaceFsRequest};
+use picogent_tools::worker_runtime::{WorkerRuntimeHost, WorkspaceFsRequest};
 use serde::{Deserialize, Serialize};
 use std::io::{self, Read, Write};
 use std::sync::{Arc, Mutex};
@@ -195,7 +195,7 @@ impl WorkerRuntimeHost for WindowsWorkerRuntimeHost {
                     "direct AppContainer workspace access does not support external roots".into()
                 );
             }
-            let filesystem = neurust_tools::tool::open_workspace_fs(
+            let filesystem = picogent_tools::tool::open_workspace_fs(
                 &request.workspace_origin,
                 &request.workspace_origin,
                 request.access,
@@ -600,7 +600,7 @@ mod tests {
         let workspace = tempfile::tempdir().expect("workspace directory");
         std::fs::write(workspace.path().join("visible.txt"), b"visible")
             .expect("write workspace file");
-        let filesystem = neurust_tools::tool::open_read_only_workspace_fs(workspace.path())
+        let filesystem = picogent_tools::tool::open_read_only_workspace_fs(workspace.path())
             .expect("open read-only workspace capability");
         let (server_request, client_request) =
             crate::windows_worker::create_worker_pipe().expect("create worker request pipe");
@@ -638,7 +638,7 @@ mod tests {
         std::fs::write(workspace.path().join("other.txt"), b"unchanged")
             .expect("write second file");
         let origin = workspace.path().canonicalize().expect("canonical workspace");
-        let filesystem = neurust_tools::tool::open_workspace_fs(
+        let filesystem = picogent_tools::tool::open_workspace_fs(
             &origin,
             &origin,
             neurust::tool::worker::WorkspaceAccess::TargetWrite,

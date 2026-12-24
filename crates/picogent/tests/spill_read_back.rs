@@ -4,8 +4,8 @@
 //! test needs both, and the crate that has both is the product.
 
 use neurust::tool::Tool;
-use neurust_tools::tool::read::ReadTool;
-use neurust_tools::tool::write::WriteTool;
+use picogent_tools::tool::read::ReadTool;
+use picogent_tools::tool::write::WriteTool;
 
 #[tokio::test]
 async fn the_model_can_read_back_what_it_was_told_it_saved() {
