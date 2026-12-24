@@ -46,10 +46,9 @@ impl SystemDaemonConfig {
         if metadata.len() > 16 * 1024 {
             return Err("system daemon config exceeds the 16 KiB limit".to_owned());
         }
-        let contents =
-            crate::config_model::read_text_bounded(&path, 16 * 1024).map_err(|error| {
-                format!("cannot read system daemon config {}: {error}", path.display())
-            })?;
+        let contents = picogent_config::config_model::read_text_bounded(&path, 16 * 1024).map_err(
+            |error| format!("cannot read system daemon config {}: {error}", path.display()),
+        )?;
         Self::parse(&contents)
     }
 }

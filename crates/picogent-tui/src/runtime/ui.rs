@@ -1,10 +1,11 @@
+use crate::settings::Settings;
 use neurust::command::Command;
 use neurust::config::Config;
 use neurust::session::{discover_commands, discover_skills};
 use neurust::skill::Skill;
-use picogent_client::{DaemonEndpointPolicy, IpcClient, WorkspaceClient};
-use picogent_engine::config_model::ConfigWalk;
-use picogent_engine::settings::Settings;
+use picogent_app_client::WorkspaceClient;
+use picogent_client::{DaemonEndpointPolicy, IpcClient};
+use picogent_config::config_model::ConfigWalk;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -46,7 +47,7 @@ impl UiRuntime {
         cwd: PathBuf,
         endpoint_policy: DaemonEndpointPolicy,
     ) -> Result<Self, String> {
-        let client = WorkspaceClient::new(cwd.clone()).with_endpoint_policy(endpoint_policy);
+        let client = WorkspaceClient::new_with_policy(cwd.clone(), endpoint_policy);
         Self::with_client(cwd, client).await
     }
 
@@ -59,9 +60,9 @@ impl UiRuntime {
     }
 
     async fn with_client(cwd: PathBuf, client: WorkspaceClient) -> Result<Self, String> {
-        let identity = Arc::new(picogent_engine::identity::identity());
+        let identity = Arc::new(picogent_config::identity::identity());
         let snapshot = client.config_snapshot().await?;
-        let snapshot: picogent_engine::config_model::ConfigSnapshot =
+        let snapshot: picogent_config::config_model::ConfigSnapshot =
             serde_json::from_value(snapshot).map_err(|error| {
                 format!("daemon returned an invalid workspace config snapshot: {error}")
             })?;
@@ -144,7 +145,7 @@ impl UiRuntime {
     /// Returns an error if the daemon snapshot or local metadata cannot be read.
     pub async fn refresh(&self) -> Result<Settings, String> {
         let snapshot = self.client.config_snapshot().await?;
-        let snapshot: picogent_engine::config_model::ConfigSnapshot =
+        let snapshot: picogent_config::config_model::ConfigSnapshot =
             serde_json::from_value(snapshot).map_err(|error| {
                 format!("daemon returned an invalid workspace config snapshot: {error}")
             })?;

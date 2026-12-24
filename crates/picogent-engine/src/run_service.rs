@@ -18,8 +18,12 @@ pub struct RunService<'a> {
 
 pub enum SessionSelection<'a> {
     Existing(&'a str),
+    /// Replays a durable submission without changing session settings.
+    Retry(&'a str),
     ContinueLast,
-    Create { id: Option<&'a str> },
+    Create {
+        id: Option<&'a str>,
+    },
 }
 
 pub struct SessionRequest<'a> {
@@ -43,6 +47,17 @@ pub struct DurableTerminal {
     pub data: serde_json::Value,
 }
 
+/// One step in observing an admitted run. Live events are notifications;
+/// terminal state recovered from the event log is marked separately so
+/// callers can distinguish replay from responsive delivery.
+pub enum ExecutionObservation {
+    Live(neurust::bus::Event),
+    DurableTerminal(DurableTerminal),
+    Gap { skipped: u64 },
+    Pending,
+    Closed,
+}
+
 pub struct StartRequest<'a> {
     pub text: &'a str,
     pub session: Option<&'a str>,
@@ -64,6 +79,11 @@ pub struct StartedExecution {
     pub replay_cursor: i64,
 }
 
+struct SubmissionOwner {
+    session_id: String,
+    admitted: bool,
+}
+
 impl<'a> RunService<'a> {
     pub fn new(runtime: &'a Runtime) -> Self {
         Self { runtime }
@@ -73,6 +93,51 @@ impl<'a> RunService<'a> {
         self.runtime.bus.subscribe()
     }
 
+    /// Expands a slash command under the same durable submission lock used by
+    /// prompt admission. Session policy is prepared only for a new submission;
+    /// retries cannot mutate a session before the stored expansion is checked.
+    pub(crate) async fn expand_command_preflight(
+        &self,
+        session_id: &str,
+        submission_id: &str,
+        text: &str,
+        mode: Mode,
+    ) -> Result<Option<neurust::command::Expansion>, String> {
+        if submission_id.is_empty() || submission_id.len() > 128 {
+            return Err("command expansion requires a valid submission ID".to_owned());
+        }
+        let _submission_guard = submission_lock(self.runtime, submission_id)?.lock_owned().await;
+        if let Some(owner) = existing_submission_owner(self.runtime, submission_id)? {
+            if owner.session_id != session_id {
+                return Err(format!(
+                    "submission ID `{submission_id}` is already bound to session `{}`",
+                    owner.session_id
+                ));
+            }
+        } else {
+            let allowlist = self
+                .runtime
+                .store
+                .session_egress_allowlist(session_id)
+                .map_err(|error| error.to_string())?;
+            self.runtime
+                .manager
+                .set_session_egress_allowlist(session_id, allowlist)
+                .await
+                .map_err(|error| error.to_string())?;
+            let commands = self.runtime.commands();
+            if command_has_shell(text, &commands) {
+                self.runtime
+                    .manager
+                    .set_mode(session_id, mode)
+                    .await
+                    .map_err(|error| error.to_string())?;
+            }
+        }
+        let commands = self.runtime.commands();
+        expand_command_once_locked(self.runtime, session_id, submission_id, text, &commands).await
+    }
+
     /// Resolves a session, runs preflight once, and durably admits a prompt.
     /// Presentation and event rendering belong to the caller.
     pub async fn start(&self, request: StartRequest<'_>) -> Result<StartedExecution, String> {
@@ -80,8 +145,24 @@ impl<'a> RunService<'a> {
             return Err("nothing to do: pass a prompt, or --session <id>".to_owned());
         }
 
+        let submission_id =
+            request.submission_id.map(str::to_owned).unwrap_or_else(neurust::id::inbox);
+        let _submission_guard = submission_lock(self.runtime, &submission_id)?.lock_owned().await;
+        let existing_owner = existing_submission_owner(self.runtime, &submission_id)?;
+        if let Some(owner) = &existing_owner
+            && (request.session.is_some_and(|requested| requested != owner.session_id)
+                || request.new_session_id.is_some_and(|requested| requested != owner.session_id))
+        {
+            return Err(format!(
+                "submission ID `{submission_id}` is already bound to session `{}`",
+                owner.session_id
+            ));
+        }
+
         let events = self.subscribe();
-        let selection = if let Some(id) = request.session {
+        let selection = if let Some(owner) = &existing_owner {
+            SessionSelection::Retry(&owner.session_id)
+        } else if let Some(id) = request.session {
             SessionSelection::Existing(id)
         } else if request.continue_last {
             SessionSelection::ContinueLast
@@ -116,15 +197,20 @@ impl<'a> RunService<'a> {
             });
         }
 
-        let submission_id =
-            request.submission_id.map(str::to_owned).unwrap_or_else(neurust::id::inbox);
         let commands = self.runtime.commands();
-        let expansion =
-            expand_command_once(self.runtime, &session.id, &submission_id, request.text, &commands)
-                .await?;
+        let expansion = expand_command_once_locked(
+            self.runtime,
+            &session.id,
+            &submission_id,
+            request.text,
+            &commands,
+        )
+        .await?;
         let text =
             expansion.as_ref().map_or_else(|| request.text.to_owned(), |item| item.text.clone());
-        if let Some(expansion) = &expansion {
+        if let Some(expansion) = &expansion
+            && !existing_owner.as_ref().is_some_and(|owner| owner.admitted)
+        {
             if let Some(agent) = &expansion.agent {
                 self.runtime.manager.switch_agent(&session.id, agent).await.map_err(|error| {
                     format!("/{} wants agent `{agent}`: {error}", expansion.command)
@@ -147,7 +233,7 @@ impl<'a> RunService<'a> {
         // Install the mode atomically with this prompt so each admitted turn
         // keeps the policy selected by its own caller.
         let admitted = self
-            .admit_with_receiver(&session.id, input, Some(request.permission_mode), events)
+            .admit_with_receiver_locked(&session.id, input, Some(request.permission_mode), events)
             .await?;
         Ok(StartedExecution {
             session: admitted.session,
@@ -169,6 +255,9 @@ impl<'a> RunService<'a> {
         let (selected, create_id, apply_run_choices) = match request.selection {
             SessionSelection::Existing(id) => {
                 (Some(manager.get(id).await.map_err(|error| error.to_string())?), None, true)
+            }
+            SessionSelection::Retry(id) => {
+                (Some(manager.get(id).await.map_err(|error| error.to_string())?), None, false)
             }
             SessionSelection::ContinueLast => (
                 manager.list(1).await.map_err(|error| error.to_string())?.into_iter().next(),
@@ -250,20 +339,32 @@ impl<'a> RunService<'a> {
         mode: Option<Mode>,
         events: tokio::sync::broadcast::Receiver<Event>,
     ) -> Result<RunAdmission, String> {
+        let _submission_guard = if let Some(id) = input.id.as_deref() {
+            Some(submission_lock(self.runtime, id)?.lock_owned().await)
+        } else {
+            None
+        };
+        self.admit_with_receiver_locked(session_id, input, mode, events).await
+    }
+
+    async fn admit_with_receiver_locked(
+        &self,
+        session_id: &str,
+        input: PromptInput,
+        mode: Option<Mode>,
+        events: tokio::sync::broadcast::Receiver<Event>,
+    ) -> Result<RunAdmission, String> {
         let delivery = input.delivery;
         let submission_id = input.id.clone();
         let requested_identity =
             submission_id.as_ref().map(|_| prompt_identity(&input)).transpose()?;
         let manager = &self.runtime.manager;
         let replay_cursor = manager.replay_cursor(session_id).map_err(|error| error.to_string())?;
-        let already_admitted = match submission_id.as_deref() {
-            Some(id) => self
-                .runtime
-                .store
-                .inbox_item(id, session_id)
-                .map_err(|error| error.to_string())?
-                .is_some(),
-            None => false,
+        let already_admitted = match (submission_id.as_deref(), requested_identity.as_ref()) {
+            (Some(id), Some(identity)) => {
+                existing_submission(&self.runtime.store, session_id, id, identity)?
+            }
+            _ => false,
         };
         if let Some(mode) = mode {
             match delivery {
@@ -377,6 +478,49 @@ impl<'a> RunService<'a> {
         *cursor = (*cursor).max(page.cursor);
         Ok(None)
     }
+
+    /// Waits briefly for a live event and reconciles the durable log when the
+    /// subscriber is idle, lagged, or closed. A broadcast channel is only a
+    /// notification path; durable events remain authoritative for completion.
+    pub async fn observe_next(
+        &self,
+        session_id: &str,
+        events: &mut tokio::sync::broadcast::Receiver<Event>,
+        cursor: &mut i64,
+    ) -> Result<ExecutionObservation, String> {
+        const RECONCILE_INTERVAL: std::time::Duration = std::time::Duration::from_millis(250);
+
+        match tokio::time::timeout(RECONCILE_INTERVAL, events.recv()).await {
+            Err(_) => Ok(match self.poll_terminal(session_id, cursor)? {
+                Some(terminal) => ExecutionObservation::DurableTerminal(terminal),
+                None => ExecutionObservation::Pending,
+            }),
+            Ok(Ok(event)) => {
+                if event.session_id.as_deref() != Some(session_id) {
+                    return Ok(match self.poll_terminal(session_id, cursor)? {
+                        Some(terminal) => ExecutionObservation::DurableTerminal(terminal),
+                        None => ExecutionObservation::Pending,
+                    });
+                }
+                if let Some(seq) = event.seq {
+                    *cursor = (*cursor).max(seq);
+                }
+                Ok(ExecutionObservation::Live(event))
+            }
+            Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped))) => {
+                match self.poll_terminal(session_id, cursor)? {
+                    Some(terminal) => Ok(ExecutionObservation::DurableTerminal(terminal)),
+                    None => Ok(ExecutionObservation::Gap { skipped }),
+                }
+            }
+            Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) => {
+                match self.poll_terminal(session_id, cursor)? {
+                    Some(terminal) => Ok(ExecutionObservation::DurableTerminal(terminal)),
+                    None => Ok(ExecutionObservation::Closed),
+                }
+            }
+        }
+    }
 }
 
 fn prompt_identity(input: &PromptInput) -> Result<serde_json::Value, String> {
@@ -393,34 +537,167 @@ fn prompt_identity(input: &PromptInput) -> Result<serde_json::Value, String> {
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 enum PreflightRecord {
-    Started { input_sha256: String },
-    Completed { input_sha256: String, expansion: neurust::command::Expansion },
+    Started { session_id: String, input_sha256: String },
+    Completed { session_id: String, input_sha256: String, expansion: neurust::command::Expansion },
 }
 
 impl PreflightRecord {
-    fn resolve(self, input_sha256: &str) -> Result<neurust::command::Expansion, String> {
+    fn session_id(&self) -> &str {
         match self {
-            Self::Completed { input_sha256: recorded, expansion } if recorded == input_sha256 => {
-                Ok(expansion)
+            Self::Started { session_id, .. } | Self::Completed { session_id, .. } => session_id,
+        }
+    }
+
+    fn resolve(
+        self,
+        session_id: &str,
+        input_sha256: &str,
+    ) -> Result<neurust::command::Expansion, String> {
+        match self {
+            Self::Completed {
+                session_id: recorded_session,
+                input_sha256: recorded_input,
+                expansion,
+            } if recorded_session == session_id && recorded_input == input_sha256 => Ok(expansion),
+            Self::Started { session_id: recorded_session, input_sha256: recorded_input }
+                if recorded_session == session_id && recorded_input == input_sha256 =>
+            {
+                Err("command shell preflight outcome is uncertain; it was not repeated. Inspect its effects, then resubmit with a new submission ID".to_owned())
             }
-            Self::Started { input_sha256: recorded } if recorded == input_sha256 => Err(
-                "command shell preflight outcome is uncertain; it was not repeated. Inspect its effects, then resubmit with a new submission ID".to_owned(),
-            ),
+            Self::Completed { session_id: recorded_session, .. }
+            | Self::Started { session_id: recorded_session, .. }
+                if recorded_session != session_id =>
+            {
+                Err(format!(
+                    "command submission ID is already bound to session `{recorded_session}`"
+                ))
+            }
             _ => Err("command submission ID was already used for different command input".to_owned()),
         }
     }
 }
 
-static PREFLIGHT_LOCKS: OnceLock<std::sync::Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>> =
+pub(crate) fn command_preflight_key(runtime: &Runtime, submission_id: &str) -> String {
+    use sha2::Digest as _;
+    let identity = format!("{}\0{submission_id}", runtime.identity.paths().database.display());
+    let digest = sha2::Sha256::digest(identity.as_bytes());
+    format!(
+        "picogent.command_preflight.v2:{}",
+        digest.iter().map(|byte| format!("{byte:02x}")).collect::<String>()
+    )
+}
+
+fn existing_submission_owner(
+    runtime: &Runtime,
+    submission_id: &str,
+) -> Result<Option<SubmissionOwner>, String> {
+    if let Some(owner) =
+        runtime.store.inbox_session_for_id(submission_id).map_err(|error| error.to_string())?
+    {
+        let item = runtime
+            .store
+            .inbox_item(submission_id, &owner)
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| format!("submission `{submission_id}` disappeared during lookup"))?;
+        if item.kind != "prompt" {
+            return Err(format!(
+                "submission ID `{submission_id}` is already used by another session or operation"
+            ));
+        }
+        return Ok(Some(SubmissionOwner { session_id: owner, admitted: true }));
+    }
+
+    runtime
+        .store
+        .kv_get(&command_preflight_key(runtime, submission_id))
+        .map_err(|error| error.to_string())?
+        .map(|value| {
+            serde_json::from_value::<PreflightRecord>(value)
+                .map(|record| SubmissionOwner {
+                    session_id: record.session_id().to_owned(),
+                    admitted: false,
+                })
+                .map_err(|error| format!("cannot decode durable command preflight state: {error}"))
+        })
+        .transpose()
+}
+
+static SUBMISSION_LOCKS: OnceLock<std::sync::Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>> =
     OnceLock::new();
 
-pub(crate) async fn expand_command_once(
+fn submission_lock(
+    runtime: &Runtime,
+    submission_id: &str,
+) -> Result<Arc<tokio::sync::Mutex<()>>, String> {
+    let key = format!("{}\0{submission_id}", runtime.identity.paths().database.display());
+    let locks = SUBMISSION_LOCKS.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    let mut locks = locks.lock().map_err(|_| "submission lock poisoned".to_owned())?;
+    locks.retain(|_, lock| lock.strong_count() > 0);
+    if let Some(lock) = locks.get(&key).and_then(Weak::upgrade) {
+        Ok(lock)
+    } else {
+        let lock = Arc::new(tokio::sync::Mutex::new(()));
+        locks.insert(key, Arc::downgrade(&lock));
+        Ok(lock)
+    }
+}
+
+fn existing_submission(
+    store: &neurust_store::Store,
+    session_id: &str,
+    submission_id: &str,
+    requested_identity: &serde_json::Value,
+) -> Result<bool, String> {
+    let Some(owner) =
+        store.inbox_session_for_id(submission_id).map_err(|error| error.to_string())?
+    else {
+        return Ok(false);
+    };
+    if owner != session_id {
+        return Err(format!(
+            "submission ID `{submission_id}` is already used by another session or operation"
+        ));
+    }
+    let item = store
+        .inbox_item(submission_id, session_id)
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| format!("submission ID `{submission_id}` disappeared during validation"))?;
+    if item.kind != "prompt" {
+        return Err(format!(
+            "submission ID `{submission_id}` is already used by another session or operation"
+        ));
+    }
+    let admitted_input: PromptInput = serde_json::from_str(&item.payload)
+        .map_err(|error| format!("cannot inspect durable submission `{submission_id}`: {error}"))?;
+    if prompt_identity(&admitted_input)? != *requested_identity {
+        return Err(format!(
+            "submission ID `{submission_id}` was already used for different prompt input"
+        ));
+    }
+    Ok(true)
+}
+
+async fn expand_command_once_locked(
     runtime: &Runtime,
     session_id: &str,
     submission_id: &str,
     text: &str,
     commands: &[neurust::command::Command],
 ) -> Result<Option<neurust::command::Expansion>, String> {
+    if submission_id.is_empty() || submission_id.len() > 128 {
+        return Err("command expansion requires a valid submission ID".to_owned());
+    }
+    let input_sha256 = {
+        use sha2::Digest as _;
+        let digest = sha2::Sha256::digest(text.as_bytes());
+        digest.iter().map(|byte| format!("{byte:02x}")).collect::<String>()
+    };
+    let storage_key = command_preflight_key(runtime, submission_id);
+    if let Some(value) = runtime.store.kv_get(&storage_key).map_err(|error| error.to_string())? {
+        let record: PreflightRecord = serde_json::from_value(value)
+            .map_err(|error| format!("cannot decode durable command preflight state: {error}"))?;
+        return record.resolve(session_id, &input_sha256).map(Some);
+    }
     let Some(plan) = neurust::command::plan(text, commands) else {
         return Ok(None);
     };
@@ -439,41 +716,21 @@ pub(crate) async fn expand_command_once(
             .ok_or_else(|| "command expansion did not receive every shell result".to_owned());
     }
 
-    let lock_key = format!("{}\0{session_id}\0{submission_id}", runtime.project);
-    let lock = {
-        let locks = PREFLIGHT_LOCKS.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
-        let mut locks = locks.lock().map_err(|_| "command preflight lock poisoned".to_owned())?;
-        locks.retain(|_, lock| lock.strong_count() > 0);
-        if let Some(lock) = locks.get(&lock_key).and_then(Weak::upgrade) {
-            lock
-        } else {
-            let lock = Arc::new(tokio::sync::Mutex::new(()));
-            locks.insert(lock_key.clone(), Arc::downgrade(&lock));
-            lock
-        }
-    };
-    let _guard = lock.lock().await;
-    let input_sha256 = {
-        use sha2::Digest as _;
-        let digest = sha2::Sha256::digest(text.as_bytes());
-        digest.iter().map(|byte| format!("{byte:02x}")).collect::<String>()
-    };
-    let storage_key = {
-        use sha2::Digest as _;
-        let digest = sha2::Sha256::digest(lock_key.as_bytes());
-        format!(
-            "picogent.command_preflight.v1:{}",
-            digest.iter().map(|byte| format!("{byte:02x}")).collect::<String>()
-        )
-    };
-
-    if let Some(value) = runtime.store.kv_get(&storage_key).map_err(|error| error.to_string())? {
-        let record: PreflightRecord = serde_json::from_value(value)
-            .map_err(|error| format!("cannot decode durable command preflight state: {error}"))?;
-        return record.resolve(&input_sha256).map(Some);
+    if runtime
+        .store
+        .inbox_session_for_id(submission_id)
+        .map_err(|error| error.to_string())?
+        .is_some()
+    {
+        return Err(format!(
+            "command submission ID `{submission_id}` is already admitted and has no matching preflight record"
+        ));
     }
 
-    let started = PreflightRecord::Started { input_sha256: input_sha256.clone() };
+    let started = PreflightRecord::Started {
+        session_id: session_id.to_owned(),
+        input_sha256: input_sha256.clone(),
+    };
     runtime
         .store
         .kv_set(&storage_key, &serde_json::to_value(started).map_err(|error| error.to_string())?)
@@ -491,7 +748,11 @@ pub(crate) async fn expand_command_once(
     let expansion = plan
         .finish(&outputs)
         .ok_or_else(|| "command expansion did not receive every shell result".to_owned())?;
-    let completed = PreflightRecord::Completed { input_sha256, expansion: expansion.clone() };
+    let completed = PreflightRecord::Completed {
+        session_id: session_id.to_owned(),
+        input_sha256,
+        expansion: expansion.clone(),
+    };
     runtime
         .store
         .kv_set(&storage_key, &serde_json::to_value(completed).map_err(|error| error.to_string())?)
@@ -501,6 +762,14 @@ pub(crate) async fn expand_command_once(
             )
         })?;
     Ok(Some(expansion))
+}
+
+fn command_has_shell(text: &str, commands: &[neurust::command::Command]) -> bool {
+    neurust::command::plan(text, commands).is_some_and(|plan| {
+        plan.segments
+            .iter()
+            .any(|segment| matches!(segment, neurust::command::CommandSegment::Shell(_)))
+    })
 }
 
 fn is_terminal(kind: &str) -> bool {
@@ -530,16 +799,20 @@ mod preflight_tests {
     #[test]
     fn completed_shell_preflight_is_reused_for_the_same_input() {
         let record = PreflightRecord::Completed {
+            session_id: "ses_1".to_owned(),
             input_sha256: "same-input".to_string(),
             expansion: expansion(),
         };
-        assert_eq!(record.resolve("same-input").unwrap(), expansion());
+        assert_eq!(record.resolve("ses_1", "same-input").unwrap(), expansion());
     }
 
     #[test]
     fn uncertain_shell_preflight_is_not_repeated() {
-        let record = PreflightRecord::Started { input_sha256: "same-input".to_string() };
-        let error = record.resolve("same-input").unwrap_err();
+        let record = PreflightRecord::Started {
+            session_id: "ses_1".to_owned(),
+            input_sha256: "same-input".to_string(),
+        };
+        let error = record.resolve("ses_1", "same-input").unwrap_err();
         assert!(error.contains("outcome is uncertain"));
         assert!(error.contains("new submission ID"));
     }
@@ -547,10 +820,31 @@ mod preflight_tests {
     #[test]
     fn submission_id_cannot_be_reused_for_different_input() {
         let record = PreflightRecord::Completed {
+            session_id: "ses_1".to_owned(),
             input_sha256: "original-input".to_string(),
             expansion: expansion(),
         };
-        assert!(record.resolve("different-input").unwrap_err().contains("different command input"));
+        assert!(
+            record
+                .resolve("ses_1", "different-input")
+                .unwrap_err()
+                .contains("different command input")
+        );
+    }
+
+    #[test]
+    fn submission_id_cannot_repeat_preflight_in_another_session() {
+        let record = PreflightRecord::Completed {
+            session_id: "ses_original".to_owned(),
+            input_sha256: "same-input".to_owned(),
+            expansion: expansion(),
+        };
+        assert!(
+            record
+                .resolve("ses_other", "same-input")
+                .unwrap_err()
+                .contains("already bound to session `ses_original`")
+        );
     }
 
     #[test]

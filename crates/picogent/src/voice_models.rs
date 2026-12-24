@@ -390,7 +390,7 @@ pub async fn install(
         println!("--yes supplied; proceeding with the license notices shown above.");
     }
 
-    let directory = crate::paths::data_dir().join("models").join("voice");
+    let directory = picogent_config::paths::data_dir().join("models").join("voice");
     tokio::fs::create_dir_all(&directory)
         .await
         .map_err(|error| format!("cannot create {}: {error}", directory.display()))?;

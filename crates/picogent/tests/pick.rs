@@ -8,8 +8,8 @@ mod support {
     include!("support/mod.rs");
 }
 
-use picogent::tui::state::{App, MessageAction, ModeKind, Row};
-use picogent::tui::ui::preview;
+use picogent_tui::tui::state::{App, MessageAction, ModeKind, Row};
+use picogent_tui::tui::ui::preview;
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use serde_json::json;
@@ -22,13 +22,9 @@ use serde_json::json;
 fn seeded_with(harness: &support::Harness, app: &mut App, prior_revert: bool) {
     let session = harness
         .tokio
-        .block_on(picogent::daemon::create_session(
-            &harness.runtime.cwd,
-            "terminal",
-            picogent::daemon::CreateSessionRequest::default(),
-        ))
+        .block_on(harness.runtime.workspace_client().create_session(Default::default()))
         .expect("create test session through daemon");
-    let session_id = session.id;
+    let session_id = session.id().to_owned();
     let store = &harness.engine.store;
 
     if prior_revert {
@@ -102,7 +98,7 @@ fn seeded_message(app: &App, index: usize) -> String {
 
 fn render(app: &mut App, width: u16, height: u16) -> String {
     let mut terminal = Terminal::new(TestBackend::new(width, height)).expect("terminal");
-    terminal.draw(|frame| picogent::tui::ui::draw(frame, app)).expect("draw");
+    terminal.draw(|frame| picogent_tui::tui::ui::draw(frame, app)).expect("draw");
     let buffer = terminal.backend().buffer().clone();
     let area = *buffer.area();
     (0..area.height)
@@ -384,10 +380,10 @@ fn render_with(
     app: &mut App,
     width: u16,
     height: u16,
-    runtime: Option<&picogent::runtime::UiRuntime>,
+    runtime: Option<&picogent_tui::runtime::UiRuntime>,
 ) -> String {
     let mut terminal = Terminal::new(TestBackend::new(width, height)).expect("terminal");
-    terminal.draw(|frame| picogent::tui::ui::draw_with(frame, app, runtime)).expect("draw");
+    terminal.draw(|frame| picogent_tui::tui::ui::draw_with(frame, app, runtime)).expect("draw");
     let buffer = terminal.backend().buffer().clone();
     let area = *buffer.area();
     (0..area.height)
@@ -451,7 +447,7 @@ fn a_permanent_revert_asks_first() {
     let confirm = app.confirm().expect("a permanent revert must ask");
     assert_eq!(
         confirm.kind,
-        picogent::tui::state::ConfirmKind::RevertFrom {
+        picogent_tui::tui::state::ConfirmKind::RevertFrom {
             session: app.session_id.clone().unwrap(),
             message: target.0
         }
@@ -582,7 +578,7 @@ fn answering_with_nothing_open_is_harmless() {
 
 #[test]
 fn counts_are_read_as_words() {
-    use picogent::tui::state::plural;
+    use picogent_tui::tui::state::plural;
     assert_eq!(plural(0, "message"), "0 messages");
     assert_eq!(plural(1, "message"), "1 message");
     assert_eq!(plural(4, "part"), "4 parts");

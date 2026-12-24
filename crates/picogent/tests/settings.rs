@@ -14,8 +14,8 @@ mod support {
     include!("support/mod.rs");
 }
 
-use picogent::settings::Sidebar;
-use picogent::tui::state::{ModeKind, Row, Theme};
+use picogent_tui::settings::Sidebar;
+use picogent_tui::tui::state::{ModeKind, Row, Theme};
 use serde_json::json;
 use support::harness_with_config;
 
@@ -241,10 +241,10 @@ fn an_edit_rows_change_is_available_to_the_diff_view() {
         })),
     );
 
-    let row = app.rows.iter().find(|row| matches!(row, picogent::tui::state::Row::Tool { .. }));
+    let row = app.rows.iter().find(|row| matches!(row, picogent_tui::tui::state::Row::Tool { .. }));
     let row = row.expect("a tool row");
     match row {
-        picogent::tui::state::Row::Tool { diff, diff_path, .. } => {
+        picogent_tui::tui::state::Row::Tool { diff, diff_path, .. } => {
             let body = diff.as_ref().expect("the diff must be rendered");
             assert!(body.contains("-") && body.contains("+"), "no +/- markers: {body}");
             assert!(body.contains("old"), "the removed line is missing: {body}");
@@ -351,7 +351,7 @@ fn resizing_the_terminal_rerenders_the_open_diff() {
 
     // `auto` is unified below 100 columns and split at or above it, so the two
     // renders differ in shape rather than only in width.
-    let redrew = picogent::tui::loop_::handle_event(
+    let redrew = picogent_tui::tui::loop_::handle_event(
         &mut app,
         &harness.runtime,
         harness.tokio.handle(),
@@ -359,7 +359,7 @@ fn resizing_the_terminal_rerenders_the_open_diff() {
     );
     assert!(redrew, "a resize changes the layout, so it must ask for a redraw");
     let narrow = app.diff().expect("still open").body.clone();
-    let redrew = picogent::tui::loop_::handle_event(
+    let redrew = picogent_tui::tui::loop_::handle_event(
         &mut app,
         &harness.runtime,
         harness.tokio.handle(),
@@ -389,7 +389,7 @@ fn resizing_with_no_diff_open_is_harmless() {
     let mut app = harness.app();
     app.rows.push(Row::Notice { text: "hello".into() });
     for width in [40, 200] {
-        let redrew = picogent::tui::loop_::handle_event(
+        let redrew = picogent_tui::tui::loop_::handle_event(
             &mut app,
             &harness.runtime,
             harness.tokio.handle(),

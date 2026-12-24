@@ -235,7 +235,7 @@ fn the_declared_version_is_a_plain_semver_triple() {
 #[test]
 fn the_user_agent_carries_the_declared_version() {
     let expected = format!("picogent/{}", declared_version());
-    assert_eq!(picogent::identity::identity().user_agent(), expected);
+    assert_eq!(picogent_config::identity::identity().user_agent(), expected);
 }
 
 /// The core is not built here.
@@ -501,12 +501,12 @@ fn the_checked_in_config_schema_matches_the_frozen_key_manifest() {
     for (name, value) in [
         (
             "system_security_policy",
-            serde_json::to_value(picogent::security_policy::SystemSecurityPolicy::default())
+            serde_json::to_value(picogent_config::security_policy::SystemSecurityPolicy::default())
                 .unwrap(),
         ),
         (
             "egress_ceiling",
-            serde_json::to_value(picogent::security_policy::EgressCeiling {
+            serde_json::to_value(picogent_config::security_policy::EgressCeiling {
                 host: "example.test".to_owned(),
                 ports: vec![443],
             })

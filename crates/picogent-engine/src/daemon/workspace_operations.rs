@@ -1,6 +1,6 @@
 //! Workspace-scoped model, agent, MCP, LSP, and prompt-layer RPC operations.
 
-use super::UserHost;
+use super::user_host::UserHost;
 use picogent_protocol::AgentSummary;
 pub(super) async fn workspace_catalog_refresh_in_daemon(
     state: &UserHost,
@@ -79,7 +79,7 @@ pub(super) async fn workspace_chatgpt_models_in_daemon(
         return Err("ChatGPT Plan authentication is not enabled for this workspace".into());
     }
     let config_dir = runtime.identity.paths().config_dir.clone();
-    let backend = crate::credential_store::backend(&config_dir)?;
+    let backend = picogent_config::credential_store::backend(&config_dir)?;
     let models = crate::chatgpt_oauth::list_models(&config_dir, backend).await?;
     serde_json::to_value(models).map_err(|error| error.to_string())
 }
@@ -341,8 +341,8 @@ pub(super) async fn workspace_prompt_layers_in_daemon(
         .lock()
         .map_err(|_| "workspace config is unavailable".to_string())?
         .clone();
-    let effective = crate::prompt_layers::from_config(&config.structured)?;
-    Ok(crate::prompt_layers::layered_view(&config, &effective))
+    let effective = picogent_config::prompt_layers::from_config(&config.structured)?;
+    Ok(picogent_config::prompt_layers::layered_view(&config, &effective))
 }
 
 pub(super) fn mcp_server_tool_status(

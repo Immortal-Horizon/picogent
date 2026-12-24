@@ -45,7 +45,7 @@ const MAX_CONFIG_ASSET_BYTES: usize = 64 * 1024;
 const MAX_CONFIG_ASSETS_BYTES: usize = 512 * 1024;
 const MAX_CONFIG_SOURCE_BYTES: usize = neurust::config::MAX_CONFIG_DOCUMENT_BYTES as usize;
 
-pub(crate) fn read_text_bounded(path: &Path, max_bytes: usize) -> std::io::Result<String> {
+pub fn read_text_bounded(path: &Path, max_bytes: usize) -> std::io::Result<String> {
     use std::io::Read;
 
     let file = fs::File::open(path)?;
@@ -295,7 +295,7 @@ pub fn mcp_tool_egress_update(
             return Err("MCP egress grants require 1–64 destinations".into());
         }
         for destination in destinations {
-            crate::egress_broker::validate_destination(destination)?;
+            crate::network::validate_destination(destination)?;
             if !valid_mcp_egress_host(&destination.host) {
                 return Err(format!("invalid MCP egress host {:?}", destination.host));
             }
@@ -364,7 +364,7 @@ pub fn parse_mcp_destination(value: &str) -> Result<neurust::tool::NetworkDestin
         host,
         port: port.parse().map_err(|_| "MCP destination port is invalid".to_string())?,
     };
-    crate::egress_broker::validate_destination(&destination)?;
+    crate::network::validate_destination(&destination)?;
     if !valid_mcp_egress_host(&destination.host) {
         return Err(format!("invalid MCP egress host {:?}", destination.host));
     }
@@ -457,7 +457,7 @@ impl ConfigWalk {
     /// Refuses ChatGPT Plan credentials in a centrally managed multi-user
     /// daemon. That daemon is not a runtime controlled by the individual
     /// account whose credentials and requests it would handle.
-    pub(crate) fn validate_daemon_provider_auth(&self, system_daemon: bool) -> Result<(), String> {
+    pub fn validate_daemon_provider_auth(&self, system_daemon: bool) -> Result<(), String> {
         if system_daemon && self.uses_chatgpt_plan_auth("openai") {
             return Err(
                 "ChatGPT Plan sign-in and requests are disabled in multi-user system-daemon mode; use a per-user daemon".to_owned(),
@@ -2203,9 +2203,9 @@ fn is_secret_header(name: &str) -> bool {
         .any(|marker| name.contains(marker))
 }
 
-pub(crate) const MAX_CONFIG_SNAPSHOT_BYTES: usize = 1024 * 1024;
+pub const MAX_CONFIG_SNAPSHOT_BYTES: usize = 1024 * 1024;
 
-pub(crate) fn checked_config_snapshot(snapshot: ConfigSnapshot) -> Result<ConfigSnapshot, String> {
+pub fn checked_config_snapshot(snapshot: ConfigSnapshot) -> Result<ConfigSnapshot, String> {
     let assets = validate_config_assets(&snapshot.assets)?;
     let snapshot = ConfigSnapshot { assets, ..snapshot };
     let size = serde_json::to_vec(&snapshot).map_err(|error| error.to_string())?.len();

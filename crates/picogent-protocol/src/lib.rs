@@ -10,6 +10,14 @@ use std::fmt;
 use std::io;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
+pub mod chatgpt;
+/// Serializable checkpoint operations and result payloads.
+pub mod checkpoints;
+/// Serializable coding-plan payloads shared by clients and the daemon.
+pub mod coding_plan;
+/// Serializable session task-list payloads shared by clients and the daemon.
+pub mod coding_tasks;
+
 pub const PROTOCOL_VERSION: u16 = 1;
 pub const MAX_REQUEST_BYTES: usize = 3 * 1024 * 1024;
 pub const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
@@ -130,65 +138,44 @@ pub struct SessionSearchHit {
 
 /// Token counters returned with session summaries.
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct SessionTokenUsage {
-    #[serde(default)]
     pub input: u64,
-    #[serde(default)]
     pub output: u64,
-    #[serde(default)]
     pub reasoning: u64,
-    #[serde(default)]
     pub cache_read: u64,
-    #[serde(default)]
     pub cache_write: u64,
 }
 
 /// Session metadata returned by list, create, and delegation operations.
 ///
-/// The fields preserve the existing daemon JSON response while keeping clients
-/// independent of Neurust's persistence model.
+/// This is the complete client-facing session shape, independent of Neurust's
+/// persistence model.
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct SessionSummary {
     pub id: String,
-    #[serde(default)]
     pub parent_id: Option<String>,
-    #[serde(default)]
     pub forked_from: Option<String>,
-    #[serde(default)]
     pub project_id: String,
-    #[serde(default)]
     pub title: Option<String>,
-    #[serde(default)]
     pub agent_id: Option<String>,
-    #[serde(default)]
     pub model_ref: Option<String>,
-    #[serde(default)]
     pub permission_mode: String,
-    #[serde(default)]
     pub policy_generation: u64,
-    #[serde(default)]
     pub pinned: bool,
-    #[serde(default)]
     pub created_at: i64,
-    #[serde(default)]
     pub updated_at: i64,
-    #[serde(default)]
     pub archived_at: Option<i64>,
-    #[serde(default)]
     pub tokens: SessionTokenUsage,
-    #[serde(default)]
     pub cost: f64,
 }
 
-/// Compatibility alias for hosts that name the nested delegation summary.
-pub type DelegationSessionSummary = SessionSummary;
-pub type DelegationTokenUsage = SessionTokenUsage;
-
 /// A child session together with its current or most recent execution state.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct DelegationSummary {
-    #[serde(flatten)]
-    pub session: DelegationSessionSummary,
+    pub session: SessionSummary,
     pub status: DelegationStatus,
 }
 
@@ -513,15 +500,19 @@ mod tests {
 
         let session: SessionSummary = serde_json::from_value(serde_json::json!({
             "id": "ses_123",
+            "parent_id": null,
+            "forked_from": null,
+            "project_id": "project-1",
             "title": "review",
             "agent_id": "build",
             "model_ref": "provider/model",
             "permission_mode": "ask",
+            "policy_generation": 2,
             "pinned": true,
             "created_at": 10,
             "updated_at": 20,
-            "project_id": "project-1",
-            "tokens": {"input": 2, "output": 3},
+            "archived_at": null,
+            "tokens": {"input": 2, "output": 3, "reasoning": 0, "cache_read": 0, "cache_write": 0},
             "cost": 0.01
         }))
         .expect("session summary decodes without an engine storage type");
@@ -531,6 +522,9 @@ mod tests {
         assert!(session.pinned);
         assert_eq!(session.tokens.input, 2);
         assert_eq!(session.cost, 0.01);
+        let mut extended = serde_json::to_value(&session).unwrap();
+        extended["unowned_storage_field"] = serde_json::json!("not part of the wire contract");
+        assert!(serde_json::from_value::<SessionSummary>(extended).is_err());
 
         let fixture_response: Response = serde_json::from_str(include_str!(
             "../../../protocol/daemon/fixtures/v1/session-list-response.json"

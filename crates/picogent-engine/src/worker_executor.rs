@@ -116,7 +116,10 @@ fn require_checkpoint_hardlink_approval(
     if !hardlinks.is_empty() && hardlinks.as_slice() != approved_paths {
         let paths = serde_json::to_string(&hardlinks)
             .map_err(|error| format!("cannot encode hard-link warning: {error}"))?;
-        return Err(format!("{}{paths}", crate::checkpoints::HARDLINK_OVERRIDE_REQUIRED_PREFIX));
+        return Err(format!(
+            "{}{paths}",
+            picogent_protocol::checkpoints::HARDLINK_OVERRIDE_REQUIRED_PREFIX
+        ));
     }
     Ok(())
 }
@@ -134,7 +137,7 @@ fn require_checkpoint_git_dir_approval(
             };
             let payload = serde_json::to_string(path)
                 .map_err(|error| format!("cannot encode Git metadata approval request: {error}"))?;
-            Err(format!("{}{payload}", crate::checkpoints::EXTERNAL_GIT_APPROVAL_REQUIRED_PREFIX))
+            Err(format!("{}{payload}", picogent_protocol::checkpoints::EXTERNAL_GIT_APPROVAL_REQUIRED_PREFIX))
         }
         (None, Some(_)) => Err(
             "approved external Git directory changed or no longer exists; retry the checkpoint operation"
@@ -145,12 +148,12 @@ fn require_checkpoint_git_dir_approval(
 }
 
 fn checkpoint_approvals(
-    operation: &crate::checkpoints::Operation,
-) -> &crate::checkpoints::WriteApprovals {
+    operation: &picogent_protocol::checkpoints::Operation,
+) -> &picogent_protocol::checkpoints::WriteApprovals {
     match operation {
-        crate::checkpoints::Operation::Create { approvals, .. }
-        | crate::checkpoints::Operation::List { approvals }
-        | crate::checkpoints::Operation::Apply { approvals, .. } => approvals,
+        picogent_protocol::checkpoints::Operation::Create { approvals, .. }
+        | picogent_protocol::checkpoints::Operation::List { approvals }
+        | picogent_protocol::checkpoints::Operation::Apply { approvals, .. } => approvals,
     }
 }
 
@@ -218,7 +221,7 @@ impl LinuxSandboxExecutor {
     pub(crate) async fn run_checkpoint(
         &self,
         workspace_root: &Path,
-        operation: crate::checkpoints::Operation,
+        operation: picogent_protocol::checkpoints::Operation,
     ) -> Result<serde_json::Value, String> {
         const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
         let workspace_root = workspace_root
@@ -229,14 +232,16 @@ impl LinuxSandboxExecutor {
             &workspace_root,
             approvals.external_git_dir.as_deref(),
         )?;
-        let write_operation = !matches!(&operation, crate::checkpoints::Operation::List { .. });
+        let write_operation =
+            !matches!(&operation, picogent_protocol::checkpoints::Operation::List { .. });
         if write_operation {
             require_checkpoint_hardlink_approval(&workspace_root, &approvals.hardlink_paths)?;
         }
         let git = crate::worker_sandbox::find_executable("git")?
             .canonicalize()
             .map_err(|error| format!("cannot resolve Git executable: {error}"))?;
-        let access = if matches!(&operation, crate::checkpoints::Operation::List { .. }) {
+        let access = if matches!(&operation, picogent_protocol::checkpoints::Operation::List { .. })
+        {
             neurust::tool::worker::WorkspaceAccess::ReadOnly
         } else {
             neurust::tool::worker::WorkspaceAccess::ReadWrite
@@ -267,7 +272,7 @@ impl LinuxSandboxExecutor {
             .map_err(|_| "checkpoint timed out during sandbox verification".to_owned())??;
         let worker = VerifiedWorker::current_executable()?;
         let plan = bubblewrap_checkpoint_arguments(bwrap, &worker, &workspace)?;
-        let cgroup = CgroupLease::create(limits, &crate::paths::state_dir())?;
+        let cgroup = CgroupLease::create(limits, &picogent_config::paths::state_dir())?;
         let current_git_dir = require_checkpoint_git_dir_approval(
             &workspace_root,
             approvals.external_git_dir.as_deref(),
@@ -364,7 +369,7 @@ impl LinuxSandboxExecutor {
                 timeout: Duration::from_secs(5),
                 output_bytes: 1,
             },
-            &crate::paths::state_dir(),
+            &picogent_config::paths::state_dir(),
         )?
         .kill_and_remove()
         .await
@@ -399,7 +404,7 @@ impl LinuxSandboxExecutor {
         .ok()?;
         let bwrap = self.bubblewrap().await.ok()?;
         let plan = bubblewrap_git_status_arguments(bwrap, &workspace, &worker_cwd).ok()?;
-        let cgroup = CgroupLease::create(limits, &crate::paths::state_dir()).ok()?;
+        let cgroup = CgroupLease::create(limits, &picogent_config::paths::state_dir()).ok()?;
         let mut process = spawn_gated(plan, cgroup).await.ok()?;
         let stdin = process.take_stdin()?;
         drop(stdin);
@@ -637,7 +642,7 @@ impl LinuxSandboxExecutor {
                 }
             })?
             .clone();
-        let approvals = crate::checkpoints::WriteApprovals {
+        let approvals = picogent_protocol::checkpoints::WriteApprovals {
             hardlink_paths: capabilities
                 .approved_hardlink_paths
                 .iter()
@@ -648,7 +653,7 @@ impl LinuxSandboxExecutor {
         let checkpoint = match self
             .run_checkpoint(
                 &context.workspace_root,
-                crate::checkpoints::Operation::Create {
+                picogent_protocol::checkpoints::Operation::Create {
                     name: format!("before-lsp-{operation}"),
                     approvals,
                 },
@@ -1108,7 +1113,7 @@ impl LinuxSandboxExecutor {
             .await
             .map_err(|_| "formatter sandbox verification timed out".to_owned())??;
         let plan = bubblewrap_arguments(bwrap, &worker, workspace, &broker)?;
-        let cgroup = CgroupLease::create(limits, &crate::paths::state_dir())?;
+        let cgroup = CgroupLease::create(limits, &picogent_config::paths::state_dir())?;
         let mut process = tokio::time::timeout_at(deadline, spawn_gated(plan, cgroup))
             .await
             .map_err(|_| "formatter worker startup timed out".to_owned())??;
@@ -1251,7 +1256,7 @@ impl LinuxSandboxExecutor {
             let bwrap = self.bubblewrap().await?;
             bubblewrap_shell_job_arguments(bwrap, &worker, &workspace, &broker)?
         };
-        let cgroup = CgroupLease::create(limits, &crate::paths::state_dir())?;
+        let cgroup = CgroupLease::create(limits, &picogent_config::paths::state_dir())?;
         crate::worker_sandbox::verify_hardlink_write_snapshot(
             tool.as_ref(),
             context,
@@ -2050,7 +2055,9 @@ impl SandboxBackend for LinuxSandboxBackend<'_> {
                 output_bytes: requirements.output_bytes as usize,
             }
             .validate()?;
-            CgroupLease::create(limits, &crate::paths::state_dir())?.kill_and_remove().await?;
+            CgroupLease::create(limits, &picogent_config::paths::state_dir())?
+                .kill_and_remove()
+                .await?;
             Ok(())
         })
     }
@@ -2192,7 +2199,7 @@ impl LinuxSandboxBackend<'_> {
                 }
             }
         };
-        let cgroup = CgroupLease::create(limits, &crate::paths::state_dir())?;
+        let cgroup = CgroupLease::create(limits, &picogent_config::paths::state_dir())?;
         let process = spawn_gated(plan, cgroup).await?;
         let (broker_control, broker_task) =
             start_dynamic_broker(endpoint.listener.take().expect("broker listener is present"));
@@ -2712,7 +2719,8 @@ impl neurust::shell::BackgroundProcess for SandboxedShellJob {
 pub(crate) fn create_broker_listener(execution_id: &str) -> Result<BrokerEndpoint, String> {
     use std::os::unix::fs::PermissionsExt;
 
-    let directory = crate::paths::state_dir().join("runtime").join("workers").join(execution_id);
+    let directory =
+        picogent_config::paths::state_dir().join("runtime").join("workers").join(execution_id);
     std::fs::create_dir_all(&directory)
         .map_err(|error| format!("cannot create private broker directory: {error}"))?;
     std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700))

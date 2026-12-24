@@ -14,7 +14,7 @@
 #![allow(dead_code)]
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyEventState, KeyModifiers};
-use picogent::tui::state::{App, ModeKind, ReviewChange, Row};
+use picogent_tui::tui::state::{App, ModeKind, ReviewChange, Row};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use serde_json::json;
@@ -39,11 +39,11 @@ fn ctrl(code: KeyCode) -> KeyEvent {
 }
 
 fn press(harness: &support::Harness, app: &mut App, code: KeyCode) {
-    picogent::tui::loop_::handle_key(app, &harness.runtime, harness.tokio.handle(), key(code));
+    picogent_tui::tui::loop_::handle_key(app, &harness.runtime, harness.tokio.handle(), key(code));
 }
 
 fn press_ctrl(harness: &support::Harness, app: &mut App, code: KeyCode) {
-    picogent::tui::loop_::handle_key(app, &harness.runtime, harness.tokio.handle(), ctrl(code));
+    picogent_tui::tui::loop_::handle_key(app, &harness.runtime, harness.tokio.handle(), ctrl(code));
 }
 
 /// A key the composer receives as a literal character.
@@ -73,7 +73,7 @@ fn with_transcript(harness: &support::Harness) -> App {
 fn layout_transcript(app: &mut App) {
     let height = app.viewport.saturating_add(8).min(u16::MAX as usize) as u16;
     let mut terminal = Terminal::new(TestBackend::new(100, height)).expect("terminal");
-    terminal.draw(|frame| picogent::tui::ui::draw(frame, app)).expect("draw");
+    terminal.draw(|frame| picogent_tui::tui::ui::draw(frame, app)).expect("draw");
 }
 
 // The base mode: typing
@@ -368,7 +368,7 @@ fn a_palette_filter_matching_only_help_runs_the_row_it_shows() {
         typed(&harness, &mut app, c);
     }
 
-    let shown = picogent::tui::ui::command_palette_matches(&app.palette_filter);
+    let shown = picogent_tui::tui::ui::command_palette_matches(&app.palette_filter);
     assert!(
         shown.iter().any(|(name, _)| *name == "/stats"),
         "`cost` matches only the help text of /stats, so a name-only filter \

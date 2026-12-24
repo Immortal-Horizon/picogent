@@ -1,15 +1,18 @@
 //! Workspace and project RPC operations.
 
-use super::super::UserHost;
-use super::{
+use super::super::config_operations::{
     activate_workspace_config, apply_provider_secrets, apply_workspace_config_remove,
     apply_workspace_config_restore, apply_workspace_config_set, apply_workspace_config_set_many,
-    decode_config_snapshot, runtime_config_snapshot, workspace_agents_in_daemon,
-    workspace_catalog_refresh_in_daemon, workspace_chatgpt_models_in_daemon,
-    workspace_command_tool_permission_in_daemon, workspace_local_models_in_daemon,
-    workspace_lsp_status_in_daemon, workspace_mcp_permission_revoke_in_daemon,
-    workspace_mcp_reconnect_in_daemon, workspace_mcp_status_in_daemon,
-    workspace_prompt_layers_in_daemon, workspace_provider_health_in_daemon,
+    decode_config_snapshot, runtime_config_snapshot,
+};
+use super::super::user_host::UserHost;
+use super::super::workspace_operations::{
+    workspace_agents_in_daemon, workspace_catalog_refresh_in_daemon,
+    workspace_chatgpt_models_in_daemon, workspace_command_tool_permission_in_daemon,
+    workspace_local_models_in_daemon, workspace_lsp_status_in_daemon,
+    workspace_mcp_permission_revoke_in_daemon, workspace_mcp_reconnect_in_daemon,
+    workspace_mcp_status_in_daemon, workspace_prompt_layers_in_daemon,
+    workspace_provider_health_in_daemon,
 };
 use picogent_protocol::Request;
 use std::sync::Arc;

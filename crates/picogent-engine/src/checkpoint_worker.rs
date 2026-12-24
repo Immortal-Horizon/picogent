@@ -33,7 +33,7 @@ fn run_linux_stdio() -> Result<(), String> {
     if bytes.is_empty() || bytes.len() as u64 > MAX_REQUEST_BYTES {
         return Err("checkpoint request is empty or exceeds the size limit".to_owned());
     }
-    let request: crate::checkpoints::Operation = serde_json::from_slice(&bytes)
+    let request: picogent_protocol::checkpoints::Operation = serde_json::from_slice(&bytes)
         .map_err(|error| format!("invalid checkpoint request: {error}"))?;
     let workspace = Path::new(WORKSPACE);
     let git_entry = workspace.join(".git");

@@ -5,8 +5,6 @@
 //! permissions, and discovered agent assets. Frontend workspace state lives in
 //! `picogent-client` and communicates with the daemon through IPC.
 
-use crate::config_model::ConfigWalk;
-use crate::settings::Settings;
 #[cfg(all(
     not(target_os = "linux"),
     not(target_os = "freebsd"),
@@ -51,6 +49,7 @@ use neurust::tool::{ToolExecutionCapabilities, ToolExecutor, ToolOutput};
 use neurust_providers::provider::registry::Registry;
 use neurust_store::Store;
 use neurust_tools::search::consent::ConsentGate;
+use picogent_config::config_model::ConfigWalk;
 #[cfg(all(
     not(target_os = "linux"),
     not(target_os = "freebsd"),
@@ -164,7 +163,7 @@ pub struct Runtime {
     /// Auto-discovered LSP tools currently available on this host.
     lsp_tool_names: std::sync::Mutex<Vec<&'static str>>,
     /// Enabled extension hooks. These receive only sanitized event metadata.
-    lifecycle_hooks: std::sync::RwLock<Vec<crate::extensions::HookBinding>>,
+    lifecycle_hooks: std::sync::RwLock<Vec<picogent_config::extensions::HookBinding>>,
     lifecycle_hook_listener_started: AtomicBool,
     lifecycle_hook_listener: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
     background_tasks: std::sync::Mutex<tokio::task::JoinSet<()>>,
@@ -197,14 +196,6 @@ pub struct Runtime {
     /// Same shape and same reason as `skills`: re-read on `/reload`, because a
     /// user who just wrote a command file should not have to restart to use it.
     pub commands: Arc<std::sync::Mutex<Vec<Command>>>,
-    /// Interface preferences, resolved from the configuration once.
-    pub settings: Settings,
-    /// Settings values that were present but not understood.
-    ///
-    /// Surfaced rather than swallowed: a `"sidebar": "narrow"` that silently
-    /// became `"auto"` would leave the user hunting for a setting that reads as
-    /// set and does nothing.
-    pub settings_problems: Vec<String>,
 }
 
 impl Runtime {
@@ -222,9 +213,12 @@ impl Runtime {
     /// read, the database cannot be opened, or the workspace cannot be
     /// resolved to a project.
     pub async fn new(cwd: PathBuf, front_end: FrontEnd) -> Result<Self, String> {
-        let identity = Arc::new(crate::identity::identity());
-        let config =
-            Config::load_with_system_dir(&identity, &cwd, &crate::paths::system_config_dir())?;
+        let identity = Arc::new(picogent_config::identity::identity());
+        let config = Config::load_with_system_dir(
+            &identity,
+            &cwd,
+            &picogent_config::paths::system_config_dir(),
+        )?;
         let store =
             Arc::new(Store::open(&identity.paths().database).map_err(|err| err.to_string())?);
         Self::with_config(cwd, config, store, front_end, identity, None, None, true).await
@@ -241,9 +235,12 @@ impl Runtime {
         store: Store,
         front_end: FrontEnd,
     ) -> Result<Self, String> {
-        let identity = Arc::new(crate::identity::identity());
-        let config =
-            Config::load_with_system_dir(&identity, &cwd, &crate::paths::system_config_dir())?;
+        let identity = Arc::new(picogent_config::identity::identity());
+        let config = Config::load_with_system_dir(
+            &identity,
+            &cwd,
+            &picogent_config::paths::system_config_dir(),
+        )?;
         Self::with_config(cwd, config, Arc::new(store), front_end, identity, None, None, true).await
     }
 
@@ -263,9 +260,12 @@ impl Runtime {
         store: Arc<Store>,
         front_end: FrontEnd,
     ) -> Result<Self, String> {
-        let identity = Arc::new(crate::identity::identity());
-        let config =
-            Config::load_with_system_dir(&identity, &cwd, &crate::paths::system_config_dir())?;
+        let identity = Arc::new(picogent_config::identity::identity());
+        let config = Config::load_with_system_dir(
+            &identity,
+            &cwd,
+            &picogent_config::paths::system_config_dir(),
+        )?;
         Self::with_config(cwd, config, store, front_end, identity, None, None, true).await
     }
 
@@ -285,7 +285,7 @@ impl Runtime {
             store,
             bus,
             front_end,
-            Arc::new(crate::identity::identity()),
+            Arc::new(picogent_config::identity::identity()),
             None,
         )
         .await
@@ -300,8 +300,11 @@ impl Runtime {
         identity: Arc<neurust::Identity>,
         tool_access: Option<neurust::permission::ToolAccessPolicy>,
     ) -> Result<Self, String> {
-        let config =
-            Config::load_with_system_dir(&identity, &cwd, &crate::paths::system_config_dir())?;
+        let config = Config::load_with_system_dir(
+            &identity,
+            &cwd,
+            &picogent_config::paths::system_config_dir(),
+        )?;
         Self::with_config(cwd, config, store, front_end, identity, Some(bus), tool_access, true)
             .await
     }
@@ -316,11 +319,12 @@ impl Runtime {
         front_end: FrontEnd,
         identity: Arc<neurust::Identity>,
         tool_access: Option<neurust::permission::ToolAccessPolicy>,
-        snapshot: crate::config_model::ConfigSnapshot,
+        snapshot: picogent_config::config_model::ConfigSnapshot,
         credential_broker: Option<Arc<crate::credential_broker::BrokerClient>>,
     ) -> Result<Self, String> {
-        let config_walk =
-            crate::config_model::ConfigWalk::from_client_snapshot(snapshot, &identity, &cwd)?;
+        let config_walk = picogent_config::config_model::ConfigWalk::from_client_snapshot(
+            snapshot, &identity, &cwd,
+        )?;
         let config = config_walk.structured.clone();
         Self::with_config_and_walk(
             cwd,
@@ -351,7 +355,7 @@ impl Runtime {
             store,
             bus,
             front_end,
-            Arc::new(crate::identity::identity()),
+            Arc::new(picogent_config::identity::identity()),
             tool_access,
         )
         .await
@@ -418,11 +422,6 @@ impl Runtime {
                 server.process_count = Some(configured.min(maximum));
             }
         }
-        let (settings, settings_problems) = Settings::from_config(&config);
-        for problem in &settings_problems {
-            tracing::warn!(target: "picogent::settings", "{problem}");
-        }
-
         // The engine's handle over the store: four ports, one database.
         let storage = neurust_store::ports::storage(&store);
         // One log behind the bus, so a durable fact is recorded before it is
@@ -458,8 +457,10 @@ impl Runtime {
                 tool.name()
             })
             .collect();
-        let lifecycle_hooks =
-            crate::extensions::load_hook_bindings(&config.dirs, &identity.paths().data_dir)?;
+        let lifecycle_hooks = picogent_config::extensions::load_hook_bindings(
+            &config.dirs,
+            &identity.paths().data_dir,
+        )?;
         validate_hook_bindings(&lifecycle_hooks, &command_tool_names)?;
         #[cfg(any(target_os = "linux", windows))]
         tools.register(ToolEdit::Add(Arc::new(crate::BrowserTool)));
@@ -586,8 +587,8 @@ impl Runtime {
             cwd.clone(),
             Arc::clone(&identity),
         )
-        .with_host_prompt_instructions(crate::prompt_policy::PICOGENT_PROMPT_INSTRUCTIONS)
-        .with_prompt_layers(crate::prompt_layers::from_config(&config)?);
+        .with_host_prompt_instructions(picogent_config::prompt_policy::PICOGENT_PROMPT_INSTRUCTIONS)
+        .with_prompt_layers(picogent_config::prompt_layers::from_config(&config)?);
         #[cfg(any(unix, windows))]
         let manager = {
             let workspace_fs =
@@ -654,8 +655,6 @@ impl Runtime {
             mcp_executor: sandbox_executor,
             skills,
             commands,
-            settings,
-            settings_problems,
         })
     }
 
@@ -890,7 +889,7 @@ impl Runtime {
     /// Execute one checkpoint operation in the verified worker sandbox.
     pub async fn checkpoint(
         &self,
-        operation: crate::checkpoints::Operation,
+        operation: picogent_protocol::checkpoints::Operation,
     ) -> Result<serde_json::Value, String> {
         #[cfg(target_os = "linux")]
         {
@@ -961,7 +960,7 @@ impl Runtime {
         let loaded = Config::load_with_system_dir(
             &self.identity,
             &self.cwd,
-            &crate::paths::system_config_dir(),
+            &picogent_config::paths::system_config_dir(),
         )
         .map_err(|err| err.to_string())?;
         let config_walk =
@@ -974,14 +973,14 @@ impl Runtime {
     /// Activates a client-provided effective config snapshot for future turns.
     pub(crate) async fn reload_with_client_snapshot(
         &self,
-        snapshot: crate::config_model::ConfigSnapshot,
+        snapshot: picogent_config::config_model::ConfigSnapshot,
         credential_broker: Option<Arc<crate::credential_broker::BrokerClient>>,
     ) -> Result<ReloadReport, String> {
         let lifecycle = self.workspace_stopping.read().await;
         if *lifecycle {
             return Err("workspace runtime is shutting down".to_owned());
         }
-        let config_walk = crate::config_model::ConfigWalk::from_client_snapshot(
+        let config_walk = picogent_config::config_model::ConfigWalk::from_client_snapshot(
             snapshot,
             &self.identity,
             &self.cwd,
@@ -1018,7 +1017,7 @@ impl Runtime {
     ) -> Result<ReloadReport, String> {
         let mut config = config.clone();
         crate::agent_profiles::install_defaults(&mut config, &self.identity);
-        let prompt_layers = crate::prompt_layers::from_config(&config)?;
+        let prompt_layers = picogent_config::prompt_layers::from_config(&config)?;
         for server in config.mcp.values_mut() {
             if let Some(maximum) = config_walk.effective_security_policy.max_memory_bytes {
                 let configured =
@@ -1033,8 +1032,10 @@ impl Runtime {
         }
         let replacement_command_tools = crate::command_tools::load(&config)?;
         let replacement_lsp_tools = crate::lsp::discover()?;
-        let lifecycle_hooks =
-            crate::extensions::load_hook_bindings(&config.dirs, &self.identity.paths().data_dir)?;
+        let lifecycle_hooks = picogent_config::extensions::load_hook_bindings(
+            &config.dirs,
+            &self.identity.paths().data_dir,
+        )?;
         let replacement_command_names =
             replacement_command_tools.iter().map(|tool| tool.name()).collect::<Vec<_>>();
         validate_hook_bindings(&lifecycle_hooks, &replacement_command_names)?;
@@ -1302,7 +1303,7 @@ impl Runtime {
 }
 
 fn validate_hook_bindings(
-    hooks: &[crate::extensions::HookBinding],
+    hooks: &[picogent_config::extensions::HookBinding],
     command_tools: &[&'static str],
 ) -> Result<(), String> {
     for hook in hooks {
@@ -1319,9 +1320,9 @@ fn validate_hook_bindings(
 
 fn sanitized_hook_event(
     event: &BusEvent,
-) -> Option<(crate::extensions::HookEvent, String, serde_json::Value)> {
-    use crate::extensions::HookEvent;
+) -> Option<(picogent_config::extensions::HookEvent, String, serde_json::Value)> {
     use neurust::bus::kind;
+    use picogent_config::extensions::HookEvent;
 
     let session_id = event.session_id.as_ref()?.clone();
     let mut metadata = serde_json::json!({
@@ -1403,7 +1404,7 @@ fn replace_mcp_server_tools(
 #[cfg(any(target_os = "linux", test))]
 fn mcp_bootstrap_policy(
     destination: &neurust::tool::NetworkDestination,
-    system_ceiling: &crate::security_policy::SystemSecurityPolicy,
+    system_ceiling: &picogent_config::security_policy::SystemSecurityPolicy,
 ) -> Result<neurust::permission::ToolAccessPolicy, String> {
     let admitted_destinations =
         system_ceiling.intersect_egress("mcp-bootstrap", std::slice::from_ref(destination));
@@ -1431,9 +1432,9 @@ struct McpTransportContext {
     executor: Arc<crate::worker_executor::LinuxSandboxExecutor>,
     workspace: PathBuf,
     bootstrap_allowed: bool,
-    system_ceiling: crate::security_policy::SystemSecurityPolicy,
+    system_ceiling: picogent_config::security_policy::SystemSecurityPolicy,
     oauth_config_dir: PathBuf,
-    oauth_backend: crate::credential_store::Backend,
+    oauth_backend: picogent_config::credential_store::Backend,
     system_daemon: bool,
 }
 
@@ -1508,9 +1509,9 @@ mod remote_mcp_bootstrap_tests {
             executor: Arc::new(crate::worker_executor::LinuxSandboxExecutor::new()),
             workspace: PathBuf::from("/workspace"),
             bootstrap_allowed,
-            system_ceiling: crate::security_policy::SystemSecurityPolicy::default(),
+            system_ceiling: picogent_config::security_policy::SystemSecurityPolicy::default(),
             oauth_config_dir: PathBuf::new(),
-            oauth_backend: crate::credential_store::Backend::Config,
+            oauth_backend: picogent_config::credential_store::Backend::Config,
             system_daemon,
         }
     }
@@ -1676,17 +1677,17 @@ fn register_skill_tool(tools: &ToolRegistry, skills: &[Skill]) {
 
 async fn resolve_credentials(
     config: Config,
-    backend: crate::credential_store::Backend,
+    backend: picogent_config::credential_store::Backend,
     config_walk: &ConfigWalk,
     workspace: &std::path::Path,
     broker: Option<&crate::credential_broker::BrokerClient>,
     broker_required: bool,
 ) -> Result<Config, String> {
-    if backend == crate::credential_store::Backend::Config {
+    if backend == picogent_config::credential_store::Backend::Config {
         return Ok(config);
     }
     if let Some(broker) = broker {
-        crate::credential_store::resolve_provider_secrets_with_broker(
+        crate::credential_broker_resolution::resolve_provider_secrets_with_broker(
             config,
             backend,
             config_walk,
@@ -1697,7 +1698,12 @@ async fn resolve_credentials(
     } else if broker_required {
         Err("per-user credential broker is unavailable; OS keyring access is denied".into())
     } else {
-        crate::credential_store::resolve_provider_secrets(config, backend, config_walk, workspace)
+        picogent_config::credential_store::resolve_provider_secrets(
+            config,
+            backend,
+            config_walk,
+            workspace,
+        )
     }
 }
 
@@ -1738,8 +1744,10 @@ async fn provider_registry(
     )
     .await?;
 
-    let resolver: Option<neurust::provider::CredentialResolver> =
-        (backend == crate::credential_store::Backend::Keyring || uses_chatgpt_plan).then(|| {
+    let resolver: Option<neurust::provider::CredentialResolver> = (backend
+        == picogent_config::credential_store::Backend::Keyring
+        || uses_chatgpt_plan)
+        .then(|| {
             let source_config = config.clone();
             let source_walk = config_walk.clone();
             let source_workspace = workspace.to_path_buf();
@@ -1859,7 +1867,7 @@ mod chatgpt_provider_tests {
         let registry = Registry::build_with_credential_resolver_and_available_providers(
             &config,
             Catalog::bundled(),
-            &crate::identity::identity(),
+            &picogent_config::identity::identity(),
             None,
             &["openai".to_owned()],
         );
@@ -1881,8 +1889,8 @@ mod chatgpt_provider_tests {
 #[cfg(test)]
 mod lifecycle_hook_tests {
     use super::{BusEvent, sanitized_hook_event};
-    use crate::extensions::HookEvent;
     use neurust::bus::kind;
+    use picogent_config::extensions::HookEvent;
     use serde_json::json;
 
     fn event(kind: &str, data: serde_json::Value) -> BusEvent {
@@ -2324,7 +2332,7 @@ mod mcp_bootstrap_policy_tests {
     fn remote_mcp_bootstrap_intersects_the_system_egress_ceiling() {
         let destination =
             neurust::tool::NetworkDestination { host: "mcp.example.test".to_owned(), port: 443 };
-        let ceiling = crate::security_policy::SystemSecurityPolicy::from_config(
+        let ceiling = picogent_config::security_policy::SystemSecurityPolicy::from_config(
             &toml::from_str("[security.egress]\n").expect("valid TOML"),
         )
         .expect("valid empty egress ceiling");
@@ -2341,7 +2349,7 @@ mod mcp_bootstrap_policy_tests {
 
         let policy = mcp_bootstrap_policy(
             &destination,
-            &crate::security_policy::SystemSecurityPolicy::default(),
+            &picogent_config::security_policy::SystemSecurityPolicy::default(),
         )
         .expect("missing ceiling does not narrow user policy");
 

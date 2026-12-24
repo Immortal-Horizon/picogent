@@ -1,5 +1,6 @@
-use picogent::runtime::{FrontEnd, Runtime, UiRuntime};
-use picogent::tui::state::App;
+use picogent_engine::runtime::{FrontEnd, Runtime};
+use picogent_tui::runtime::UiRuntime;
+use picogent_tui::tui::state::App;
 use std::sync::{Mutex, OnceLock};
 
 mod daemon_process {
@@ -141,14 +142,14 @@ pub fn harness_configured<F: FnOnce(&std::path::Path)>(config: &str, seed: F) ->
         .build()
         .expect("tokio");
     let engine = tokio.block_on(Runtime::with_store(root, store, FrontEnd::Terminal)).expect("runtime");
+    let runtime = tokio.block_on(UiRuntime::new(engine.cwd.clone())).expect("UI runtime");
     let daemon_workspace = tokio
-        .block_on(picogent::daemon::workspace_open(&engine.cwd))
+        .block_on(runtime.workspace_client().open())
         .expect("open test workspace through daemon");
     assert_eq!(
         daemon_workspace["project"].as_str(),
         Some(engine.project.as_str()),
         "local and daemon runtimes must agree on workspace identity"
     );
-    let runtime = tokio.block_on(UiRuntime::new(engine.cwd.clone())).expect("UI runtime");
     Harness { _daemon: daemon, _dir: dir, runtime, engine, tokio }
 }

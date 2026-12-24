@@ -86,10 +86,6 @@ fn has_cycle(index: usize, steps: &[Step], marks: &mut [u8]) -> bool {
     false
 }
 
-pub(crate) fn key(project: &str, session: &str) -> String {
-    format!("picogent.coding_plan.v1:{project}:{session}")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

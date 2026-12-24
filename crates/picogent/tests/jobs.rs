@@ -11,7 +11,7 @@ mod support {
 }
 
 use neurust::shell::{Job, Outcome};
-use picogent::tui::state::{App, Mode};
+use picogent_tui::tui::state::{App, Mode};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use serde_json::Value;
@@ -19,7 +19,7 @@ use serde_json::Value;
 fn render(app: &mut App, width: u16, height: u16) -> Vec<String> {
     let backend = TestBackend::new(width, height);
     let mut terminal = Terminal::new(backend).expect("terminal");
-    terminal.draw(|frame| picogent::tui::ui::draw(frame, app)).expect("draw");
+    terminal.draw(|frame| picogent_tui::tui::ui::draw(frame, app)).expect("draw");
     let buffer = terminal.backend().buffer().clone();
     let area = *buffer.area();
     (0..area.height)
@@ -31,26 +31,26 @@ fn local_chunk(
     harness: &support::Harness,
     job: &Job,
     cursor: u64,
-) -> Result<picogent::daemon::ShellChunk, String> {
+) -> Result<picogent_client::protocol::ShellChunk, String> {
     harness
         .tokio
         .handle()
         .block_on(harness.engine.manager.shell.output(&job.id, cursor, 256 * 1024))
-        .map(|chunk| picogent::daemon::ShellChunk {
+        .map(|chunk| picogent_client::protocol::ShellChunk {
             text: chunk.text,
             cursor: chunk.cursor,
             remaining: chunk.remaining,
             outcome: match chunk.outcome {
-                Outcome::Running => picogent::daemon::ShellOutcome::Running,
-                Outcome::Exited(code) => picogent::daemon::ShellOutcome::Exited(code),
-                Outcome::Killed => picogent::daemon::ShellOutcome::Killed,
-                Outcome::Interrupted => picogent::daemon::ShellOutcome::Interrupted,
+                Outcome::Running => picogent_client::protocol::ShellOutcome::Running,
+                Outcome::Exited(code) => picogent_client::protocol::ShellOutcome::Exited(code),
+                Outcome::Killed => picogent_client::protocol::ShellOutcome::Killed,
+                Outcome::Interrupted => picogent_client::protocol::ShellOutcome::Interrupted,
             },
         })
 }
 
 fn open_local_view(app: &mut App, job: &Job, harness: &support::Harness, read: bool) {
-    let mut view = picogent::tui::jobs::OutputView::open(job);
+    let mut view = picogent_tui::tui::jobs::OutputView::open(job);
     if read {
         view.refresh(local_chunk(harness, job, 0));
     }
@@ -481,12 +481,12 @@ fn a_truncated_log_says_lines_were_dropped() {
     let harness = support::harness();
     let mut app = harness.app();
     app.session_id = Some("ses_test".to_string());
-    let mut view = picogent::tui::jobs::OutputView::open(
+    let mut view = picogent_tui::tui::jobs::OutputView::open(
         &serde_json::from_value(job_payload("sh_big", "cargo build", Outcome::Running))
             .expect("job"),
     );
     let flood: String =
-        (0..picogent::tui::jobs::MAX_ROWS + 3).map(|n| format!("line {n}\n")).collect();
+        (0..picogent_tui::tui::jobs::MAX_ROWS + 3).map(|n| format!("line {n}\n")).collect();
     view.ingest(&flood, flood.len() as u64);
     app.enter(Mode::Output(Box::new(view)));
 
@@ -500,7 +500,7 @@ fn a_truncated_log_says_lines_were_dropped() {
 fn the_view_covers_the_transcript() {
     let harness = support::harness();
     let (mut app, _) = viewing(&harness, "echo only-this");
-    app.rows.push(picogent::tui::state::Row::User {
+    app.rows.push(picogent_tui::tui::state::Row::User {
         id: "msg_1".into(),
         text: "a message the viewer should hide".into(),
     });
@@ -549,7 +549,7 @@ fn a_question_asked_while_watching_is_still_visible() {
 fn a_permission_asked_while_watching_is_still_visible() {
     let harness = support::harness();
     let (mut app, _) = viewing(&harness, "echo building");
-    app.ask = Some(picogent::tui::state::Ask {
+    app.ask = Some(picogent_tui::tui::state::Ask {
         id: "prm_1".into(),
         action: "run this command".into(),
         resources: vec!["rm -rf build".into()],

@@ -5,7 +5,7 @@ use crate::runtime::UiRuntime;
 use neurust::bus::{Event, kind};
 use neurust::session::{Attachment, AttachmentKind, PromptInput};
 use neurust_store::{PartKind, Role};
-use picogent_client::ClientMode;
+use picogent_app_client::ClientMode;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt::Write;
 
@@ -552,7 +552,7 @@ fn review_rows_from_transcript(value: &serde_json::Value) -> Result<Vec<Row>, St
 }
 
 fn load_review_turns(
-    session: &picogent_client::SessionClient,
+    session: &picogent_app_client::SessionClient,
     tokio: &tokio::runtime::Handle,
 ) -> Result<(Vec<ReviewTurn>, bool), String> {
     let message_count = tokio
@@ -1494,7 +1494,7 @@ pub struct App {
     pub plan_index: usize,
     plan_task: String,
     pub plan_approved: bool,
-    pub checkpoints: Vec<crate::checkpoints::Checkpoint>,
+    pub checkpoints: Vec<picogent_client::protocol::checkpoints::Checkpoint>,
     pub checkpoint_index: usize,
     plan_active: bool,
     previous_agent: Option<String>,
@@ -2283,7 +2283,7 @@ pub enum ConfirmKind {
     },
     /// Reapply a saved workspace checkpoint.
     ApplyCheckpoint {
-        checkpoint: crate::checkpoints::Checkpoint,
+        checkpoint: picogent_client::protocol::checkpoints::Checkpoint,
     },
     /// Restore selected files from the selected reviewed turn, checking their
     /// current contents against the recorded post-turn versions.
@@ -2295,23 +2295,23 @@ pub enum ConfirmKind {
     /// Explicitly permit a checkpoint write when the workspace contains hard links.
     CheckpointHardlinkCreate {
         name: String,
-        approvals: crate::checkpoints::WriteApprovals,
+        approvals: picogent_client::protocol::checkpoints::WriteApprovals,
     },
     /// Explicitly permit applying a checkpoint when the workspace contains hard links.
     CheckpointHardlinkApply {
-        checkpoint: crate::checkpoints::Checkpoint,
-        approvals: crate::checkpoints::WriteApprovals,
+        checkpoint: picogent_client::protocol::checkpoints::Checkpoint,
+        approvals: picogent_client::protocol::checkpoints::WriteApprovals,
     },
     CheckpointExternalGitList {
-        approvals: crate::checkpoints::WriteApprovals,
+        approvals: picogent_client::protocol::checkpoints::WriteApprovals,
     },
     CheckpointExternalGitCreate {
         name: String,
-        approvals: crate::checkpoints::WriteApprovals,
+        approvals: picogent_client::protocol::checkpoints::WriteApprovals,
     },
     CheckpointExternalGitApply {
-        checkpoint: crate::checkpoints::Checkpoint,
-        approvals: crate::checkpoints::WriteApprovals,
+        checkpoint: picogent_client::protocol::checkpoints::Checkpoint,
+        approvals: picogent_client::protocol::checkpoints::WriteApprovals,
     },
 }
 
@@ -2579,8 +2579,13 @@ mod session_filter_tests {
                 "project_id": "prj_demo",
                 "title": "Fix Parser",
                 "agent_id": "build",
+                "permission_mode": "interactive",
+                "policy_generation": 0,
+                "pinned": false,
                 "created_at": 1,
-                "updated_at": 2
+                "updated_at": 2,
+                "tokens": {"input": 0, "output": 0, "reasoning": 0, "cache_read": 0, "cache_write": 0},
+                "cost": 0.0
             }))
             .expect("valid session fixture");
 
@@ -2594,11 +2599,11 @@ mod session_filter_tests {
     #[test]
     fn session_tree_groups_forks_under_their_parent_without_losing_orphans() {
         let sessions: Vec<picogent_client::protocol::SessionSummary> = serde_json::from_value(serde_json::json!([
-            {"id":"child","forked_from":"root","project_id":"p","created_at":2,"updated_at":8},
-            {"id":"other","project_id":"p","created_at":1,"updated_at":7},
-            {"id":"root","project_id":"p","created_at":1,"updated_at":6},
-            {"id":"grandchild","forked_from":"child","project_id":"p","created_at":3,"updated_at":9},
-            {"id":"orphan","forked_from":"missing","project_id":"p","created_at":4,"updated_at":5}
+            {"id":"child","forked_from":"root","project_id":"p","permission_mode":"interactive","policy_generation":0,"pinned":false,"created_at":2,"updated_at":8,"tokens":{"input":0,"output":0,"reasoning":0,"cache_read":0,"cache_write":0},"cost":0.0},
+            {"id":"other","project_id":"p","permission_mode":"interactive","policy_generation":0,"pinned":false,"created_at":1,"updated_at":7,"tokens":{"input":0,"output":0,"reasoning":0,"cache_read":0,"cache_write":0},"cost":0.0},
+            {"id":"root","project_id":"p","permission_mode":"interactive","policy_generation":0,"pinned":false,"created_at":1,"updated_at":6,"tokens":{"input":0,"output":0,"reasoning":0,"cache_read":0,"cache_write":0},"cost":0.0},
+            {"id":"grandchild","forked_from":"child","project_id":"p","permission_mode":"interactive","policy_generation":0,"pinned":false,"created_at":3,"updated_at":9,"tokens":{"input":0,"output":0,"reasoning":0,"cache_read":0,"cache_write":0},"cost":0.0},
+            {"id":"orphan","forked_from":"missing","project_id":"p","permission_mode":"interactive","policy_generation":0,"pinned":false,"created_at":4,"updated_at":5,"tokens":{"input":0,"output":0,"reasoning":0,"cache_read":0,"cache_write":0},"cost":0.0}
         ]))
         .expect("valid session fixtures");
 
@@ -2687,7 +2692,7 @@ mod coding_task_detail_tests {
         coding_task_detail, coding_task_graph_text, coding_task_list_text,
         coding_task_review_focus, review_agent_prompt,
     };
-    use picogent_client::coding_tasks::{Task, TaskList, TaskRun, TaskRunOutcome};
+    use picogent_client::protocol::coding_tasks::{Task, TaskList, TaskRun, TaskRunOutcome};
 
     #[test]
     fn detail_includes_dependencies_and_linked_run_messages() {
@@ -3801,7 +3806,14 @@ impl App {
         let client = runtime.workspace_client().attach_session(session_id.clone());
         self.set_status(format!("exporting session {}…", single_line_detail(&session_id, 80)));
         tokio.spawn(async move {
-            let result = client.export(format).await;
+            let result = client.read().await.and_then(|transcript| {
+                let format = if format == "json" {
+                    picogent_app_client::session_artifacts::ExportFormat::Json
+                } else {
+                    picogent_app_client::session_artifacts::ExportFormat::Markdown
+                };
+                picogent_app_client::session_artifacts::render_export(&transcript, format)
+            });
             let _ = sender.send(ExportResult {
                 session_id,
                 output_path,
@@ -3831,16 +3843,22 @@ impl App {
             };
         let client = runtime.workspace_client().attach_session(session_id.clone());
         let format = if format == "json" {
-            picogent_client::ShareFormat::Json
+            picogent_app_client::session_artifacts::ShareFormat::Json
         } else {
-            picogent_client::ShareFormat::Html
+            picogent_app_client::session_artifacts::ShareFormat::Html
         };
         self.set_status(format!(
             "preparing share for session {}…",
             single_line_detail(&session_id, 80)
         ));
         tokio.spawn(async move {
-            let result = client.share(format, !no_redact).await;
+            let result = client.read().await.and_then(|transcript| {
+                picogent_app_client::session_artifacts::render_share(
+                    &transcript,
+                    format,
+                    !no_redact,
+                )
+            });
             let _ = sender.send(ExportResult {
                 session_id,
                 output_path,
@@ -3932,7 +3950,7 @@ impl App {
         if running {
             self.set_task_run_outcome(
                 runtime,
-                picogent_client::coding_tasks::TaskRunOutcome::Running,
+                picogent_client::protocol::coding_tasks::TaskRunOutcome::Running,
             );
             return;
         }
@@ -3977,7 +3995,7 @@ impl App {
         if tasks
             .set_run_outcome(
                 &submission_id,
-                picogent_client::coding_tasks::TaskRunOutcome::NeedsReview,
+                picogent_client::protocol::coding_tasks::TaskRunOutcome::NeedsReview,
             )
             .is_ok()
             && let Err(error) = self.tokio.block_on(
@@ -4225,8 +4243,8 @@ impl App {
                 task.last_run.as_ref().and_then(|run| {
                     matches!(
                         run.outcome,
-                        picogent_client::coding_tasks::TaskRunOutcome::Queued
-                            | picogent_client::coding_tasks::TaskRunOutcome::Running
+                        picogent_client::protocol::coding_tasks::TaskRunOutcome::Queued
+                            | picogent_client::protocol::coding_tasks::TaskRunOutcome::Running
                     )
                     .then(|| run.submission_id.clone())
                 })
@@ -4428,7 +4446,7 @@ impl App {
                 {
                     self.set_task_run_outcome(
                         runtime,
-                        picogent_client::coding_tasks::TaskRunOutcome::Running,
+                        picogent_client::protocol::coding_tasks::TaskRunOutcome::Running,
                     );
                 }
             }
@@ -4500,14 +4518,14 @@ impl App {
                 // belongs to rather than only the open one.
                 self.set_task_run_outcome(
                     runtime,
-                    picogent_client::coding_tasks::TaskRunOutcome::Running,
+                    picogent_client::protocol::coding_tasks::TaskRunOutcome::Running,
                 );
                 self.set_status("working".to_string());
             }
             kind::SESSION_EXECUTION_SUCCEEDED => {
                 self.set_task_run_outcome(
                     runtime,
-                    picogent_client::coding_tasks::TaskRunOutcome::Succeeded,
+                    picogent_client::protocol::coding_tasks::TaskRunOutcome::Succeeded,
                 );
                 self.finish(runtime, "done", true);
             }
@@ -4520,14 +4538,14 @@ impl App {
                     .to_string();
                 self.set_task_run_outcome(
                     runtime,
-                    picogent_client::coding_tasks::TaskRunOutcome::Failed,
+                    picogent_client::protocol::coding_tasks::TaskRunOutcome::Failed,
                 );
                 self.finish(runtime, &error, false);
             }
             kind::SESSION_EXECUTION_INTERRUPTED => {
                 self.set_task_run_outcome(
                     runtime,
-                    picogent_client::coding_tasks::TaskRunOutcome::Interrupted,
+                    picogent_client::protocol::coding_tasks::TaskRunOutcome::Interrupted,
                 );
                 self.finish(runtime, "interrupted", false);
             }
@@ -4876,8 +4894,8 @@ impl App {
             if tasks.tasks.iter().filter_map(|task| task.last_run.as_ref()).any(|run| {
                 matches!(
                     run.outcome,
-                    picogent_client::coding_tasks::TaskRunOutcome::Queued
-                        | picogent_client::coding_tasks::TaskRunOutcome::Running
+                    picogent_client::protocol::coding_tasks::TaskRunOutcome::Queued
+                        | picogent_client::protocol::coding_tasks::TaskRunOutcome::Running
                 )
             }) {
                 self.push_row(Row::Notice {
@@ -4922,8 +4940,8 @@ impl App {
             };
             if !matches!(
                 run.outcome,
-                picogent_client::coding_tasks::TaskRunOutcome::Succeeded
-                    | picogent_client::coding_tasks::TaskRunOutcome::NeedsReview
+                picogent_client::protocol::coding_tasks::TaskRunOutcome::Succeeded
+                    | picogent_client::protocol::coding_tasks::TaskRunOutcome::NeedsReview
             ) {
                 self.push_row(Row::Notice {
                     text: format!("task {id} has no successful run to review"),
@@ -5205,7 +5223,7 @@ impl App {
     fn set_task_run_outcome(
         &mut self,
         runtime: &UiRuntime,
-        outcome: picogent_client::coding_tasks::TaskRunOutcome,
+        outcome: picogent_client::protocol::coding_tasks::TaskRunOutcome,
     ) {
         let (Some(session_id), Some(submission_id)) =
             (self.session_id.clone(), self.active_task_submission_id.clone())
@@ -5222,8 +5240,8 @@ impl App {
             Ok(())
                 if !matches!(
                     outcome,
-                    picogent_client::coding_tasks::TaskRunOutcome::Queued
-                        | picogent_client::coding_tasks::TaskRunOutcome::Running
+                    picogent_client::protocol::coding_tasks::TaskRunOutcome::Queued
+                        | picogent_client::protocol::coding_tasks::TaskRunOutcome::Running
                 ) =>
             {
                 self.active_task_submission_id = None
@@ -7036,14 +7054,14 @@ impl App {
         }
     }
 
-    fn current_plan(&self) -> crate::coding_plan::Plan {
-        crate::coding_plan::Plan {
+    fn current_plan(&self) -> picogent_client::protocol::coding_plan::Plan {
+        picogent_client::protocol::coding_plan::Plan {
             task: self.plan_task.clone(),
             approved: self.plan_approved,
             steps: self
                 .plan_steps
                 .iter()
-                .map(|step| crate::coding_plan::Step {
+                .map(|step| picogent_client::protocol::coding_plan::Step {
                     text: step.text.clone(),
                     complete: step.complete,
                     depends_on: step.depends_on.clone(),
@@ -7056,7 +7074,7 @@ impl App {
         self.create_checkpoint_with_approvals(
             runtime,
             name,
-            crate::checkpoints::WriteApprovals::default(),
+            picogent_client::protocol::checkpoints::WriteApprovals::default(),
         );
     }
 
@@ -7064,7 +7082,7 @@ impl App {
         &mut self,
         runtime: &UiRuntime,
         name: &str,
-        mut approvals: crate::checkpoints::WriteApprovals,
+        mut approvals: picogent_client::protocol::checkpoints::WriteApprovals,
     ) {
         match self.tokio.block_on(runtime.workspace_client().create_checkpoint(name, &approvals)) {
             Ok(checkpoint) => self.push_row(Row::Notice {
@@ -7105,8 +7123,8 @@ impl App {
     fn apply_checkpoint_with_approvals(
         &mut self,
         runtime: &UiRuntime,
-        checkpoint: &crate::checkpoints::Checkpoint,
-        mut approvals: crate::checkpoints::WriteApprovals,
+        checkpoint: &picogent_client::protocol::checkpoints::Checkpoint,
+        mut approvals: picogent_client::protocol::checkpoints::WriteApprovals,
     ) {
         match self
             .tokio
@@ -7149,7 +7167,7 @@ impl App {
     fn list_checkpoints_with_approvals(
         &mut self,
         runtime: &UiRuntime,
-        mut approvals: crate::checkpoints::WriteApprovals,
+        mut approvals: picogent_client::protocol::checkpoints::WriteApprovals,
     ) {
         match self.tokio.block_on(runtime.workspace_client().checkpoints(&approvals)) {
             Ok(checkpoints) if checkpoints.is_empty() => self.push_row(Row::Notice {
@@ -7182,7 +7200,7 @@ impl App {
     fn begin_checkpoints(&mut self, runtime: &UiRuntime) {
         self.list_checkpoints_with_approvals(
             runtime,
-            crate::checkpoints::WriteApprovals::default(),
+            picogent_client::protocol::checkpoints::WriteApprovals::default(),
         );
     }
 
@@ -7649,7 +7667,7 @@ impl App {
                 self.apply_checkpoint_with_approvals(
                     runtime,
                     checkpoint,
-                    crate::checkpoints::WriteApprovals::default(),
+                    picogent_client::protocol::checkpoints::WriteApprovals::default(),
                 );
             }
             ConfirmKind::RestoreReviewChanges { session, changes, whole_turn } => {
@@ -10998,13 +11016,16 @@ fn parse_shell_egress(value: &str) -> Result<Vec<neurust::tool::NetworkDestinati
 }
 
 fn checkpoint_hardlink_warning_paths(error: &str) -> Option<Vec<String>> {
-    let payload = error.strip_prefix(crate::checkpoints::HARDLINK_OVERRIDE_REQUIRED_PREFIX)?;
+    let payload = error
+        .strip_prefix(picogent_client::protocol::checkpoints::HARDLINK_OVERRIDE_REQUIRED_PREFIX)?;
     let paths = serde_json::from_str::<Vec<String>>(payload).ok()?;
     (!paths.is_empty()).then_some(paths)
 }
 
 fn checkpoint_external_git_warning_path(error: &str) -> Option<String> {
-    let payload = error.strip_prefix(crate::checkpoints::EXTERNAL_GIT_APPROVAL_REQUIRED_PREFIX)?;
+    let payload = error.strip_prefix(
+        picogent_client::protocol::checkpoints::EXTERNAL_GIT_APPROVAL_REQUIRED_PREFIX,
+    )?;
     let path = serde_json::from_str::<String>(payload).ok()?;
     (!path.is_empty()).then_some(path)
 }
@@ -11073,7 +11094,7 @@ mod task_dashboard_tests {
     #[test]
     fn dashboard_keeps_empty_task_and_delegation_states_explicit() {
         let text = task_delegation_dashboard_text(
-            &picogent_client::coding_tasks::TaskList::default(),
+            &picogent_client::protocol::coding_tasks::TaskList::default(),
             &[],
         );
         assert!(text.contains("session tasks · no items"));
@@ -11174,7 +11195,7 @@ mod checkpoint_hardlink_tests {
     fn parses_checkpoint_hardlink_warning_paths() {
         let error = format!(
             "{}[\"src/file.rs\",\"notes.txt\"]",
-            crate::checkpoints::HARDLINK_OVERRIDE_REQUIRED_PREFIX
+            picogent_client::protocol::checkpoints::HARDLINK_OVERRIDE_REQUIRED_PREFIX
         );
         assert_eq!(
             checkpoint_hardlink_warning_paths(&error),
@@ -11188,14 +11209,14 @@ mod checkpoint_hardlink_tests {
         assert!(
             checkpoint_hardlink_warning_paths(&format!(
                 "{}not-json",
-                crate::checkpoints::HARDLINK_OVERRIDE_REQUIRED_PREFIX
+                picogent_client::protocol::checkpoints::HARDLINK_OVERRIDE_REQUIRED_PREFIX
             ))
             .is_none()
         );
         assert!(
             checkpoint_hardlink_warning_paths(&format!(
                 "{}[]",
-                crate::checkpoints::HARDLINK_OVERRIDE_REQUIRED_PREFIX
+                picogent_client::protocol::checkpoints::HARDLINK_OVERRIDE_REQUIRED_PREFIX
             ))
             .is_none()
         );
@@ -11205,7 +11226,7 @@ mod checkpoint_hardlink_tests {
     fn parses_external_git_directory_warning() {
         let warning = format!(
             "{}\"/home/user/repository/.git\"",
-            crate::checkpoints::EXTERNAL_GIT_APPROVAL_REQUIRED_PREFIX
+            picogent_client::protocol::checkpoints::EXTERNAL_GIT_APPROVAL_REQUIRED_PREFIX
         );
         assert_eq!(
             checkpoint_external_git_warning_path(&warning).as_deref(),
@@ -11264,8 +11285,8 @@ struct ReviewAgentFocus {
 }
 
 fn coding_task_review_focus(
-    task: &picogent_client::coding_tasks::Task,
-    run: &picogent_client::coding_tasks::TaskRun,
+    task: &picogent_client::protocol::coding_tasks::Task,
+    run: &picogent_client::protocol::coding_tasks::TaskRun,
 ) -> ReviewAgentFocus {
     ReviewAgentFocus {
         title: format!("Review task #{}", task.id),
@@ -11293,10 +11314,10 @@ fn review_agent_prompt(paths: &str, focus: Option<&ReviewAgentFocus>) -> String 
 }
 
 fn coding_task_state(
-    task: &picogent_client::coding_tasks::Task,
-    tasks: &picogent_client::coding_tasks::TaskList,
+    task: &picogent_client::protocol::coding_tasks::Task,
+    tasks: &picogent_client::protocol::coding_tasks::TaskList,
 ) -> String {
-    use picogent_client::coding_tasks::TaskRunOutcome;
+    use picogent_client::protocol::coding_tasks::TaskRunOutcome;
 
     if let Some(run) = &task.last_run {
         match run.outcome {
@@ -11327,7 +11348,7 @@ fn coding_task_state(
     if blocked.is_empty() { "ready".into() } else { format!("blocked by {}", blocked.join(", ")) }
 }
 
-fn coding_task_list_text(tasks: &picogent_client::coding_tasks::TaskList) -> String {
+fn coding_task_list_text(tasks: &picogent_client::protocol::coding_tasks::TaskList) -> String {
     let states = tasks.tasks.iter().map(|task| coding_task_state(task, tasks)).collect::<Vec<_>>();
     let counts = [
         ("ready", states.iter().filter(|state| state.as_str() == "ready").count()),
@@ -11394,7 +11415,7 @@ fn coding_task_list_text(tasks: &picogent_client::coding_tasks::TaskList) -> Str
     }
 }
 
-fn coding_task_graph_text(tasks: &picogent_client::coding_tasks::TaskList) -> String {
+fn coding_task_graph_text(tasks: &picogent_client::protocol::coding_tasks::TaskList) -> String {
     const MAX_GRAPH_BYTES: usize = 16 * 1024;
     if tasks.tasks.is_empty() {
         return "session task graph · no items".to_owned();
@@ -11402,7 +11423,7 @@ fn coding_task_graph_text(tasks: &picogent_client::coding_tasks::TaskList) -> St
 
     let mut remaining =
         tasks.tasks.iter().map(|task| task.id).collect::<std::collections::HashSet<_>>();
-    let mut stages = Vec::<Vec<&picogent_client::coding_tasks::Task>>::new();
+    let mut stages = Vec::<Vec<&picogent_client::protocol::coding_tasks::Task>>::new();
     while !remaining.is_empty() {
         let ready = tasks
             .tasks
@@ -11469,7 +11490,7 @@ fn coding_task_graph_text(tasks: &picogent_client::coding_tasks::TaskList) -> St
 }
 
 fn task_delegation_dashboard_text(
-    tasks: &picogent_client::coding_tasks::TaskList,
+    tasks: &picogent_client::protocol::coding_tasks::TaskList,
     children: &[picogent_client::protocol::DelegationSummary],
 ) -> String {
     let mut sections = vec![coding_task_list_text(tasks), coding_task_graph_text(tasks)];
@@ -11497,8 +11518,10 @@ fn task_delegation_dashboard_text(
     sections.join("\n\n")
 }
 
-fn coding_task_run_outcome(outcome: picogent_client::coding_tasks::TaskRunOutcome) -> &'static str {
-    use picogent_client::coding_tasks::TaskRunOutcome;
+fn coding_task_run_outcome(
+    outcome: picogent_client::protocol::coding_tasks::TaskRunOutcome,
+) -> &'static str {
+    use picogent_client::protocol::coding_tasks::TaskRunOutcome;
     match outcome {
         TaskRunOutcome::Queued => "queued",
         TaskRunOutcome::Running => "running",
@@ -11510,8 +11533,8 @@ fn coding_task_run_outcome(outcome: picogent_client::coding_tasks::TaskRunOutcom
 }
 
 fn coding_task_detail(
-    task: &picogent_client::coding_tasks::Task,
-    tasks: &picogent_client::coding_tasks::TaskList,
+    task: &picogent_client::protocol::coding_tasks::Task,
+    tasks: &picogent_client::protocol::coding_tasks::TaskList,
 ) -> String {
     let status = coding_task_state(task, tasks);
     let dependencies = if task.depends_on.is_empty() {

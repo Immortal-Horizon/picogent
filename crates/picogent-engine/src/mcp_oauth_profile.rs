@@ -115,20 +115,20 @@ impl McpOAuthProfile {
 /// Loads a profile only when its server, workspace, and endpoint bindings match.
 pub fn load(
     config_dir: &Path,
-    backend: crate::credential_store::Backend,
+    backend: picogent_config::credential_store::Backend,
     server: &str,
     workspace: &Path,
     server_url: &str,
 ) -> Result<Option<McpOAuthProfile>, String> {
     let workspace = canonical_workspace(workspace)?;
     let serialized = match backend {
-        crate::credential_store::Backend::Config => {
+        picogent_config::credential_store::Backend::Config => {
             let path = profile_path(config_dir, server, &workspace);
             read_config(&path)?
         }
-        crate::credential_store::Backend::Keyring => {
-            crate::credential_store::Keyring::probe()?;
-            crate::credential_store::Keyring::get(
+        picogent_config::credential_store::Backend::Keyring => {
+            picogent_config::credential_store::Keyring::probe()?;
+            picogent_config::credential_store::Keyring::get(
                 &provider_key(server),
                 &workspace,
                 &profile_field(),
@@ -156,7 +156,7 @@ pub fn load(
 /// Saves a profile using the selected user credential backend.
 pub fn save(
     config_dir: &Path,
-    backend: crate::credential_store::Backend,
+    backend: picogent_config::credential_store::Backend,
     workspace: &Path,
     profile: &McpOAuthProfile,
 ) -> Result<(), String> {
@@ -166,7 +166,7 @@ pub fn save(
         return Err("MCP OAuth profile workspace does not match its storage scope".into());
     }
     match backend {
-        crate::credential_store::Backend::Config => {
+        picogent_config::credential_store::Backend::Config => {
             let directory = config_dir.join(CONFIG_SUBDIR);
             fs::create_dir_all(&directory)
                 .map_err(|error| format!("cannot create MCP OAuth profile directory: {error}"))?;
@@ -194,14 +194,14 @@ pub fn save(
                 .map_err(|_| "cannot activate MCP OAuth profile".to_string())?;
             Ok(())
         }
-        crate::credential_store::Backend::Keyring => {
-            crate::credential_store::Keyring::probe()?;
+        picogent_config::credential_store::Backend::Keyring => {
+            picogent_config::credential_store::Keyring::probe()?;
             let serialized = toml::to_string(profile)
                 .map_err(|_| "cannot encode MCP OAuth profile".to_string())?;
             if serialized.len() as u64 > MAX_PROFILE_BYTES {
                 return Err("MCP OAuth profile exceeds the 64 KiB limit".into());
             }
-            crate::credential_store::Keyring::set(
+            picogent_config::credential_store::Keyring::set(
                 &provider_key(&profile.server),
                 &workspace,
                 &profile_field(),
@@ -214,13 +214,13 @@ pub fn save(
 /// Deletes the profile from the selected backend; missing profiles are harmless.
 pub fn delete(
     config_dir: &Path,
-    backend: crate::credential_store::Backend,
+    backend: picogent_config::credential_store::Backend,
     server: &str,
     workspace: &Path,
 ) -> Result<(), String> {
     let workspace = canonical_workspace(workspace)?;
     match backend {
-        crate::credential_store::Backend::Config => {
+        picogent_config::credential_store::Backend::Config => {
             let path = profile_path(config_dir, server, &workspace);
             match fs::remove_file(path) {
                 Ok(()) => Ok(()),
@@ -228,9 +228,9 @@ pub fn delete(
                 Err(error) => Err(format!("cannot remove MCP OAuth profile: {error}")),
             }
         }
-        crate::credential_store::Backend::Keyring => {
-            crate::credential_store::Keyring::probe()?;
-            crate::credential_store::Keyring::delete(
+        picogent_config::credential_store::Backend::Keyring => {
+            picogent_config::credential_store::Keyring::probe()?;
+            picogent_config::credential_store::Keyring::delete(
                 &provider_key(server),
                 &workspace,
                 &profile_field(),
@@ -274,8 +274,8 @@ fn provider_key(server: &str) -> String {
     format!("mcp-oauth-{}", digest(server.as_bytes()))
 }
 
-fn profile_field() -> crate::credential_store::SecretField {
-    crate::credential_store::SecretField::Header(PROFILE_FIELD.into())
+fn profile_field() -> picogent_config::credential_store::SecretField {
+    picogent_config::credential_store::SecretField::Header(PROFILE_FIELD.into())
 }
 
 fn digest(bytes: &[u8]) -> String {
@@ -308,11 +308,16 @@ mod tests {
         let config = tempfile::tempdir().unwrap();
         let workspace = tempfile::tempdir().unwrap();
         let saved = profile(workspace.path());
-        save(config.path(), crate::credential_store::Backend::Config, workspace.path(), &saved)
-            .unwrap();
+        save(
+            config.path(),
+            picogent_config::credential_store::Backend::Config,
+            workspace.path(),
+            &saved,
+        )
+        .unwrap();
         let loaded = load(
             config.path(),
-            crate::credential_store::Backend::Config,
+            picogent_config::credential_store::Backend::Config,
             "docs",
             workspace.path(),
             "https://mcp.example.test/mcp",
@@ -323,7 +328,7 @@ mod tests {
         assert!(
             load(
                 config.path(),
-                crate::credential_store::Backend::Config,
+                picogent_config::credential_store::Backend::Config,
                 "docs",
                 workspace.path(),
                 "https://mcp.example.test/changed",
@@ -334,7 +339,7 @@ mod tests {
         assert!(
             load(
                 config.path(),
-                crate::credential_store::Backend::Config,
+                picogent_config::credential_store::Backend::Config,
                 "other",
                 workspace.path(),
                 "https://mcp.example.test/mcp",

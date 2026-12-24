@@ -64,8 +64,8 @@ fn main() {
         };
         if let Err(error) =
             runtime.block_on(neurust_tools::worker_runtime::run_stdio_with_broker_and_host(
-                std::sync::Arc::new(picogent::PicogentWorkerBrokerConnector),
-                std::sync::Arc::new(picogent::LinuxWorkerRuntimeHost),
+                std::sync::Arc::new(picogent_engine::PicogentWorkerBrokerConnector),
+                std::sync::Arc::new(picogent_engine::LinuxWorkerRuntimeHost),
             ))
         {
             eprintln!("picogent worker: {error}");
@@ -85,8 +85,8 @@ fn main() {
         };
         if let Err(error) =
             runtime.block_on(neurust_tools::worker_runtime::run_stdio_with_broker_and_host(
-                std::sync::Arc::new(picogent::PicogentWorkerBrokerConnector),
-                std::sync::Arc::new(picogent::WindowsWorkerRuntimeHost::new()),
+                std::sync::Arc::new(picogent_engine::PicogentWorkerBrokerConnector),
+                std::sync::Arc::new(picogent_engine::WindowsWorkerRuntimeHost::new()),
             ))
         {
             eprintln!("picogent worker: {error}");
@@ -106,8 +106,8 @@ fn main() {
         };
         match runtime.block_on(
             neurust_tools::worker_runtime::run_shell_job_stdio_with_broker_and_host(
-                std::sync::Arc::new(picogent::PicogentWorkerBrokerConnector),
-                std::sync::Arc::new(picogent::LinuxWorkerRuntimeHost),
+                std::sync::Arc::new(picogent_engine::PicogentWorkerBrokerConnector),
+                std::sync::Arc::new(picogent_engine::LinuxWorkerRuntimeHost),
             ),
         ) {
             Ok(0) => {}
@@ -131,8 +131,8 @@ fn main() {
         };
         if let Err(error) =
             runtime.block_on(neurust_tools::worker_runtime::run_mcp_stdio_with_broker_and_host(
-                std::sync::Arc::new(picogent::PicogentWorkerBrokerConnector),
-                std::sync::Arc::new(picogent::LinuxWorkerRuntimeHost),
+                std::sync::Arc::new(picogent_engine::PicogentWorkerBrokerConnector),
+                std::sync::Arc::new(picogent_engine::LinuxWorkerRuntimeHost),
             ))
         {
             eprintln!("picogent MCP worker: {error}");
@@ -143,7 +143,7 @@ fn main() {
 
     #[cfg(target_os = "freebsd")]
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("__worker")) {
-        if let Err(error) = picogent::freebsd_worker::enter_worker_capability_mode() {
+        if let Err(error) = picogent_engine::freebsd_worker::enter_worker_capability_mode() {
             eprintln!("picogent worker: {error}");
             std::process::exit(1);
         }
@@ -156,8 +156,8 @@ fn main() {
         };
         if let Err(error) =
             runtime.block_on(neurust_tools::worker_runtime::run_stdio_with_broker_and_host(
-                std::sync::Arc::new(picogent::PicogentWorkerBrokerConnector),
-                std::sync::Arc::new(picogent::BsdWorkerRuntimeHost),
+                std::sync::Arc::new(picogent_engine::PicogentWorkerBrokerConnector),
+                std::sync::Arc::new(picogent_engine::BsdWorkerRuntimeHost),
             ))
         {
             eprintln!("picogent worker: {error}");
@@ -168,7 +168,7 @@ fn main() {
 
     #[cfg(target_os = "openbsd")]
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("__worker")) {
-        if let Err(error) = picogent::openbsd_worker::enter_worker_capability_mode() {
+        if let Err(error) = picogent_engine::openbsd_worker::enter_worker_capability_mode() {
             eprintln!("picogent worker: {error}");
             std::process::exit(1);
         }
@@ -181,8 +181,8 @@ fn main() {
         };
         if let Err(error) =
             runtime.block_on(neurust_tools::worker_runtime::run_stdio_with_broker_and_host(
-                std::sync::Arc::new(picogent::PicogentWorkerBrokerConnector),
-                std::sync::Arc::new(picogent::BsdWorkerRuntimeHost),
+                std::sync::Arc::new(picogent_engine::PicogentWorkerBrokerConnector),
+                std::sync::Arc::new(picogent_engine::BsdWorkerRuntimeHost),
             ))
         {
             eprintln!("picogent worker: {error}");

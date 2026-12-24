@@ -7,8 +7,8 @@
 // Plain comments, not `///` or `//!`: this file is `include!`d inside a `mod`,
 // so neither form of doc comment is legal here.
 
-use picogent::tui::palette::Palette;
-use picogent::tui::state::App;
+use picogent_tui::tui::palette::Palette;
+use picogent_tui::tui::state::App;
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use ratatui::style::Color;
@@ -116,7 +116,7 @@ impl Pair {
 /// knows which.
 pub fn pairs(app: &mut App, width: u16, height: u16) -> Vec<Pair> {
     let mut terminal = Terminal::new(TestBackend::new(width, height)).expect("terminal");
-    terminal.draw(|frame| picogent::tui::ui::draw(frame, app)).expect("draw");
+    terminal.draw(|frame| picogent_tui::tui::ui::draw(frame, app)).expect("draw");
 
     let palette = Palette::of(app.theme);
     let buffer = terminal.backend().buffer().clone();

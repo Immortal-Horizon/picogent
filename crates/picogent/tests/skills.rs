@@ -14,7 +14,7 @@ mod support {
 }
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use picogent::tui::state::{ModeKind, Row};
+use picogent_tui::tui::state::{ModeKind, Row};
 
 use support::harness_configured;
 
@@ -139,14 +139,14 @@ fn the_picker_keys_move_select_and_close() {
     let mut app = harness.app();
     app.command(&harness.runtime, harness.tokio.handle(), "/skills");
 
-    picogent::tui::loop_::handle_key(
+    picogent_tui::tui::loop_::handle_key(
         &mut app,
         &harness.runtime,
         harness.tokio.handle(),
         key(KeyCode::Down),
     );
     assert_eq!(app.skill_index, 1);
-    picogent::tui::loop_::handle_key(
+    picogent_tui::tui::loop_::handle_key(
         &mut app,
         &harness.runtime,
         harness.tokio.handle(),
@@ -154,7 +154,7 @@ fn the_picker_keys_move_select_and_close() {
     );
     assert_eq!(app.skill_index, 0);
 
-    picogent::tui::loop_::handle_key(
+    picogent_tui::tui::loop_::handle_key(
         &mut app,
         &harness.runtime,
         harness.tokio.handle(),
@@ -165,7 +165,7 @@ fn the_picker_keys_move_select_and_close() {
 
     // `Esc` backs out without naming anything.
     app.command(&harness.runtime, harness.tokio.handle(), "/skills");
-    picogent::tui::loop_::handle_key(
+    picogent_tui::tui::loop_::handle_key(
         &mut app,
         &harness.runtime,
         harness.tokio.handle(),
@@ -183,7 +183,7 @@ fn typing_while_the_picker_is_open_does_not_reach_the_composer() {
     let mut app = harness.app();
     app.command(&harness.runtime, harness.tokio.handle(), "/skills");
     for code in [KeyCode::Char('x'), KeyCode::Backspace, KeyCode::Char('z')] {
-        picogent::tui::loop_::handle_key(
+        picogent_tui::tui::loop_::handle_key(
             &mut app,
             &harness.runtime,
             harness.tokio.handle(),
@@ -207,7 +207,7 @@ fn a_skill_written_while_running_appears_after_reload() {
     write_skill(&harness.runtime.cwd, "release", "Cut a release", "Tag it.");
     harness
         .tokio
-        .block_on(picogent::daemon::workspace_reload(&harness.runtime.cwd))
+        .block_on(harness.runtime.workspace_client().reload())
         .expect("reload workspace through daemon");
     harness.tokio.block_on(harness.runtime.refresh()).expect("refresh UI workspace view");
 

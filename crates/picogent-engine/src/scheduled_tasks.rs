@@ -201,8 +201,8 @@ pub struct TaskPolicy {
     /// acknowledgement and are checked against administrator ceilings on reload.
     #[serde(default)]
     pub sandbox_modes: BTreeMap<
-        crate::security_policy::SandboxCapability,
-        crate::security_policy::SandboxSelection,
+        picogent_config::security_policy::SandboxCapability,
+        picogent_config::security_policy::SandboxSelection,
     >,
     #[serde(default)]
     pub tools: Vec<ToolGrant>,
@@ -359,7 +359,7 @@ pub fn validate(file: &TaskFile) -> Result<(), String> {
         }
         validate_instruction_file_grants(task)?;
         for (capability, selection) in &task.policy.sandbox_modes {
-            if selection.mode != crate::security_policy::SandboxMode::Secure
+            if selection.mode != picogent_config::security_policy::SandboxMode::Secure
                 && !selection.acknowledged
             {
                 return Err(format!(
@@ -627,7 +627,7 @@ pub fn tool_access_policy(task: &TaskDefinition) -> neurust::permission::ToolAcc
                         acknowledged: selection.acknowledged,
                         network_scope: selection
                             .network_scope
-                            .map(crate::security_policy::NetworkScope::to_neurust),
+                            .map(picogent_config::security_policy::NetworkScope::to_neurust),
                         network_scope_acknowledged: selection.network_scope_acknowledged,
                     },
                 )
@@ -911,9 +911,9 @@ overdue = "within_grace"
     fn task_sandbox_mode_is_acknowledged_and_converted_for_the_worker_policy() {
         let mut task = parse(VALID).expect("task parses").tasks.remove(0);
         task.policy.sandbox_modes.insert(
-            crate::security_policy::SandboxCapability::Webfetch,
-            crate::security_policy::SandboxSelection {
-                mode: crate::security_policy::SandboxMode::Minimal,
+            picogent_config::security_policy::SandboxCapability::Webfetch,
+            picogent_config::security_policy::SandboxSelection {
+                mode: picogent_config::security_policy::SandboxMode::Minimal,
                 acknowledged: true,
                 ..Default::default()
             },

@@ -5,6 +5,7 @@
 
 use base64::Engine as _;
 use jsonwebtoken::{Algorithm, DecodingKey, Validation, decode, decode_header, jwk::JwkSet};
+use picogent_protocol::chatgpt::ChatGptModel;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
@@ -74,12 +75,6 @@ struct Callback {
     error: Option<String>,
 }
 
-#[derive(Clone, Debug, Deserialize, serde::Serialize, PartialEq, Eq)]
-pub struct ChatGptModel {
-    pub slug: String,
-    pub name: String,
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DisconnectStatus {
     NotConnected,
@@ -91,7 +86,7 @@ pub enum DisconnectStatus {
 /// selected user credential backend. The old profile is untouched on error.
 pub async fn connect(
     config_dir: &Path,
-    backend: crate::credential_store::Backend,
+    backend: picogent_config::credential_store::Backend,
 ) -> Result<crate::chatgpt_auth::ChatGptPlanProfile, String> {
     let http = reqwest::Client::builder()
         .user_agent(format!("picogent/{}", env!("CARGO_PKG_VERSION")))
@@ -490,7 +485,7 @@ async fn validate_id_token(
 /// Refresh is serialized across workspace runtimes to protect rotating tokens.
 pub async fn load_usable_profile(
     config_dir: &Path,
-    backend: crate::credential_store::Backend,
+    backend: picogent_config::credential_store::Backend,
 ) -> Result<crate::chatgpt_auth::ChatGptPlanProfile, String> {
     let lock = PROFILE_REFRESH_LOCK.get_or_init(|| tokio::sync::Mutex::new(()));
     let _guard = lock.lock().await;
@@ -572,7 +567,7 @@ pub async fn load_usable_profile(
 /// Lists account-specific model slugs using a refreshed user-local token.
 pub async fn list_models(
     config_dir: &Path,
-    backend: crate::credential_store::Backend,
+    backend: picogent_config::credential_store::Backend,
 ) -> Result<Vec<ChatGptModel>, String> {
     let profile = load_usable_profile(config_dir, backend).await?;
     if !profile.can_use_chatgpt_plan() {
@@ -629,7 +624,7 @@ fn parse_models_response(body: serde_json::Value) -> Result<Vec<ChatGptModel>, S
 /// and other Picogent processes running as the same OS user.
 pub async fn disconnect(
     config_dir: &Path,
-    backend: crate::credential_store::Backend,
+    backend: picogent_config::credential_store::Backend,
 ) -> Result<DisconnectStatus, String> {
     let lock = PROFILE_REFRESH_LOCK.get_or_init(|| tokio::sync::Mutex::new(()));
     let _guard = lock.lock().await;

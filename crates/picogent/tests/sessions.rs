@@ -11,7 +11,7 @@ mod support {
 }
 
 use neurust::bus::{Event, kind};
-use picogent::tui::state::{App, MessageAction, Row};
+use picogent_tui::tui::state::{App, MessageAction, Row};
 use serde_json::json;
 
 struct SessionIds {
@@ -27,16 +27,15 @@ fn three_sessions(harness: &support::Harness, app: &mut App) -> SessionIds {
         ids.push(
             harness
                 .tokio
-                .block_on(picogent::daemon::create_session(
-                    &harness.runtime.cwd,
-                    "terminal",
-                    picogent::daemon::CreateSessionRequest {
+                .block_on(harness.runtime.workspace_client().create_session(
+                    picogent_client::protocol::CreateSessionRequest {
                         title: Some(title.to_string()),
                         ..Default::default()
                     },
                 ))
                 .expect("create daemon session")
-                .id,
+                .id()
+                .to_owned(),
         );
     }
     let user_message = format!("{}_user", ids[1]);

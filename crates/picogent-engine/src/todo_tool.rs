@@ -1,9 +1,9 @@
 //! Model-facing access to the durable coding-task list for the current session.
 
-use crate::coding_tasks::{TaskList, TaskRunOutcome};
 use futures_util::future::BoxFuture;
 use neurust::tool::{Tool, ToolContext, ToolOutput};
 use neurust_store::Store;
+use picogent_protocol::coding_tasks::{TaskList, TaskRunOutcome};
 use serde_json::{Value, json};
 use std::sync::Arc;
 
@@ -26,7 +26,7 @@ impl TodoTool {
             .session(session_id)
             .map_err(|error| format!("could not load session metadata: {error}"))?
             .ok_or_else(|| "the current session no longer exists".to_owned())?;
-        Ok(crate::coding_tasks::key(&session.project_id, session_id))
+        Ok(crate::session_state::coding_tasks_key(&session.project_id, session_id))
     }
 
     fn load(&self, session_id: &str) -> Result<TaskList, String> {

@@ -1,9 +1,10 @@
 //! Picogent's terminal frontend, implemented as a daemon IPC client.
 
-pub use picogent_client::{
-    checkpoints, coding_plan, config_model, daemon, paths, prompt_layers, security_policy,
-    settings, theme,
-};
+use picogent_config::security_policy;
+use picogent_config::{config_model, prompt_layers};
+
+pub mod settings;
+pub mod theme;
 
 pub mod runtime {
     mod ui;

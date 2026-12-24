@@ -104,7 +104,8 @@ async fn real_worker_reads_only_through_the_workspace_broker() {
         bus: neurust::bus::Bus::new(8),
         permissions: None,
     };
-    let executor = picogent::WindowsSandboxExecutor::new().with_worker_executable(executable);
+    let executor =
+        picogent_engine::WindowsSandboxExecutor::new().with_worker_executable(executable);
     let output = executor
         .execute(
             Arc::new(ReadTool),
@@ -208,7 +209,8 @@ async fn degraded_shell_worker_uses_only_its_pregranted_workspace_acl() {
         bus: neurust::bus::Bus::new(8),
         permissions: None,
     };
-    let executor = picogent::WindowsSandboxExecutor::new().with_worker_executable(executable);
+    let executor =
+        picogent_engine::WindowsSandboxExecutor::new().with_worker_executable(executable);
     let shell = neurust::config::ShellConfig::default();
     let mut capabilities = ToolExecutionCapabilities::default();
     capabilities.sandbox_modes.insert(

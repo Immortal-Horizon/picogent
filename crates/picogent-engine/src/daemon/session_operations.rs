@@ -1,12 +1,11 @@
 //! Session-scoped admission, inspection, interaction, and mutation operations.
 
-use super::{
-    DelegationSessionSummary, DelegationStatus, DelegationSummary, DelegationTokenUsage, UserHost,
-    permission_mode, session_permission_mode,
-};
+use super::policy::{client_mode as permission_mode, session_mode as session_permission_mode};
+use super::user_host::UserHost;
 use picogent_protocol::{
     CheckOutput, CreateSessionRequest, InteractionAnswer, SessionPromptRequest,
 };
+use picogent_protocol::{DelegationStatus, DelegationSummary, SessionSummary, SessionTokenUsage};
 pub(super) async fn permission_reply(
     state: &UserHost,
     workspace: &str,
@@ -96,9 +95,9 @@ pub(super) async fn session_plan_in_daemon(
 ) -> Result<serde_json::Value, String> {
     let runtime = state.runtime(workspace, mode).await?;
     let session = session_in_workspace(&runtime, session_id)?;
-    let key = crate::coding_plan::key(&runtime.project, &session.id);
+    let key = crate::session_state::coding_plan_key(&runtime.project, &session.id);
     if let Some(data) = update {
-        let plan: crate::coding_plan::Plan = serde_json::from_value(data)
+        let plan: picogent_protocol::coding_plan::Plan = serde_json::from_value(data)
             .map_err(|error| format!("invalid session plan: {error}"))?;
         plan.validate()?;
         let value = serde_json::to_string(&plan).map_err(|error| error.to_string())?;
@@ -115,7 +114,7 @@ pub(super) async fn session_plan_in_daemon(
         .map_err(|error| format!("could not load session plan: {error}"))?;
     match value {
         Some(value) => {
-            let plan: crate::coding_plan::Plan = serde_json::from_str(&value)
+            let plan: picogent_protocol::coding_plan::Plan = serde_json::from_str(&value)
                 .map_err(|error| format!("stored session plan is invalid: {error}"))?;
             plan.validate()?;
             serde_json::to_value(plan).map_err(|error| error.to_string())
@@ -150,7 +149,7 @@ pub(super) async fn session_prompt_layers_in_daemon(
             .await
             .map_err(|error| error.to_string())?;
     }
-    Ok(crate::prompt_layers::view(&runtime.manager.session_prompt_layers(session_id)))
+    Ok(picogent_config::prompt_layers::view(&runtime.manager.session_prompt_layers(session_id)))
 }
 
 pub(super) async fn session_tasks_in_daemon(
@@ -162,9 +161,9 @@ pub(super) async fn session_tasks_in_daemon(
 ) -> Result<serde_json::Value, String> {
     let runtime = state.runtime(workspace, mode).await?;
     let session = session_in_workspace(&runtime, session_id)?;
-    let key = crate::coding_tasks::key(&runtime.project, &session.id);
+    let key = crate::session_state::coding_tasks_key(&runtime.project, &session.id);
     if let Some(data) = update {
-        let tasks: crate::coding_tasks::TaskList = serde_json::from_value(data)
+        let tasks: picogent_protocol::coding_tasks::TaskList = serde_json::from_value(data)
             .map_err(|error| format!("invalid session tasks: {error}"))?;
         tasks.validate()?;
         let value = serde_json::to_string(&tasks).map_err(|error| error.to_string())?;
@@ -180,12 +179,12 @@ pub(super) async fn session_tasks_in_daemon(
         .map_err(|error| format!("could not load session tasks: {error}"))?;
     match value {
         Some(value) => {
-            let tasks: crate::coding_tasks::TaskList = serde_json::from_str(&value)
+            let tasks: picogent_protocol::coding_tasks::TaskList = serde_json::from_str(&value)
                 .map_err(|error| format!("stored session tasks are invalid: {error}"))?;
             tasks.validate()?;
             serde_json::to_value(tasks).map_err(|error| error.to_string())
         }
-        None => serde_json::to_value(crate::coding_tasks::TaskList::default())
+        None => serde_json::to_value(picogent_protocol::coding_tasks::TaskList::default())
             .map_err(|error| error.to_string()),
     }
 }
@@ -261,8 +260,8 @@ pub(super) async fn session_sandbox_modes_in_daemon(
         #[serde(deny_unknown_fields)]
         struct Update {
             modes: std::collections::BTreeMap<
-                crate::security_policy::SandboxCapability,
-                crate::security_policy::SandboxSelection,
+                picogent_config::security_policy::SandboxCapability,
+                picogent_config::security_policy::SandboxSelection,
             >,
         }
         let Update { modes } = serde_json::from_value(data)
@@ -288,7 +287,7 @@ pub(super) async fn session_sandbox_modes_in_daemon(
                         acknowledged: selection.acknowledged,
                         network_scope: selection
                             .network_scope
-                            .map(crate::security_policy::NetworkScope::to_neurust),
+                            .map(picogent_config::security_policy::NetworkScope::to_neurust),
                         network_scope_acknowledged: selection.network_scope_acknowledged,
                     },
                 )
@@ -309,37 +308,37 @@ pub(super) async fn session_sandbox_modes_in_daemon(
     let modes: std::collections::BTreeMap<_, _> = stored
         .into_iter()
         .map(|(key, selection)| {
-            let capability = serde_json::from_value::<crate::security_policy::SandboxCapability>(
-                serde_json::Value::String(key.clone()),
-            )
+            let capability = serde_json::from_value::<
+                picogent_config::security_policy::SandboxCapability,
+            >(serde_json::Value::String(key.clone()))
             .map_err(|_| format!("stored unknown sandbox capability `{key}`"))?;
             Ok((
                 capability,
-                crate::security_policy::SandboxSelection {
+                picogent_config::security_policy::SandboxSelection {
                     mode: match selection.mode {
                         neurust::permission::SandboxMode::Secure => {
-                            crate::security_policy::SandboxMode::Secure
+                            picogent_config::security_policy::SandboxMode::Secure
                         }
                         neurust::permission::SandboxMode::Minimal => {
-                            crate::security_policy::SandboxMode::Minimal
+                            picogent_config::security_policy::SandboxMode::Minimal
                         }
                         neurust::permission::SandboxMode::Off => {
-                            crate::security_policy::SandboxMode::Off
+                            picogent_config::security_policy::SandboxMode::Off
                         }
                     },
                     acknowledged: selection.acknowledged,
                     network_scope: selection.network_scope.map(|scope| match scope {
                         neurust::permission::NetworkScope::BrokeredDestinations => {
-                            crate::security_policy::NetworkScope::BrokeredDestinations
+                            picogent_config::security_policy::NetworkScope::BrokeredDestinations
                         }
                         neurust::permission::NetworkScope::DirectPublic => {
-                            crate::security_policy::NetworkScope::DirectPublic
+                            picogent_config::security_policy::NetworkScope::DirectPublic
                         }
                         neurust::permission::NetworkScope::PrivateOnly => {
-                            crate::security_policy::NetworkScope::PrivateOnly
+                            picogent_config::security_policy::NetworkScope::PrivateOnly
                         }
                         neurust::permission::NetworkScope::Unrestricted => {
-                            crate::security_policy::NetworkScope::Unrestricted
+                            picogent_config::security_policy::NetworkScope::Unrestricted
                         }
                     }),
                     network_scope_acknowledged: selection.network_scope_acknowledged,
@@ -376,48 +375,11 @@ pub(super) async fn session_transcript_in_daemon(
         .map(|entry| serde_json::json!({"message": entry.message, "parts": entry.parts}))
         .collect();
     Ok(serde_json::json!({
-        "session": crate::commands::session_json(&session),
+        "session": crate::session_wire::session_json(&session),
         "messages": messages,
         "message_count": message_count,
         "part_count": part_count,
     }))
-}
-
-pub(super) async fn session_export_in_daemon(
-    state: &UserHost,
-    workspace: &str,
-    mode: &str,
-    session_id: &str,
-    format: &str,
-) -> Result<String, String> {
-    let format = match format {
-        "markdown" => crate::cli::ExportFormat::Markdown,
-        "json" => crate::cli::ExportFormat::Json,
-        _ => return Err("session export format must be `markdown` or `json`".to_owned()),
-    };
-    let runtime = state.runtime(workspace, mode).await?;
-    session_in_workspace(&runtime, session_id)?;
-    let data = crate::commands::sessions::session_data(&runtime, session_id)?;
-    crate::commands::sessions::render_export(&data, format)
-}
-
-pub(super) async fn session_share_in_daemon(
-    state: &UserHost,
-    workspace: &str,
-    mode: &str,
-    session_id: &str,
-    format: &str,
-    redact: bool,
-) -> Result<String, String> {
-    let format = match format {
-        "html" => crate::cli::ShareFormat::Html,
-        "json" => crate::cli::ShareFormat::Json,
-        _ => return Err("session share format must be `html` or `json`".to_owned()),
-    };
-    let runtime = state.runtime(workspace, mode).await?;
-    session_in_workspace(&runtime, session_id)?;
-    let data = crate::commands::sessions::session_data(&runtime, session_id)?;
-    crate::commands::sessions::render_share(&data, format, redact)
 }
 
 pub(super) async fn session_inbox_in_daemon(
@@ -619,7 +581,7 @@ pub(super) async fn delegations_in_daemon(
                 .as_str()
                 .map(str::to_owned)
                 .ok_or_else(|| "session permission mode is not a protocol string".to_owned())?;
-            let session = DelegationSessionSummary {
+            let session = SessionSummary {
                 id: session.id,
                 parent_id: session.parent_id,
                 forked_from: session.forked_from,
@@ -633,7 +595,7 @@ pub(super) async fn delegations_in_daemon(
                 created_at: session.created_at,
                 updated_at: session.updated_at,
                 archived_at: session.archived_at,
-                tokens: DelegationTokenUsage {
+                tokens: SessionTokenUsage {
                     input: session.tokens.input,
                     output: session.tokens.output,
                     reasoning: session.tokens.reasoning,
@@ -752,45 +714,16 @@ pub(super) async fn expand_command_in_daemon(
         .get("text")
         .and_then(serde_json::Value::as_str)
         .ok_or_else(|| "command.expand requires text".to_string())?;
-    let submission_id = match data.get("submission_id") {
-        None => neurust::id::inbox(),
-        Some(value) => {
-            let id = value
-                .as_str()
-                .filter(|id| !id.is_empty() && id.len() <= 128)
-                .ok_or_else(|| "command.expand submission_id is invalid".to_string())?;
-            id.to_owned()
-        }
-    };
+    let submission_id = data
+        .get("submission_id")
+        .and_then(serde_json::Value::as_str)
+        .filter(|id| !id.is_empty() && id.len() <= 128)
+        .ok_or_else(|| "command.expand requires a valid submission_id".to_string())?;
     let runtime = state.runtime(workspace, mode).await?;
     let session = session_in_workspace(&runtime, session_id)?;
-    let shell_egress =
-        runtime.store.session_egress_allowlist(session_id).map_err(|error| error.to_string())?;
-    runtime
-        .manager
-        .set_session_egress_allowlist(session_id, shell_egress)
-        .await
-        .map_err(|error| error.to_string())?;
-    let commands = runtime.commands.lock().unwrap_or_else(|error| error.into_inner()).clone();
-    if neurust::command::plan(text, &commands).is_some_and(|plan| {
-        plan.segments
-            .iter()
-            .any(|segment| matches!(segment, neurust::command::CommandSegment::Shell(_)))
-    }) {
-        runtime
-            .manager
-            .set_mode(&session.id, permission_mode(mode)?)
-            .await
-            .map_err(|error| error.to_string())?;
-    }
-    let Some(expansion) = crate::run_service::expand_command_once(
-        &runtime,
-        &session.id,
-        &submission_id,
-        text,
-        &commands,
-    )
-    .await?
+    let Some(expansion) = crate::run_service::RunService::new(&runtime)
+        .expand_command_preflight(&session.id, submission_id, text, permission_mode(mode)?)
+        .await?
     else {
         return Ok(serde_json::Value::Null);
     };

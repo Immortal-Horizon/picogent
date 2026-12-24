@@ -1,7 +1,7 @@
 //! Headless run transport and presentation for the `picogent` executable.
 
+use crate::cli::Format;
 use picogent_client::{IpcClient, WorkspaceRpcClient};
-use picogent_engine::cli::Format;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -181,9 +181,9 @@ fn render_human_event(event: &serde_json::Value) {
 }
 
 fn client_snapshot(workspace: &Path) -> Result<serde_json::Value, String> {
-    let identity = picogent_engine::identity::identity();
+    let identity = picogent_config::identity::identity();
     let snapshot =
-        picogent_engine::config_model::ConfigWalk::client_snapshot(&identity, workspace)?;
+        picogent_config::config_model::ConfigWalk::client_snapshot(&identity, workspace)?;
     serde_json::to_value(snapshot).map_err(|error| error.to_string())
 }
 

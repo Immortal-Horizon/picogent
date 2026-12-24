@@ -302,10 +302,6 @@ fn task_has_cycle(
     false
 }
 
-pub(crate) fn key(project: &str, session: &str) -> String {
-    format!("picogent.coding_tasks.v1:{project}:{session}")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1,10 +1,10 @@
 //! Health, scheduling-control, and credential RPC operations.
 
-use super::super::UserHost;
-use super::super::{
+use super::super::config_operations::{
     migrate_provider_secrets, store_migration_secret, validate_credential_backend,
-    verified_interactive_worker_backend_status, worker_sandbox_warning,
 };
+use super::super::sandbox_status::{verify_worker_backend, worker_sandbox_warning};
+use super::super::user_host::UserHost;
 use picogent_protocol::Request;
 use std::sync::Arc;
 
@@ -17,7 +17,7 @@ pub(super) async fn dispatch(
             "ok",
             serde_json::json!({
                 "system_service": state.owner_uid.is_some(),
-                "worker_sandbox_available": verified_interactive_worker_backend_status().await.is_ok(),
+                "worker_sandbox_available": verify_worker_backend().await.is_ok(),
                 "worker_sandbox_warning": worker_sandbox_warning(),
             }),
         ),
@@ -47,10 +47,12 @@ pub(super) async fn dispatch(
         },
         "credentials.backend.status" => {
             let backend = request.data.get("backend").cloned().and_then(|value| {
-                serde_json::from_value::<crate::credential_store::Backend>(value).ok()
+                serde_json::from_value::<picogent_config::credential_store::Backend>(value).ok()
             });
             match backend {
-                Some(crate::credential_store::Backend::Keyring) if state.owner_uid.is_some() => {
+                Some(picogent_config::credential_store::Backend::Keyring)
+                    if state.owner_uid.is_some() =>
+                {
                     let broker = state.credential_broker.lock().await.clone();
                     match broker {
                         Some(broker) => match broker
@@ -65,28 +67,28 @@ pub(super) async fn dispatch(
                         {
                             Ok(_) => (
                                 "ok",
-                                serde_json::json!({"backend": crate::credential_store::Backend::Keyring, "available": true}),
+                                serde_json::json!({"backend": picogent_config::credential_store::Backend::Keyring, "available": true}),
                             ),
                             Err(error) => (
                                 "error",
-                                serde_json::json!({"error": error, "backend": crate::credential_store::Backend::Keyring, "available": false}),
+                                serde_json::json!({"error": error, "backend": picogent_config::credential_store::Backend::Keyring, "available": false}),
                             ),
                         },
                         None => (
                             "error",
-                            serde_json::json!({ "error": "per-user credential broker is unavailable", "backend": crate::credential_store::Backend::Keyring, "available": false }),
+                            serde_json::json!({ "error": "per-user credential broker is unavailable", "backend": picogent_config::credential_store::Backend::Keyring, "available": false }),
                         ),
                     }
                 }
-                Some(crate::credential_store::Backend::Keyring) => {
-                    match crate::credential_store::Keyring::probe() {
+                Some(picogent_config::credential_store::Backend::Keyring) => {
+                    match picogent_config::credential_store::Keyring::probe() {
                         Ok(()) => (
                             "ok",
-                            serde_json::json!({"backend": crate::credential_store::Backend::Keyring, "available": true}),
+                            serde_json::json!({"backend": picogent_config::credential_store::Backend::Keyring, "available": true}),
                         ),
                         Err(error) => (
                             "error",
-                            serde_json::json!({"error": error, "backend": crate::credential_store::Backend::Keyring, "available": false}),
+                            serde_json::json!({"error": error, "backend": picogent_config::credential_store::Backend::Keyring, "available": false}),
                         ),
                     }
                 }
@@ -98,7 +100,9 @@ pub(super) async fn dispatch(
         }
         "credentials.backend.set" => match request.data.get("backend") {
             Some(backend) => {
-                match serde_json::from_value::<crate::credential_store::Backend>(backend.clone()) {
+                match serde_json::from_value::<picogent_config::credential_store::Backend>(
+                    backend.clone(),
+                ) {
                     Ok(backend) => match validate_credential_backend(&state, backend).await {
                         Ok(()) => ("ok", serde_json::json!({"backend": backend})),
                         Err(error) => ("error", serde_json::json!({"error": error})),

@@ -40,7 +40,7 @@ pub async fn admit(
     tool: &str,
     destination: &NetworkDestination,
 ) -> Result<AdmittedDestination, String> {
-    validate_destination(destination)?;
+    picogent_config::network::validate_destination(destination)?;
     let literal_ip = parse_ip_host(&destination.host);
     let grant_matches = policy.egress.iter().any(|grant| {
         grant.tool == tool
@@ -135,21 +135,6 @@ async fn connect_pinned(addresses: &[SocketAddr]) -> Result<tokio::net::TcpStrea
         }
     }
     Err(())
-}
-
-pub(crate) fn validate_destination(destination: &NetworkDestination) -> Result<(), String> {
-    let host = destination.host.as_str();
-    if host.is_empty()
-        || host.len() > 253
-        || destination.port == 0
-        || host.chars().any(char::is_control)
-        || host.chars().any(char::is_whitespace)
-        || host.contains(['/', '\\', '@', '#', '?'])
-        || (host.contains(':') && parse_ip_host(host).is_none())
-    {
-        return Err("destination must be a host name or IP address and nonzero port".to_owned());
-    }
-    Ok(())
 }
 
 fn parse_ip_host(host: &str) -> Option<IpAddr> {
@@ -445,10 +430,10 @@ mod tests {
     fn rejects_url_shaped_destination_hosts() {
         for host in ["https://example.test", "user@example.test", "example.test/path"] {
             let destination = NetworkDestination { host: host.into(), port: 443 };
-            assert!(validate_destination(&destination).is_err());
+            assert!(picogent_config::network::validate_destination(&destination).is_err());
         }
         assert!(
-            validate_destination(&NetworkDestination {
+            picogent_config::network::validate_destination(&NetworkDestination {
                 host: Ipv4Addr::LOCALHOST.to_string(),
                 port: 0,
             })

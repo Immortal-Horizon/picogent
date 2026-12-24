@@ -1,18 +1,19 @@
 //! Workspace configuration snapshots, edits, and credential operations.
 
-use super::{UserHost, canonical_workspace_path};
+use super::user_host::UserHost;
+use super::workspace::canonical_workspace_path;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 #[derive(Serialize, Deserialize)]
 pub(super) struct StoredWorkspaceConfig {
     pub(super) version: u8,
     pub(super) workspace: PathBuf,
-    pub(super) snapshot: crate::config_model::ConfigSnapshot,
+    pub(super) snapshot: picogent_config::config_model::ConfigSnapshot,
 }
 
 pub(super) fn decode_config_snapshot(
     value: serde_json::Value,
-) -> Result<crate::config_model::ConfigSnapshot, String> {
+) -> Result<picogent_config::config_model::ConfigSnapshot, String> {
     serde_json::from_value(value)
         .map_err(|error| format!("invalid client config snapshot: {error}"))
 }
@@ -34,7 +35,7 @@ pub(super) async fn activate_workspace_config(
     state: &UserHost,
     workspace: &str,
     mode: &str,
-    snapshot: crate::config_model::ConfigSnapshot,
+    snapshot: picogent_config::config_model::ConfigSnapshot,
 ) -> Result<serde_json::Value, String> {
     let runtime = state.runtime(workspace, mode).await?;
     let reload = if state.owner_uid.is_some() {
@@ -59,7 +60,7 @@ pub(super) async fn apply_workspace_config_set(
     mode: &str,
     data: serde_json::Value,
 ) -> Result<serde_json::Value, String> {
-    let area: crate::config_model::ConfigArea =
+    let area: picogent_config::config_model::ConfigArea =
         serde_json::from_value(data.get("area").cloned().ok_or("config update requires an area")?)
             .map_err(|error| format!("invalid config area: {error}"))?;
     let key = data
@@ -105,7 +106,7 @@ pub(super) async fn apply_workspace_config_restore(
     mode: &str,
     data: serde_json::Value,
 ) -> Result<serde_json::Value, String> {
-    let area: crate::config_model::ConfigArea =
+    let area: picogent_config::config_model::ConfigArea =
         serde_json::from_value(data.get("area").cloned().ok_or("config restore requires an area")?)
             .map_err(|error| format!("invalid config area: {error}"))?;
     let key = data
@@ -131,10 +132,10 @@ pub(super) async fn apply_workspace_config_restore(
         };
         match edit {
             Ok(()) => {}
-            Err(crate::config_model::ConfigEditError::MissingFile(edit)) => {
+            Err(picogent_config::config_model::ConfigEditError::MissingFile(edit)) => {
                 walk.restore_and_set(&edit)?;
             }
-            Err(crate::config_model::ConfigEditError::Other(error)) => return Err(error),
+            Err(picogent_config::config_model::ConfigEditError::Other(error)) => return Err(error),
         }
     }
     let reload = runtime.reload().await?;
@@ -154,7 +155,7 @@ pub(super) async fn apply_workspace_config_set_many(
     mode: &str,
     data: serde_json::Value,
 ) -> Result<serde_json::Value, String> {
-    let area: crate::config_model::ConfigArea =
+    let area: picogent_config::config_model::ConfigArea =
         serde_json::from_value(data.get("area").cloned().ok_or("config update requires an area")?)
             .map_err(|error| format!("invalid config area: {error}"))?;
     let raw_updates = data
@@ -202,7 +203,7 @@ pub(super) async fn apply_provider_secrets(
     mode: &str,
     data: serde_json::Value,
 ) -> Result<serde_json::Value, String> {
-    let area: crate::config_model::ConfigArea =
+    let area: picogent_config::config_model::ConfigArea =
         serde_json::from_value(data.get("area").cloned().ok_or("secret update requires an area")?)
             .map_err(|error| format!("invalid config area: {error}"))?;
     let provider = data
@@ -228,19 +229,20 @@ pub(super) async fn apply_provider_secrets(
             .map_err(|_| "workspace config is unavailable".to_string())?;
         (walk.credential_backend, walk.target_for(area))
     };
-    let broker =
-        if state.owner_uid.is_some() && backend == crate::credential_store::Backend::Keyring {
-            Some(
-                state
-                    .credential_broker
-                    .lock()
-                    .await
-                    .clone()
-                    .ok_or_else(|| "per-user credential broker is unavailable".to_string())?,
-            )
-        } else {
-            None
-        };
+    let broker = if state.owner_uid.is_some()
+        && backend == picogent_config::credential_store::Backend::Keyring
+    {
+        Some(
+            state
+                .credential_broker
+                .lock()
+                .await
+                .clone()
+                .ok_or_else(|| "per-user credential broker is unavailable".to_string())?,
+        )
+    } else {
+        None
+    };
 
     for update in updates {
         let field = update
@@ -253,24 +255,24 @@ pub(super) async fn apply_provider_secrets(
             .filter(|value| !value.is_empty())
             .ok_or("provider secret value cannot be empty")?;
         let field = match field {
-            "api_key" => crate::credential_store::SecretField::ApiKey,
+            "api_key" => picogent_config::credential_store::SecretField::ApiKey,
             header if header.strip_prefix("header:").is_some() => {
                 let name = header[7..].to_string();
-                crate::config_model::validate_provider_secret_header(&name)?;
-                crate::credential_store::SecretField::Header(name)
+                picogent_config::config_model::validate_provider_secret_header(&name)?;
+                picogent_config::credential_store::SecretField::Header(name)
             }
             _ => return Err("unsupported provider secret field".into()),
         };
         match backend {
-            crate::credential_store::Backend::Config => {
+            picogent_config::credential_store::Backend::Config => {
                 if state.owner_uid.is_some() {
                     return Err(
                         "config-file credential writes must be performed by the client".into()
                     );
                 }
                 let field_name = match &field {
-                    crate::credential_store::SecretField::ApiKey => "api_key".to_string(),
-                    crate::credential_store::SecretField::Header(name) => {
+                    picogent_config::credential_store::SecretField::ApiKey => "api_key".to_string(),
+                    picogent_config::credential_store::SecretField::Header(name) => {
                         format!("header:{name}")
                     }
                 };
@@ -281,13 +283,13 @@ pub(super) async fn apply_provider_secrets(
                     .set_provider_secret(area, provider, &field_name, value)
                     .map_err(|error| error.to_string())?;
             }
-            crate::credential_store::Backend::Keyring => {
+            picogent_config::credential_store::Backend::Keyring => {
                 if let Some(broker) = &broker {
                     let broker_field = match &field {
-                        crate::credential_store::SecretField::ApiKey => {
+                        picogent_config::credential_store::SecretField::ApiKey => {
                             crate::credential_broker::BrokerField::ApiKey
                         }
-                        crate::credential_store::SecretField::Header(name) => {
+                        picogent_config::credential_store::SecretField::Header(name) => {
                             crate::credential_broker::BrokerField::Header(name.clone())
                         }
                     };
@@ -301,7 +303,9 @@ pub(super) async fn apply_provider_secrets(
                         )
                         .await?;
                 } else {
-                    crate::credential_store::Keyring::set(provider, &scope, &field, value)?;
+                    picogent_config::credential_store::Keyring::set(
+                        provider, &scope, &field, value,
+                    )?;
                 }
             }
         }
@@ -328,19 +332,19 @@ pub(super) async fn apply_provider_secrets(
 
 async fn set_credential_backend(
     state: &UserHost,
-    backend: crate::credential_store::Backend,
+    backend: picogent_config::credential_store::Backend,
 ) -> Result<(), String> {
-    if state.owner_uid.is_some() && backend == crate::credential_store::Backend::Keyring {
+    if state.owner_uid.is_some() && backend == picogent_config::credential_store::Backend::Keyring {
         return Err(
             "system daemon keyring access requires the per-user credential broker, which is unavailable"
                 .to_owned(),
         );
     }
-    if backend == crate::credential_store::Backend::Keyring {
-        crate::credential_store::Keyring::probe()?;
+    if backend == picogent_config::credential_store::Backend::Keyring {
+        picogent_config::credential_store::Keyring::probe()?;
     }
     let identity = &state.identity;
-    let previous = crate::credential_store::backend(&identity.paths().config_dir)?;
+    let previous = picogent_config::credential_store::backend(&identity.paths().config_dir)?;
     if previous == backend {
         return Ok(());
     }
@@ -353,11 +357,13 @@ async fn set_credential_backend(
             .filter_map(|host| host.runtime.get().cloned())
             .collect::<Vec<_>>()
     };
-    crate::credential_store::set_backend(&identity.paths().config_dir, backend)?;
+    picogent_config::credential_store::set_backend(&identity.paths().config_dir, backend)?;
     for runtime in &runtimes {
         if let Err(error) = runtime.reload().await {
-            let rollback =
-                crate::credential_store::set_backend(&identity.paths().config_dir, previous);
+            let rollback = picogent_config::credential_store::set_backend(
+                &identity.paths().config_dir,
+                previous,
+            );
             for runtime in &runtimes {
                 let _ = runtime.reload().await;
             }
@@ -374,9 +380,9 @@ async fn set_credential_backend(
 
 pub(super) async fn validate_credential_backend(
     state: &UserHost,
-    backend: crate::credential_store::Backend,
+    backend: picogent_config::credential_store::Backend,
 ) -> Result<(), String> {
-    if backend == crate::credential_store::Backend::Config {
+    if backend == picogent_config::credential_store::Backend::Config {
         return Ok(());
     }
     if state.owner_uid.is_some() {
@@ -397,7 +403,7 @@ pub(super) async fn validate_credential_backend(
             .await?;
         Ok(())
     } else {
-        crate::credential_store::Keyring::probe()
+        picogent_config::credential_store::Keyring::probe()
     }
 }
 
@@ -442,7 +448,9 @@ pub(super) async fn store_migration_secret(
     let layer = snapshot
         .layers
         .iter()
-        .find(|layer| layer.path == source && layer.area != crate::config_model::ConfigArea::System)
+        .find(|layer| {
+            layer.path == source && layer.area != picogent_config::config_model::ConfigArea::System
+        })
         .ok_or_else(|| {
             "credential migration source is outside the client config snapshot".to_string()
         })?;
@@ -456,7 +464,7 @@ pub(super) async fn store_migration_secret(
         }
         header if header.starts_with("header:") => {
             let name = &header[7..];
-            crate::config_model::validate_provider_secret_header(name)?;
+            picogent_config::config_model::validate_provider_secret_header(name)?;
             let listed = marker
                 .get("headers")
                 .and_then(serde_json::Value::as_array)
@@ -495,13 +503,13 @@ pub(super) async fn store_migration_secret(
     } else {
         let field = match broker_field {
             crate::credential_broker::BrokerField::ApiKey => {
-                crate::credential_store::SecretField::ApiKey
+                picogent_config::credential_store::SecretField::ApiKey
             }
             crate::credential_broker::BrokerField::Header(name) => {
-                crate::credential_store::SecretField::Header(name)
+                picogent_config::credential_store::SecretField::Header(name)
             }
         };
-        crate::credential_store::Keyring::set(provider, &source, &field, value)?;
+        picogent_config::credential_store::Keyring::set(provider, &source, &field, value)?;
     }
     Ok(())
 }
@@ -517,7 +525,7 @@ pub(super) async fn migrate_provider_secrets(
                 .to_owned(),
         );
     }
-    crate::credential_store::Keyring::probe()?;
+    picogent_config::credential_store::Keyring::probe()?;
     let runtime = state.runtime(workspace, mode).await?;
     let secrets = runtime
         .config_walk
@@ -527,16 +535,16 @@ pub(super) async fn migrate_provider_secrets(
 
     for (scope, provider, field, value) in &secrets {
         let field = if field == "api_key" {
-            crate::credential_store::SecretField::ApiKey
+            picogent_config::credential_store::SecretField::ApiKey
         } else if let Some(name) = field.strip_prefix("header:") {
-            crate::credential_store::SecretField::Header(name.to_string())
+            picogent_config::credential_store::SecretField::Header(name.to_string())
         } else {
             return Err("unsupported provider secret field during migration".into());
         };
-        crate::credential_store::Keyring::set(provider, scope, &field, value)?;
+        picogent_config::credential_store::Keyring::set(provider, scope, &field, value)?;
     }
 
-    set_credential_backend(state, crate::credential_store::Backend::Keyring).await?;
+    set_credential_backend(state, picogent_config::credential_store::Backend::Keyring).await?;
     {
         let mut walk = runtime
             .config_walk
@@ -557,7 +565,7 @@ pub(super) async fn apply_workspace_config_remove(
     mode: &str,
     data: serde_json::Value,
 ) -> Result<serde_json::Value, String> {
-    let area: crate::config_model::ConfigArea =
+    let area: picogent_config::config_model::ConfigArea =
         serde_json::from_value(data.get("area").cloned().ok_or("config removal requires an area")?)
             .map_err(|error| format!("invalid config area: {error}"))?;
     let key = data
@@ -586,37 +594,37 @@ pub(super) async fn apply_workspace_config_remove(
 
 pub(super) fn runtime_config_snapshot(
     runtime: &crate::runtime::Runtime,
-) -> Result<crate::config_model::ConfigSnapshot, String> {
-    let backend = crate::credential_store::backend(&runtime.identity.paths().config_dir)?;
+) -> Result<picogent_config::config_model::ConfigSnapshot, String> {
+    let backend = picogent_config::credential_store::backend(&runtime.identity.paths().config_dir)?;
     let walk =
         runtime.config_walk.lock().map_err(|_| "workspace config is unavailable".to_string())?;
     let mut snapshot = walk.redacted_snapshot();
-    if backend == crate::credential_store::Backend::Keyring
+    if backend == picogent_config::credential_store::Backend::Keyring
         && let Some(providers) = walk.tree.get("provider").and_then(toml::Value::as_table)
     {
         for (provider_id, provider) in providers {
             let fallback =
                 walk.source_for(&format!("provider.{provider_id}")).unwrap_or(&runtime.cwd);
             let api_scope = walk.provider_secret_source(provider_id, "api_key").unwrap_or(fallback);
-            let api_key = crate::credential_store::Keyring::get(
+            let api_key = picogent_config::credential_store::Keyring::get(
                 provider_id,
                 api_scope,
-                &crate::credential_store::SecretField::ApiKey,
+                &picogent_config::credential_store::SecretField::ApiKey,
             )?
             .is_some();
             let mut authorization = false;
             let mut other_headers = false;
             if let Some(headers) = provider.get("headers").and_then(toml::Value::as_table) {
                 for name in headers.keys().filter(|name| {
-                    crate::config_model::validate_provider_secret_header(name).is_ok()
+                    picogent_config::config_model::validate_provider_secret_header(name).is_ok()
                 }) {
                     let scope = walk
                         .provider_secret_source(provider_id, &format!("header:{name}"))
                         .unwrap_or(api_scope);
-                    if crate::credential_store::Keyring::get(
+                    if picogent_config::credential_store::Keyring::get(
                         provider_id,
                         scope,
-                        &crate::credential_store::SecretField::Header(name.clone()),
+                        &picogent_config::credential_store::SecretField::Header(name.clone()),
                     )?
                     .is_some()
                     {
@@ -650,5 +658,5 @@ pub(super) fn runtime_config_snapshot(
             }
         }
     }
-    crate::config_model::checked_config_snapshot(snapshot)
+    picogent_config::config_model::checked_config_snapshot(snapshot)
 }

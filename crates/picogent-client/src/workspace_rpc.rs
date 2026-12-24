@@ -18,8 +18,6 @@ pub enum RpcError {
     Rejected { status: String, message: String },
     /// A streamed operation ended with an application-level stream error.
     Stream(String),
-    /// The daemon responded using a different protocol version.
-    IncompatibleProtocol { server: u16, client: u16 },
 }
 
 impl fmt::Display for RpcError {
@@ -28,10 +26,6 @@ impl fmt::Display for RpcError {
             Self::Transport(error) => error.fmt(formatter),
             Self::Rejected { status, message } => write!(formatter, "{message} ({status})"),
             Self::Stream(message) => formatter.write_str(message),
-            Self::IncompatibleProtocol { server, client } => write!(
-                formatter,
-                "daemon protocol mismatch (server protocol {server}, client protocol {client})"
-            ),
         }
     }
 }
@@ -70,6 +64,23 @@ impl WorkspaceRpcClient {
             .request(&request("health", None, None, None, None, serde_json::Value::Null, None))
             .await?;
         self.validate_response(response)
+    }
+
+    /// Reloads the selected workspace using a host-provided config snapshot.
+    pub async fn reload(
+        &self,
+        mode: &str,
+        client_config: Option<serde_json::Value>,
+    ) -> Result<serde_json::Value, RpcError> {
+        self.call(
+            "workspace.reload",
+            Some(mode),
+            None,
+            None,
+            serde_json::Value::Null,
+            client_config,
+        )
+        .await
     }
 
     /// Creates a session and returns stable, engine-independent metadata.
@@ -231,7 +242,7 @@ impl WorkspaceRpcClient {
                 client_config,
             ))
             .await?;
-        self.validate_protocol(response)
+        Ok(response)
     }
 
     /// Attaches a handle to an existing session without a daemon round trip.
@@ -248,22 +259,8 @@ impl WorkspaceRpcClient {
         &self,
         response: protocol::Response,
     ) -> Result<protocol::Response, RpcError> {
-        let response = self.validate_protocol(response)?;
         if response.status != "ok" {
             return Err(response_error(response, "daemon rejected the request"));
-        }
-        Ok(response)
-    }
-
-    fn validate_protocol(
-        &self,
-        response: protocol::Response,
-    ) -> Result<protocol::Response, RpcError> {
-        if response.protocol != protocol::PROTOCOL_VERSION {
-            return Err(RpcError::IncompatibleProtocol {
-                server: response.protocol,
-                client: protocol::PROTOCOL_VERSION,
-            });
         }
         Ok(response)
     }
@@ -302,6 +299,22 @@ impl SessionRpcClient {
         client_config: Option<serde_json::Value>,
     ) -> Result<serde_json::Value, RpcError> {
         self.call("session.read", None, serde_json::Value::Null, client_config).await
+    }
+
+    /// Reads the latest durable event cursor for this session.
+    pub async fn cursor(&self) -> Result<i64, RpcError> {
+        let value = self.call("session.cursor", None, serde_json::Value::Null, None).await?;
+        value.get("cursor").and_then(serde_json::Value::as_i64).ok_or_else(|| RpcError::Rejected {
+            status: "invalid_response".to_owned(),
+            message: "daemon returned an invalid session cursor".to_owned(),
+        })
+    }
+
+    /// Reads durable session events after `after` for replay or recovery.
+    pub async fn replay(&self, after: i64) -> Result<serde_json::Value, RpcError> {
+        let request = replay_request(self.workspace.workspace(), &self.mode, &self.session, after);
+        let response = self.workspace.ipc.request(&request).await?;
+        Ok(self.workspace.validate_response(response)?.data)
     }
 
     /// Reads one oldest-first page of the durable transcript.
@@ -482,9 +495,23 @@ fn request(
     }
 }
 
+fn replay_request(workspace: &str, mode: &str, session: &str, after: i64) -> protocol::Request {
+    let mut request = request(
+        "session.replay",
+        Some(workspace),
+        Some(mode),
+        Some(session),
+        None,
+        serde_json::Value::Null,
+        None,
+    );
+    request.after = Some(after);
+    request
+}
+
 #[cfg(test)]
 mod tests {
-    use super::request;
+    use super::{replay_request, request};
 
     #[test]
     fn request_keeps_workspace_session_and_host_config_separate() {
@@ -502,6 +529,17 @@ mod tests {
         assert_eq!(value.mode.as_deref(), Some("deny"));
         assert_eq!(value.data["input"]["id"], "sub_123");
         assert_eq!(value.client_config.unwrap()["providers"], serde_json::json!([]));
+    }
+
+    #[test]
+    fn replay_request_binds_workspace_session_and_cursor() {
+        let value = replay_request("/work/project", "deny", "ses_123", 42);
+
+        assert_eq!(value.operation, "session.replay");
+        assert_eq!(value.workspace.as_deref(), Some("/work/project"));
+        assert_eq!(value.mode.as_deref(), Some("deny"));
+        assert_eq!(value.session.as_deref(), Some("ses_123"));
+        assert_eq!(value.after, Some(42));
     }
 }
 

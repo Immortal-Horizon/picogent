@@ -30,7 +30,7 @@ static PROFILE_REFRESH_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
 /// The profile's token endpoint is pinned when the user approves it at connect.
 pub struct McpOAuthAuthorizationProvider {
     config_dir: PathBuf,
-    backend: crate::credential_store::Backend,
+    backend: picogent_config::credential_store::Backend,
     server: String,
     workspace: PathBuf,
     server_url: String,
@@ -40,7 +40,7 @@ impl McpOAuthAuthorizationProvider {
     #[must_use]
     pub fn new(
         config_dir: PathBuf,
-        backend: crate::credential_store::Backend,
+        backend: picogent_config::credential_store::Backend,
         server: String,
         workspace: PathBuf,
         server_url: String,
@@ -74,7 +74,7 @@ impl neurust::mcp::transport::HttpAuthorizationProvider for McpOAuthAuthorizatio
 
 async fn usable_profile(
     config_dir: &Path,
-    backend: crate::credential_store::Backend,
+    backend: picogent_config::credential_store::Backend,
     workspace: &Path,
     profile: crate::mcp_oauth_profile::McpOAuthProfile,
 ) -> Result<crate::mcp_oauth_profile::McpOAuthProfile, String> {
@@ -188,7 +188,7 @@ struct Callback {
 /// selected per-user credential backend.
 pub async fn connect(
     config_dir: &Path,
-    backend: crate::credential_store::Backend,
+    backend: picogent_config::credential_store::Backend,
     server: &str,
     workspace: &Path,
     server_url: &str,
@@ -680,7 +680,7 @@ mod tests {
         };
         crate::mcp_oauth_profile::save(
             config_dir.path(),
-            crate::credential_store::Backend::Config,
+            picogent_config::credential_store::Backend::Config,
             workspace.path(),
             &profile,
         )
@@ -688,7 +688,7 @@ mod tests {
 
         let provider = McpOAuthAuthorizationProvider::new(
             config_dir.path().to_owned(),
-            crate::credential_store::Backend::Config,
+            picogent_config::credential_store::Backend::Config,
             "docs".into(),
             workspace.path().to_owned(),
             server_url.clone(),
@@ -707,7 +707,7 @@ mod tests {
 
         let recovered = crate::mcp_oauth_profile::load(
             config_dir.path(),
-            crate::credential_store::Backend::Config,
+            picogent_config::credential_store::Backend::Config,
             "docs",
             workspace.path(),
             &format!("http://{mcp_address}/mcp"),
@@ -740,14 +740,14 @@ mod tests {
         };
         crate::mcp_oauth_profile::save(
             config_dir.path(),
-            crate::credential_store::Backend::Config,
+            picogent_config::credential_store::Backend::Config,
             workspace.path(),
             &profile,
         )
         .unwrap();
         let provider = McpOAuthAuthorizationProvider::new(
             config_dir.path().to_owned(),
-            crate::credential_store::Backend::Config,
+            picogent_config::credential_store::Backend::Config,
             "docs".into(),
             workspace.path().to_owned(),
             profile.server_url.clone(),

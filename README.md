@@ -355,17 +355,41 @@ The daemon remains a modular monolith in one process. Its listener owns peer
 authentication and process shutdown; the system daemon resolves a peer UID to a
 single-flight `UserHost` containing that user's store, policies, scheduler
 snapshot, credential broker, and workspace registry. Each `WorkspaceHost` owns
-its canonical path, event bus, and single-flight runtime cell. Workspace runtime
-initialization and revocation use registry-managed per-path lifecycle gates, so
-one workspace's teardown does not block another workspace. Configuration reload
-holds the same workspace read gate through the full asynchronous apply, so
-revocation cannot remove the host midway through a reload. The runtime also
+its canonical path, event bus, cached configuration snapshot, and single-flight
+runtime cell. The workspace registry owns revocation state and per-path
+lifecycle gates, so one workspace's teardown does not block another workspace.
+Configuration reload holds the same workspace read gate through the full
+asynchronous apply, so revocation cannot remove the host midway through a
+reload. The runtime also
 owns extension-hook observers and stale MCP cleanup tasks in a bounded `JoinSet`;
 shutdown stops the observer, drains those tasks, then closes the session manager
 and sandbox services. Workspace revocation attempts every teardown stage under a
 shared deadline; if cleanup fails, access remains revoked and the host is retained
 so an explicit restore can retry cleanup before replacing it. A runtime that has
 entered shutdown rejects later reloads.
+
+The crate boundary is a clean dependency split. `picogent-protocol` owns the
+versioned JSON envelopes, shared session, coding-task, and checkpoint payloads,
+frame codec, and size checks.
+`picogent-client` owns endpoint-pinned IPC, typed request construction, stream
+reconnection, and RPC operations; it depends on the protocol crate but not the
+engine, store, or sandbox crates. `picogent-engine` imports those wire types
+directly and owns server dispatch and execution. There is no engine re-export
+facade for client types. `picogent-app-client` holds typed application
+operations and session artifact helpers, while the executable owns CLI parsing,
+presentation, and daemon command selection.
+`picogent-config` owns identity and path construction, layered configuration,
+extension bundles, prompt layers, credential-backend settings, and sandbox
+policy definitions. The daemon imports these product-level values and enforces
+them; clients use the same crate without depending on runtime or storage code.
+MCP destination syntax validation lives there too, while live resolution and
+egress enforcement remain in the engine.
+
+This boundary is a clean break: the client SDK has no engine-backed feature,
+daemon re-export module, or compatibility API for callers that used to depend
+on engine internals. Frontends use the client and product-specific app-client
+APIs; daemon-only runtime operations remain in the engine.
+
 RPC framing and operation dispatch live under `daemon/rpc/`; session admission,
 interaction, inspection, and mutation operations are grouped in
 `daemon/session_operations.rs`. Workspace model, agent, MCP, LSP, and
@@ -396,9 +420,14 @@ terminal-event reconciliation. Live broadcasts keep output responsive; the
 event log is checked so a dropped terminal broadcast does not strand a run.
 RPC stream writes have a five-second bound: a stalled or disconnected run
 client is detached while the daemon continues the admitted execution and
-checks its durable terminal state; a stalled `session.follow` closes so the
-client can reconnect from its last durable sequence. A broadcast gap is
-reported explicitly and requires replay from that cursor.
+checks its durable terminal state. When a `session.follow` transport drops, the
+client reconnects to the same selected daemon and resumes after its last durable
+event sequence; application errors and replay gaps return to the frontend. A
+broadcast gap is reported explicitly and requires replay from that cursor.
+When a scheduled worker loses its lease, the daemon interrupts it before
+releasing the occurrence. A confirmed stop permits recovery; an unconfirmed
+stop is recorded as `OutcomeUnknown` so the scheduler cannot automatically
+repeat possible external effects.
 The daemon supervisor restarts a scheduler that panics or exits unexpectedly
 with bounded backoff, and waits for its shutdown cleanup before cancelling and
 reaping a child that exceeds the coordinated shutdown deadline.
@@ -416,25 +445,24 @@ the endpoint selected at startup; TUI session listing and creation, prompts,
 transcript reads, event following, interruption, interaction replies, inbox and
 revert state, delegations, shell jobs, mutations, session policy, task lists,
 coding plans, shell egress, prompt overlays, command expansion, tool preflight,
-checks, export/share, checkpoints, workspace reload, agent discovery, prompt
-layer reports, session search, workspace configuration edits, MCP/LSP status
-and control, model discovery, and usage reports use that client. The remaining
-engine compatibility references in the TUI are shared request and result types,
-not direct daemon calls. Configuration edits remain on the client side and are
-activated by sending the resulting validated snapshot over the selected IPC
-connection. `UiRuntime` is owned by `picogent-tui`, where frontend configuration,
+checks, transcript reads for local export/share rendering, checkpoints, workspace
+reload, agent discovery, prompt-layer reports, session search, workspace
+configuration edits, MCP/LSP status and control, model discovery, and usage
+reports use that client. Export and share render local artifacts from a
+client-fetched transcript; they are not daemon RPC operations. Configuration
+edits remain on the client side and are activated by sending the resulting
+validated snapshot over the selected IPC connection. `UiRuntime` is owned by
+`picogent-tui`, where frontend configuration,
 settings, skills, commands, and model-catalog presentation state belong; the SDK
 owns transport and client operations.
 ACP retains a client per protocol session and routes prompt, follow, mode,
 permission, question, and basic session lifecycle operations through the typed
-API. `picogent-client`'s default build contains only IPC/protocol and serialization
-dependencies; engine-backed config and workspace conveniences remain behind its
-opt-in `engine-compat` feature. The `picogent-acp` crate uses the engine-independent
-`WorkspaceRpcClient`; the executable supplies the validated configuration
-snapshot provider and pinned daemon endpoint. Its default dependency graph does
-not include `picogent-engine`, while daemon path discovery remains an opt-in
-legacy feature. The CLI's configuration read, edit, and reload commands also use the
-typed workspace client while keeping output rendering in the executable. MCP
+API. `picogent-client` contains only IPC/protocol and serialization dependencies.
+The `picogent-acp` crate uses the engine-independent `WorkspaceRpcClient`; the
+executable supplies the validated configuration snapshot provider and pinned
+daemon endpoint. Its dependency graph does not include `picogent-engine`. The
+CLI's configuration read, edit, and reload commands also use the typed workspace
+client while keeping output rendering in the executable. MCP
 status, reconnect, and configuration commands use that same pinned client;
 provider configuration, health, and credential updates do too. Interactive
 OAuth remains in its specialized CLI flow, with daemon ownership checks and
@@ -458,13 +486,16 @@ still bound to the same session and prompt payload; conflicting reuse is
 rejected. Shell-backed slash-command expansion records a durable
 preflight marker before running; completed output is reused for a retry, while
 an interrupted preflight remains uncertain and is never repeated automatically.
+Preflight ownership is keyed by the per-user database and submission ID, then
+bound to the first session, so another workspace cannot repeat a shell effect
+by presenting the same ID.
 Unix and Windows daemon listeners both register connection and scheduler tasks
 with the supervisor and drain them before workspace services are stopped.
 
-This is an incremental boundary. Runtime acquisition and task-specific lease,
-timeout, and recovery decisions remain in the daemon execution routine, and ACP
-still reaches execution through the daemon's existing RPC path. The `UserHost`
-implementation and registry live in `daemon/user_host.rs`; request validation,
+Runtime acquisition and task-specific timeout and recovery decisions remain in
+the daemon execution routine, and ACP reaches execution through the daemon RPC
+service. The `UserHost` implementation and registry live in
+`daemon/user_host.rs`; request validation,
 operation dispatch, and streaming handlers live under `daemon/rpc/`. The RPC
 root handles framing and connection-level validation; session dispatch and the
 `session.run`/`session.follow` streams live in `daemon/rpc/session.rs`, workspace
@@ -473,30 +504,16 @@ control, and credential operations live in `daemon/rpc/control.rs`. Listener
 startup, endpoint and lock ownership, peer admission, and coordinated process
 shutdown live in `daemon/supervisor.rs`; connection-level peer verification
 remains in `daemon.rs`. The per-user keyring helper service and its wire client
-live in `credential_broker.rs`. The legacy client
-compatibility API is isolated behind the opt-in `engine-compat` feature; the
-default `picogent-client` build now depends only on the protocol crate and its
-transport dependencies. The ACP crate uses typed client APIs by default, and
-the headless CLI run path now uses the same engine-independent RPC layer with
-stable submission IDs and replay filtering across reconnects. The TUI and
-remaining executable operations still enable compatibility APIs for
-engine-backed state and request/result types. Session listings and delegation
-results use protocol-owned DTOs. Engine-free `WorkspaceRpcClient` session
-operations return protocol summaries; the feature-gated `WorkspaceClient`
-preserves the legacy `SessionClient::rename` return type and adds
-`rename_summary` for callers that only need the protocol DTO. The compatibility
-API still exposes engine-backed prompt, shell-job, configuration,
-and planning types to the TUI and remaining executable operations. A few
-connection-level operations still need smaller ownership boundaries.
-
-The old free-function client helpers remain exported from
-`picogent_engine::daemon` for source compatibility, but production frontends no
-longer call them for RPC work; their only production use is daemon startup and
-shutdown. The headless CLI and ACP use `picogent-client`'s engine-independent
-RPC handles. The TUI uses the feature-gated `WorkspaceClient` adapter because
-it still needs Picogent's local configuration and credential handling. New
-embedders should use `WorkspaceRpcClient` and supply endpoint discovery and
-validated configuration snapshots from their host.
+live in `credential_broker.rs`. `picogent-client` has no dependency on the
+engine, database, or sandbox backends. The ACP and headless CLI use its
+engine-independent RPC layer with stable submission IDs and replay filtering
+across reconnects. Picogent-specific typed workspace and session operations
+shared by the CLI and TUI live in `picogent-app-client`, which builds local
+config snapshots on top of the injected IPC client. Frontend rendering remains
+in `picogent-tui` and the executable. Session listings and delegation results
+use protocol-owned DTOs. `WorkspaceRpcClient` and `SessionRpcClient` return
+protocol summaries directly; embedders supply endpoint discovery and validated
+configuration snapshots.
 
 ### Engine process isolation assessment
 
@@ -1119,26 +1136,25 @@ is the worst class of bug a picker can have.
 
 ## How it is put together
 
-The product crate is small on purpose. It wires the core into a binary and
-owns the product decisions: the name, the file layout, the terminal interface
-and the headless commands.
+The executable owns argument parsing, daemon startup, CLI output, and the
+terminal application. The daemon owns execution and persistence. UI processes
+send typed local RPC requests and can disconnect without taking admitted work
+with them.
 
 ```
    crates/picogent/src/
      cli.rs          command tree and front-end selection
-     runtime.rs      one config, one store, one bus, one tool registry
-     identity.rs     the name, version and paths the engine is told
-     paths.rs        where Picogent's files go
-     settings.rs     TUI preferences, resolved once from config
-     theme.rs        named color themes
-     commands/       headless commands
+     daemon_control  executable-specific daemon startup
+     commands.rs     formatting for daemon responses
      tui/            terminal interface
 ```
 
-The runtime is built once and handed to whichever front end the arguments
-select. Commands never open their own database: two handles mean two databases,
-and saved permissions or sessions written through one would be invisible to
-the other.
+`picogent-engine` owns the supervisor, user and workspace hosts, runtime
+initialization, scheduling, and shared run lifecycle. The CLI, TUI, and ACP
+connect through client APIs; none dispatches directly into engine command
+handlers. `picogent-app-client` assembles product configuration snapshots and
+provides application-level client behavior and renders exported transcript
+artifacts. It does not own daemon state.
 
 The engine, toolbox and store are the published `neurust`, `neurust-tools` and
 `neurust-store` crates. Picogent depends on their crates.io releases, with the
@@ -1146,28 +1162,27 @@ resolved versions recorded in `Cargo.lock`.
 
 The local daemon wire contract is isolated in `picogent-protocol`, which has
 no engine, database, or sandbox dependency. It owns the v1 JSON envelopes,
-length-prefixed framing, compatibility response, frame limits, and shared
+length-prefixed framing, protocol mismatch response, frame limits, and shared
 engine-independent response DTOs for agent discovery, transcript search,
 check results, shell output, and interaction answers, plus session-creation,
 prompt-submission, and headless-run envelopes. Permission names remain strings
 at the protocol edge; prompt bodies remain opaque until the daemon validates
 them against Neurust's runtime model. The
-`picogent-client` SDK exposes this protocol contract. Its default
-feature set is engine-independent. Existing frontend APIs still opt into the
-`engine-compat` feature while migration proceeds. Applications that need only
-IPC can build without the engine, database, or platform sandbox crates. The
-default SDK now includes injected `WorkspaceRpcClient` and `SessionRpcClient`
+`picogent-client` SDK exposes this protocol contract and depends only on the
+protocol and transport layers. Applications that need only IPC build without
+the engine, database, or platform sandbox crates. The SDK includes injected
+`WorkspaceRpcClient` and `SessionRpcClient`
 handles for health, session creation/listing, prompt submission, transcript
 reads, permission-mode changes, rename, interruption, close, delete, and
 durable event following; they accept host-provided config snapshots and do not
-launch the daemon. The executable and frontends still use compatibility operations
-that construct snapshots from local configuration. Headless
-`run` and `review` prepare and stream submissions through a `WorkspaceClient`
-that receives the executable's selected IPC connection. TUI, ACP, and the
-workspace CLI use the same host-injection boundary; the executable owns daemon
-startup and presentation. The daemon handles the
+launch the daemon. The TUI owns Picogent-specific config assembly and typed
+operations through `picogent-app-client`; transcript formatting and share
+artifact generation happen on the client side. Headless `run` and
+`review` prepare and stream submissions with a snapshot built by the executable.
+ACP uses `picogent-client` directly; the executable owns daemon startup and
+presentation. The daemon handles the
 same request through `RunService`, which also serves interactive and scheduled
-execution. Remaining engine-compat operations are being migrated incrementally.
+execution.
 
 ### The four ports
 

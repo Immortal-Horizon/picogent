@@ -1,9 +1,10 @@
 //! Scheduled run execution, separate from occurrence claiming and scheduling.
 
-use super::{
-    TASK_RUN_HEARTBEAT_SECONDS, TASK_RUN_LEASE_SECONDS, UserHost, load_live_task_instructions,
+use super::scheduler::{
+    TASK_RUN_HEARTBEAT_SECONDS, TASK_RUN_LEASE_SECONDS, load_live_task_instructions,
     stored_task_from_json,
 };
+use super::user_host::UserHost;
 use std::sync::Arc;
 pub(super) async fn execute_claimed_task(
     state: &Arc<UserHost>,
@@ -231,11 +232,6 @@ pub(super) async fn execute_claimed_task(
     };
     let mut events = admission.events;
     let mut replay_cursor = admission.replay_cursor;
-    let mut reconcile = tokio::time::interval_at(
-        tokio::time::Instant::now() + std::time::Duration::from_millis(250),
-        std::time::Duration::from_millis(250),
-    );
-
     loop {
         tokio::select! {
             biased;
@@ -248,40 +244,39 @@ pub(super) async fn execute_claimed_task(
                     return Some(shutdown_task_outcome(stopped));
                 }
             }
-            _ = reconcile.tick() => {
-                match run_service.poll_terminal(&session.id, &mut replay_cursor) {
-                    Ok(Some(terminal)) => return Some(task_terminal_result(&terminal.kind, &terminal.data)),
-                    Ok(None) => {}
-                    Err(error) => return Some((RunState::OutcomeUnknown, Some(format!("cannot reconcile task outcome: {error}")))),
-                }
-            }
-            event = events.recv() => match event {
-                Ok(event) if event.session_id.as_deref() == Some(&session.id) && is_terminal_execution_event(&event.kind) => {
-                    return Some(task_terminal_result(&event.kind, &event.data));
-                }
-                Ok(event) => {
-                    if event.session_id.as_deref() == Some(&session.id)
-                        && let Some(seq) = event.seq
+            observation = run_service.observe_next(&session.id, &mut events, &mut replay_cursor) => {
+                match observation {
+                    Ok(crate::run_service::ExecutionObservation::Live(event))
+                        if is_terminal_execution_event(&event.kind) =>
                     {
-                        replay_cursor = replay_cursor.max(seq);
+                        return Some(task_terminal_result(&event.kind, &event.data));
                     }
-                }
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                    match run_service.poll_terminal(&session.id, &mut replay_cursor) {
-                        Ok(Some(terminal)) => return Some(task_terminal_result(&terminal.kind, &terminal.data)),
-                        Ok(None) => {}
-                        Err(error) => return Some((RunState::OutcomeUnknown, Some(format!("cannot reconcile task after event loss: {error}")))),
-                    }
-                    let _ = run_service.interrupt_and_wait(&session.id, std::time::Duration::from_secs(5)).await;
-                    return Some((RunState::OutcomeUnknown, Some("task event stream overflowed before a terminal event was observed".to_owned())));
-                }
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => {
-                    if let Ok(Some(terminal)) = run_service.poll_terminal(&session.id, &mut replay_cursor) {
+                    Ok(crate::run_service::ExecutionObservation::Live(_)
+                        | crate::run_service::ExecutionObservation::Pending) => {}
+                    Ok(crate::run_service::ExecutionObservation::DurableTerminal(terminal)) => {
                         return Some(task_terminal_result(&terminal.kind, &terminal.data));
                     }
-                    return Some((RunState::OutcomeUnknown, Some("task event stream closed before completion".to_owned())));
+                    Ok(crate::run_service::ExecutionObservation::Gap { .. }) => {
+                        let _ = run_service.interrupt_and_wait(
+                            &session.id,
+                            std::time::Duration::from_secs(5),
+                        ).await;
+                        return Some((RunState::OutcomeUnknown, Some(
+                            "task event stream overflowed before a terminal event was observed".to_owned(),
+                        )));
+                    }
+                    Ok(crate::run_service::ExecutionObservation::Closed) => {
+                        return Some((RunState::OutcomeUnknown, Some(
+                            "task event stream closed before completion".to_owned(),
+                        )));
+                    }
+                    Err(error) => {
+                        return Some((RunState::OutcomeUnknown, Some(
+                            format!("cannot reconcile task outcome: {error}"),
+                        )));
+                    }
                 }
-            },
+            }
             _ = tokio::time::sleep_until(deadline) => {
                 let stopped = run_service.interrupt_and_wait(&session.id, std::time::Duration::from_secs(5)).await;
                 if stopped {
@@ -296,8 +291,13 @@ pub(super) async fn execute_claimed_task(
                 match state.store.renew_task_run_claim(claim, neurust_store::store::now_ms(), TASK_RUN_LEASE_SECONDS) {
                     Ok(true) => {}
                     Ok(false) => {
-                        let _ = run_service.interrupt_and_wait(&session.id, std::time::Duration::from_secs(5)).await;
-                        return None;
+                        let stopped = run_service
+                            .interrupt_and_wait(
+                                &session.id,
+                                std::time::Duration::from_secs(5),
+                            )
+                            .await;
+                        return task_lease_loss_outcome(stopped);
                     }
                     Err(error) => {
                         let _ = run_service.interrupt_and_wait(&session.id, std::time::Duration::from_secs(5)).await;
@@ -307,6 +307,23 @@ pub(super) async fn execute_claimed_task(
             }
         }
     }
+}
+
+fn task_lease_loss_outcome(
+    worker_stopped: bool,
+) -> Option<(neurust_store::scheduled_tasks::RunState, Option<String>)> {
+    use neurust_store::scheduled_tasks::RunState;
+
+    if worker_stopped {
+        return None;
+    }
+    Some((
+        RunState::OutcomeUnknown,
+        Some(
+            "scheduled task lost its lease and the worker did not stop within the grace period; possible external effects must be inspected before retrying"
+                .to_owned(),
+        ),
+    ))
 }
 
 fn is_terminal_execution_event(kind: &str) -> bool {
@@ -382,8 +399,8 @@ fn recovered_delivered_task_outcome(
 
 #[cfg(test)]
 mod tests {
-    use super::recovered_delivered_task_outcome;
-    use neurust_store::scheduled_tasks::RunState;
+    use super::{recovered_delivered_task_outcome, task_lease_loss_outcome};
+    use neurust_store::scheduled_tasks::{Definition, Run, RunState};
 
     fn terminal(seq: i64, created_at: i64, kind: &str) -> neurust::log::Event {
         neurust::log::Event {
@@ -420,5 +437,55 @@ mod tests {
         let events = [terminal(1, 1_000, neurust::bus::kind::SESSION_EXECUTION_SUCCEEDED)];
 
         assert!(recovered_delivered_task_outcome(&events, 1_000).is_none());
+    }
+
+    #[test]
+    fn lease_loss_requeues_only_after_execution_is_confirmed_stopped() {
+        let store = neurust_store::Store::memory().expect("store");
+        store
+            .activate_task_generation(
+                1,
+                vec![Definition {
+                    id: "daily".into(),
+                    enabled: true,
+                    config_json: "{}".into(),
+                    next_fire_utc: Some(200),
+                }],
+                100,
+            )
+            .expect("activate task");
+        store
+            .record_task_occurrence(
+                Run {
+                    id: "run_1".into(),
+                    task_id: "daily".into(),
+                    generation: 1,
+                    occurrence_utc: 100,
+                    state: RunState::Queued,
+                    created_at: 100,
+                    session_id: Some("ses_run_1".into()),
+                    effective_policy_json: Some("{}".into()),
+                    error: None,
+                },
+                Some(200),
+            )
+            .expect("record occurrence");
+        let claim = store
+            .claim_task_run("run_1", "worker-a", 100_000, 30)
+            .expect("claim run")
+            .expect("claim acquired");
+
+        assert!(task_lease_loss_outcome(true).is_none());
+        let (outcome, error) = task_lease_loss_outcome(false).expect("uncertain outcome");
+        assert_eq!(outcome, RunState::OutcomeUnknown);
+        assert!(error.as_deref().unwrap().contains("did not stop"));
+        assert!(
+            store
+                .finish_task_run(&claim, outcome, 100_001, error.as_deref())
+                .expect("persist uncertain outcome")
+        );
+        assert!(
+            store.claimable_task_runs(131_000, 30, 1).expect("query claimable runs").is_empty()
+        );
     }
 }

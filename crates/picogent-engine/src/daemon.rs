@@ -3,352 +3,28 @@
 //! The per-user local RPC endpoint. Requests and responses use length-prefixed
 //! JSON frames so later operations can share the same transport.
 
-pub use picogent_protocol::{
-    AgentSummary, CheckOutput, CreateSessionRequest, DaemonEndpointPolicy,
-    DelegationSessionSummary, DelegationStatus, DelegationSummary, DelegationTokenUsage,
-    InteractionAnswer, RunRequest, SessionPromptRequest, SessionSearchHit, ShellChunk,
-    ShellOutcome,
-};
-use picogent_protocol::{ClientWorkspaceConfig, Request, Response};
-use std::path::PathBuf;
 #[cfg(test)]
 use std::sync::Arc;
 
+mod config_operations;
 mod execution;
-mod supervisor;
-#[cfg(test)]
-use execution::{
-    execute_claimed_task, recovered_task_outcome, shutdown_task_outcome, task_terminal_result,
-};
+mod policy;
+mod rpc;
+mod sandbox_status;
 mod scheduler;
-#[cfg(test)]
-use scheduler::task_occurrence_id;
-use scheduler::{
-    TASK_RUN_HEARTBEAT_SECONDS, TASK_RUN_LEASE_SECONDS, TaskSnapshot, load_live_task_instructions,
-    same_task_configuration, stored_task_from_json, task_definitions, task_run_status_rows,
-    task_snapshot_from_generation, task_status_rows,
-};
+mod session_operations;
+mod supervisor;
+mod user_host;
 mod workspace;
 mod workspace_operations;
-#[cfg(test)]
-use scheduler::{launch_claimable_task_runs, record_due_task_occurrences};
-#[cfg(test)]
-use workspace::WorkspaceHostRegistry;
-#[cfg(test)]
-use workspace_operations::{
-    configured_mcp_server_status, is_exact_mcp_permission_action, is_exact_mcp_permission_resource,
-    mcp_server_tool_policy_status, mcp_server_tool_status,
-};
-use workspace_operations::{
-    workspace_agents_in_daemon, workspace_catalog_refresh_in_daemon,
-    workspace_chatgpt_models_in_daemon, workspace_command_tool_permission_in_daemon,
-    workspace_local_models_in_daemon, workspace_lsp_status_in_daemon,
-    workspace_mcp_permission_revoke_in_daemon, workspace_mcp_reconnect_in_daemon,
-    workspace_mcp_status_in_daemon, workspace_prompt_layers_in_daemon,
-    workspace_provider_health_in_daemon,
-};
-mod config_operations;
-use config_operations::StoredWorkspaceConfig;
-use config_operations::{
-    activate_workspace_config, apply_provider_secrets, apply_workspace_config_remove,
-    apply_workspace_config_restore, apply_workspace_config_set, apply_workspace_config_set_many,
-    decode_config_snapshot, migrate_provider_secrets, runtime_config_snapshot,
-    store_migration_secret, validate_credential_backend, verify_broker_principal,
-};
-mod user_host;
-use user_host::UserHost;
-mod session_operations;
-#[cfg(test)]
-use session_operations::{
-    check_output_from_metadata, delegation_status_from_event_kinds, project_session,
-};
-use session_operations::{
-    children_in_daemon, close_session_in_daemon, create_session_in_daemon, delegations_in_daemon,
-    expand_command_in_daemon, interaction_answer, interrupt_session_in_daemon,
-    mutate_session_in_daemon, permission_reply, prompt_session_in_daemon, session_check_in_daemon,
-    session_cursor_in_daemon, session_export_in_daemon, session_inbox_in_daemon,
-    session_permission_mode_set_in_daemon, session_plan_in_daemon, session_prompt_layers_in_daemon,
-    session_replay_in_daemon, session_revert_state_in_daemon, session_sandbox_modes_in_daemon,
-    session_share_in_daemon, session_shell_egress_in_daemon, session_shell_jobs_in_daemon,
-    session_shell_kill_in_daemon, session_shell_output_in_daemon, session_tasks_in_daemon,
-    session_tool_preflight_in_daemon, session_transcript_in_daemon, usage_report_in_daemon,
-};
-mod rpc;
-use rpc::handle_connection;
-#[cfg(test)]
-use rpc::{handle_follow_connection, write_frame};
-#[cfg(unix)]
-use user_host::{PrincipalId, UserHostRegistry};
 
-const PROTOCOL_VERSION: u16 = picogent_protocol::PROTOCOL_VERSION;
-#[cfg(test)]
-const MAX_RESPONSE_BYTES: usize = picogent_protocol::MAX_RESPONSE_BYTES;
+#[cfg(windows)]
+fn pipe_name() -> String {
+    use std::hash::{Hash, Hasher};
 
-#[cfg(unix)]
-fn prepare_user_state_directory(
-    root: &std::path::Path,
-    user_root: &std::path::Path,
-) -> Result<(), String> {
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
-
-    let root_metadata = std::fs::symlink_metadata(root)
-        .map_err(|error| format!("cannot inspect system state root {}: {error}", root.display()))?;
-    // SAFETY: `geteuid` takes no pointers and returns this daemon's effective UID.
-    let service_uid = unsafe { libc::geteuid() };
-    if !root_metadata.file_type().is_dir()
-        || root_metadata.uid() != service_uid
-        || root_metadata.mode() & 0o022 != 0
-    {
-        return Err(format!("refusing unsafe system state root {}", root.display()));
-    }
-
-    let users_root = root.join("users");
-    std::fs::create_dir_all(&users_root).map_err(|error| {
-        format!("cannot create user state directory {}: {error}", users_root.display())
-    })?;
-    for directory in [users_root.as_path(), user_root] {
-        std::fs::create_dir_all(directory).map_err(|error| {
-            format!("cannot create user state directory {}: {error}", directory.display())
-        })?;
-        let metadata = std::fs::symlink_metadata(directory).map_err(|error| {
-            format!("cannot inspect user state directory {}: {error}", directory.display())
-        })?;
-        if !metadata.file_type().is_dir() || metadata.uid() != service_uid {
-            return Err(format!("refusing unsafe user state directory {}", directory.display()));
-        }
-        std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o700)).map_err(
-            |error| format!("cannot protect user state directory {}: {error}", directory.display()),
-        )?;
-    }
-    Ok(())
-}
-
-#[cfg(unix)]
-fn verify_workspace_owner(workspace: &std::path::Path, expected_uid: u32) -> Result<(), String> {
-    use std::os::unix::fs::MetadataExt;
-
-    let metadata = std::fs::metadata(workspace)
-        .map_err(|error| format!("cannot inspect workspace {}: {error}", workspace.display()))?;
-    if metadata.uid() != expected_uid {
-        return Err(format!(
-            "workspace {} is not owned by authenticated user {expected_uid}",
-            workspace.display()
-        ));
-    }
-    Ok(())
-}
-
-fn canonical_workspace_path(workspace: &str) -> Result<PathBuf, String> {
-    let workspace = std::fs::canonicalize(workspace)
-        .map_err(|error| format!("cannot resolve workspace `{workspace}`: {error}"))?;
-    #[cfg(windows)]
-    let workspace = {
-        let value = workspace.to_string_lossy();
-        if let Some(unc) = value.strip_prefix("\\\\?\\UNC\\") {
-            PathBuf::from(format!("\\\\{unc}"))
-        } else if let Some(drive) = value.strip_prefix("\\\\?\\")
-            && drive.as_bytes().get(1) == Some(&b':')
-        {
-            PathBuf::from(drive)
-        } else {
-            workspace
-        }
-    };
-    Ok(workspace)
-}
-
-async fn verified_worker_backend_status() -> Result<(), String> {
-    #[cfg(target_os = "linux")]
-    {
-        crate::worker_executor::LinuxSandboxExecutor::new().verify_backend().await
-    }
-    #[cfg(target_os = "freebsd")]
-    {
-        crate::freebsd_worker::verify_kernel()
-    }
-    #[cfg(target_os = "openbsd")]
-    {
-        crate::openbsd_worker::verify_kernel()
-    }
-    #[cfg(windows)]
-    {
-        crate::windows_executor::WindowsSandboxExecutor::new().verify_backend().await
-    }
-    #[cfg(not(any(windows, target_os = "linux", target_os = "freebsd", target_os = "openbsd")))]
-    {
-        Err("verified worker sandbox is unavailable on this platform".to_owned())
-    }
-}
-
-async fn verified_interactive_worker_backend_status() -> Result<(), String> {
-    #[cfg(target_os = "linux")]
-    {
-        crate::worker_executor::LinuxSandboxExecutor::new().verify_backend().await
-    }
-    #[cfg(target_os = "freebsd")]
-    {
-        crate::freebsd_worker::verify_kernel()
-    }
-    #[cfg(target_os = "openbsd")]
-    {
-        crate::openbsd_worker::verify_kernel()
-    }
-    #[cfg(windows)]
-    {
-        crate::windows_executor::WindowsSandboxExecutor::new().verify_backend().await
-    }
-    #[cfg(not(any(windows, target_os = "linux", target_os = "freebsd", target_os = "openbsd")))]
-    {
-        Err("verified worker sandbox is unavailable on this platform".to_owned())
-    }
-}
-
-fn validate_session_search(query: &str, limit: usize) -> Result<String, String> {
-    let query = query.trim();
-    if query.is_empty() {
-        return Err("search query cannot be empty".to_owned());
-    }
-    if query.chars().count() > 256 {
-        return Err("search query exceeds the 256-character limit".to_owned());
-    }
-    if limit == 0 {
-        return Err("search result limit must be at least 1".to_owned());
-    }
-    Ok(query.to_owned())
-}
-
-fn permission_mode(mode: &str) -> Result<neurust::permission::Mode, String> {
-    match mode {
-        "terminal" => Ok(neurust::permission::Mode::Prompt),
-        "deny" => Ok(neurust::permission::Mode::DenyAll),
-        "auto" => Ok(neurust::permission::Mode::AutoAccept),
-        "bypass" => Ok(neurust::permission::Mode::Bypass),
-        other => Err(format!("unknown daemon client mode `{other}`")),
-    }
-}
-
-fn session_permission_mode(mode: &str) -> Result<neurust::permission::Mode, String> {
-    match mode {
-        "prompt" => Ok(neurust::permission::Mode::Prompt),
-        "auto_accept" => Ok(neurust::permission::Mode::AutoAccept),
-        "deny_all" => Ok(neurust::permission::Mode::DenyAll),
-        "bypass" => Ok(neurust::permission::Mode::Bypass),
-        other => Err(format!("unknown session permission mode `{other}`")),
-    }
-}
-
-#[cfg(unix)]
-fn socket_path() -> PathBuf {
-    crate::paths::state_dir().join("runtime").join("daemon.sock")
-}
-
-#[cfg(any(unix, test))]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum DaemonEndpoint {
-    PerUser,
-    System,
-}
-
-#[cfg(any(unix, test))]
-fn endpoint_order(policy: DaemonEndpointPolicy) -> &'static [DaemonEndpoint] {
-    const AUTOMATIC: &[DaemonEndpoint] = &[DaemonEndpoint::System, DaemonEndpoint::PerUser];
-    const USER: &[DaemonEndpoint] = &[DaemonEndpoint::PerUser];
-    const SYSTEM: &[DaemonEndpoint] = &[DaemonEndpoint::System];
-    match policy {
-        DaemonEndpointPolicy::Automatic => AUTOMATIC,
-        DaemonEndpointPolicy::PerUser => USER,
-        DaemonEndpointPolicy::System => SYSTEM,
-    }
-}
-
-#[cfg(any(unix, test))]
-fn connection_error_means_unavailable(error: &std::io::Error) -> bool {
-    matches!(error.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused)
-}
-
-#[cfg(any(unix, test))]
-#[derive(Debug)]
-enum EndpointSelectionError {
-    Unavailable(String),
-    Failed(String),
-}
-
-#[cfg(any(unix, test))]
-impl std::fmt::Display for EndpointSelectionError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Unavailable(message) | Self::Failed(message) => formatter.write_str(message),
-        }
-    }
-}
-
-#[cfg(any(unix, test))]
-async fn select_endpoint<T, F, Fut>(
-    policy: DaemonEndpointPolicy,
-    mut connect: F,
-) -> Result<(T, DaemonEndpoint), EndpointSelectionError>
-where
-    F: FnMut(DaemonEndpoint) -> Fut,
-    Fut: std::future::Future<Output = Result<T, std::io::Error>>,
-{
-    let mut unavailable = Vec::new();
-    for endpoint in endpoint_order(policy) {
-        match connect(*endpoint).await {
-            Ok(connection) => return Ok((connection, *endpoint)),
-            Err(error) if connection_error_means_unavailable(&error) => {
-                unavailable.push(error.to_string());
-            }
-            Err(error) => {
-                let scope = match endpoint {
-                    DaemonEndpoint::System => "system",
-                    DaemonEndpoint::PerUser => "per-user",
-                };
-                return Err(EndpointSelectionError::Failed(format!(
-                    "{scope} picogent daemon connection failed: {error}"
-                )));
-            }
-        }
-    }
-    let scope = match policy {
-        DaemonEndpointPolicy::Automatic => "system and per-user",
-        DaemonEndpointPolicy::PerUser => "per-user",
-        DaemonEndpointPolicy::System => "system",
-    };
-    Err(EndpointSelectionError::Unavailable(format!(
-        "{scope} picogent daemon is unavailable ({})",
-        unavailable.join("; ")
-    )))
-}
-
-#[cfg(unix)]
-impl DaemonEndpoint {
-    fn path(self) -> PathBuf {
-        match self {
-            Self::PerUser => socket_path(),
-            Self::System => crate::paths::system_socket_path(),
-        }
-    }
-}
-
-fn daemon_endpoint_policy() -> Result<DaemonEndpointPolicy, String> {
-    match std::env::var("PICOGENT_DAEMON_ENDPOINT").as_deref() {
-        Ok("auto") | Err(std::env::VarError::NotPresent) => Ok(DaemonEndpointPolicy::Automatic),
-        Ok("user") => Ok(DaemonEndpointPolicy::PerUser),
-        Ok("system") => Ok(DaemonEndpointPolicy::System),
-        Ok(value) => Err(format!(
-            "invalid PICOGENT_DAEMON_ENDPOINT `{value}` (expected auto, user, or system)"
-        )),
-        Err(error) => Err(format!("cannot read PICOGENT_DAEMON_ENDPOINT: {error}")),
-    }
-}
-
-fn ensure_policy_supported(policy: DaemonEndpointPolicy) -> Result<(), String> {
-    #[cfg(windows)]
-    if policy == DaemonEndpointPolicy::System {
-        return Err("system daemon endpoint selection is not supported on Windows".into());
-    }
-    let _ = policy;
-    Ok(())
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    picogent_config::paths::state_dir().hash(&mut hasher);
+    format!(r"\\.\pipe\picogent-{:016x}", hasher.finish())
 }
 
 pub async fn serve() -> Result<(), String> {
@@ -370,18 +46,36 @@ pub async fn serve_credential_broker() -> Result<(), String> {
     crate::credential_broker::serve_user_helper().await
 }
 
-fn incompatible_protocol_data(requested: u16) -> serde_json::Value {
-    picogent_protocol::incompatible_response(
-        env!("CARGO_PKG_VERSION"),
-        std::process::id(),
-        requested,
-    )
-    .data
-}
-
 #[cfg(test)]
 mod tests {
+    use super::config_operations::*;
+    use super::execution::*;
+    use super::scheduler::*;
+    use super::session_operations::*;
+    use super::user_host::UserHost;
+    #[cfg(unix)]
+    use super::user_host::{PrincipalId, UserHostRegistry};
+    use super::workspace::WorkspaceHostRegistry;
+    use super::workspace_operations::*;
     use super::*;
+    #[cfg(unix)]
+    use picogent_protocol::ClientWorkspaceConfig;
+    use picogent_protocol::MAX_RESPONSE_BYTES;
+    use picogent_protocol::{
+        CreateSessionRequest, DelegationStatus, DelegationSummary, InteractionAnswer,
+        PROTOCOL_VERSION, Request, Response, SessionPromptRequest, SessionSummary,
+    };
+    use std::path::PathBuf;
+
+    fn stored_task_config_json(value: serde_json::Value) -> String {
+        let task = serde_json::from_value::<crate::scheduled_tasks::TaskDefinition>(value)
+            .expect("valid task fixture");
+        serde_json::to_string(&crate::scheduled_tasks::StoredTask {
+            task,
+            instruction_files: Vec::new(),
+        })
+        .expect("serialize current stored task envelope")
+    }
 
     fn on_daemon_sized_stack(run: impl FnOnce() + Send + 'static) {
         std::thread::Builder::new()
@@ -394,82 +88,8 @@ mod tests {
     }
 
     #[test]
-    fn only_transport_run_failures_are_retryable() {
-        assert!(RunAttemptError::Transport("peer closed".into()).is_retryable());
-        assert!(!RunAttemptError::Application("permission denied".into()).is_retryable());
-        assert!(!RunAttemptError::Fatal("protocol mismatch".into()).is_retryable());
-    }
-
-    #[test]
-    fn automatic_endpoint_selection_prefers_system_when_both_daemons_exist() {
-        assert_eq!(
-            endpoint_order(DaemonEndpointPolicy::Automatic),
-            &[DaemonEndpoint::System, DaemonEndpoint::PerUser]
-        );
-    }
-
-    #[tokio::test]
-    async fn endpoint_selection_distinguishes_unavailable_from_authorization_failure() {
-        let unavailable = select_endpoint(DaemonEndpointPolicy::Automatic, |_| async {
-            Err::<(), _>(std::io::Error::from(std::io::ErrorKind::NotFound))
-        })
-        .await
-        .unwrap_err();
-        assert!(matches!(unavailable, EndpointSelectionError::Unavailable(_)));
-
-        let denied = select_endpoint(DaemonEndpointPolicy::Automatic, |_| async {
-            Err::<(), _>(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
-        })
-        .await
-        .unwrap_err();
-        assert!(matches!(denied, EndpointSelectionError::Failed(_)));
-    }
-
-    #[tokio::test]
-    async fn automatic_discovery_uses_system_when_both_endpoints_are_available() {
-        let attempts = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let recorded = std::sync::Arc::clone(&attempts);
-        let (connection, endpoint) =
-            select_endpoint(DaemonEndpointPolicy::Automatic, move |candidate| {
-                let recorded = std::sync::Arc::clone(&recorded);
-                async move {
-                    recorded.lock().unwrap().push(candidate);
-                    Ok(candidate)
-                }
-            })
-            .await
-            .unwrap();
-
-        assert_eq!(endpoint, DaemonEndpoint::System);
-        assert_eq!(connection, DaemonEndpoint::System);
-        assert_eq!(*attempts.lock().unwrap(), vec![DaemonEndpoint::System]);
-    }
-
-    #[test]
-    fn explicit_endpoint_selection_never_includes_the_other_daemon() {
-        assert_eq!(endpoint_order(DaemonEndpointPolicy::PerUser), &[DaemonEndpoint::PerUser]);
-        assert_eq!(endpoint_order(DaemonEndpointPolicy::System), &[DaemonEndpoint::System]);
-    }
-
-    #[test]
-    fn only_absent_or_refusing_sockets_allow_automatic_fallback() {
-        assert!(connection_error_means_unavailable(&std::io::Error::from(
-            std::io::ErrorKind::NotFound
-        )));
-        assert!(connection_error_means_unavailable(&std::io::Error::from(
-            std::io::ErrorKind::ConnectionRefused
-        )));
-        assert!(!connection_error_means_unavailable(&std::io::Error::from(
-            std::io::ErrorKind::PermissionDenied
-        )));
-        assert!(!connection_error_means_unavailable(&std::io::Error::from(
-            std::io::ErrorKind::ConnectionReset
-        )));
-    }
-
-    #[test]
     fn incompatible_protocol_response_advertises_supported_versions() {
-        let data = incompatible_protocol_data(2);
+        let data = super::rpc::incompatible_protocol_data(2);
         let fixture: serde_json::Value = serde_json::from_str(include_str!(
             "../../../protocol/daemon/fixtures/v1/incompatible-response.json"
         ))
@@ -516,9 +136,9 @@ mod tests {
     }
 
     #[test]
-    fn delegation_summary_flattens_session_fields_and_serializes_status_tags() {
+    fn delegation_summary_nests_session_fields_and_serializes_status_tags() {
         let summary = DelegationSummary {
-            session: DelegationSessionSummary {
+            session: SessionSummary {
                 id: "ses_child".into(),
                 parent_id: Some("ses_parent".into()),
                 forked_from: None,
@@ -539,9 +159,9 @@ mod tests {
         };
         let encoded = serde_json::to_value(summary).expect("delegation JSON");
         assert_eq!(encoded["status"], "succeeded");
-        assert_eq!(encoded["id"], "ses_child");
-        assert_eq!(encoded["permission_mode"], "deny_all");
-        assert_eq!(encoded["tokens"]["input"], 0);
+        assert_eq!(encoded["session"]["id"], "ses_child");
+        assert_eq!(encoded["session"]["permission_mode"], "deny_all");
+        assert_eq!(encoded["session"]["tokens"]["input"], 0);
         let decoded: DelegationSummary =
             serde_json::from_value(encoded).expect("delegation JSON round trip");
         assert_eq!(decoded.session.id, "ses_child");
@@ -640,19 +260,11 @@ mod tests {
         assert_eq!(output.stderr, "src/main.rs:4: error: broken");
     }
 
-    #[test]
-    fn session_search_rejects_empty_oversized_queries_and_zero_limits() {
-        assert!(validate_session_search("  ", 10).is_err());
-        assert!(validate_session_search(&"x".repeat(257), 10).is_err());
-        assert!(validate_session_search("needle", 0).is_err());
-        assert_eq!(validate_session_search(" needle ", 10).unwrap(), "needle");
-    }
-
     #[tokio::test]
     async fn session_check_rejects_empty_and_oversized_commands_before_runtime_lookup() {
         let home = tempfile::tempdir().expect("user home");
         let data = tempfile::tempdir().expect("daemon state");
-        let identity = Arc::new(crate::identity::system_user_identity_at(
+        let identity = Arc::new(picogent_config::identity::system_user_identity_at(
             home.path().to_path_buf(),
             data.path().to_path_buf(),
         ));
@@ -686,7 +298,7 @@ mod tests {
     async fn session_tool_preflight_rejects_missing_and_oversized_inputs() {
         let home = tempfile::tempdir().expect("user home");
         let data = tempfile::tempdir().expect("daemon state");
-        let identity = Arc::new(crate::identity::system_user_identity_at(
+        let identity = Arc::new(picogent_config::identity::system_user_identity_at(
             home.path().to_path_buf(),
             data.path().to_path_buf(),
         ));
@@ -715,62 +327,6 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn session_export_returns_complete_markdown_and_json_transcripts() {
-        let home = tempfile::tempdir().expect("user home");
-        let data = tempfile::tempdir().expect("daemon state");
-        let workspace = tempfile::tempdir().expect("workspace");
-        let identity = Arc::new(crate::identity::system_user_identity_at(
-            home.path().to_path_buf(),
-            data.path().to_path_buf(),
-        ));
-        let state = UserHost::new_with_identity(identity).expect("daemon state");
-        let runtime = state
-            .runtime(&workspace.path().to_string_lossy(), "terminal")
-            .await
-            .expect("workspace runtime");
-        let session = runtime
-            .manager
-            .create(neurust::session::CreateOptions::default())
-            .await
-            .expect("session");
-
-        let markdown = session_export_in_daemon(
-            &state,
-            &workspace.path().to_string_lossy(),
-            "terminal",
-            &session.id,
-            "markdown",
-        )
-        .await
-        .expect("Markdown export");
-        assert!(markdown.contains(&session.id));
-        let json = session_export_in_daemon(
-            &state,
-            &workspace.path().to_string_lossy(),
-            "terminal",
-            &session.id,
-            "json",
-        )
-        .await
-        .expect("JSON export");
-        assert_eq!(
-            serde_json::from_str::<serde_json::Value>(&json).unwrap()["session"]["id"],
-            session.id
-        );
-        assert!(
-            session_export_in_daemon(
-                &state,
-                &workspace.path().to_string_lossy(),
-                "terminal",
-                &session.id,
-                "yaml",
-            )
-            .await
-            .is_err()
-        );
-    }
-
     #[test]
     fn session_search_rpc_returns_case_insensitive_matches() {
         on_daemon_sized_stack(|| {
@@ -786,7 +342,7 @@ mod tests {
         let home = tempfile::tempdir().expect("user home");
         let data = tempfile::tempdir().expect("daemon state");
         let workspace = tempfile::tempdir().expect("workspace");
-        let identity = Arc::new(crate::identity::system_user_identity_at(
+        let identity = Arc::new(picogent_config::identity::system_user_identity_at(
             home.path().to_path_buf(),
             data.path().to_path_buf(),
         ));
@@ -885,7 +441,7 @@ mod tests {
     async fn task_reload_activates_client_snapshot_without_reading_config_directory() {
         let home = tempfile::tempdir().expect("user home");
         let data = tempfile::tempdir().expect("daemon state");
-        let identity = Arc::new(crate::identity::system_user_identity_at(
+        let identity = Arc::new(picogent_config::identity::system_user_identity_at(
             home.path().to_path_buf(),
             data.path().to_path_buf(),
         ));
@@ -899,34 +455,34 @@ mod tests {
         assert_eq!(state.store.active_task_generation().expect("active generation").0, 1);
     }
 
-    #[test]
-    fn task_ipc_preflight_rejects_snapshots_over_the_config_limit() {
-        let source = " ".repeat(1024 * 1024 + 1);
-        let data = serde_json::json!({"source": source});
-
-        let error = match client_workspace_configs("schedule.reload", &data) {
-            Ok(_) => {
-                panic!("oversized task config must be rejected before workspace snapshot reads")
-            }
-            Err(error) => error,
-        };
-
-        assert!(error.contains("1 MiB limit"), "unexpected error: {error}");
-    }
-
     #[tokio::test]
     async fn workspace_revoke_stops_runtime_and_requires_explicit_restore() {
         let home = tempfile::tempdir().expect("user home");
         let data = tempfile::tempdir().expect("daemon state");
         let workspace = tempfile::tempdir().expect("workspace");
-        let identity = Arc::new(crate::identity::system_user_identity_at(
+        let identity = Arc::new(picogent_config::identity::system_user_identity_at(
             home.path().to_path_buf(),
             data.path().to_path_buf(),
         ));
         let state = UserHost::new_with_identity(identity).expect("daemon state");
         let path = workspace.path().to_string_lossy().into_owned();
-        let original = state.runtime(&path, "terminal").await.expect("runtime");
-        original.manager.create(neurust::session::CreateOptions::default()).await.expect("session");
+        let original = {
+            let lease = state.runtime(&path, "terminal").await.expect("runtime");
+            lease
+                .manager
+                .create(neurust::session::CreateOptions::default())
+                .await
+                .expect("session");
+            state
+                .workspace_hosts
+                .get(workspace.path())
+                .await
+                .expect("workspace host")
+                .runtime
+                .get()
+                .expect("initialized runtime")
+                .clone()
+        };
 
         state.revoke_workspace(&path).await.expect("stop workspace workers");
         assert!(original.manager.create(neurust::session::CreateOptions::default()).await.is_err());
@@ -936,7 +492,56 @@ mod tests {
 
         state.restore_workspace(&path).await.expect("restore after ACL grant");
         let restored = state.runtime(&path, "terminal").await.expect("new runtime");
-        assert!(!Arc::ptr_eq(&original, &restored));
+        assert_eq!(restored.cwd.as_path(), workspace.path());
+        assert!(!Arc::ptr_eq(
+            &original,
+            state
+                .workspace_hosts
+                .get(workspace.path())
+                .await
+                .expect("restored host")
+                .runtime
+                .get()
+                .unwrap()
+        ));
+    }
+
+    #[tokio::test]
+    async fn revoked_workspace_rejects_config_snapshot_reads_and_updates() {
+        let home = tempfile::tempdir().expect("user home");
+        let data = tempfile::tempdir().expect("daemon state");
+        let workspace = tempfile::tempdir().expect("workspace");
+        let identity = Arc::new(picogent_config::identity::system_user_identity_at(
+            home.path().to_path_buf(),
+            data.path().to_path_buf(),
+        ));
+        let state = UserHost::new_with_identity(identity).expect("daemon state");
+        let workspace_path = workspace.path().to_string_lossy().into_owned();
+        state.revoke_workspace(&workspace_path).await.expect("revoke workspace");
+
+        let snapshot = picogent_config::config_model::ConfigWalk::client_snapshot(
+            &state.identity,
+            workspace.path(),
+        )
+        .expect("client config snapshot");
+        assert!(
+            state
+                .cache_workspace_config_snapshot(&workspace_path, snapshot)
+                .await
+                .expect_err("revoked workspace must reject config updates")
+                .contains("workspace access is revoked")
+        );
+        assert!(
+            state
+                .client_config_snapshot(workspace.path())
+                .await
+                .expect_err("revoked workspace must reject config reads")
+                .contains("workspace access is revoked")
+        );
+        assert!(
+            state.workspace_hosts.get(workspace.path()).await.is_none(),
+            "config access must not recreate the removed workspace host"
+        );
     }
 
     #[tokio::test]
@@ -945,15 +550,12 @@ mod tests {
         let home = tempfile::tempdir().expect("user home");
         let data = tempfile::tempdir().expect("daemon state");
         let workspace = tempfile::tempdir().expect("workspace");
-        let identity = Arc::new(crate::identity::system_user_identity_at(
+        let identity = Arc::new(picogent_config::identity::system_user_identity_at(
             home.path().to_path_buf(),
             data.path().to_path_buf(),
         ));
         let state = Arc::new(UserHost::new_with_identity(identity).expect("daemon state"));
         let workspace_string = workspace.path().to_string_lossy().into_owned();
-        let workspace_path = canonical_workspace_path(&workspace_string).expect("canonical path");
-        let gate = state.workspace_hosts.gate_for(&workspace_path).await;
-        let initialization_guard = gate.read().await;
 
         let (first, second) = tokio::join!(
             state.runtime(&workspace_string, "terminal"),
@@ -961,15 +563,16 @@ mod tests {
         );
         let first = first.expect("first runtime initialization");
         let second = second.expect("second runtime initialization");
-        assert!(Arc::ptr_eq(&first, &second), "runtime initialization must be single-flight");
+        assert!(first.shares_runtime_with(&second), "runtime initialization must be single-flight");
 
         let revoking_state = Arc::clone(&state);
         let revoking_workspace = workspace_string.clone();
         let revocation =
             tokio::spawn(async move { revoking_state.revoke_workspace(&revoking_workspace).await });
-        tokio::task::yield_now().await;
-        assert!(!revocation.is_finished(), "revocation waits for active workspace access");
-        drop(initialization_guard);
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        assert!(!revocation.is_finished(), "revocation waits for active workspace leases");
+        drop(first);
+        drop(second);
         revocation.await.expect("revocation task").expect("workspace revoke");
 
         assert!(
@@ -984,7 +587,7 @@ mod tests {
         let data = tempfile::tempdir().expect("daemon state");
         let first_workspace = tempfile::tempdir().expect("first workspace");
         let second_workspace = tempfile::tempdir().expect("second workspace");
-        let identity = Arc::new(crate::identity::system_user_identity_at(
+        let identity = Arc::new(picogent_config::identity::system_user_identity_at(
             home.path().to_path_buf(),
             data.path().to_path_buf(),
         ));
@@ -1039,7 +642,7 @@ mod tests {
         let home = tempfile::tempdir().expect("user home");
         let data = tempfile::tempdir().expect("daemon state");
         let workspace = tempfile::tempdir().expect("workspace");
-        let identity = Arc::new(crate::identity::system_user_identity_at(
+        let identity = Arc::new(picogent_config::identity::system_user_identity_at(
             home.path().to_path_buf(),
             data.path().to_path_buf(),
         ));
@@ -1107,7 +710,7 @@ mod tests {
         let home = tempfile::tempdir().expect("user home");
         let data = tempfile::tempdir().expect("daemon state");
         let workspace = tempfile::tempdir().expect("workspace");
-        let identity = Arc::new(crate::identity::system_user_identity_at(
+        let identity = Arc::new(picogent_config::identity::system_user_identity_at(
             home.path().to_path_buf(),
             data.path().to_path_buf(),
         ));
@@ -1219,12 +822,12 @@ mod tests {
         .expect("user agent asset");
         std::fs::write(config_dir.join("notes.md"), "User-level instructions.")
             .expect("user instruction asset");
-        let identity = Arc::new(crate::identity::system_user_identity_at(
+        let identity = Arc::new(picogent_config::identity::system_user_identity_at(
             home.path().to_path_buf(),
             data.path().to_path_buf(),
         ));
         let submitted =
-            crate::config_model::ConfigWalk::client_snapshot(&identity, workspace.path())
+            picogent_config::config_model::ConfigWalk::client_snapshot(&identity, workspace.path())
                 .expect("client snapshot");
         std::fs::remove_file(config_dir.join("picogent.toml"))
             .expect("daemon must not need the user's config file");
@@ -1250,7 +853,7 @@ mod tests {
             serde_json::to_value(&restored).unwrap(),
             serde_json::to_value(submitted).unwrap()
         );
-        let runtime_config = crate::config_model::ConfigWalk::from_client_snapshot(
+        let runtime_config = picogent_config::config_model::ConfigWalk::from_client_snapshot(
             restored,
             &identity,
             workspace.path(),
@@ -1276,12 +879,12 @@ mod tests {
             "[extensions.picogent.auth]\nopenai = 'chatgpt'\n",
         )
         .expect("user ChatGPT auth config");
-        let identity = Arc::new(crate::identity::system_user_identity_at(
+        let identity = Arc::new(picogent_config::identity::system_user_identity_at(
             home.path().to_path_buf(),
             data.path().to_path_buf(),
         ));
         let snapshot =
-            crate::config_model::ConfigWalk::client_snapshot(&identity, workspace.path())
+            picogent_config::config_model::ConfigWalk::client_snapshot(&identity, workspace.path())
                 .expect("client snapshot");
         let workspace_path = workspace.path().to_string_lossy().into_owned();
 
@@ -1475,8 +1078,8 @@ mod tests {
         let workspace = tempfile::tempdir().expect("workspace");
         // SAFETY: geteuid takes no pointers and returns the current test user's UID.
         let uid = unsafe { libc::geteuid() };
-        assert!(verify_workspace_owner(workspace.path(), uid).is_ok());
-        assert!(verify_workspace_owner(workspace.path(), uid.wrapping_add(1)).is_err());
+        assert!(user_host::verify_workspace_owner(workspace.path(), uid).is_ok());
+        assert!(user_host::verify_workspace_owner(workspace.path(), uid.wrapping_add(1)).is_err());
     }
 
     async fn read_response<R>(reader: &mut R) -> Response
@@ -1507,8 +1110,9 @@ mod tests {
 
         let (mut client, server) = tokio::io::duplex(64 * 1024);
         let (shutdown, _) = tokio::sync::watch::channel(false);
-        let server_task = tokio::spawn(handle_connection(server, shutdown, state, false, peer_uid));
-        let bytes = encode_request(request).expect("encode request");
+        let server_task =
+            tokio::spawn(super::rpc::handle_connection(server, shutdown, state, false, peer_uid));
+        let bytes = picogent_protocol::encode_request(&request).expect("encode request");
         client.write_all(&(bytes.len() as u32).to_be_bytes()).await.expect("write request length");
         client.write_all(&bytes).await.expect("write request body");
         let response = read_response(&mut client).await;
@@ -1557,9 +1161,11 @@ mod tests {
         }
 
         let workspace_path = workspace.path().to_string_lossy().into_owned();
-        let snapshot =
-            crate::config_model::ConfigWalk::client_snapshot(&first.identity, workspace.path())
-                .expect("first user's client config snapshot");
+        let snapshot = picogent_config::config_model::ConfigWalk::client_snapshot(
+            &first.identity,
+            workspace.path(),
+        )
+        .expect("first user's client config snapshot");
         let request = health(vec![ClientWorkspaceConfig {
             workspace: workspace_path.clone(),
             snapshot: serde_json::to_value(snapshot.clone()).unwrap(),
@@ -1583,7 +1189,8 @@ mod tests {
             snapshot: serde_json::to_value(snapshot).unwrap(),
         }]);
         let (mut client, server) = tokio::io::duplex(64 * 1024);
-        let bytes = encode_request(request).expect("encode cross-user config request");
+        let bytes =
+            picogent_protocol::encode_request(&request).expect("encode cross-user config request");
         use tokio::io::AsyncWriteExt;
         client
             .write_all(&(bytes.len() as u32).to_be_bytes())
@@ -1591,9 +1198,10 @@ mod tests {
             .expect("write cross-user request length");
         client.write_all(&bytes).await.expect("write cross-user request");
         let (shutdown, _) = tokio::sync::watch::channel(false);
-        let mismatch = handle_connection(server, shutdown, second.clone(), false, Some(first_uid))
-            .await
-            .expect_err("a peer must not use another user's state");
+        let mismatch =
+            super::rpc::handle_connection(server, shutdown, second.clone(), false, Some(first_uid))
+                .await
+                .expect_err("a peer must not use another user's state");
         assert!(mismatch.contains("peer does not match per-user state"));
         assert!(
             second.client_config_snapshot(workspace.path()).await.unwrap().is_none(),
@@ -1670,12 +1278,10 @@ mod tests {
     async fn run_service_reconciles_a_terminal_event_from_the_durable_log() {
         let workspace = tempfile::tempdir().expect("temporary workspace");
         let state = UserHost {
-            identity: Arc::new(crate::identity::identity()),
+            identity: Arc::new(picogent_config::identity::identity()),
             owner_uid: None,
             store: Arc::new(neurust_store::Store::memory().expect("shared store")),
             workspace_hosts: WorkspaceHostRegistry::default(),
-            revoked_workspaces: tokio::sync::Mutex::default(),
-            workspace_configs: tokio::sync::Mutex::default(),
             credential_broker: tokio::sync::Mutex::default(),
             tasks: tokio::sync::RwLock::new(TaskSnapshot {
                 generation: 0,
@@ -1692,17 +1298,46 @@ mod tests {
             .create(neurust::session::CreateOptions::default())
             .await
             .expect("session");
+        let service = crate::run_service::RunService::new(&runtime);
         let mut cursor = runtime.manager.replay_cursor(&session.id).expect("initial cursor");
+        let mut live_events = service.subscribe();
+        runtime.bus.publish(
+            neurust::bus::kind::STEP_STARTED,
+            Some(&session.id),
+            serde_json::json!({"step": 1}),
+        );
+        let live = service
+            .observe_next(&session.id, &mut live_events, &mut cursor)
+            .await
+            .expect("live event observation");
+        assert!(matches!(
+            live,
+            crate::run_service::ExecutionObservation::Live(event)
+                if event.kind == neurust::bus::kind::STEP_STARTED
+        ));
+
         runtime.bus.publish(
             neurust::bus::kind::SESSION_EXECUTION_INTERRUPTED,
             Some(&session.id),
             serde_json::json!({"reason": "simulated lost broadcast"}),
         );
 
-        let terminal = crate::run_service::RunService::new(&runtime)
-            .poll_terminal(&session.id, &mut cursor)
-            .expect("durable terminal read")
-            .expect("terminal event is in the event log");
+        // Attach after publication to model a lost broadcast. The observer
+        // must use the durable event log to discover terminal completion even
+        // while unrelated workspace events keep the broadcast channel active.
+        let mut late_events = service.subscribe();
+        runtime.bus.publish(
+            neurust::bus::kind::STEP_STARTED,
+            Some("another-session"),
+            serde_json::json!({"step": 1}),
+        );
+        let terminal = service
+            .observe_next(&session.id, &mut late_events, &mut cursor)
+            .await
+            .expect("durable terminal reconciliation");
+        let crate::run_service::ExecutionObservation::DurableTerminal(terminal) = terminal else {
+            panic!("terminal event must be recovered from the durable log");
+        };
         assert_eq!(terminal.kind, neurust::bus::kind::SESSION_EXECUTION_INTERRUPTED);
         assert!(cursor > 0);
         assert_eq!(terminal.data["reason"], "simulated lost broadcast");
@@ -1712,12 +1347,10 @@ mod tests {
     async fn run_service_rejects_reused_submission_ids_with_different_owners_or_input() {
         let workspace = tempfile::tempdir().expect("temporary workspace");
         let state = UserHost {
-            identity: Arc::new(crate::identity::identity()),
+            identity: Arc::new(picogent_config::identity::identity()),
             owner_uid: None,
             store: Arc::new(neurust_store::Store::memory().expect("shared store")),
             workspace_hosts: WorkspaceHostRegistry::default(),
-            revoked_workspaces: tokio::sync::Mutex::default(),
-            workspace_configs: tokio::sync::Mutex::default(),
             credential_broker: tokio::sync::Mutex::default(),
             tasks: tokio::sync::RwLock::new(TaskSnapshot {
                 generation: 0,
@@ -1764,6 +1397,40 @@ mod tests {
         assert!(
             matches!(cross_session, Err(error) if error.contains("another session or operation"))
         );
+        assert!(!runtime.manager.is_running(&second.id));
+
+        let preflight_id = "sub_preflight_owner";
+        runtime
+            .store
+            .kv_set(
+                &crate::run_service::command_preflight_key(&runtime, preflight_id),
+                &serde_json::json!({
+                    "state": "started",
+                    "session_id": first.id,
+                    "input_sha256": "already-recorded"
+                }),
+            )
+            .expect("record durable preflight owner");
+        let before_mode =
+            runtime.manager.get(&second.id).await.expect("second session").permission_mode;
+        let preflight = service
+            .expand_command_preflight(
+                &second.id,
+                preflight_id,
+                "!echo should-not-run",
+                neurust::permission::Mode::Bypass,
+            )
+            .await;
+        assert!(matches!(preflight, Err(error) if error.contains("already bound to session")));
+        assert_eq!(
+            runtime
+                .manager
+                .get(&second.id)
+                .await
+                .expect("second session after rejection")
+                .permission_mode,
+            before_mode
+        );
     }
 
     #[test]
@@ -1797,12 +1464,10 @@ mod tests {
             .expect("claim occurrence")
             .expect("occurrence is claimable");
         let state = Arc::new(UserHost {
-            identity: Arc::new(crate::identity::identity()),
+            identity: Arc::new(picogent_config::identity::identity()),
             owner_uid: None,
             store: Arc::clone(&store),
             workspace_hosts: WorkspaceHostRegistry::default(),
-            revoked_workspaces: tokio::sync::Mutex::default(),
-            workspace_configs: tokio::sync::Mutex::default(),
             credential_broker: tokio::sync::Mutex::default(),
             tasks: tokio::sync::RwLock::new(TaskSnapshot {
                 generation: 1,
@@ -1838,7 +1503,7 @@ mod tests {
         let definitions = task_ids
             .iter()
             .map(|id| {
-                let task = serde_json::json!({
+                let task = stored_task_config_json(serde_json::json!({
                     "id": id,
                     "enabled": true,
                     "workspace": workspace,
@@ -1852,11 +1517,11 @@ mod tests {
                     "schedule": {"cron": "* * * * *", "timezone": "UTC"},
                     "policy": {"default": "deny", "network_default": "deny", "tools": []},
                     "misfire": {"policy": "run_once", "grace_seconds": 3600}
-                });
+                }));
                 neurust_store::scheduled_tasks::Definition {
                     id: (*id).to_owned(),
                     enabled: true,
-                    config_json: task.to_string(),
+                    config_json: task,
                     next_fire_utc: Some(0),
                 }
             })
@@ -1877,12 +1542,10 @@ mod tests {
         ));
         assert_eq!(record_due_task_occurrences(&store, 60_000).expect("queue runs"), 3);
         let state = Arc::new(UserHost {
-            identity: Arc::new(crate::identity::identity()),
+            identity: Arc::new(picogent_config::identity::identity()),
             owner_uid: None,
             store: Arc::clone(&store),
             workspace_hosts: WorkspaceHostRegistry::default(),
-            revoked_workspaces: tokio::sync::Mutex::default(),
-            workspace_configs: tokio::sync::Mutex::default(),
             credential_broker: tokio::sync::Mutex::default(),
             tasks: tokio::sync::RwLock::new(TaskSnapshot {
                 generation: 1,
@@ -1923,12 +1586,10 @@ mod tests {
 
         let make_state = |store: Arc<neurust_store::Store>| {
             Arc::new(UserHost {
-                identity: Arc::new(crate::identity::identity()),
+                identity: Arc::new(picogent_config::identity::identity()),
                 owner_uid: None,
                 store,
                 workspace_hosts: WorkspaceHostRegistry::default(),
-                revoked_workspaces: tokio::sync::Mutex::default(),
-                workspace_configs: tokio::sync::Mutex::default(),
                 credential_broker: tokio::sync::Mutex::default(),
                 tasks: tokio::sync::RwLock::new(TaskSnapshot {
                     generation: 1,
@@ -2010,12 +1671,10 @@ mod tests {
             .expect("claim queued task")
             .expect("task was claimable");
         let state = Arc::new(UserHost {
-            identity: Arc::new(crate::identity::identity()),
+            identity: Arc::new(picogent_config::identity::identity()),
             owner_uid: None,
             store,
             workspace_hosts: WorkspaceHostRegistry::default(),
-            revoked_workspaces: tokio::sync::Mutex::default(),
-            workspace_configs: tokio::sync::Mutex::default(),
             credential_broker: tokio::sync::Mutex::default(),
             tasks: tokio::sync::RwLock::new(TaskSnapshot {
                 generation: 1,
@@ -2035,12 +1694,10 @@ mod tests {
     async fn usage_report_uses_the_daemon_workspace_project_scope() {
         let workspace = tempfile::tempdir().expect("temporary workspace");
         let state = Arc::new(UserHost {
-            identity: Arc::new(crate::identity::identity()),
+            identity: Arc::new(picogent_config::identity::identity()),
             owner_uid: None,
             store: Arc::new(neurust_store::Store::memory().expect("shared store")),
             workspace_hosts: WorkspaceHostRegistry::default(),
-            revoked_workspaces: tokio::sync::Mutex::default(),
-            workspace_configs: tokio::sync::Mutex::default(),
             credential_broker: tokio::sync::Mutex::default(),
             tasks: tokio::sync::RwLock::new(TaskSnapshot {
                 generation: 0,
@@ -2073,12 +1730,10 @@ mod tests {
         let workspace = tempfile::tempdir().expect("temporary workspace");
         let other_workspace = tempfile::tempdir().expect("other workspace");
         let state = Arc::new(UserHost {
-            identity: Arc::new(crate::identity::identity()),
+            identity: Arc::new(picogent_config::identity::identity()),
             owner_uid: None,
             store: Arc::new(neurust_store::Store::memory().expect("shared store")),
             workspace_hosts: WorkspaceHostRegistry::default(),
-            revoked_workspaces: tokio::sync::Mutex::default(),
-            workspace_configs: tokio::sync::Mutex::default(),
             credential_broker: tokio::sync::Mutex::default(),
             tasks: tokio::sync::RwLock::new(TaskSnapshot {
                 generation: 0,
@@ -2122,12 +1777,10 @@ mod tests {
         let workspace = tempfile::tempdir().expect("temporary workspace");
         let other_workspace = tempfile::tempdir().expect("other workspace");
         let state = Arc::new(UserHost {
-            identity: Arc::new(crate::identity::identity()),
+            identity: Arc::new(picogent_config::identity::identity()),
             owner_uid: None,
             store: Arc::new(neurust_store::Store::memory().expect("shared store")),
             workspace_hosts: WorkspaceHostRegistry::default(),
-            revoked_workspaces: tokio::sync::Mutex::default(),
-            workspace_configs: tokio::sync::Mutex::default(),
             credential_broker: tokio::sync::Mutex::default(),
             tasks: tokio::sync::RwLock::new(TaskSnapshot {
                 generation: 0,
@@ -2184,12 +1837,10 @@ mod tests {
             let workspace = tempfile::tempdir().expect("temporary workspace");
             let other_workspace = tempfile::tempdir().expect("other workspace");
             let state = Arc::new(UserHost {
-                identity: Arc::new(crate::identity::identity()),
+                identity: Arc::new(picogent_config::identity::identity()),
                 owner_uid: None,
                 store: Arc::new(neurust_store::Store::memory().expect("shared store")),
                 workspace_hosts: WorkspaceHostRegistry::default(),
-                revoked_workspaces: tokio::sync::Mutex::default(),
-                workspace_configs: tokio::sync::Mutex::default(),
                 credential_broker: tokio::sync::Mutex::default(),
                 tasks: tokio::sync::RwLock::new(TaskSnapshot {
                     generation: 0,
@@ -2234,12 +1885,10 @@ mod tests {
         let workspace = tempfile::tempdir().expect("temporary workspace");
         let other_workspace = tempfile::tempdir().expect("other workspace");
         let state = Arc::new(UserHost {
-            identity: Arc::new(crate::identity::identity()),
+            identity: Arc::new(picogent_config::identity::identity()),
             owner_uid: None,
             store: Arc::new(neurust_store::Store::memory().expect("shared store")),
             workspace_hosts: WorkspaceHostRegistry::default(),
-            revoked_workspaces: tokio::sync::Mutex::default(),
-            workspace_configs: tokio::sync::Mutex::default(),
             credential_broker: tokio::sync::Mutex::default(),
             tasks: tokio::sync::RwLock::new(TaskSnapshot {
                 generation: 0,
@@ -2254,9 +1903,9 @@ mod tests {
             .create(neurust::session::CreateOptions::default())
             .await
             .expect("session");
-        let plan = crate::coding_plan::Plan {
+        let plan = picogent_protocol::coding_plan::Plan {
             task: "implement persistent plans".into(),
-            steps: vec![crate::coding_plan::Step {
+            steps: vec![picogent_protocol::coding_plan::Step {
                 text: "persist the task list".into(),
                 complete: true,
                 depends_on: Vec::new(),
@@ -2278,7 +1927,7 @@ mod tests {
                 .expect("load plan"),
             serde_json::to_value(&plan).unwrap()
         );
-        let mut tasks = crate::coding_tasks::TaskList::default();
+        let mut tasks = picogent_protocol::coding_tasks::TaskList::default();
         let first = tasks.add("inspect the change", Vec::new()).expect("add task");
         tasks.add("implement it", vec![first]).expect("add dependent task");
         session_tasks_in_daemon(
@@ -2324,12 +1973,10 @@ mod tests {
     async fn session_sandbox_modes_are_durable_acknowledged_and_ceiling_checked() {
         let workspace = tempfile::tempdir().expect("temporary workspace");
         let state = Arc::new(UserHost {
-            identity: Arc::new(crate::identity::identity()),
+            identity: Arc::new(picogent_config::identity::identity()),
             owner_uid: None,
             store: Arc::new(neurust_store::Store::memory().expect("shared store")),
             workspace_hosts: WorkspaceHostRegistry::default(),
-            revoked_workspaces: tokio::sync::Mutex::default(),
-            workspace_configs: tokio::sync::Mutex::default(),
             credential_broker: tokio::sync::Mutex::default(),
             tasks: tokio::sync::RwLock::new(TaskSnapshot {
                 generation: 0,
@@ -2384,8 +2031,8 @@ mod tests {
 
         runtime.config_walk.lock().unwrap().effective_security_policy.sandbox_mode_max =
             Some(std::collections::BTreeMap::from([(
-                crate::security_policy::SandboxCapability::Shell,
-                crate::security_policy::SandboxMode::Secure,
+                picogent_config::security_policy::SandboxCapability::Shell,
+                picogent_config::security_policy::SandboxMode::Secure,
             )]));
         let error = session_sandbox_modes_in_daemon(
             &state,
@@ -2407,12 +2054,10 @@ mod tests {
     async fn session_mutations_run_on_the_daemon_workspace_manager() {
         let workspace = tempfile::tempdir().expect("temporary workspace");
         let state = Arc::new(UserHost {
-            identity: Arc::new(crate::identity::identity()),
+            identity: Arc::new(picogent_config::identity::identity()),
             owner_uid: None,
             store: Arc::new(neurust_store::Store::memory().expect("shared store")),
             workspace_hosts: WorkspaceHostRegistry::default(),
-            revoked_workspaces: tokio::sync::Mutex::default(),
-            workspace_configs: tokio::sync::Mutex::default(),
             credential_broker: tokio::sync::Mutex::default(),
             tasks: tokio::sync::RwLock::new(TaskSnapshot {
                 generation: 0,
@@ -2504,12 +2149,10 @@ mod tests {
         let workspace = tempfile::tempdir().expect("temporary workspace");
         let other_workspace = tempfile::tempdir().expect("other workspace");
         let state = Arc::new(UserHost {
-            identity: Arc::new(crate::identity::identity()),
+            identity: Arc::new(picogent_config::identity::identity()),
             owner_uid: None,
             store: Arc::new(neurust_store::Store::memory().expect("shared store")),
             workspace_hosts: WorkspaceHostRegistry::default(),
-            revoked_workspaces: tokio::sync::Mutex::default(),
-            workspace_configs: tokio::sync::Mutex::default(),
             credential_broker: tokio::sync::Mutex::default(),
             tasks: tokio::sync::RwLock::new(TaskSnapshot {
                 generation: 0,
@@ -2555,12 +2198,10 @@ mod tests {
         let workspace = tempfile::tempdir().expect("temporary workspace");
         let other_workspace = tempfile::tempdir().expect("other workspace");
         let state = Arc::new(UserHost {
-            identity: Arc::new(crate::identity::identity()),
+            identity: Arc::new(picogent_config::identity::identity()),
             owner_uid: None,
             store: Arc::new(neurust_store::Store::memory().expect("shared store")),
             workspace_hosts: WorkspaceHostRegistry::default(),
-            revoked_workspaces: tokio::sync::Mutex::default(),
-            workspace_configs: tokio::sync::Mutex::default(),
             credential_broker: tokio::sync::Mutex::default(),
             tasks: tokio::sync::RwLock::new(TaskSnapshot {
                 generation: 0,
@@ -2604,7 +2245,7 @@ mod tests {
         let definition = neurust_store::scheduled_tasks::Definition {
             id: "nightly".into(),
             enabled: true,
-            config_json: serde_json::json!({
+            config_json: stored_task_config_json(serde_json::json!({
                 "id": "nightly",
                 "enabled": true,
                 "workspace": "C:/work/project",
@@ -2616,8 +2257,7 @@ mod tests {
                 "schedule": {"cron": "0 9 * * 1-5", "timezone": "UTC"},
                 "policy": {"default": "deny", "network_default": "deny"},
                 "misfire": {"policy": "run_once", "grace_seconds": 300}
-            })
-            .to_string(),
+            })),
             next_fire_utc: Some(1_800_000_000_000),
         };
 
@@ -2634,8 +2274,8 @@ mod tests {
         let workspace = tempfile::tempdir().expect("workspace");
         let file = tempfile::NamedTempFile::new().expect("instruction file");
         std::fs::write(file.path(), "initial task instructions").expect("write initial file");
-        let path =
-            canonical_workspace_path(&file.path().to_string_lossy()).expect("canonical path");
+        let path = workspace::canonical_workspace_path(&file.path().to_string_lossy())
+            .expect("canonical path");
         let path_text = path.to_string_lossy().replace('\\', "/");
         let task = crate::scheduled_tasks::TaskDefinition {
             id: "daily".into(),
@@ -2679,12 +2319,24 @@ mod tests {
     }
 
     #[test]
+    fn task_storage_requires_the_current_stored_task_envelope() {
+        let task_definition = serde_json::json!({
+            "id": "daily",
+            "enabled": true,
+            "workspace": "/workspace/project",
+            "prompt": "Summarize changes",
+        });
+        assert!(stored_task_from_json(&task_definition.to_string()).is_err());
+    }
+
+    #[test]
     fn live_task_instruction_read_fails_when_a_granted_path_disappears() {
         let workspace = tempfile::tempdir().expect("workspace");
         let instructions = tempfile::tempdir().expect("instructions");
         let file = instructions.path().join("rules.md");
         std::fs::write(&file, "Task rules from reload.").expect("write file");
-        let canonical = canonical_workspace_path(&file.to_string_lossy()).expect("canonical file");
+        let canonical =
+            workspace::canonical_workspace_path(&file.to_string_lossy()).expect("canonical file");
         let task = crate::scheduled_tasks::TaskDefinition {
             id: "daily".into(),
             enabled: true,
@@ -2776,72 +2428,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn follower_replays_and_returns_the_last_durable_cursor() {
-        use tokio::io::AsyncReadExt;
-
-        let (client, mut server) = tokio::io::duplex(16 * 1024);
-        let server_task = tokio::spawn(async move {
-            let mut length = [0_u8; 4];
-            server.read_exact(&mut length).await.unwrap();
-            let length = u32::from_be_bytes(length) as usize;
-            let mut request = vec![0; length];
-            server.read_exact(&mut request).await.unwrap();
-            let request: Request = serde_json::from_slice(&request).unwrap();
-            assert_eq!(request.operation, "session.follow");
-            assert_eq!(request.after, Some(5));
-
-            for (status, data) in [
-                ("attached", serde_json::json!({"cursor": 5})),
-                ("replay_event", serde_json::json!({"seq": 7, "type": "first"})),
-                ("live_event", serde_json::json!({"seq": 8, "type": "second"})),
-            ] {
-                write_frame(
-                    &mut server,
-                    &Response {
-                        protocol: PROTOCOL_VERSION,
-                        status: status.to_string(),
-                        version: "test".to_string(),
-                        pid: 1,
-                        data,
-                    },
-                )
-                .await
-                .unwrap();
-            }
-        });
-
-        let mut seen = Vec::new();
-        let cursor = follow_on_stream(
-            client,
-            std::path::Path::new("."),
-            "terminal",
-            "ses_test",
-            5,
-            |status, data| {
-                seen.push((status.to_string(), data.clone()));
-                status != "live_event"
-            },
-        )
-        .await
-        .unwrap();
-        server_task.await.unwrap();
-
-        assert_eq!(cursor, 8);
-        assert_eq!(seen.len(), 3);
-        assert_eq!(seen[1].1["seq"], 7);
-        assert_eq!(seen[2].1["seq"], 8);
-    }
-
-    #[tokio::test]
     async fn every_attached_follower_sees_and_can_answer_the_pending_question() {
         let workspace = tempfile::tempdir().expect("temporary workspace");
         let state = Arc::new(UserHost {
-            identity: Arc::new(crate::identity::identity()),
+            identity: Arc::new(picogent_config::identity::identity()),
             owner_uid: None,
             store: Arc::new(neurust_store::Store::memory().expect("shared store")),
             workspace_hosts: WorkspaceHostRegistry::default(),
-            revoked_workspaces: tokio::sync::Mutex::default(),
-            workspace_configs: tokio::sync::Mutex::default(),
             credential_broker: tokio::sync::Mutex::default(),
             tasks: tokio::sync::RwLock::new(TaskSnapshot {
                 generation: 0,
@@ -2905,8 +2498,11 @@ mod tests {
                 client_config: None,
                 client_configs: Vec::new(),
             };
-            let follower =
-                tokio::spawn(handle_follow_connection(server, request, Arc::clone(&state)));
+            let follower = tokio::spawn(super::rpc::stream::handle_follow_connection(
+                server,
+                request,
+                Arc::clone(&state),
+            ));
             let attached = read_response(&mut client).await;
             assert_eq!(attached.status, "attached");
             assert!(
@@ -2956,7 +2552,7 @@ mod tests {
             "id": "question-1",
             "outcome": InteractionAnswer::Answered { answers: vec!["yes".to_string()] },
         });
-        let bytes = encode_request(Request {
+        let bytes = picogent_protocol::encode_request(&Request {
             protocol: PROTOCOL_VERSION,
             operation: "interaction.answer".into(),
             workspace: Some("/workspace".into()),
@@ -3028,7 +2624,7 @@ mod tests {
         let definition = neurust_store::scheduled_tasks::Definition {
             id: "approved".to_string(),
             enabled: false,
-            config_json: serde_json::json!({
+            config_json: stored_task_config_json(serde_json::json!({
                 "id": "approved",
                 "enabled": false,
                 "workspace": "/tmp/workspace",
@@ -3042,8 +2638,7 @@ mod tests {
                 "schedule": { "cron": "0 9 * * 1-5", "timezone": "UTC" },
                 "policy": { "default": "deny", "network_default": "deny", "tools": [] },
                 "misfire": { "policy": "run_once", "grace_seconds": 3600 }
-            })
-            .to_string(),
+            })),
             next_fire_utc: None,
         };
 
@@ -3060,7 +2655,19 @@ mod tests {
         let active = neurust_store::scheduled_tasks::Definition {
             id: "daily".to_string(),
             enabled: true,
-            config_json: "{\"id\":\"daily\"}".to_string(),
+            config_json: stored_task_config_json(serde_json::json!({
+                "id": "daily",
+                "enabled": true,
+                "workspace": "/workspace/project",
+                "prompt": "Review the project.",
+                "session": "new_per_run",
+                "overlap": "skip",
+                "timeout_seconds": 60,
+                "sandbox": "strong",
+                "schedule": {"cron": "* * * * *", "timezone": "UTC"},
+                "policy": {"default": "deny", "network_default": "deny"},
+                "misfire": {"policy": "run_once", "grace_seconds": 3600}
+            })),
             next_fire_utc: Some(10),
         };
         let candidate = neurust_store::scheduled_tasks::Definition {
@@ -3104,10 +2711,10 @@ mod tests {
         assert_eq!(create.agent.as_deref(), Some("build"));
         assert_eq!(create.permission_mode.as_deref(), Some("prompt"));
         assert_eq!(
-            session_permission_mode(create.permission_mode.as_deref().unwrap()).unwrap(),
+            super::policy::session_mode(create.permission_mode.as_deref().unwrap()).unwrap(),
             neurust::permission::Mode::Prompt
         );
-        assert!(session_permission_mode("unexpected").is_err());
+        assert!(super::policy::session_mode("unexpected").is_err());
 
         let prompt = SessionPromptRequest {
             input: serde_json::to_value(neurust::session::PromptInput::new("inspect the changes"))
@@ -3121,7 +2728,7 @@ mod tests {
         assert_eq!(input.text, "inspect the changes");
         assert!(prompt.queue);
 
-        let bytes = encode_request(Request {
+        let bytes = picogent_protocol::encode_request(&Request {
             protocol: PROTOCOL_VERSION,
             operation: "session.mutate".into(),
             workspace: Some("/workspace".into()),
@@ -3152,2747 +2759,4 @@ mod tests {
             assert_eq!(serde_json::to_value(wire).unwrap(), serde_json::to_value(neurust).unwrap());
         }
     }
-}
-
-#[cfg(unix)]
-struct RpcRequestFields<'a> {
-    operation: &'a str,
-    workspace: Option<&'a str>,
-    mode: Option<&'a str>,
-    limit: Option<usize>,
-    session: Option<&'a str>,
-    after: Option<i64>,
-    data: serde_json::Value,
-}
-
-#[cfg(unix)]
-impl<'a> RpcRequestFields<'a> {
-    fn new(
-        operation: &'a str,
-        workspace: Option<&'a str>,
-        mode: Option<&'a str>,
-        limit: Option<usize>,
-        session: Option<&'a str>,
-        after: Option<i64>,
-        data: serde_json::Value,
-    ) -> Self {
-        Self { operation, workspace, mode, limit, session, after, data }
-    }
-}
-
-#[cfg(unix)]
-async fn request(
-    operation: &str,
-    workspace: Option<&str>,
-    mode: Option<&str>,
-    limit: Option<usize>,
-    session: Option<&str>,
-    after: Option<i64>,
-    data: serde_json::Value,
-) -> Result<Response, String> {
-    let (stream, _) = connect_selected_daemon().await.map_err(|error| error.to_string())?;
-    request_on_stream(
-        stream,
-        RpcRequestFields::new(operation, workspace, mode, limit, session, after, data),
-    )
-    .await
-}
-
-#[cfg(unix)]
-async fn request_with_policy(
-    policy: DaemonEndpointPolicy,
-    request: RpcRequestFields<'_>,
-) -> Result<Response, String> {
-    use std::sync::atomic::Ordering;
-    if let Some(selected) = endpoint_from_code(SELECTED_DAEMON_ENDPOINT.load(Ordering::Acquire)) {
-        let selected_policy = match selected {
-            DaemonEndpoint::PerUser => DaemonEndpointPolicy::PerUser,
-            DaemonEndpoint::System => DaemonEndpointPolicy::System,
-        };
-        if policy != selected_policy {
-            return Err(
-                "daemon endpoint changed during this client session; refusing to switch storage"
-                    .into(),
-            );
-        }
-    }
-    let (stream, endpoint) = connect_daemon(policy).await.map_err(|error| error.to_string())?;
-    let code = endpoint_code(endpoint);
-    match SELECTED_DAEMON_ENDPOINT.compare_exchange(0, code, Ordering::AcqRel, Ordering::Acquire) {
-        Ok(_) => {}
-        Err(selected) if selected == code => {}
-        Err(_) => {
-            return Err(
-                "daemon endpoint changed during this client session; refusing to switch storage"
-                    .into(),
-            );
-        }
-    }
-    request_on_stream(stream, request).await
-}
-
-fn selected_or_configured_policy() -> Result<DaemonEndpointPolicy, String> {
-    #[cfg(unix)]
-    if let Some(endpoint) =
-        endpoint_from_code(SELECTED_DAEMON_ENDPOINT.load(std::sync::atomic::Ordering::Acquire))
-    {
-        return Ok(match endpoint {
-            DaemonEndpoint::PerUser => DaemonEndpointPolicy::PerUser,
-            DaemonEndpoint::System => DaemonEndpointPolicy::System,
-        });
-    }
-    daemon_endpoint_policy()
-}
-
-#[cfg(unix)]
-async fn connect_daemon(
-    policy: DaemonEndpointPolicy,
-) -> Result<(tokio::net::UnixStream, DaemonEndpoint), EndpointSelectionError> {
-    use tokio::net::UnixStream;
-
-    select_endpoint(policy, |endpoint| async move {
-        let path = endpoint.path();
-        UnixStream::connect(&path).await.map_err(|error| {
-            std::io::Error::new(error.kind(), format!("{}: {error}", path.display()))
-        })
-    })
-    .await
-}
-
-#[cfg(unix)]
-static SELECTED_DAEMON_ENDPOINT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
-
-#[cfg(unix)]
-fn endpoint_from_code(code: u8) -> Option<DaemonEndpoint> {
-    match code {
-        1 => Some(DaemonEndpoint::PerUser),
-        2 => Some(DaemonEndpoint::System),
-        _ => None,
-    }
-}
-
-#[cfg(unix)]
-fn endpoint_code(endpoint: DaemonEndpoint) -> u8 {
-    match endpoint {
-        DaemonEndpoint::PerUser => 1,
-        DaemonEndpoint::System => 2,
-    }
-}
-
-/// Resolve automatic discovery once for this client process and keep every
-/// later operation on the same daemon, even if that daemon becomes unavailable.
-#[cfg(unix)]
-async fn connect_selected_daemon()
--> Result<(tokio::net::UnixStream, DaemonEndpoint), EndpointSelectionError> {
-    use std::sync::atomic::Ordering;
-
-    if let Some(endpoint) = endpoint_from_code(SELECTED_DAEMON_ENDPOINT.load(Ordering::Acquire)) {
-        return connect_endpoint(endpoint)
-            .await
-            .map(|stream| (stream, endpoint))
-            .map_err(EndpointSelectionError::Failed);
-    }
-
-    let policy = daemon_endpoint_policy().map_err(EndpointSelectionError::Failed)?;
-    let (stream, endpoint) = connect_daemon(policy).await?;
-    let code = endpoint_code(endpoint);
-    match SELECTED_DAEMON_ENDPOINT.compare_exchange(0, code, Ordering::AcqRel, Ordering::Acquire) {
-        Ok(_) => Ok((stream, endpoint)),
-        Err(selected) => {
-            drop(stream);
-            let selected = endpoint_from_code(selected).ok_or_else(|| {
-                EndpointSelectionError::Failed(
-                    "daemon endpoint selection state is invalid".to_owned(),
-                )
-            })?;
-            connect_endpoint(selected)
-                .await
-                .map(|stream| (stream, selected))
-                .map_err(EndpointSelectionError::Failed)
-        }
-    }
-}
-
-#[cfg(unix)]
-async fn connect_endpoint(endpoint: DaemonEndpoint) -> Result<tokio::net::UnixStream, String> {
-    let path = endpoint.path();
-    tokio::net::UnixStream::connect(&path)
-        .await
-        .map_err(|error| format!("picogent daemon is unavailable at {}: {error}", path.display()))
-}
-
-#[cfg(unix)]
-async fn request_on_stream(
-    mut stream: tokio::net::UnixStream,
-    request: RpcRequestFields<'_>,
-) -> Result<Response, String> {
-    let RpcRequestFields { operation, workspace, mode, limit, session, after, data } = request;
-    let client_config = match workspace {
-        Some(workspace) if !matches!(operation, "workspace.revoke" | "workspace.restore") => Some(
-            serde_json::to_value(crate::config_model::ConfigWalk::client_snapshot(
-                &crate::identity::identity(),
-                std::path::Path::new(workspace),
-            )?)
-            .map_err(|error| error.to_string())?,
-        ),
-        _ => None,
-    };
-    let client_configs = client_workspace_configs(operation, &data)?;
-    let request = Request {
-        protocol: PROTOCOL_VERSION,
-        operation: operation.to_string(),
-        workspace: workspace.map(str::to_string),
-        mode: mode.map(str::to_string),
-        limit,
-        session: session.map(str::to_string),
-        after,
-        data,
-        client_config,
-        client_configs,
-    };
-    picogent_protocol::write_request(&mut stream, &request).await?;
-    let response = picogent_protocol::read_response(&mut stream).await?;
-    if response.protocol != PROTOCOL_VERSION {
-        return Err(format!("daemon protocol mismatch (server protocol {})", response.protocol));
-    }
-    Ok(response)
-}
-
-#[cfg(test)]
-fn encode_request(request: Request) -> Result<Vec<u8>, String> {
-    picogent_protocol::encode_request(&request)
-}
-
-fn client_workspace_configs(
-    operation: &str,
-    data: &serde_json::Value,
-) -> Result<Vec<ClientWorkspaceConfig>, String> {
-    if !matches!(operation, "schedule.reload" | "schedule.status") {
-        return Ok(Vec::new());
-    }
-    let source = data
-        .get("source")
-        .and_then(serde_json::Value::as_str)
-        .ok_or_else(|| "schedule reload requires a client tasks.toml snapshot".to_owned())?;
-    let tasks = crate::scheduled_tasks::from_source("tasks.toml".into(), source)?.config;
-    let mut workspaces = std::collections::BTreeSet::new();
-    for task in tasks.tasks.iter().filter(|task| task.enabled) {
-        workspaces.insert(task.workspace.clone());
-    }
-    workspaces
-        .into_iter()
-        .map(|workspace| {
-            let snapshot = crate::config_model::ConfigWalk::client_snapshot(
-                &crate::identity::identity(),
-                std::path::Path::new(&workspace),
-            )?;
-            Ok(ClientWorkspaceConfig {
-                workspace,
-                snapshot: serde_json::to_value(snapshot).map_err(|error| error.to_string())?,
-            })
-        })
-        .collect()
-}
-
-#[cfg(windows)]
-fn pipe_name() -> String {
-    use std::hash::{Hash, Hasher};
-
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    crate::paths::state_dir().hash(&mut hasher);
-    format!(r"\\.\pipe\picogent-{:016x}", hasher.finish())
-}
-
-#[cfg(windows)]
-async fn request(
-    operation: &str,
-    workspace: Option<&str>,
-    mode: Option<&str>,
-    limit: Option<usize>,
-    session: Option<&str>,
-    after: Option<i64>,
-    data: serde_json::Value,
-) -> Result<Response, String> {
-    ensure_policy_supported(daemon_endpoint_policy()?)?;
-    use tokio::net::windows::named_pipe::ClientOptions;
-
-    let name = pipe_name();
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
-    let mut stream = loop {
-        match ClientOptions::new().open(&name) {
-            Ok(stream) => break stream,
-            Err(error)
-                if error.raw_os_error() == Some(231) && tokio::time::Instant::now() < deadline =>
-            {
-                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-            }
-            Err(error) => {
-                return match error.raw_os_error() {
-                    Some(2 | 3) => {
-                        Err(format!("picogent daemon is unavailable at {name}: {error}"))
-                    }
-                    Some(5) => Err(format!("access denied opening daemon pipe {name}: {error}")),
-                    Some(231) => Err(format!("daemon pipe {name} remained busy: {error}")),
-                    _ => Err(format!("daemon pipe connection failed for {name}: {error}")),
-                };
-            }
-        }
-    };
-    let client_config = match workspace {
-        Some(workspace) if !matches!(operation, "workspace.revoke" | "workspace.restore") => Some(
-            serde_json::to_value(crate::config_model::ConfigWalk::client_snapshot(
-                &crate::identity::identity(),
-                std::path::Path::new(workspace),
-            )?)
-            .map_err(|error| error.to_string())?,
-        ),
-        _ => None,
-    };
-    let client_configs = client_workspace_configs(operation, &data)?;
-    let request = Request {
-        protocol: PROTOCOL_VERSION,
-        operation: operation.to_string(),
-        workspace: workspace.map(str::to_string),
-        mode: mode.map(str::to_string),
-        limit,
-        session: session.map(str::to_string),
-        after,
-        data,
-        client_config,
-        client_configs,
-    };
-    picogent_protocol::write_request(&mut stream, &request).await?;
-    let response = picogent_protocol::read_response(&mut stream).await?;
-    if response.protocol != PROTOCOL_VERSION {
-        return Err(format!("daemon protocol mismatch (server protocol {})", response.protocol));
-    }
-    Ok(response)
-}
-
-fn worker_sandbox_warning() -> Option<&'static str> {
-    #[cfg(target_os = "freebsd")]
-    {
-        Some(
-            "FreeBSD is using the limited Capsicum-only profile: read, glob, grep, write, edit, and patch workers are confined to one workspace capability; hard-link writes require approval. Scheduled runs are limited to those filesystem tools. Worker-created network sockets are not blocked, brokered egress is unavailable, and per-worker PID ceilings are unavailable.",
-        )
-    }
-    #[cfg(target_os = "openbsd")]
-    {
-        Some(
-            "OpenBSD pledge/unveil supports workspace-only read, glob, grep, write, edit, and patch workers, including scheduled filesystem-only tasks. Hard-linked writes require approval. Network and process creation are blocked; memory is bounded with per-process RLIMIT_DATA and RLIMIT_STACK. Other worker types fail closed.",
-        )
-    }
-    #[cfg(not(any(target_os = "freebsd", target_os = "openbsd")))]
-    {
-        #[cfg(windows)]
-        {
-            Some(
-                "Windows uses brokered WorkspaceFs for built-in file tools. Interactive shell uses a degraded AppContainer profile with pre-granted workspace ACLs: shell can read or change workspace secrets, and workspace path restrictions are not enforced by the broker. This profile can also access other resources whose ACL grants ALL APPLICATION PACKAGES. PowerShell may not honor the workspace as its relative location; use absolute workspace paths. Shell networking and background jobs are unavailable. Register the AppContainer profile and grant its SID only the intended workspace access.",
-            )
-        }
-        #[cfg(not(windows))]
-        {
-            None
-        }
-    }
-}
-
-#[cfg(any(unix, windows))]
-pub async fn workspace_reload(workspace: &std::path::Path) -> Result<serde_json::Value, String> {
-    let response = request(
-        "workspace.reload",
-        Some(&workspace.to_string_lossy()),
-        Some("terminal"),
-        None,
-        None,
-        None,
-        serde_json::Value::Null,
-    )
-    .await?;
-    if response.status != "ok" {
-        return Err(response
-            .data
-            .get("error")
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_string)
-            .unwrap_or_else(|| format!("daemon rejected workspace.reload: {}", response.status)));
-    }
-    Ok(response.data)
-}
-
-#[cfg(any(unix, windows))]
-pub async fn workspace_config_snapshot(
-    workspace: &std::path::Path,
-) -> Result<crate::config_model::ConfigSnapshot, String> {
-    let response = request(
-        "workspace.config.snapshot",
-        Some(&workspace.to_string_lossy()),
-        Some("terminal"),
-        None,
-        None,
-        None,
-        serde_json::Value::Null,
-    )
-    .await?;
-    if response.status != "ok" {
-        return Err(response
-            .data
-            .get("error")
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_string)
-            .unwrap_or_else(|| {
-                format!("daemon rejected workspace.config.snapshot: {}", response.status)
-            }));
-    }
-    serde_json::from_value(response.data).map_err(|error| error.to_string())
-}
-
-/// Returns the validated effective Picogent prompt overlays for a workspace.
-pub async fn workspace_prompt_layers(
-    workspace: &std::path::Path,
-) -> Result<serde_json::Value, String> {
-    let response = request(
-        "workspace.prompt_layers",
-        Some(&workspace.to_string_lossy()),
-        Some("terminal"),
-        None,
-        None,
-        None,
-        serde_json::Value::Null,
-    )
-    .await?;
-    successful_data(response, "workspace.prompt_layers")
-}
-
-#[cfg(any(unix, windows))]
-pub async fn workspace_config_set(
-    workspace: &std::path::Path,
-    area: crate::config_model::ConfigArea,
-    key: &str,
-    value: serde_json::Value,
-) -> Result<serde_json::Value, String> {
-    let mut walk =
-        crate::config_model::ConfigWalk::load_client(&crate::identity::identity(), workspace)?;
-    if let Some(provider_id) = key.strip_prefix("provider.") {
-        if provider_id.is_empty() || provider_id.contains('.') {
-            return Err("provider config update requires a provider id".into());
-        }
-        walk.set_provider(area, provider_id, value).map_err(|error| error.to_string())?;
-    } else {
-        walk.set(area, key, value).map_err(|error| error.to_string())?;
-    }
-    activate_client_config(workspace).await
-}
-
-#[cfg(any(unix, windows))]
-pub async fn workspace_config_restore(
-    workspace: &std::path::Path,
-    area: crate::config_model::ConfigArea,
-    key: &str,
-    value: Option<serde_json::Value>,
-) -> Result<serde_json::Value, String> {
-    let identity = crate::identity::identity();
-    let mut walk = crate::config_model::ConfigWalk::load_client(&identity, workspace)?;
-    if let Some(value) = value {
-        walk.set(area, key, value).map_err(|error| error.to_string())?;
-    } else {
-        walk.remove(area, key).map_err(|error| error.to_string())?;
-    }
-    activate_client_config(workspace).await
-}
-
-#[cfg(any(unix, windows))]
-pub async fn workspace_config_set_many(
-    workspace: &std::path::Path,
-    area: crate::config_model::ConfigArea,
-    updates: Vec<(String, serde_json::Value)>,
-) -> Result<serde_json::Value, String> {
-    let mut walk =
-        crate::config_model::ConfigWalk::load_client(&crate::identity::identity(), workspace)?;
-    walk.set_many(area, &updates).map_err(|error| error.to_string())?;
-    activate_client_config(workspace).await
-}
-
-/// Explicitly enables or disables a server already present in the active MCP config.
-/// The client applies both the `enabled` and legacy `disabled` flags, then asks
-/// the daemon to activate the resulting workspace snapshot.
-pub async fn workspace_mcp_set_enabled(
-    workspace: &std::path::Path,
-    server: &str,
-    area: crate::config_model::ConfigArea,
-    enabled: bool,
-) -> Result<serde_json::Value, String> {
-    let status = workspace_mcp_status(workspace).await?;
-    let configured = status["configured_servers"]
-        .as_array()
-        .ok_or_else(|| "daemon returned invalid configured MCP server status".to_string())?;
-    if !configured.iter().any(|entry| entry["name"].as_str() == Some(server)) {
-        return Err(format!("MCP server `{server}` is not present in the active config"));
-    }
-    let updates = crate::config_model::mcp_server_enabled_updates(server, enabled)?;
-    let activation = workspace_config_set_many(workspace, area, updates).await?;
-    Ok(serde_json::json!({
-        "server": server,
-        "enabled": enabled,
-        "activation": activation,
-    }))
-}
-
-/// Adds a local stdio MCP entry in the disabled state. Config remains client-owned;
-/// this validates the current merged config and activates it through the client RPC.
-pub async fn workspace_mcp_add_stdio(
-    workspace: &std::path::Path,
-    server: &str,
-    command: &[String],
-    cwd: Option<&str>,
-    area: crate::config_model::ConfigArea,
-) -> Result<serde_json::Value, String> {
-    crate::config_model::mcp_server_enabled_updates(server, false)?;
-    let config =
-        crate::config_model::ConfigWalk::load_client(&crate::identity::identity(), workspace)?;
-    if config.structured.mcp.contains_key(server) {
-        return Err(format!("MCP server `{server}` is already configured"));
-    }
-    let cwd = cwd.map(|cwd| crate::config_model::validate_mcp_cwd(workspace, cwd)).transpose()?;
-    let value = crate::config_model::mcp_stdio_server_config(command, cwd.as_deref())?;
-    workspace_config_set(workspace, area, &format!("mcp.{server}"), value).await
-}
-
-/// Adds a remote HTTP MCP entry in the disabled state and activates its saved
-/// client-owned configuration snapshot.
-pub async fn workspace_mcp_add_http(
-    workspace: &std::path::Path,
-    server: &str,
-    endpoint: &str,
-    client_metadata_url: Option<&str>,
-    area: crate::config_model::ConfigArea,
-) -> Result<serde_json::Value, String> {
-    crate::config_model::mcp_server_enabled_updates(server, false)?;
-    let config =
-        crate::config_model::ConfigWalk::load_client(&crate::identity::identity(), workspace)?;
-    if config.structured.mcp.contains_key(server) {
-        return Err(format!("MCP server `{server}` is already configured"));
-    }
-    let value = crate::config_model::mcp_http_server_config_with_client_metadata(
-        endpoint,
-        client_metadata_url,
-    )?;
-    workspace_config_set(workspace, area, &format!("mcp.{server}"), value).await
-}
-
-/// Removes a configured MCP server and activates the new workspace snapshot.
-pub async fn workspace_mcp_remove(
-    workspace: &std::path::Path,
-    server: &str,
-    area: crate::config_model::ConfigArea,
-) -> Result<serde_json::Value, String> {
-    crate::config_model::mcp_server_enabled_updates(server, false)?;
-    let status = workspace_mcp_status(workspace).await?;
-    let configured = status["configured_servers"]
-        .as_array()
-        .ok_or_else(|| "daemon returned invalid configured MCP server status".to_string())?;
-    if !configured.iter().any(|entry| entry["name"].as_str() == Some(server)) {
-        return Err(format!("MCP server `{server}` is not present in the active config"));
-    }
-    workspace_config_remove(workspace, area, &format!("mcp.{server}")).await
-}
-
-/// Replaces or clears a configured MCP tool's daemon-brokered destinations.
-pub async fn workspace_mcp_tool_egress_set(
-    workspace: &std::path::Path,
-    server: &str,
-    tool: &str,
-    destinations: Option<&[neurust::tool::NetworkDestination]>,
-    area: crate::config_model::ConfigArea,
-) -> Result<serde_json::Value, String> {
-    let config =
-        crate::config_model::ConfigWalk::load_client(&crate::identity::identity(), workspace)?;
-    let server_config = config
-        .structured
-        .mcp
-        .get(server)
-        .ok_or_else(|| format!("MCP server `{server}` is not configured"))?;
-    let target = config.target_for(area);
-    let current_egress: std::collections::HashMap<String, Vec<neurust::tool::NetworkDestination>> =
-        config
-            .layers
-            .iter()
-            .find(|layer| layer.path == target)
-            .and_then(|layer| layer.values.get("mcp"))
-            .and_then(|servers| servers.get(server))
-            .and_then(|server| server.get("tool_egress"))
-            .cloned()
-            .map(toml::Value::try_into)
-            .transpose()
-            .map_err(|error| format!("invalid MCP egress config: {error}"))?
-            .unwrap_or_default();
-    let (key, value) = crate::config_model::mcp_tool_egress_update(
-        server_config,
-        &current_egress,
-        server,
-        tool,
-        destinations,
-    )?;
-    workspace_config_set(workspace, area, &key, value).await
-}
-
-async fn activate_client_config(workspace: &std::path::Path) -> Result<serde_json::Value, String> {
-    let response = request(
-        "workspace.config.activate",
-        Some(&workspace.to_string_lossy()),
-        Some("terminal"),
-        None,
-        None,
-        None,
-        serde_json::Value::Null,
-    )
-    .await?;
-    successful_data(response, "workspace.config.activate")
-}
-
-#[cfg(any(unix, windows))]
-pub async fn workspace_config_reload(
-    workspace: &std::path::Path,
-) -> Result<serde_json::Value, String> {
-    activate_client_config(workspace).await
-}
-
-#[cfg(any(unix, windows))]
-pub async fn provider_secrets_set(
-    workspace: &std::path::Path,
-    area: crate::config_model::ConfigArea,
-    provider: &str,
-    secrets: &[(String, String)],
-) -> Result<serde_json::Value, String> {
-    let identity = crate::identity::identity();
-    let mut walk = crate::config_model::ConfigWalk::load_client(&identity, workspace)?;
-    if walk.credential_backend == crate::credential_store::Backend::Config {
-        for (field, value) in secrets {
-            walk.set_provider_secret(area, provider, field, value)
-                .map_err(|error| error.to_string())?;
-        }
-        return activate_client_config(workspace).await;
-    }
-
-    let response = request(
-        "provider.secrets.set",
-        Some(&workspace.to_string_lossy()),
-        Some("terminal"),
-        None,
-        None,
-        None,
-        serde_json::json!({
-            "area": area,
-            "provider": provider,
-            "secrets": secrets.iter().map(|(field, value)| serde_json::json!({
-                "field": field,
-                "value": value,
-            })).collect::<Vec<_>>(),
-        }),
-    )
-    .await?;
-    if response.status != "ok" {
-        return Err(response
-            .data
-            .get("error")
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_string)
-            .unwrap_or_else(|| {
-                format!("daemon rejected provider.secrets.set: {}", response.status)
-            }));
-    }
-    // Store an empty marker only after the helper confirms the keyring write.
-    // The marker preserves field/source identity in future redacted snapshots.
-    for (field, _) in secrets {
-        walk.set_provider_secret(area, provider, field, "").map_err(|error| error.to_string())?;
-    }
-    activate_client_config(workspace).await
-}
-
-#[cfg(any(unix, windows))]
-pub async fn credential_backend_status() -> Result<(), String> {
-    let backend =
-        crate::credential_store::backend(&crate::identity::identity().paths().config_dir)?;
-    let response = request(
-        "credentials.backend.status",
-        None,
-        None,
-        None,
-        None,
-        None,
-        serde_json::json!({"backend": backend}),
-    )
-    .await?;
-    if response.status != "ok" {
-        return Err(response
-            .data
-            .get("error")
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_string)
-            .unwrap_or_else(|| {
-                format!("daemon rejected credentials status: {}", response.status)
-            }));
-    }
-    println!(
-        "provider credential backend: {}",
-        response.data["backend"].as_str().unwrap_or("unknown")
-    );
-    Ok(())
-}
-
-#[cfg(any(unix, windows))]
-pub async fn credential_backend_set(
-    backend: crate::credential_store::Backend,
-) -> Result<(), String> {
-    let config_dir = crate::identity::identity().paths().config_dir.clone();
-    let previous = crate::credential_store::backend(&config_dir)?;
-    if previous == backend {
-        return credential_backend_status().await;
-    }
-    crate::credential_store::set_backend(&config_dir, backend)?;
-    let response = match request(
-        "credentials.backend.status",
-        None,
-        None,
-        None,
-        None,
-        None,
-        serde_json::json!({ "backend": backend }),
-    )
-    .await
-    {
-        Ok(response) => response,
-        Err(error) => {
-            if let Err(rollback_error) = crate::credential_store::set_backend(&config_dir, previous)
-            {
-                return Err(format!(
-                    "credential backend validation failed ({error}) and selection rollback failed: {rollback_error}"
-                ));
-            }
-            return Err(error);
-        }
-    };
-    if response.status != "ok" {
-        if let Err(rollback_error) = crate::credential_store::set_backend(&config_dir, previous) {
-            return Err(format!(
-                "credential backend validation failed and selection rollback failed: {}; {rollback_error}",
-                response
-                    .data
-                    .get("error")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or("daemon rejected credential backend")
-            ));
-        }
-        return Err(response
-            .data
-            .get("error")
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_string)
-            .unwrap_or_else(|| {
-                format!("daemon rejected credential backend change: {}", response.status)
-            }));
-    }
-    println!(
-        "provider credential backend: {}",
-        response.data["backend"].as_str().unwrap_or("unknown")
-    );
-    Ok(())
-}
-
-#[cfg(any(unix, windows))]
-pub async fn credential_migrate(workspace: &std::path::Path) -> Result<(), String> {
-    let identity = crate::identity::identity();
-    let mut walk = crate::config_model::ConfigWalk::load_client(&identity, workspace)?;
-    let secrets = walk.provider_secrets();
-    for (source, provider, field, value) in &secrets {
-        let response = request(
-            "credentials.migrate.store",
-            Some(&workspace.to_string_lossy()),
-            Some("terminal"),
-            None,
-            None,
-            None,
-            serde_json::json!({
-                "source": source,
-                "provider": provider,
-                "field": field,
-                "value": value,
-            }),
-        )
-        .await?;
-        if response.status != "ok" {
-            return Err(response
-                .data
-                .get("error")
-                .and_then(serde_json::Value::as_str)
-                .map(str::to_string)
-                .unwrap_or_else(|| {
-                    format!("daemon rejected credential migration: {}", response.status)
-                }));
-        }
-    }
-
-    // Select the keyring only after every source value has a verified keyring
-    // copy. The config files remain intact if any store operation fails.
-    credential_backend_set(crate::credential_store::Backend::Keyring).await?;
-    for (source, provider, field, _) in &secrets {
-        walk.remove_provider_secret_at(source, provider, field)
-            .map_err(|error| error.to_string())?;
-    }
-    activate_client_config(workspace).await?;
-    println!("migrated {} provider credential(s) to the OS keyring", secrets.len());
-    Ok(())
-}
-
-#[cfg(any(unix, windows))]
-pub async fn workspace_config_remove(
-    workspace: &std::path::Path,
-    area: crate::config_model::ConfigArea,
-    key: &str,
-) -> Result<serde_json::Value, String> {
-    let mut walk =
-        crate::config_model::ConfigWalk::load_client(&crate::identity::identity(), workspace)?;
-    if !walk.contains_in(area, key) {
-        return Ok(serde_json::json!({"removed": false}));
-    }
-    walk.remove(area, key).map_err(|error| error.to_string())?;
-    activate_client_config(workspace).await
-}
-
-/// Reads the sessions for one workspace through the daemon's shared store.
-pub async fn sessions(
-    workspace: &std::path::Path,
-    limit: usize,
-) -> Result<Vec<neurust_store::Session>, String> {
-    sessions_page(workspace, limit, 0).await
-}
-
-/// Reads one bounded page of sessions for a workspace through the daemon.
-pub async fn sessions_page(
-    workspace: &std::path::Path,
-    limit: usize,
-    offset: usize,
-) -> Result<Vec<neurust_store::Session>, String> {
-    sessions_page_with_policy(selected_or_configured_policy()?, workspace, limit, offset).await
-}
-
-async fn sessions_page_with_policy(
-    policy: DaemonEndpointPolicy,
-    workspace: &std::path::Path,
-    limit: usize,
-    offset: usize,
-) -> Result<Vec<neurust_store::Session>, String> {
-    #[cfg(unix)]
-    let response = request_with_policy(
-        policy,
-        RpcRequestFields::new(
-            "sessions.list",
-            Some(&workspace.to_string_lossy()),
-            Some("terminal"),
-            Some(limit),
-            None,
-            None,
-            serde_json::json!({"offset": offset}),
-        ),
-    )
-    .await?;
-    #[cfg(windows)]
-    let response = {
-        if policy == DaemonEndpointPolicy::System {
-            return Err("system daemon endpoint selection is not supported on Windows".into());
-        }
-        request(
-            "sessions.list",
-            Some(&workspace.to_string_lossy()),
-            Some("terminal"),
-            Some(limit),
-            None,
-            None,
-            serde_json::json!({"offset": offset}),
-        )
-        .await?
-    };
-    if response.protocol != PROTOCOL_VERSION || response.status != "ok" {
-        return Err(response
-            .data
-            .get("error")
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_string)
-            .unwrap_or_else(|| format!("daemon rejected sessions.list: {}", response.status)));
-    }
-    serde_json::from_value(response.data).map_err(|err| format!("invalid sessions response: {err}"))
-}
-
-/// Searches visible transcript text in one workspace through the daemon.
-pub async fn search_sessions(
-    workspace: &std::path::Path,
-    query: &str,
-    limit: usize,
-) -> Result<Vec<SessionSearchHit>, String> {
-    let response = request(
-        "sessions.search",
-        Some(&workspace.to_string_lossy()),
-        Some("terminal"),
-        Some(limit),
-        None,
-        None,
-        serde_json::json!({"query": query}),
-    )
-    .await?;
-    if response.protocol != PROTOCOL_VERSION || response.status != "ok" {
-        return Err(response
-            .data
-            .get("error")
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_string)
-            .unwrap_or_else(|| format!("daemon rejected sessions.search: {}", response.status)));
-    }
-    serde_json::from_value(response.data)
-        .map_err(|error| format!("invalid session search response: {error}"))
-}
-
-/// Opens a workspace runtime and returns its canonical path and project ID.
-pub async fn workspace_open(workspace: &std::path::Path) -> Result<serde_json::Value, String> {
-    let response = request(
-        "workspace.open",
-        Some(&workspace.to_string_lossy()),
-        Some("terminal"),
-        None,
-        None,
-        None,
-        serde_json::Value::Null,
-    )
-    .await?;
-    if response.protocol != PROTOCOL_VERSION || response.status != "ok" {
-        return Err(response
-            .data
-            .get("error")
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_string)
-            .unwrap_or_else(|| format!("daemon rejected workspace.open: {}", response.status)));
-    }
-    Ok(response.data)
-}
-
-/// Generates a text-only project `AGENTS.md` draft using the daemon's provider configuration.
-pub async fn project_init_draft(workspace: &std::path::Path) -> Result<String, String> {
-    let response = request(
-        "project.init.draft",
-        Some(&workspace.to_string_lossy()),
-        Some("terminal"),
-        None,
-        None,
-        None,
-        serde_json::Value::Null,
-    )
-    .await?;
-    successful_data(response, "project.init.draft")?
-        .get("draft")
-        .and_then(serde_json::Value::as_str)
-        .map(str::to_owned)
-        .ok_or_else(|| "daemon returned an invalid project instruction draft".to_owned())
-}
-
-/// Read the deterministic, bounded project manifest through the daemon.
-pub async fn project_manifest(workspace: &std::path::Path) -> Result<serde_json::Value, String> {
-    let response = request(
-        "project.manifest",
-        Some(&workspace.to_string_lossy()),
-        Some("deny"),
-        None,
-        None,
-        None,
-        serde_json::Value::Null,
-    )
-    .await?;
-    successful_data(response, "project.manifest")
-}
-
-/// Stop workspace-owned workers and fence future calls until explicit restore.
-pub async fn workspace_revoke(workspace: &std::path::Path) -> Result<serde_json::Value, String> {
-    workspace_access_operation("workspace.revoke", workspace).await
-}
-
-/// Re-enable a revoked workspace after its service-account ACL is restored.
-pub async fn workspace_restore(workspace: &std::path::Path) -> Result<serde_json::Value, String> {
-    workspace_access_operation("workspace.restore", workspace).await
-}
-
-async fn workspace_access_operation(
-    operation: &str,
-    workspace: &std::path::Path,
-) -> Result<serde_json::Value, String> {
-    let response = request(
-        operation,
-        Some(&workspace.to_string_lossy()),
-        None,
-        None,
-        None,
-        None,
-        serde_json::Value::Null,
-    )
-    .await?;
-    if response.protocol != PROTOCOL_VERSION || response.status != "ok" {
-        return Err(response
-            .data
-            .get("error")
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_string)
-            .unwrap_or_else(|| format!("daemon rejected {operation}: {}", response.status)));
-    }
-    Ok(response.data)
-}
-
-/// Reads a bounded usage report for one workspace through the daemon.
-pub async fn usage_report(
-    workspace: &std::path::Path,
-    days: usize,
-    all: bool,
-) -> Result<serde_json::Value, String> {
-    let workspace = workspace.to_string_lossy();
-    let response = request(
-        "usage.report",
-        if all { None } else { Some(&workspace) },
-        Some("terminal"),
-        Some(days),
-        None,
-        None,
-        serde_json::json!({"all": all}),
-    )
-    .await?;
-    if response.protocol != PROTOCOL_VERSION || response.status != "ok" {
-        return Err(response
-            .data
-            .get("error")
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_string)
-            .unwrap_or_else(|| format!("daemon rejected usage.report: {}", response.status)));
-    }
-    Ok(response.data)
-}
-
-pub async fn session_children(
-    workspace: &std::path::Path,
-    session_id: &str,
-) -> Result<Vec<neurust_store::Session>, String> {
-    let workspace = workspace.to_string_lossy();
-    let response = request(
-        "session.children",
-        Some(&workspace),
-        Some("terminal"),
-        None,
-        Some(session_id),
-        None,
-        serde_json::Value::Null,
-    )
-    .await?;
-    successful_data(response, "session.children")
-        .and_then(|data| serde_json::from_value(data).map_err(|error| error.to_string()))
-}
-
-pub async fn session_delegations(
-    workspace: &std::path::Path,
-    session_id: &str,
-) -> Result<Vec<DelegationSummary>, String> {
-    let workspace = workspace.to_string_lossy();
-    let response = request(
-        "session.delegations",
-        Some(&workspace),
-        Some("terminal"),
-        None,
-        Some(session_id),
-        None,
-        serde_json::Value::Null,
-    )
-    .await?;
-    successful_data(response, "session.delegations")
-        .and_then(|data| serde_json::from_value(data).map_err(|error| error.to_string()))
-}
-
-pub async fn session(workspace: &std::path::Path, id: &str) -> Result<serde_json::Value, String> {
-    session_with_policy(selected_or_configured_policy()?, workspace, id).await
-}
-
-async fn session_with_policy(
-    policy: DaemonEndpointPolicy,
-    workspace: &std::path::Path,
-    id: &str,
-) -> Result<serde_json::Value, String> {
-    #[cfg(unix)]
-    let response = request_with_policy(
-        policy,
-        RpcRequestFields::new(
-            "session.read",
-            Some(&workspace.to_string_lossy()),
-            Some("terminal"),
-            None,
-            Some(id),
-            None,
-            serde_json::Value::Null,
-        ),
-    )
-    .await?;
-    #[cfg(windows)]
-    let response = {
-        if policy == DaemonEndpointPolicy::System {
-            return Err("system daemon endpoint selection is not supported on Windows".into());
-        }
-        request(
-            "session.read",
-            Some(&workspace.to_string_lossy()),
-            Some("terminal"),
-            None,
-            Some(id),
-            None,
-            serde_json::Value::Null,
-        )
-        .await?
-    };
-    if response.protocol != PROTOCOL_VERSION || response.status != "ok" {
-        return Err(response
-            .data
-            .get("error")
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_string)
-            .unwrap_or_else(|| format!("daemon rejected session.read: {}", response.status)));
-    }
-    Ok(response.data)
-}
-
-/// Reads a bounded session transcript and its total counts through the daemon.
-pub async fn session_transcript(
-    workspace: &std::path::Path,
-    id: &str,
-    limit: usize,
-) -> Result<serde_json::Value, String> {
-    let response = request(
-        "session.transcript",
-        Some(&workspace.to_string_lossy()),
-        Some("terminal"),
-        Some(limit),
-        Some(id),
-        None,
-        serde_json::Value::Null,
-    )
-    .await?;
-    if response.protocol != PROTOCOL_VERSION || response.status != "ok" {
-        return Err(response
-            .data
-            .get("error")
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_string)
-            .unwrap_or_else(|| {
-                format!("daemon rejected session.transcript: {}", response.status)
-            }));
-    }
-    Ok(response.data)
-}
-
-/// Reads one oldest-first page of a workspace-scoped session transcript.
-pub async fn session_transcript_page(
-    workspace: &std::path::Path,
-    id: &str,
-    offset: usize,
-    limit: usize,
-) -> Result<serde_json::Value, String> {
-    let response = request(
-        "session.transcript",
-        Some(&workspace.to_string_lossy()),
-        Some("terminal"),
-        Some(limit.min(1000)),
-        Some(id),
-        None,
-        serde_json::json!({"offset": offset}),
-    )
-    .await?;
-    if response.protocol != PROTOCOL_VERSION || response.status != "ok" {
-        return Err(response
-            .data
-            .get("error")
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_string)
-            .unwrap_or_else(|| {
-                format!("daemon rejected session transcript page: {}", response.status)
-            }));
-    }
-    Ok(response.data)
-}
-
-/// Exports a complete workspace-scoped transcript through the daemon.
-pub async fn session_export(
-    workspace: &std::path::Path,
-    id: &str,
-    format: &str,
-) -> Result<String, String> {
-    let response = request(
-        "session.export",
-        Some(&workspace.to_string_lossy()),
-        Some("terminal"),
-        None,
-        Some(id),
-        None,
-        serde_json::json!({"format": format}),
-    )
-    .await?;
-    let data = successful_data(response, "session.export")?;
-    data.as_str()
-        .map(str::to_owned)
-        .ok_or_else(|| "daemon returned an invalid session export".to_owned())
-}
-
-/// Creates a local sharing artifact from a workspace-scoped session.
-pub async fn session_share(
-    workspace: &std::path::Path,
-    id: &str,
-    format: &str,
-    redact: bool,
-) -> Result<String, String> {
-    let response = request(
-        "session.share",
-        Some(&workspace.to_string_lossy()),
-        Some("terminal"),
-        None,
-        Some(id),
-        None,
-        serde_json::json!({"format": format, "redact": redact}),
-    )
-    .await?;
-    let data = successful_data(response, "session.share")?;
-    data.as_str()
-        .map(str::to_owned)
-        .ok_or_else(|| "daemon returned an invalid session share artifact".to_owned())
-}
-
-/// Reads pending prompts for one workspace-scoped session through the daemon.
-pub async fn session_inbox(
-    workspace: &std::path::Path,
-    id: &str,
-) -> Result<serde_json::Value, String> {
-    let response = request(
-        "session.inbox",
-        Some(&workspace.to_string_lossy()),
-        Some("terminal"),
-        None,
-        Some(id),
-        None,
-        serde_json::Value::Null,
-    )
-    .await?;
-    if response.protocol != PROTOCOL_VERSION || response.status != "ok" {
-        return Err(response
-            .data
-            .get("error")
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_string)
-            .unwrap_or_else(|| format!("daemon rejected session.inbox: {}", response.status)));
-    }
-    Ok(response.data)
-}
-
-/// Reads undo/revert confirmation state for one workspace-scoped session.
-pub async fn session_revert_state(
-    workspace: &std::path::Path,
-    id: &str,
-    from: Option<&str>,
-) -> Result<serde_json::Value, String> {
-    let response = request(
-        "session.revert_state",
-        Some(&workspace.to_string_lossy()),
-        Some("terminal"),
-        None,
-        Some(id),
-        None,
-        serde_json::json!({ "from": from }),
-    )
-    .await?;
-    if response.protocol != PROTOCOL_VERSION || response.status != "ok" {
-        return Err(response
-            .data
-            .get("error")
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_string)
-            .unwrap_or_else(|| {
-                format!("daemon rejected session.revert_state: {}", response.status)
-            }));
-    }
-    Ok(response.data)
-}
-
-/// Reads the current replay cursor for one workspace-scoped session.
-pub async fn session_cursor(workspace: &std::path::Path, id: &str) -> Result<i64, String> {
-    let response = request(
-        "session.cursor",
-        Some(&workspace.to_string_lossy()),
-        Some("terminal"),
-        None,
-        Some(id),
-        None,
-        serde_json::Value::Null,
-    )
-    .await?;
-    if response.protocol != PROTOCOL_VERSION || response.status != "ok" {
-        return Err(response
-            .data
-            .get("error")
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_string)
-            .unwrap_or_else(|| format!("daemon rejected session.cursor: {}", response.status)));
-    }
-    response
-        .data
-        .get("cursor")
-        .and_then(serde_json::Value::as_i64)
-        .ok_or_else(|| "daemon returned invalid session.cursor response".to_string())
-}
-
-/// Lists agents configured for the daemon-owned workspace runtime.
-pub async fn workspace_agents(workspace: &std::path::Path) -> Result<Vec<AgentSummary>, String> {
-    let response = request(
-        "workspace.agents",
-        Some(&workspace.to_string_lossy()),
-        Some("terminal"),
-        None,
-        None,
-        None,
-        serde_json::Value::Null,
-    )
-    .await?;
-    if response.protocol != PROTOCOL_VERSION || response.status != "ok" {
-        return Err(response
-            .data
-            .get("error")
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_string)
-            .unwrap_or_else(|| format!("daemon rejected workspace.agents: {}", response.status)));
-    }
-    serde_json::from_value(
-        response
-            .data
-            .get("agents")
-            .cloned()
-            .ok_or_else(|| "daemon returned invalid workspace.agents response".to_string())?,
-    )
-    .map_err(|error| format!("daemon returned invalid workspace.agents response: {error}"))
-}
-
-pub async fn configured_agents(
-    workspace: &std::path::Path,
-) -> Result<Vec<serde_json::Value>, String> {
-    let workspace = workspace.to_string_lossy();
-    let response = request(
-        "workspace.agent.configured",
-        Some(&workspace),
-        Some("terminal"),
-        None,
-        None,
-        None,
-        serde_json::Value::Null,
-    )
-    .await?;
-    successful_data(response, "workspace.agent.configured")
-        .and_then(|data| serde_json::from_value(data).map_err(|error| error.to_string()))
-}
-
-/// Reports the MCP connections owned by the daemon's workspace runtime.
-pub async fn workspace_mcp_status(
-    workspace: &std::path::Path,
-) -> Result<serde_json::Value, String> {
-    workspace_mcp_status_request(workspace, None).await
-}
-
-/// Reports persistent language-server workers owned by the workspace daemon.
-pub async fn workspace_lsp_status(
-    workspace: &std::path::Path,
-) -> Result<serde_json::Value, String> {
-    workspace_lsp_status_request(workspace, None).await
-}
-
-/// Reports persistent language-server workers for one session.
-pub async fn workspace_lsp_status_for_session(
-    workspace: &std::path::Path,
-    session_id: &str,
-) -> Result<serde_json::Value, String> {
-    workspace_lsp_status_request(workspace, Some(session_id)).await
-}
-
-async fn workspace_lsp_status_request(
-    workspace: &std::path::Path,
-    session_id: Option<&str>,
-) -> Result<serde_json::Value, String> {
-    let response = request(
-        "workspace.lsp_status",
-        Some(&workspace.to_string_lossy()),
-        Some("terminal"),
-        None,
-        None,
-        None,
-        session_id.map_or(
-            serde_json::Value::Null,
-            |session_id| serde_json::json!({"session_id": session_id}),
-        ),
-    )
-    .await?;
-    if response.protocol != PROTOCOL_VERSION || response.status != "ok" {
-        return Err(response
-            .data
-            .get("error")
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_string)
-            .unwrap_or_else(|| {
-                format!("daemon rejected workspace.lsp_status: {}", response.status)
-            }));
-    }
-    Ok(response.data)
-}
-
-/// Reconnects one enabled server from the daemon's active workspace config.
-pub async fn workspace_mcp_reconnect(
-    workspace: &std::path::Path,
-    server: &str,
-) -> Result<serde_json::Value, String> {
-    let response = request(
-        "workspace.mcp_reconnect",
-        Some(&workspace.to_string_lossy()),
-        Some("terminal"),
-        None,
-        None,
-        None,
-        serde_json::json!({"server": server}),
-    )
-    .await?;
-    successful_data(response, "workspace.mcp_reconnect")
-}
-
-/// Revokes one exact saved MCP action/resource permission for this workspace.
-pub async fn workspace_mcp_permission_revoke(
-    workspace: &std::path::Path,
-    action: &str,
-    resource: &str,
-) -> Result<serde_json::Value, String> {
-    let response = request(
-        "workspace.mcp_permission_revoke",
-        Some(&workspace.to_string_lossy()),
-        Some("terminal"),
-        None,
-        None,
-        None,
-        serde_json::json!({"action": action, "resource": resource}),
-    )
-    .await?;
-    successful_data(response, "workspace.mcp_permission_revoke")
-}
-
-/// Grants or revokes the exact executable permission for an active extension command tool.
-pub async fn workspace_command_tool_permission(
-    workspace: &std::path::Path,
-    tool: &str,
-    grant: bool,
-) -> Result<serde_json::Value, String> {
-    let response = request(
-        "workspace.command_tool_permission",
-        Some(&workspace.to_string_lossy()),
-        Some("terminal"),
-        None,
-        None,
-        None,
-        serde_json::json!({"tool": tool, "grant": grant}),
-    )
-    .await?;
-    successful_data(response, "workspace.command_tool_permission")
-}
-
-/// Fetches the current models.dev catalog through the workspace daemon.
-pub async fn workspace_catalog_refresh(
-    workspace: &std::path::Path,
-) -> Result<serde_json::Value, String> {
-    let response = request(
-        "workspace.catalog_refresh",
-        Some(&workspace.to_string_lossy()),
-        Some("terminal"),
-        None,
-        None,
-        None,
-        serde_json::Value::Null,
-    )
-    .await?;
-    if response.protocol != PROTOCOL_VERSION || response.status != "ok" {
-        return Err(response
-            .data
-            .get("error")
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_string)
-            .unwrap_or_else(|| {
-                format!("daemon rejected workspace.catalog_refresh: {}", response.status)
-            }));
-    }
-    Ok(response.data)
-}
-
-/// Discovers models exposed by configured loopback OpenAI-compatible providers.
-pub async fn workspace_local_models(
-    workspace: &std::path::Path,
-    provider: Option<&str>,
-) -> Result<serde_json::Value, String> {
-    let response = request(
-        "workspace.local_models",
-        Some(&workspace.to_string_lossy()),
-        Some("terminal"),
-        None,
-        None,
-        None,
-        provider
-            .map_or(serde_json::Value::Null, |provider| serde_json::json!({"provider": provider})),
-    )
-    .await?;
-    successful_data(response, "workspace.local_models")
-}
-
-/// Reports secret-free provider configuration and endpoint health.
-pub async fn workspace_provider_health(
-    workspace: &std::path::Path,
-) -> Result<serde_json::Value, String> {
-    let response = request(
-        "workspace.provider_health",
-        Some(&workspace.to_string_lossy()),
-        Some("terminal"),
-        None,
-        None,
-        None,
-        serde_json::Value::Null,
-    )
-    .await?;
-    successful_data(response, "workspace.provider_health")
-}
-
-/// Lists account-specific ChatGPT models through a per-user daemon.
-pub async fn workspace_chatgpt_models(
-    workspace: &std::path::Path,
-) -> Result<Vec<crate::chatgpt_oauth::ChatGptModel>, String> {
-    let response = request(
-        "workspace.chatgpt_models",
-        Some(&workspace.to_string_lossy()),
-        Some("terminal"),
-        None,
-        None,
-        None,
-        serde_json::Value::Null,
-    )
-    .await?;
-    let data = successful_data(response, "workspace.chatgpt_models")?;
-    serde_json::from_value(data)
-        .map_err(|error| format!("daemon returned an invalid ChatGPT model list: {error}"))
-}
-
-/// Reports MCP connections and permission rules for one workspace session.
-pub async fn workspace_mcp_status_for_session(
-    workspace: &std::path::Path,
-    session_id: &str,
-) -> Result<serde_json::Value, String> {
-    workspace_mcp_status_request(workspace, Some(session_id)).await
-}
-
-async fn workspace_mcp_status_request(
-    workspace: &std::path::Path,
-    session_id: Option<&str>,
-) -> Result<serde_json::Value, String> {
-    let response = request(
-        "workspace.mcp_status",
-        Some(&workspace.to_string_lossy()),
-        Some("terminal"),
-        None,
-        None,
-        None,
-        session_id.map_or(
-            serde_json::Value::Null,
-            |session_id| serde_json::json!({"session_id": session_id}),
-        ),
-    )
-    .await?;
-    if response.protocol != PROTOCOL_VERSION || response.status != "ok" {
-        return Err(response
-            .data
-            .get("error")
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_string)
-            .unwrap_or_else(|| {
-                format!("daemon rejected workspace.mcp_status: {}", response.status)
-            }));
-    }
-    Ok(response.data)
-}
-
-pub async fn session_shell_jobs(
-    workspace: &std::path::Path,
-    session_id: &str,
-) -> Result<Vec<neurust::shell::Job>, String> {
-    let response = request(
-        "session.shell_jobs",
-        Some(&workspace.to_string_lossy()),
-        Some("terminal"),
-        None,
-        Some(session_id),
-        None,
-        serde_json::Value::Null,
-    )
-    .await?;
-    if response.protocol != PROTOCOL_VERSION || response.status != "ok" {
-        return Err(response
-            .data
-            .get("error")
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_string)
-            .unwrap_or_else(|| {
-                format!("daemon rejected session.shell_jobs: {}", response.status)
-            }));
-    }
-    serde_json::from_value(
-        response
-            .data
-            .get("jobs")
-            .cloned()
-            .ok_or_else(|| "daemon returned invalid session.shell_jobs response".to_string())?,
-    )
-    .map_err(|error| format!("daemon returned invalid session.shell_jobs response: {error}"))
-}
-
-pub async fn session_shell_output(
-    workspace: &std::path::Path,
-    session_id: &str,
-    job_id: &str,
-    cursor: u64,
-    limit: usize,
-) -> Result<ShellChunk, String> {
-    let response = request(
-        "session.shell_output",
-        Some(&workspace.to_string_lossy()),
-        Some("terminal"),
-        None,
-        Some(session_id),
-        None,
-        serde_json::json!({ "job_id": job_id, "cursor": cursor, "limit": limit }),
-    )
-    .await?;
-    if response.protocol != PROTOCOL_VERSION || response.status != "ok" {
-        return Err(response
-            .data
-            .get("error")
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_string)
-            .unwrap_or_else(|| {
-                format!("daemon rejected session.shell_output: {}", response.status)
-            }));
-    }
-    serde_json::from_value(
-        response
-            .data
-            .get("chunk")
-            .cloned()
-            .ok_or_else(|| "daemon returned invalid session.shell_output response".to_string())?,
-    )
-    .map_err(|error| format!("daemon returned invalid session.shell_output response: {error}"))
-}
-
-pub async fn session_shell_kill(
-    workspace: &std::path::Path,
-    session_id: &str,
-    job_id: &str,
-) -> Result<bool, String> {
-    let response = request(
-        "session.shell_kill",
-        Some(&workspace.to_string_lossy()),
-        Some("terminal"),
-        None,
-        Some(session_id),
-        None,
-        serde_json::json!({ "job_id": job_id }),
-    )
-    .await?;
-    if response.protocol != PROTOCOL_VERSION || response.status != "ok" {
-        return Err(response
-            .data
-            .get("error")
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_string)
-            .unwrap_or_else(|| {
-                format!("daemon rejected session.shell_kill: {}", response.status)
-            }));
-    }
-    response
-        .data
-        .get("stopped")
-        .and_then(serde_json::Value::as_bool)
-        .ok_or_else(|| "daemon returned invalid session.shell_kill response".to_string())
-}
-
-pub async fn replay(
-    workspace: &std::path::Path,
-    id: &str,
-    after: i64,
-) -> Result<serde_json::Value, String> {
-    let response = request(
-        "session.replay",
-        Some(&workspace.to_string_lossy()),
-        Some("terminal"),
-        None,
-        Some(id),
-        Some(after),
-        serde_json::Value::Null,
-    )
-    .await?;
-    if response.protocol != PROTOCOL_VERSION || response.status != "ok" {
-        return Err(response
-            .data
-            .get("error")
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_string)
-            .unwrap_or_else(|| format!("daemon rejected session.replay: {}", response.status)));
-    }
-    Ok(response.data)
-}
-
-/// Create a workspace-scoped session in the daemon.
-pub async fn create_session(
-    workspace: &std::path::Path,
-    mode: &str,
-    options: CreateSessionRequest,
-) -> Result<neurust_store::Session, String> {
-    let data = serde_json::to_value(options).map_err(|err| err.to_string())?;
-    let response = request(
-        "session.create",
-        Some(&workspace.to_string_lossy()),
-        Some(mode),
-        None,
-        None,
-        None,
-        data,
-    )
-    .await?;
-    let data = successful_data(response, "session.create")?;
-    serde_json::from_value(data).map_err(|err| format!("invalid session.create response: {err}"))
-}
-
-/// Submit a prompt to a daemon-owned workspace session.
-pub async fn prompt_session(
-    workspace: &std::path::Path,
-    mode: &str,
-    session_id: &str,
-    input: neurust::session::PromptInput,
-    queue: bool,
-) -> Result<(), String> {
-    let data = serde_json::to_value(SessionPromptRequest {
-        input: serde_json::to_value(input).map_err(|err| err.to_string())?,
-        queue,
-    })
-    .map_err(|err| err.to_string())?;
-    let response = request(
-        "session.prompt",
-        Some(&workspace.to_string_lossy()),
-        Some(mode),
-        None,
-        Some(session_id),
-        None,
-        data,
-    )
-    .await?;
-    successful_data(response, "session.prompt").map(|_| ())
-}
-
-/// Persist a session permission mode for turns admitted after the change.
-pub async fn set_session_permission_mode(
-    workspace: &std::path::Path,
-    current_mode: &str,
-    session_id: &str,
-    permission_mode: &str,
-) -> Result<(), String> {
-    let response = request(
-        "session.permission_mode.set",
-        Some(&workspace.to_string_lossy()),
-        Some(current_mode),
-        None,
-        Some(session_id),
-        None,
-        serde_json::json!({"permission_mode": permission_mode}),
-    )
-    .await?;
-    successful_data(response, "session.permission_mode.set").map(|_| ())
-}
-
-/// Read the durable coding plan attached to a session.
-pub async fn session_plan(
-    workspace: &std::path::Path,
-    mode: &str,
-    session_id: &str,
-) -> Result<Option<crate::coding_plan::Plan>, String> {
-    let response = request(
-        "session.plan.get",
-        Some(&workspace.to_string_lossy()),
-        Some(mode),
-        None,
-        Some(session_id),
-        None,
-        serde_json::Value::Null,
-    )
-    .await?;
-    let value = successful_data(response, "session.plan.get")?;
-    if value.is_null() {
-        return Ok(None);
-    }
-    let plan: crate::coding_plan::Plan = serde_json::from_value(value)
-        .map_err(|error| format!("invalid session plan response: {error}"))?;
-    plan.validate()?;
-    Ok(Some(plan))
-}
-
-/// Save or replace a session's durable coding plan.
-pub async fn set_session_plan(
-    workspace: &std::path::Path,
-    mode: &str,
-    session_id: &str,
-    plan: &crate::coding_plan::Plan,
-) -> Result<(), String> {
-    plan.validate()?;
-    let data = serde_json::to_value(plan).map_err(|error| error.to_string())?;
-    let response = request(
-        "session.plan.set",
-        Some(&workspace.to_string_lossy()),
-        Some(mode),
-        None,
-        Some(session_id),
-        None,
-        data,
-    )
-    .await?;
-    successful_data(response, "session.plan.set").map(|_| ())
-}
-
-/// Read the prompt overlays captured for future turns of one session.
-pub async fn session_prompt_layers(
-    workspace: &std::path::Path,
-    mode: &str,
-    session_id: &str,
-) -> Result<neurust::prompt::PromptLayers, String> {
-    let response = request(
-        "session.prompt_layers.get",
-        Some(&workspace.to_string_lossy()),
-        Some(mode),
-        None,
-        Some(session_id),
-        None,
-        serde_json::Value::Null,
-    )
-    .await?;
-    let value = successful_data(response, "session.prompt_layers.get")?;
-    serde_json::from_value(value).map_err(|error| format!("invalid session prompt layers: {error}"))
-}
-
-/// Replace one session's prompt overlays for future turns.
-pub async fn set_session_prompt_layers(
-    workspace: &std::path::Path,
-    mode: &str,
-    session_id: &str,
-    layers: &neurust::prompt::PromptLayers,
-) -> Result<(), String> {
-    layers.validate().map_err(|error| error.to_string())?;
-    let response = request(
-        "session.prompt_layers.set",
-        Some(&workspace.to_string_lossy()),
-        Some(mode),
-        None,
-        Some(session_id),
-        None,
-        serde_json::to_value(layers).map_err(|error| error.to_string())?,
-    )
-    .await?;
-    successful_data(response, "session.prompt_layers.set").map(|_| ())
-}
-
-/// Clear one session's prompt overlays and return it to workspace layers.
-pub async fn reset_session_prompt_layers(
-    workspace: &std::path::Path,
-    mode: &str,
-    session_id: &str,
-) -> Result<(), String> {
-    let response = request(
-        "session.prompt_layers.reset",
-        Some(&workspace.to_string_lossy()),
-        Some(mode),
-        None,
-        Some(session_id),
-        None,
-        serde_json::Value::Null,
-    )
-    .await?;
-    successful_data(response, "session.prompt_layers.reset").map(|_| ())
-}
-
-/// Read durable coding tasks attached to a session.
-pub async fn session_tasks(
-    workspace: &std::path::Path,
-    mode: &str,
-    session_id: &str,
-) -> Result<crate::coding_tasks::TaskList, String> {
-    let response = request(
-        "session.tasks.get",
-        Some(&workspace.to_string_lossy()),
-        Some(mode),
-        None,
-        Some(session_id),
-        None,
-        serde_json::Value::Null,
-    )
-    .await?;
-    let value = successful_data(response, "session.tasks.get")?;
-    let tasks: crate::coding_tasks::TaskList = serde_json::from_value(value)
-        .map_err(|error| format!("invalid session tasks response: {error}"))?;
-    tasks.validate()?;
-    Ok(tasks)
-}
-
-/// Save a session's durable coding tasks.
-pub async fn set_session_tasks(
-    workspace: &std::path::Path,
-    mode: &str,
-    session_id: &str,
-    tasks: &crate::coding_tasks::TaskList,
-) -> Result<(), String> {
-    tasks.validate()?;
-    let data = serde_json::to_value(tasks).map_err(|error| error.to_string())?;
-    let response = request(
-        "session.tasks.set",
-        Some(&workspace.to_string_lossy()),
-        Some(mode),
-        None,
-        Some(session_id),
-        None,
-        data,
-    )
-    .await?;
-    successful_data(response, "session.tasks.set").map(|_| ())
-}
-
-/// Read the session's interactive shell destination list.
-pub async fn session_shell_egress(
-    workspace: &std::path::Path,
-    mode: &str,
-    session_id: &str,
-) -> Result<Vec<neurust::tool::NetworkDestination>, String> {
-    let response = request(
-        "session.shell_egress.get",
-        Some(&workspace.to_string_lossy()),
-        Some(mode),
-        None,
-        Some(session_id),
-        None,
-        serde_json::Value::Null,
-    )
-    .await?;
-    serde_json::from_value(successful_data(response, "session.shell_egress.get")?)
-        .map_err(|error| format!("invalid shell egress response: {error}"))
-}
-
-/// Replace the session's interactive shell destination list.
-pub async fn set_session_shell_egress(
-    workspace: &std::path::Path,
-    mode: &str,
-    session_id: &str,
-    destinations: Vec<neurust::tool::NetworkDestination>,
-) -> Result<(), String> {
-    let response = request(
-        "session.shell_egress.set",
-        Some(&workspace.to_string_lossy()),
-        Some(mode),
-        None,
-        Some(session_id),
-        None,
-        serde_json::json!({"destinations": destinations}),
-    )
-    .await?;
-    successful_data(response, "session.shell_egress.set").map(|_| ())
-}
-
-/// Read the durable per-capability sandbox selections for one session.
-pub async fn session_sandbox_modes(
-    workspace: &std::path::Path,
-    mode: &str,
-    session_id: &str,
-) -> Result<
-    std::collections::BTreeMap<
-        crate::security_policy::SandboxCapability,
-        crate::security_policy::SandboxSelection,
-    >,
-    String,
-> {
-    let response = request(
-        "session.sandbox_modes.get",
-        Some(&workspace.to_string_lossy()),
-        Some(mode),
-        None,
-        Some(session_id),
-        None,
-        serde_json::Value::Null,
-    )
-    .await?;
-    serde_json::from_value(successful_data(response, "session.sandbox_modes.get")?)
-        .map_err(|error| format!("invalid session sandbox modes response: {error}"))
-}
-
-/// Replace a session's durable per-capability sandbox selections.
-pub async fn set_session_sandbox_modes(
-    workspace: &std::path::Path,
-    mode: &str,
-    session_id: &str,
-    modes: std::collections::BTreeMap<
-        crate::security_policy::SandboxCapability,
-        crate::security_policy::SandboxSelection,
-    >,
-) -> Result<(), String> {
-    let response = request(
-        "session.sandbox_modes.set",
-        Some(&workspace.to_string_lossy()),
-        Some(mode),
-        None,
-        Some(session_id),
-        None,
-        serde_json::json!({"modes": modes}),
-    )
-    .await?;
-    successful_data(response, "session.sandbox_modes.set").map(|_| ())
-}
-
-/// List workspace checkpoints through the daemon's isolated Git worker.
-pub async fn checkpoint_list(
-    workspace: &std::path::Path,
-    approvals: &crate::checkpoints::WriteApprovals,
-) -> Result<Vec<crate::checkpoints::Checkpoint>, String> {
-    let response = request(
-        "checkpoint.list",
-        Some(&workspace.to_string_lossy()),
-        Some("terminal"),
-        None,
-        None,
-        None,
-        serde_json::json!({"approvals": approvals}),
-    )
-    .await?;
-    serde_json::from_value(successful_data(response, "checkpoint.list")?)
-        .map_err(|error| format!("invalid checkpoint list response: {error}"))
-}
-
-/// Save a workspace checkpoint through the daemon's isolated Git worker.
-pub async fn checkpoint_create(
-    workspace: &std::path::Path,
-    name: &str,
-    approvals: &crate::checkpoints::WriteApprovals,
-) -> Result<crate::checkpoints::Checkpoint, String> {
-    let response = request(
-        "checkpoint.create",
-        Some(&workspace.to_string_lossy()),
-        Some("terminal"),
-        None,
-        None,
-        None,
-        serde_json::json!({"name": name, "approvals": approvals}),
-    )
-    .await?;
-    serde_json::from_value(successful_data(response, "checkpoint.create")?)
-        .map_err(|error| format!("invalid checkpoint create response: {error}"))
-}
-
-/// Reapply a checkpoint after the TUI has confirmed the operation.
-pub async fn checkpoint_apply(
-    workspace: &std::path::Path,
-    checkpoint: &crate::checkpoints::Checkpoint,
-    approvals: &crate::checkpoints::WriteApprovals,
-) -> Result<(), String> {
-    let response = request(
-        "checkpoint.apply",
-        Some(&workspace.to_string_lossy()),
-        Some("terminal"),
-        None,
-        None,
-        None,
-        serde_json::json!({
-            "checkpoint": checkpoint,
-            "approvals": approvals,
-        }),
-    )
-    .await?;
-    successful_data(response, "checkpoint.apply").map(|_| ())
-}
-
-/// Expand a user command in the daemon, admitting each shell segment through
-/// the durable session's interactive tool policy before returning its prompt.
-pub async fn expand_command(
-    workspace: &std::path::Path,
-    mode: &str,
-    session_id: &str,
-    text: &str,
-) -> Result<Option<neurust::command::Expansion>, String> {
-    expand_command_with_id(workspace, mode, session_id, text, &neurust::id::inbox()).await
-}
-
-/// Expand a command with an application-owned durable submission identity.
-/// Frontends that may retry after losing the response should persist and reuse
-/// this ID; [`expand_command`] remains as a compatibility convenience wrapper.
-pub async fn expand_command_with_id(
-    workspace: &std::path::Path,
-    mode: &str,
-    session_id: &str,
-    text: &str,
-    submission_id: &str,
-) -> Result<Option<neurust::command::Expansion>, String> {
-    let response = request(
-        "command.expand",
-        Some(&workspace.to_string_lossy()),
-        Some(mode),
-        None,
-        Some(session_id),
-        None,
-        serde_json::json!({"text": text, "submission_id": submission_id}),
-    )
-    .await?;
-    let data = successful_data(response, "command.expand")?;
-    serde_json::from_value(data).map_err(|error| format!("invalid command expansion: {error}"))
-}
-
-/// Runs one interactive check command through the session's normal shell policy.
-pub async fn run_check(
-    workspace: &std::path::Path,
-    mode: &str,
-    session_id: &str,
-    command: &str,
-) -> Result<CheckOutput, String> {
-    let response = request(
-        "session.check",
-        Some(&workspace.to_string_lossy()),
-        Some(mode),
-        None,
-        Some(session_id),
-        None,
-        serde_json::json!({"command": command}),
-    )
-    .await?;
-    let data = successful_data(response, "session.check")?;
-    serde_json::from_value(data).map_err(|_| "daemon returned an invalid check result".to_owned())
-}
-
-/// Runs one tool call through an open session's ordinary policy and sandbox path.
-pub async fn session_tool_preflight(
-    workspace: &std::path::Path,
-    mode: &str,
-    session_id: &str,
-    name: &str,
-    input: serde_json::Value,
-) -> Result<(), String> {
-    let response = request(
-        "session.tool.preflight",
-        Some(&workspace.to_string_lossy()),
-        Some(mode),
-        None,
-        Some(session_id),
-        None,
-        serde_json::json!({"name": name, "input": input}),
-    )
-    .await?;
-    match successful_data(response, "session.tool.preflight")? {
-        serde_json::Value::Bool(true) => Ok(()),
-        _ => Err("daemon returned an invalid tool preflight result".to_owned()),
-    }
-}
-
-/// Interrupt a daemon-owned workspace session.
-pub async fn interrupt_session(
-    workspace: &std::path::Path,
-    mode: &str,
-    session_id: &str,
-) -> Result<(), String> {
-    let response = request(
-        "session.interrupt",
-        Some(&workspace.to_string_lossy()),
-        Some(mode),
-        None,
-        Some(session_id),
-        None,
-        serde_json::Value::Null,
-    )
-    .await?;
-    successful_data(response, "session.interrupt").map(|_| ())
-}
-
-/// Cancels active work and releases resources for a daemon-owned session.
-/// The durable transcript and session record remain available to resume later.
-pub async fn close_session(
-    workspace: &std::path::Path,
-    mode: &str,
-    session_id: &str,
-) -> Result<(), String> {
-    let response = request(
-        "session.close",
-        Some(&workspace.to_string_lossy()),
-        Some(mode),
-        None,
-        Some(session_id),
-        None,
-        serde_json::Value::Null,
-    )
-    .await?;
-    let data = successful_data(response, "session.close")?;
-    if data.get("closed").and_then(serde_json::Value::as_bool) == Some(true) {
-        Ok(())
-    } else {
-        Err("daemon returned an invalid session close result".to_owned())
-    }
-}
-
-/// Runs a workspace-scoped session mutation in the daemon.
-pub async fn mutate_session(
-    workspace: &std::path::Path,
-    session_id: &str,
-    action: &str,
-    value: serde_json::Value,
-) -> Result<serde_json::Value, String> {
-    let response = request(
-        "session.mutate",
-        Some(&workspace.to_string_lossy()),
-        Some("terminal"),
-        None,
-        Some(session_id),
-        None,
-        serde_json::json!({"action": action, "value": value}),
-    )
-    .await?;
-    successful_data(response, "session.mutate")
-}
-
-fn parse_checkpoint_approvals(
-    data: &serde_json::Value,
-) -> Result<crate::checkpoints::WriteApprovals, String> {
-    let approvals = data
-        .get("approvals")
-        .cloned()
-        .unwrap_or_else(|| serde_json::json!({ "hardlink_paths": [], "external_git_dir": null }));
-    serde_json::from_value(approvals)
-        .map_err(|error| format!("invalid checkpoint approvals: {error}"))
-}
-
-fn successful_data(response: Response, operation: &str) -> Result<serde_json::Value, String> {
-    if response.protocol == PROTOCOL_VERSION && response.status == "ok" {
-        return Ok(response.data);
-    }
-    Err(response
-        .data
-        .get("error")
-        .and_then(serde_json::Value::as_str)
-        .map(str::to_string)
-        .unwrap_or_else(|| format!("daemon rejected {operation}: {}", response.status)))
-}
-
-/// Submit a pending permission decision through the daemon.
-///
-/// `Ok(false)` means another attached UI already answered this request.
-pub async fn reply_permission(
-    workspace: &std::path::Path,
-    request_id: &str,
-    reply: &str,
-) -> Result<bool, String> {
-    let response = request(
-        "permission.reply",
-        Some(&workspace.to_string_lossy()),
-        None,
-        None,
-        None,
-        None,
-        serde_json::json!({"id": request_id, "reply": reply}),
-    )
-    .await?;
-    match response.status.as_str() {
-        "ok" => Ok(true),
-        "stale" => Ok(false),
-        status => Err(response
-            .data
-            .get("error")
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_string)
-            .unwrap_or_else(|| format!("daemon rejected permission.reply: {status}"))),
-    }
-}
-
-/// Answer or cancel a pending question through the daemon.
-///
-/// `Ok(false)` means another attached UI already answered this question.
-pub async fn answer_interaction(
-    workspace: &std::path::Path,
-    request_id: &str,
-    answer: InteractionAnswer,
-) -> Result<bool, String> {
-    let response = request(
-        "interaction.answer",
-        Some(&workspace.to_string_lossy()),
-        None,
-        None,
-        None,
-        None,
-        serde_json::json!({"id": request_id, "outcome": answer}),
-    )
-    .await?;
-    match response.status.as_str() {
-        "ok" => Ok(true),
-        "stale" => Ok(false),
-        status => Err(response
-            .data
-            .get("error")
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_string)
-            .unwrap_or_else(|| format!("daemon rejected interaction.answer: {status}"))),
-    }
-}
-
-#[cfg(unix)]
-pub async fn follow<F>(
-    workspace: &std::path::Path,
-    mode: &str,
-    session: &str,
-    after: i64,
-    on_update: F,
-) -> Result<i64, String>
-where
-    F: FnMut(&str, &serde_json::Value) -> bool,
-{
-    let (stream, _endpoint) = connect_selected_daemon().await.map_err(|error| error.to_string())?;
-    follow_on_stream(stream, workspace, mode, session, after, on_update).await
-}
-
-#[cfg(windows)]
-pub async fn follow<F>(
-    workspace: &std::path::Path,
-    mode: &str,
-    session: &str,
-    after: i64,
-    on_update: F,
-) -> Result<i64, String>
-where
-    F: FnMut(&str, &serde_json::Value) -> bool,
-{
-    ensure_policy_supported(daemon_endpoint_policy()?)?;
-    use tokio::net::windows::named_pipe::ClientOptions;
-    let name = pipe_name();
-    let stream = ClientOptions::new()
-        .open(&name)
-        .map_err(|err| format!("picogent daemon is not available at {name}: {err}"))?;
-    follow_on_stream(stream, workspace, mode, session, after, on_update).await
-}
-
-#[cfg(not(any(unix, windows)))]
-pub async fn follow<F>(
-    _workspace: &std::path::Path,
-    _mode: &str,
-    _session: &str,
-    _after: i64,
-    _on_update: F,
-) -> Result<i64, String>
-where
-    F: FnMut(&str, &serde_json::Value) -> bool,
-{
-    Err("daemon client is not implemented for this platform yet".to_string())
-}
-
-pub async fn follow_on_stream<S, F>(
-    mut stream: S,
-    workspace: &std::path::Path,
-    mode: &str,
-    session: &str,
-    after: i64,
-    mut on_update: F,
-) -> Result<i64, String>
-where
-    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
-    F: FnMut(&str, &serde_json::Value) -> bool,
-{
-    let request = Request {
-        protocol: PROTOCOL_VERSION,
-        operation: "session.follow".to_string(),
-        workspace: Some(workspace.to_string_lossy().into_owned()),
-        mode: Some(mode.to_string()),
-        limit: None,
-        session: Some(session.to_string()),
-        after: Some(after),
-        data: serde_json::Value::Null,
-        client_config: None,
-        client_configs: Vec::new(),
-    };
-    picogent_protocol::write_request(&mut stream, &request).await?;
-
-    let mut cursor = after;
-    loop {
-        let response = picogent_protocol::read_response(&mut stream).await?;
-        if response.protocol != PROTOCOL_VERSION {
-            return Err(format!(
-                "daemon protocol mismatch (server protocol {})",
-                response.protocol
-            ));
-        }
-        match response.status.as_str() {
-            "error" => {
-                return Err(response
-                    .data
-                    .get("error")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or("daemon rejected session.follow")
-                    .to_string());
-            }
-            "attached" => {
-                if !on_update(&response.status, &response.data) {
-                    return Ok(cursor);
-                }
-            }
-            "replay_event" | "live_event" => {
-                if let Some(seq) = response.data.get("seq").and_then(serde_json::Value::as_i64) {
-                    cursor = cursor.max(seq);
-                }
-                if !on_update(&response.status, &response.data) {
-                    return Ok(cursor);
-                }
-            }
-            "gap" => {
-                let _ = on_update(&response.status, &response.data);
-                return Err(format!("session event stream has a gap after sequence {cursor}"));
-            }
-            status => return Err(format!("unexpected daemon follow status `{status}`")),
-        }
-    }
-}
-
-#[cfg(unix)]
-pub async fn run(
-    workspace: &std::path::Path,
-    mode: &str,
-    input: RunRequest,
-    format: crate::cli::Format,
-) -> Result<(), String> {
-    let (initial_stream, endpoint) =
-        connect_selected_daemon().await.map_err(|error| error.to_string())?;
-    drop(initial_stream);
-    let policy = match endpoint {
-        DaemonEndpoint::System => DaemonEndpointPolicy::System,
-        DaemonEndpoint::PerUser => DaemonEndpointPolicy::PerUser,
-    };
-    let input = prepare_run_request(policy, workspace, input).await?;
-    let mut last_error = None;
-    for attempt in 0..3 {
-        match connect_endpoint(endpoint).await {
-            Ok(stream) => match run_on_stream_with_policy(
-                stream,
-                workspace,
-                mode,
-                input.clone(),
-                format,
-                policy,
-            )
-            .await
-            {
-                Ok(()) => return Ok(()),
-                Err(error) if error.is_retryable() => last_error = Some(error.to_string()),
-                Err(error) => return Err(error.to_string()),
-            },
-            Err(error) => last_error = Some(error),
-        }
-        if attempt < 2 {
-            tokio::time::sleep(std::time::Duration::from_millis(100 * (attempt + 1))).await;
-        }
-    }
-    Err(last_error.unwrap_or_else(|| "picogent daemon run failed".to_string()))
-}
-
-#[cfg(windows)]
-pub async fn run(
-    workspace: &std::path::Path,
-    mode: &str,
-    input: RunRequest,
-    format: crate::cli::Format,
-) -> Result<(), String> {
-    ensure_policy_supported(selected_or_configured_policy()?)?;
-    use tokio::net::windows::named_pipe::ClientOptions;
-    let name = pipe_name();
-    let input = prepare_run_request(selected_or_configured_policy()?, workspace, input).await?;
-    let mut last_error = None;
-    for attempt in 0..3 {
-        match ClientOptions::new().open(&name) {
-            Ok(stream) => match run_on_stream_with_policy(
-                stream,
-                workspace,
-                mode,
-                input.clone(),
-                format,
-                selected_or_configured_policy()?,
-            )
-            .await
-            {
-                Ok(()) => return Ok(()),
-                Err(error) if error.is_retryable() => last_error = Some(error.to_string()),
-                Err(error) => return Err(error.to_string()),
-            },
-            Err(error) => {
-                last_error = Some(format!("picogent daemon is not available at {name}: {error}"))
-            }
-        }
-        if attempt < 2 {
-            tokio::time::sleep(std::time::Duration::from_millis(100 * (attempt + 1))).await;
-        }
-    }
-    Err(last_error.unwrap_or_else(|| "picogent daemon run failed".to_string()))
-}
-
-async fn prepare_run_request(
-    policy: DaemonEndpointPolicy,
-    workspace: &std::path::Path,
-    mut input: RunRequest,
-) -> Result<RunRequest, String> {
-    if !input.text.trim().is_empty() {
-        if input.session.is_none() && input.continue_last {
-            input.session = sessions_page_with_policy(policy, workspace, 1, 0)
-                .await?
-                .into_iter()
-                .next()
-                .map(|session| session.id);
-            input.continue_last = false;
-        }
-        if input.session.is_none() {
-            input.new_session_id.get_or_insert_with(neurust::id::session);
-        }
-        input.submission_id.get_or_insert_with(neurust::id::inbox);
-    }
-    Ok(input)
-}
-
-#[cfg(not(any(unix, windows)))]
-pub async fn run(
-    _workspace: &std::path::Path,
-    _mode: &str,
-    _input: RunRequest,
-    _format: crate::cli::Format,
-) -> Result<(), String> {
-    Err("daemon client is not implemented for this platform yet".to_string())
-}
-
-pub async fn run_on_stream<S>(
-    stream: S,
-    workspace: &std::path::Path,
-    mode: &str,
-    input: RunRequest,
-    format: crate::cli::Format,
-) -> Result<(), String>
-where
-    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
-{
-    ensure_policy_supported(selected_or_configured_policy()?)?;
-    run_on_stream_with_policy(
-        stream,
-        workspace,
-        mode,
-        input,
-        format,
-        selected_or_configured_policy()?,
-    )
-    .await
-    .map_err(|error| error.to_string())
-}
-
-#[derive(Debug)]
-enum RunAttemptError {
-    Transport(String),
-    Application(String),
-    Fatal(String),
-}
-
-impl RunAttemptError {
-    fn is_retryable(&self) -> bool {
-        matches!(self, Self::Transport(_))
-    }
-}
-
-impl std::fmt::Display for RunAttemptError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Transport(message) | Self::Application(message) | Self::Fatal(message) => {
-                formatter.write_str(message)
-            }
-        }
-    }
-}
-
-async fn run_on_stream_with_policy<S>(
-    mut stream: S,
-    workspace: &std::path::Path,
-    mode: &str,
-    input: RunRequest,
-    format: crate::cli::Format,
-    policy: DaemonEndpointPolicy,
-) -> Result<(), RunAttemptError>
-where
-    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
-{
-    let request = Request {
-        protocol: PROTOCOL_VERSION,
-        operation: "session.run".to_string(),
-        workspace: Some(workspace.to_string_lossy().into_owned()),
-        mode: Some(mode.to_string()),
-        limit: None,
-        session: None,
-        after: None,
-        data: serde_json::to_value(input).map_err(|err| RunAttemptError::Fatal(err.to_string()))?,
-        client_config: Some(
-            serde_json::to_value(
-                crate::config_model::ConfigWalk::client_snapshot(
-                    &crate::identity::identity(),
-                    workspace,
-                )
-                .map_err(RunAttemptError::Fatal)?,
-            )
-            .map_err(|error| RunAttemptError::Fatal(error.to_string()))?,
-        ),
-        client_configs: Vec::new(),
-    };
-    picogent_protocol::write_request_classified(&mut stream, &request).await.map_err(|error| {
-        match error {
-            picogent_protocol::FrameWriteError::Transport(error) => {
-                RunAttemptError::Transport(error.to_string())
-            }
-            picogent_protocol::FrameWriteError::Invalid(error) => RunAttemptError::Fatal(error),
-        }
-    })?;
-
-    let mut session_id = None;
-    let mut turn_error = None;
-    loop {
-        let response =
-            picogent_protocol::read_response_classified(&mut stream).await.map_err(|error| {
-                match error {
-                    picogent_protocol::FrameReadError::Transport(error) => {
-                        RunAttemptError::Transport(error.to_string())
-                    }
-                    picogent_protocol::FrameReadError::Invalid(error) => {
-                        RunAttemptError::Fatal(error)
-                    }
-                }
-            })?;
-        if response.protocol != PROTOCOL_VERSION {
-            return Err(RunAttemptError::Fatal(format!(
-                "daemon protocol mismatch (server protocol {})",
-                response.protocol
-            )));
-        }
-        match response.status.as_str() {
-            "started" => {
-                session_id =
-                    response.data.get("session_id").and_then(|v| v.as_str()).map(str::to_string);
-                if format == crate::cli::Format::Default {
-                    eprintln!("session {}", session_id.as_deref().unwrap_or("?"));
-                    if let Some(model) = response.data.get("model").and_then(|v| v.as_str()) {
-                        eprintln!("model   {model}");
-                    }
-                    if let Some(agent) = response.data.get("agent").and_then(|v| v.as_str()) {
-                        eprintln!("agent   {agent}");
-                    }
-                    if response.data.get("deny_note").and_then(|v| v.as_bool()) == Some(true) {
-                        eprintln!(
-                            "note    tool permissions default to deny in headless mode; pass --auto or --yolo to allow them"
-                        );
-                    }
-                    eprintln!();
-                }
-            }
-            "event" => {
-                render_remote_event(&response.data, format);
-            }
-            "finished" => {
-                if session_id.is_none() {
-                    session_id = response
-                        .data
-                        .get("session_id")
-                        .and_then(|v| v.as_str())
-                        .map(str::to_string);
-                }
-                break;
-            }
-            "error" => {
-                turn_error = response
-                    .data
-                    .get("error")
-                    .and_then(serde_json::Value::as_str)
-                    .map(str::to_string);
-                if session_id.is_none() {
-                    return Err(RunAttemptError::Application(
-                        turn_error.unwrap_or_else(|| "daemon could not start the run".to_string()),
-                    ));
-                }
-                break;
-            }
-            status => {
-                return Err(RunAttemptError::Fatal(format!(
-                    "unexpected daemon run status `{status}`"
-                )));
-            }
-        }
-    }
-
-    if let Some(id) = session_id {
-        let transcript =
-            session_with_policy(policy, workspace, &id).await.map_err(RunAttemptError::Fatal)?;
-        render_remote_transcript(&transcript, format).map_err(RunAttemptError::Fatal)?;
-    }
-    if let Some(error) = turn_error {
-        return Err(RunAttemptError::Application(error));
-    }
-    Ok(())
-}
-
-fn render_remote_event(event: &serde_json::Value, format: crate::cli::Format) {
-    match format {
-        crate::cli::Format::Silent => {}
-        crate::cli::Format::Json => println!("{}", event),
-        crate::cli::Format::Default => crate::commands::run::render_serialized_event(event),
-        _ => {}
-    }
-}
-
-fn render_remote_transcript(
-    data: &serde_json::Value,
-    format: crate::cli::Format,
-) -> Result<(), String> {
-    let session = &data["session"];
-    let messages = data["messages"].as_array().cloned().unwrap_or_default();
-    match format {
-        crate::cli::Format::Json => {
-            let messages: Vec<_> = messages
-                .into_iter()
-                .map(|message| {
-                    serde_json::json!({
-                        "sessionID": message["id"],
-                        "role": message["role"],
-                        "created": message["created"],
-                        "parts": message["parts"],
-                    })
-                })
-                .collect();
-            println!(
-                "{}",
-                serde_json::to_string_pretty(
-                    &serde_json::json!({"session": session, "messages": messages})
-                )
-                .map_err(|err| err.to_string())?
-            );
-        }
-        crate::cli::Format::Default if !session.is_null() => {
-            eprintln!(
-                "\nsession {} · {} in · {} out · ${:.4}",
-                session["id"].as_str().unwrap_or("?"),
-                session["tokens"]["input"].as_u64().unwrap_or(0),
-                session["tokens"]["output"].as_u64().unwrap_or(0),
-                session["cost"].as_f64().unwrap_or(0.0)
-            );
-        }
-        crate::cli::Format::Default => {}
-        _ => {}
-    }
-    Ok(())
 }

@@ -1,34 +1,23 @@
 //! Local RPC validation and operation dispatch.
 
-use super::{
-    PROTOCOL_VERSION, Request, Response, RunRequest, UserHost, activate_workspace_config,
-    apply_provider_secrets, apply_workspace_config_remove, apply_workspace_config_restore,
-    apply_workspace_config_set, apply_workspace_config_set_many, children_in_daemon,
-    close_session_in_daemon, create_session_in_daemon, decode_config_snapshot,
-    delegations_in_daemon, expand_command_in_daemon, incompatible_protocol_data,
-    interaction_answer, interrupt_session_in_daemon, mutate_session_in_daemon,
-    parse_checkpoint_approvals, permission_mode, permission_reply, prompt_session_in_daemon,
-    runtime_config_snapshot, session_check_in_daemon, session_cursor_in_daemon,
-    session_export_in_daemon, session_inbox_in_daemon, session_permission_mode_set_in_daemon,
-    session_plan_in_daemon, session_prompt_layers_in_daemon, session_replay_in_daemon,
-    session_revert_state_in_daemon, session_sandbox_modes_in_daemon, session_share_in_daemon,
-    session_shell_egress_in_daemon, session_shell_jobs_in_daemon, session_shell_kill_in_daemon,
-    session_shell_output_in_daemon, session_tasks_in_daemon, session_tool_preflight_in_daemon,
-    session_transcript_in_daemon, usage_report_in_daemon, validate_session_search,
-    verify_broker_principal, workspace_agents_in_daemon, workspace_catalog_refresh_in_daemon,
-    workspace_chatgpt_models_in_daemon, workspace_command_tool_permission_in_daemon,
-    workspace_local_models_in_daemon, workspace_lsp_status_in_daemon,
-    workspace_mcp_permission_revoke_in_daemon, workspace_mcp_reconnect_in_daemon,
-    workspace_mcp_status_in_daemon, workspace_prompt_layers_in_daemon,
-    workspace_provider_health_in_daemon,
-};
+use super::config_operations::{decode_config_snapshot, verify_broker_principal};
+use super::user_host::UserHost;
+use picogent_protocol::{PROTOCOL_VERSION, Response};
 use std::sync::Arc;
 
 pub(super) mod control;
 pub(super) mod session;
+pub(super) mod stream;
 pub(super) mod workspace;
-#[cfg(test)]
-pub(super) use session::{handle_follow_connection, write_frame};
+
+pub(super) fn incompatible_protocol_data(requested: u16) -> serde_json::Value {
+    picogent_protocol::incompatible_response(
+        env!("CARGO_PKG_VERSION"),
+        std::process::id(),
+        requested,
+    )
+    .data
+}
 
 pub(super) async fn handle_connection<S>(
     mut stream: S,
@@ -49,8 +38,19 @@ where
     }
 
     let mut request = picogent_protocol::read_request(&mut stream).await?;
-    let compatible = request.protocol == PROTOCOL_VERSION;
-    if compatible && request.operation == "credentials.broker.connect" {
+    if request.protocol != PROTOCOL_VERSION {
+        let response = Response {
+            protocol: PROTOCOL_VERSION,
+            status: "incompatible".to_owned(),
+            version: env!("CARGO_PKG_VERSION").to_owned(),
+            pid: std::process::id(),
+            data: incompatible_protocol_data(request.protocol),
+        };
+        picogent_protocol::write_response(&mut stream, &response).await?;
+        stream.shutdown().await.map_err(|error| error.to_string())?;
+        return Ok(());
+    }
+    if request.operation == "credentials.broker.connect" {
         let uid = peer_uid
             .ok_or_else(|| "credential broker requires authenticated Unix IPC".to_string())?;
         verify_broker_principal(state.owner_uid, Some(uid))?;
@@ -80,9 +80,8 @@ where
         }
         return result;
     }
-    if compatible
-        && let (Some(workspace), Some(snapshot)) =
-            (request.workspace.as_deref(), request.client_config.clone())
+    if let (Some(workspace), Some(snapshot)) =
+        (request.workspace.as_deref(), request.client_config.clone())
         && let Err(error) = async {
             let snapshot = decode_config_snapshot(snapshot)?;
             state.cache_workspace_config_snapshot(workspace, snapshot).await
@@ -99,7 +98,7 @@ where
         picogent_protocol::write_response(&mut stream, &response).await?;
         return Ok(());
     }
-    for client_config in request.client_configs.iter().filter(|_| compatible).cloned() {
+    for client_config in request.client_configs.iter().cloned() {
         let snapshot = decode_config_snapshot(client_config.snapshot)?;
         if let Err(error) =
             state.cache_workspace_config_snapshot(&client_config.workspace, snapshot).await
@@ -115,16 +114,16 @@ where
             return Ok(());
         }
     }
-    if compatible && request.operation == "session.run" {
-        return session::handle_run_connection(stream, request, state).await;
+    if request.operation == "session.run" {
+        return stream::handle_run_connection(stream, request, state).await;
     }
-    if compatible && request.operation == "session.follow" {
-        return session::handle_follow_connection(stream, request, state).await;
+    if request.operation == "session.follow" {
+        return stream::handle_follow_connection(stream, request, state).await;
     }
-    let stopping = compatible && can_shutdown && request.operation == "shutdown";
-    let (status, data) = if !compatible {
-        ("incompatible", incompatible_protocol_data(request.protocol))
-    } else if let Some(result) = session::dispatch(Arc::clone(&state), &mut request).await {
+    let stopping = can_shutdown && request.operation == "shutdown";
+    let (status, data) = if let Some(result) =
+        session::dispatch(Arc::clone(&state), &mut request).await
+    {
         result
     } else if request.operation.starts_with("workspace.")
         || request.operation.starts_with("project.")

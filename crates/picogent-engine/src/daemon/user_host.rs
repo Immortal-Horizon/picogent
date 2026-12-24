@@ -1,19 +1,76 @@
 //! Per-user state, runtime, and scheduler ownership.
 
-use super::workspace::WorkspaceHostRegistry;
-use super::{
-    StoredWorkspaceConfig, TaskSnapshot, canonical_workspace_path, permission_mode,
-    same_task_configuration, task_definitions, task_run_status_rows, task_snapshot_from_generation,
-    task_status_rows, verified_worker_backend_status,
+use super::config_operations::StoredWorkspaceConfig;
+use super::policy::client_mode as permission_mode;
+use super::sandbox_status::verify_worker_backend;
+use super::scheduler::{
+    TaskSnapshot, same_task_configuration, task_definitions, task_run_status_rows,
+    task_snapshot_from_generation, task_status_rows,
 };
-#[cfg(unix)]
-use super::{prepare_user_state_directory, verify_workspace_owner};
+use super::workspace::{
+    WorkspaceHostRegistry, WorkspaceLease, canonical_workspace_path,
+    canonical_workspace_path_from_path,
+};
 use std::future::Future;
+#[cfg(unix)]
+use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 const WORKSPACE_SHUTDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 const WORKSPACE_SHUTDOWN_STAGE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+const WORKSPACE_LEASE_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+#[cfg(unix)]
+fn prepare_user_state_directory(root: &Path, user_root: &Path) -> Result<(), String> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let root_metadata = std::fs::symlink_metadata(root)
+        .map_err(|error| format!("cannot inspect system state root {}: {error}", root.display()))?;
+    // SAFETY: `geteuid` takes no pointers and returns this daemon's effective UID.
+    let service_uid = unsafe { libc::geteuid() };
+    if !root_metadata.file_type().is_dir()
+        || root_metadata.uid() != service_uid
+        || root_metadata.mode() & 0o022 != 0
+    {
+        return Err(format!("refusing unsafe system state root {}", root.display()));
+    }
+
+    let users_root = root.join("users");
+    std::fs::create_dir_all(&users_root).map_err(|error| {
+        format!("cannot create user state directory {}: {error}", users_root.display())
+    })?;
+    for directory in [users_root.as_path(), user_root] {
+        std::fs::create_dir_all(directory).map_err(|error| {
+            format!("cannot create user state directory {}: {error}", directory.display())
+        })?;
+        let metadata = std::fs::symlink_metadata(directory).map_err(|error| {
+            format!("cannot inspect user state directory {}: {error}", directory.display())
+        })?;
+        if !metadata.file_type().is_dir() || metadata.uid() != service_uid {
+            return Err(format!("refusing unsafe user state directory {}", directory.display()));
+        }
+        std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o700)).map_err(
+            |error| format!("cannot protect user state directory {}: {error}", directory.display()),
+        )?;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+pub(super) fn verify_workspace_owner(workspace: &Path, expected_uid: u32) -> Result<(), String> {
+    use std::os::unix::fs::MetadataExt;
+
+    let metadata = std::fs::metadata(workspace)
+        .map_err(|error| format!("cannot inspect workspace {}: {error}", workspace.display()))?;
+    if metadata.uid() != expected_uid {
+        return Err(format!(
+            "workspace {} is not owned by authenticated user {expected_uid}",
+            workspace.display()
+        ));
+    }
+    Ok(())
+}
 
 #[cfg(unix)]
 pub(super) async fn shutdown_user_hosts(hosts: Vec<Arc<UserHost>>) {
@@ -133,9 +190,6 @@ pub(super) struct UserHost {
     pub(super) owner_uid: Option<u32>,
     pub(super) store: Arc<neurust_store::Store>,
     pub(super) workspace_hosts: WorkspaceHostRegistry,
-    pub(super) revoked_workspaces: tokio::sync::Mutex<std::collections::HashSet<PathBuf>>,
-    pub(super) workspace_configs:
-        tokio::sync::Mutex<std::collections::HashMap<PathBuf, crate::config_model::ConfigSnapshot>>,
     pub(super) credential_broker:
         tokio::sync::Mutex<Option<Arc<crate::credential_broker::BrokerClient>>>,
     pub(super) tasks: tokio::sync::RwLock<TaskSnapshot>,
@@ -179,7 +233,8 @@ impl UserHostRegistry {
             .get_or_try_init(|| async {
                 let user_root = self.state_root.join("users").join(principal.0.to_string());
                 prepare_user_state_directory(&self.state_root, &user_root)?;
-                let identity = Arc::new(crate::identity::system_user_identity_at(home, user_root));
+                let identity =
+                    Arc::new(picogent_config::identity::system_user_identity_at(home, user_root));
                 let state = Arc::new(UserHost::new_with_principal(identity, Some(principal.0))?);
                 created = true;
                 Ok::<_, String>(state)
@@ -259,7 +314,7 @@ impl UserHost {
     }
 
     pub(super) fn new() -> Result<Self, String> {
-        Self::new_with_identity(Arc::new(crate::identity::identity()))
+        Self::new_with_identity(Arc::new(picogent_config::identity::identity()))
     }
 
     pub(super) fn new_with_identity(identity: Arc<neurust::Identity>) -> Result<Self, String> {
@@ -283,8 +338,6 @@ impl UserHost {
             owner_uid,
             store: Arc::new(store),
             workspace_hosts: WorkspaceHostRegistry::default(),
-            revoked_workspaces: tokio::sync::Mutex::default(),
-            workspace_configs: tokio::sync::Mutex::default(),
             credential_broker: tokio::sync::Mutex::default(),
             tasks: tokio::sync::RwLock::new(tasks),
         })
@@ -301,7 +354,7 @@ impl UserHost {
     pub(super) fn write_workspace_config_snapshot(
         &self,
         workspace: &std::path::Path,
-        snapshot: &crate::config_model::ConfigSnapshot,
+        snapshot: &picogent_config::config_model::ConfigSnapshot,
     ) -> Result<(), String> {
         use std::io::Write;
 
@@ -339,7 +392,7 @@ impl UserHost {
             snapshot: snapshot.clone(),
         };
         let bytes = serde_json::to_vec(&envelope).map_err(|error| error.to_string())?;
-        if bytes.len() > crate::config_model::MAX_CONFIG_SNAPSHOT_BYTES + 4096 {
+        if bytes.len() > picogent_config::config_model::MAX_CONFIG_SNAPSHOT_BYTES + 4096 {
             return Err("stored workspace config snapshot exceeds its size limit".into());
         }
         let mut temporary = tempfile::NamedTempFile::new_in(directory).map_err(|error| {
@@ -356,9 +409,12 @@ impl UserHost {
     pub(super) async fn cache_workspace_config_snapshot(
         &self,
         workspace: &str,
-        snapshot: crate::config_model::ConfigSnapshot,
+        snapshot: picogent_config::config_model::ConfigSnapshot,
     ) -> Result<PathBuf, String> {
         let workspace = canonical_workspace_path(workspace)?;
+        let gate = self.workspace_hosts.gate_for(&workspace).await;
+        let _workspace_gate = gate.read_owned().await;
+        self.ensure_workspace_available(&workspace).await?;
         if !workspace.is_dir() {
             return Err(format!("{} is not a directory", workspace.display()));
         }
@@ -366,30 +422,43 @@ impl UserHost {
         if let Some(owner_uid) = self.owner_uid {
             verify_workspace_owner(&workspace, owner_uid)?;
         }
-        let config = crate::config_model::ConfigWalk::from_client_snapshot(
+        let config = picogent_config::config_model::ConfigWalk::from_client_snapshot(
             snapshot.clone(),
             &self.identity,
             &workspace,
         )?;
         config.validate_daemon_provider_auth(self.owner_uid.is_some())?;
-        let mut snapshots = self.workspace_configs.lock().await;
-        if let Some(current) = snapshots.get(&workspace)
+        let host = self.workspace_hosts.get_or_create(&workspace, &self.store).await;
+        let mut current_snapshot = host.config.lock().await;
+        if let Some(current) = current_snapshot.as_ref()
             && serde_json::to_vec(current).map_err(|error| error.to_string())?
                 == serde_json::to_vec(&snapshot).map_err(|error| error.to_string())?
         {
             return Ok(workspace);
         }
         self.write_workspace_config_snapshot(&workspace, &snapshot)?;
-        snapshots.insert(workspace.clone(), snapshot);
+        *current_snapshot = Some(snapshot);
         Ok(workspace)
     }
 
     pub(super) async fn client_config_snapshot(
         &self,
         workspace: &std::path::Path,
-    ) -> Result<Option<crate::config_model::ConfigSnapshot>, String> {
-        let mut snapshots = self.workspace_configs.lock().await;
-        if let Some(snapshot) = snapshots.get(workspace) {
+    ) -> Result<Option<picogent_config::config_model::ConfigSnapshot>, String> {
+        let workspace = canonical_workspace_path_from_path(workspace)?;
+        let gate = self.workspace_hosts.gate_for(&workspace).await;
+        let _workspace_gate = gate.read_owned().await;
+        self.ensure_workspace_available(&workspace).await?;
+        self.client_config_snapshot_locked(&workspace).await
+    }
+
+    async fn client_config_snapshot_locked(
+        &self,
+        workspace: &std::path::Path,
+    ) -> Result<Option<picogent_config::config_model::ConfigSnapshot>, String> {
+        let host = self.workspace_hosts.get_or_create(&workspace.to_path_buf(), &self.store).await;
+        let mut cached_snapshot = host.config.lock().await;
+        if let Some(snapshot) = cached_snapshot.as_ref() {
             return Ok(Some(snapshot.clone()));
         }
         let path = self.workspace_config_path(workspace);
@@ -401,7 +470,8 @@ impl UserHost {
             }
         };
         if !metadata.file_type().is_file()
-            || metadata.len() as usize > crate::config_model::MAX_CONFIG_SNAPSHOT_BYTES + 4096
+            || metadata.len() as usize
+                > picogent_config::config_model::MAX_CONFIG_SNAPSHOT_BYTES + 4096
         {
             return Err(format!("refusing unsafe workspace config snapshot {}", path.display()));
         }
@@ -425,14 +495,24 @@ impl UserHost {
         if stored.version != 1 || stored.workspace != workspace {
             return Err("workspace config snapshot identity or version does not match".into());
         }
-        let config = crate::config_model::ConfigWalk::from_client_snapshot(
+        let config = picogent_config::config_model::ConfigWalk::from_client_snapshot(
             stored.snapshot.clone(),
             &self.identity,
             workspace,
         )?;
         config.validate_daemon_provider_auth(self.owner_uid.is_some())?;
-        snapshots.insert(workspace.to_path_buf(), stored.snapshot.clone());
+        *cached_snapshot = Some(stored.snapshot.clone());
         Ok(Some(stored.snapshot))
+    }
+
+    async fn ensure_workspace_available(&self, workspace: &std::path::Path) -> Result<(), String> {
+        if self.workspace_hosts.is_revoked(workspace).await {
+            return Err(format!(
+                "workspace access is revoked for {}; restore workspace access after its ACL is available",
+                workspace.display()
+            ));
+        }
+        Ok(())
     }
 
     pub(super) async fn reload_tasks(
@@ -478,7 +558,7 @@ impl UserHost {
     ) -> Result<(), String> {
         for task in candidate.tasks.iter().filter(|task| task.enabled) {
             if task.policy.sandbox_modes.values().all(|selection| {
-                selection.mode == crate::security_policy::SandboxMode::Secure
+                selection.mode == picogent_config::security_policy::SandboxMode::Secure
                     && selection.network_scope.is_none()
             }) {
                 continue;
@@ -493,7 +573,7 @@ impl UserHost {
                         task.id
                     )
                 })?;
-            let config = crate::config_model::ConfigWalk::from_client_snapshot(
+            let config = picogent_config::config_model::ConfigWalk::from_client_snapshot(
                 snapshot,
                 &self.identity,
                 &workspace,
@@ -509,7 +589,7 @@ impl UserHost {
     }
 
     pub(super) async fn task_status(&self, source: &str) -> serde_json::Value {
-        let worker_backend = verified_worker_backend_status().await;
+        let worker_backend = verify_worker_backend().await;
         let (worker_backend_available, worker_backend_error) = match worker_backend {
             Ok(()) => (true, None),
             Err(error) => (false, Some(error)),
@@ -578,11 +658,12 @@ impl UserHost {
         &self,
         workspace: &str,
         mode: &str,
-    ) -> Result<Arc<crate::runtime::Runtime>, String> {
+    ) -> Result<WorkspaceLease, String> {
         let workspace = canonical_workspace_path(workspace)?;
         let gate = self.workspace_hosts.gate_for(&workspace).await;
-        let _workspace_gate = gate.read().await;
-        self.runtime_locked(&workspace, mode).await
+        let workspace_gate = Arc::clone(&gate).read_owned().await;
+        let runtime = self.runtime_locked(&workspace, mode).await?;
+        Ok(WorkspaceLease::new(runtime, workspace_gate))
     }
 
     async fn runtime_locked(
@@ -593,12 +674,7 @@ impl UserHost {
         if !workspace.is_dir() {
             return Err(format!("{} is not a directory", workspace.display()));
         }
-        if self.revoked_workspaces.lock().await.contains(workspace.as_path()) {
-            return Err(format!(
-                "workspace access is revoked for {}; restore workspace access after its ACL is available",
-                workspace.display()
-            ));
-        }
+        self.ensure_workspace_available(workspace).await?;
         #[cfg(unix)]
         if let Some(owner_uid) = self.owner_uid {
             verify_workspace_owner(workspace, owner_uid)?;
@@ -608,7 +684,7 @@ impl UserHost {
         let store = Arc::clone(&self.store);
         let bus = host.bus.clone();
         let client_snapshot = if self.owner_uid.is_some() {
-            self.client_config_snapshot(workspace).await?
+            self.client_config_snapshot_locked(workspace).await?
         } else {
             None
         };
@@ -618,7 +694,7 @@ impl UserHost {
             None
         };
         if client_snapshot.as_ref().is_some_and(|snapshot| {
-            snapshot.credential_backend == crate::credential_store::Backend::Keyring
+            snapshot.credential_backend == picogent_config::credential_store::Backend::Keyring
         }) {
             let broker = credential_broker
                 .as_ref()
@@ -685,7 +761,7 @@ impl UserHost {
         &self,
         workspace: &str,
         mode: &str,
-        snapshot: Option<crate::config_model::ConfigSnapshot>,
+        snapshot: Option<picogent_config::config_model::ConfigSnapshot>,
     ) -> Result<neurust::registry::ReloadReport, String> {
         let workspace = canonical_workspace_path(workspace)?;
         let gate = self.workspace_hosts.gate_for(&workspace).await;
@@ -704,7 +780,8 @@ impl UserHost {
     pub(super) async fn revoke_workspace(&self, workspace: &str) -> Result<(), String> {
         let workspace = canonical_workspace_path(workspace)?;
         let gate = self.workspace_hosts.gate_for(&workspace).await;
-        let _workspace_gate = gate.write().await;
+        let transition = self.workspace_hosts.transition_for(&workspace).await;
+        let _transition = transition.lock().await;
         if !workspace.is_dir() {
             return Err(format!("{} is not a directory", workspace.display()));
         }
@@ -712,14 +789,43 @@ impl UserHost {
         if let Some(owner_uid) = self.owner_uid {
             verify_workspace_owner(&workspace, owner_uid)?;
         }
-        self.revoked_workspaces.lock().await.insert(workspace.clone());
+        self.workspace_hosts.revoke(&workspace).await;
 
+        // Fence new operations before stopping services. Existing leases keep
+        // the read gate until their RPC or task handler has observed shutdown
+        // and returned, so the final write lock cannot overtake active work.
         let host = self.workspace_hosts.get(&workspace).await;
-        let runtime = host.as_ref().and_then(|host| host.runtime.get().cloned());
-        if let Some(runtime) = runtime {
-            shutdown_workspace_runtime(&runtime).await?;
+        let drain_deadline = tokio::time::Instant::now() + WORKSPACE_LEASE_DRAIN_TIMEOUT;
+        let mut write_gate = None;
+        loop {
+            if let Some(runtime) = host.as_ref().and_then(|host| host.runtime.get().cloned()) {
+                shutdown_workspace_runtime(&runtime).await?;
+                break;
+            }
+            if let Ok(guard) = Arc::clone(&gate).try_write_owned() {
+                write_gate = Some(guard);
+                break;
+            }
+            if tokio::time::Instant::now() >= drain_deadline {
+                return Err(format!(
+                    "workspace {} did not finish runtime initialization before the revoke deadline",
+                    workspace.display()
+                ));
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
 
+        let _workspace_gate = match write_gate {
+            Some(guard) => guard,
+            None => tokio::time::timeout_at(drain_deadline, Arc::clone(&gate).write_owned())
+                .await
+                .map_err(|_| {
+                    format!(
+                        "workspace {} still has active operations after revoke shutdown",
+                        workspace.display()
+                    )
+                })?,
+        };
         self.workspace_hosts.remove(&workspace).await;
         Ok(())
     }
@@ -727,7 +833,8 @@ impl UserHost {
     pub(super) async fn restore_workspace(&self, workspace: &str) -> Result<PathBuf, String> {
         let workspace = canonical_workspace_path(workspace)?;
         let gate = self.workspace_hosts.gate_for(&workspace).await;
-        let _workspace_gate = gate.write().await;
+        let transition = self.workspace_hosts.transition_for(&workspace).await;
+        let _transition = transition.lock().await;
         if !workspace.is_dir() {
             return Err(format!("{} is not a directory", workspace.display()));
         }
@@ -745,8 +852,9 @@ impl UserHost {
         {
             shutdown_workspace_runtime(runtime).await?;
         }
+        let _workspace_gate = gate.write().await;
         self.workspace_hosts.remove(&workspace).await;
-        self.revoked_workspaces.lock().await.remove(&workspace);
+        self.workspace_hosts.restore(&workspace).await;
         Ok(workspace)
     }
 

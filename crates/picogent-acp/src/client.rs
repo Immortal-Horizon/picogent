@@ -29,7 +29,7 @@ impl WorkspaceClient {
 
     pub(super) async fn reload(&self) -> Result<(), String> {
         self.rpc
-            .call("workspace.reload", Some("terminal"), None, None, Value::Null, self.snapshot()?)
+            .reload("terminal", self.snapshot()?)
             .await
             .map(|_| ())
             .map_err(|error| error.to_string())
@@ -80,11 +80,21 @@ pub(super) struct SessionClient {
 
 impl SessionClient {
     pub(super) async fn delete(&self) -> Result<(), String> {
-        self.call("session.mutate", serde_json::json!({"action": "delete"})).await.map(|_| ())
+        self.workspace
+            .rpc
+            .attach_session(self.mode.clone(), self.session.clone())
+            .delete(self.workspace.snapshot()?)
+            .await
+            .map_err(|error| error.to_string())
     }
 
     pub(super) async fn close(&self) -> Result<(), String> {
-        self.call("session.close", Value::Null).await.map(|_| ())
+        self.workspace
+            .rpc
+            .attach_session(self.mode.clone(), self.session.clone())
+            .close(self.workspace.snapshot()?)
+            .await
+            .map_err(|error| error.to_string())
     }
 
     pub(super) async fn transcript(&self, limit: usize) -> Result<Value, String> {
@@ -100,13 +110,13 @@ impl SessionClient {
     }
 
     pub(super) async fn rename(&self, title: &str) -> Result<String, String> {
-        let value = self
-            .call(
-                "session.mutate",
-                serde_json::json!({"action": "rename", "value": {"title": title}}),
-            )
-            .await?;
-        Ok(value.get("title").and_then(Value::as_str).unwrap_or(title).to_owned())
+        self.workspace
+            .rpc
+            .attach_session(self.mode.clone(), self.session.clone())
+            .rename(title, self.workspace.snapshot()?)
+            .await
+            .map_err(|error| error.to_string())?;
+        Ok(title.to_owned())
     }
 
     pub(super) async fn set_mode(&mut self, mode: &str) -> Result<(), String> {
@@ -142,23 +152,12 @@ impl SessionClient {
     }
 
     pub(super) async fn cursor(&self) -> Result<i64, String> {
-        let value = self
-            .workspace
+        self.workspace
             .rpc
-            .call(
-                "session.cursor",
-                Some(&self.mode),
-                Some(&self.session),
-                None,
-                Value::Null,
-                self.workspace.snapshot()?,
-            )
+            .attach_session(self.mode.clone(), self.session.clone())
+            .cursor()
             .await
-            .map_err(|error| error.to_string())?;
-        value
-            .get("cursor")
-            .and_then(Value::as_i64)
-            .ok_or_else(|| "daemon returned an invalid session cursor".to_owned())
+            .map_err(|error| error.to_string())
     }
 
     pub(super) async fn follow<F>(&self, after: i64, on_update: F) -> Result<i64, String>
@@ -194,21 +193,6 @@ impl SessionClient {
             .rpc
             .attach_session(self.mode.clone(), self.session.clone())
             .answer_interaction(id, outcome, self.workspace.snapshot()?)
-            .await
-            .map_err(|error| error.to_string())
-    }
-
-    async fn call(&self, operation: &str, data: Value) -> Result<Value, String> {
-        self.workspace
-            .rpc
-            .call(
-                operation,
-                Some(&self.mode),
-                Some(&self.session),
-                None,
-                data,
-                self.workspace.snapshot()?,
-            )
             .await
             .map_err(|error| error.to_string())
     }

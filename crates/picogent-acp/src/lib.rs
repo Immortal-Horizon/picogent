@@ -18,8 +18,6 @@ use agent_client_protocol::v1::schema::{
 };
 use agent_client_protocol::{Agent, Client, Error, Stdio, schema::ProtocolVersion};
 use base64::Engine as _;
-#[cfg(feature = "legacy-discovery")]
-use picogent_client::DaemonEndpointPolicy;
 use picogent_client::IpcClient;
 use serde_json::Value;
 use std::collections::HashMap;
@@ -86,20 +84,6 @@ impl<T> Drop for AbortOnDropTask<T> {
     }
 }
 
-/// Serve ACP over stdin/stdout. Agent execution remains in the Picogent daemon.
-#[cfg(feature = "legacy-discovery")]
-pub async fn serve() -> Result<(), String> {
-    serve_with_endpoint_policy(DaemonEndpointPolicy::Automatic).await
-}
-
-/// Serve ACP with one daemon endpoint selected by the executable during startup.
-#[cfg(feature = "legacy-discovery")]
-pub async fn serve_with_endpoint_policy(
-    endpoint_policy: DaemonEndpointPolicy,
-) -> Result<(), String> {
-    serve_with_ipc(Arc::new(current_ipc_client(endpoint_policy))).await
-}
-
 /// Serve ACP using a daemon connection selected and pinned by the host.
 pub async fn serve_with_ipc(ipc: Arc<IpcClient>) -> Result<(), String> {
     serve_with_ipc_and_config(ipc, Arc::new(|_| Ok(None))).await
@@ -122,6 +106,12 @@ pub async fn serve_with_ipc_and_config(
             {
                 let supports_question_forms = supports_question_forms.clone();
                 async move |request: InitializeRequest, responder, _connection| {
+                    let protocol_version = match validate_protocol_version(request.protocol_version) {
+                        Ok(version) => version,
+                        Err(error) => {
+                            return responder.respond_with_error(Error::invalid_params().data(error));
+                        }
+                    };
                     supports_question_forms.store(
                         request
                             .client_capabilities
@@ -131,7 +121,7 @@ pub async fn serve_with_ipc_and_config(
                         Ordering::Release,
                     );
                 responder.respond(
-                    InitializeResponse::new(negotiate_protocol_version(request.protocol_version))
+                    InitializeResponse::new(protocol_version)
                         .agent_capabilities(agent_capabilities())
                         .agent_info(Implementation::new(
                             "picogent",
@@ -677,32 +667,11 @@ fn acp_mode_state(mode: &str) -> SessionModeState {
     )
 }
 
-fn negotiate_protocol_version(requested: ProtocolVersion) -> ProtocolVersion {
-    if requested == ProtocolVersion::V1 { requested } else { ProtocolVersion::V1 }
-}
-
-#[cfg(feature = "legacy-discovery")]
-fn current_ipc_client(policy: DaemonEndpointPolicy) -> IpcClient {
-    #[cfg(unix)]
-    {
-        IpcClient::new(
-            picogent_client::paths::state_dir().join("runtime").join("daemon.sock"),
-            Some(picogent_client::paths::system_socket_path()),
-            policy,
-        )
-    }
-    #[cfg(windows)]
-    {
-        use std::hash::{Hash, Hasher};
-
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        picogent_client::paths::state_dir().hash(&mut hasher);
-        let pipe = format!(r"\\.\pipe\picogent-{:016x}", hasher.finish());
-        IpcClient::new(pipe, None, policy)
-    }
-    #[cfg(not(any(unix, windows)))]
-    {
-        IpcClient::new("daemon.sock", None, DaemonEndpointPolicy::PerUser)
+fn validate_protocol_version(requested: ProtocolVersion) -> Result<ProtocolVersion, String> {
+    if requested == ProtocolVersion::V1 {
+        Ok(ProtocolVersion::V1)
+    } else {
+        Err(format!("Picogent ACP supports protocol v1, received {requested:?}"))
     }
 }
 
@@ -1253,8 +1222,8 @@ mod tests {
         acp_mode_from_persisted, acp_mode_id, acp_mode_state, acp_permission_mode,
         agent_capabilities, bounded_acp_text, daemon_permission_choice, enqueue_follow_event,
         interaction_answer_value, is_terminal_event, loaded_session_updates,
-        negotiate_protocol_version, next_session_list_cursor, parse_session_list_cursor,
-        prompt_input, question_form_request, tool_call_result_update, tool_call_started_update,
+        next_session_list_cursor, parse_session_list_cursor, prompt_input, question_form_request,
+        tool_call_result_update, tool_call_started_update, validate_protocol_version,
     };
     use agent_client_protocol::schema::ProtocolVersion;
     use agent_client_protocol::v1::schema::{
@@ -1280,10 +1249,10 @@ mod tests {
     }
 
     #[test]
-    fn initialization_selects_v1_and_falls_back_for_unsupported_versions() {
-        assert_eq!(negotiate_protocol_version(ProtocolVersion::V1), ProtocolVersion::V1);
-        assert_eq!(negotiate_protocol_version(ProtocolVersion::V0), ProtocolVersion::V1);
-        assert_eq!(negotiate_protocol_version(ProtocolVersion::from(2_u16)), ProtocolVersion::V1);
+    fn initialization_accepts_only_acp_v1() {
+        assert_eq!(validate_protocol_version(ProtocolVersion::V1), Ok(ProtocolVersion::V1));
+        assert!(validate_protocol_version(ProtocolVersion::V0).is_err());
+        assert!(validate_protocol_version(ProtocolVersion::from(2_u16)).is_err());
     }
 
     #[test]

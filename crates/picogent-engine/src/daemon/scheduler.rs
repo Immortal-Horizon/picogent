@@ -1,7 +1,8 @@
 //! Durable scheduling for one daemon-owned user state.
 
 use super::execution::execute_claimed_task;
-use super::{UserHost, canonical_workspace_path};
+use super::user_host::UserHost;
+use super::workspace::canonical_workspace_path;
 use std::sync::Arc;
 use tokio::task::JoinSet;
 
@@ -142,13 +143,7 @@ pub(super) fn load_live_task_instructions(
 pub(super) fn stored_task_from_json(
     source: &str,
 ) -> Result<crate::scheduled_tasks::StoredTask, String> {
-    serde_json::from_str(source)
-        .or_else(|_| {
-            serde_json::from_str::<crate::scheduled_tasks::TaskDefinition>(source).map(|task| {
-                crate::scheduled_tasks::StoredTask { task, instruction_files: Vec::new() }
-            })
-        })
-        .map_err(|error| error.to_string())
+    serde_json::from_str(source).map_err(|error| error.to_string())
 }
 
 fn task_config_from_definitions(

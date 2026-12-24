@@ -1,50 +1,11 @@
 //! Git-backed workspace checkpoints.
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
-use serde::{Deserialize, Serialize};
+use picogent_protocol::checkpoints::{Checkpoint, Operation};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 const MAX_UNTRACKED_CHECKPOINT_BYTES: u64 = 64 * 1024 * 1024;
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Checkpoint {
-    pub id: String,
-    pub name: String,
-    pub commit: Option<String>,
-    pub files: Vec<String>,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct WriteApprovals {
-    #[serde(default)]
-    pub hardlink_paths: Vec<String>,
-    #[serde(default)]
-    pub external_git_dir: Option<String>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "operation", rename_all = "snake_case")]
-pub enum Operation {
-    Create {
-        name: String,
-        #[serde(default)]
-        approvals: WriteApprovals,
-    },
-    List {
-        #[serde(default)]
-        approvals: WriteApprovals,
-    },
-    Apply {
-        checkpoint: Checkpoint,
-        #[serde(default)]
-        approvals: WriteApprovals,
-    },
-}
-
-pub const HARDLINK_OVERRIDE_REQUIRED_PREFIX: &str = "checkpoint-hardlink-override-required:";
-pub const EXTERNAL_GIT_APPROVAL_REQUIRED_PREFIX: &str =
-    "checkpoint-external-git-approval-required:";
 
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) fn external_git_common_dir(root: &Path) -> Result<Option<PathBuf>, String> {
@@ -383,6 +344,7 @@ fn safe_relative_path(path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use picogent_protocol::checkpoints::WriteApprovals;
 
     #[test]
     fn worker_protocol_is_a_closed_checkpoint_operation_enum() {

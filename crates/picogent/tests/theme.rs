@@ -19,8 +19,8 @@ mod contrast {
 }
 use contrast::{BODY, MARK, contrast, indexed_rgb, is_text, pairs, unreadable};
 
-use picogent::tui::palette::Palette;
-use picogent::tui::state::{App, ModeKind, Row, Theme};
+use picogent_tui::tui::palette::Palette;
+use picogent_tui::tui::state::{App, ModeKind, Row, Theme};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use ratatui::style::Color;
@@ -30,7 +30,7 @@ use ratatui::style::Color;
 fn render_lines(app: &mut App, width: u16, height: u16) -> Vec<String> {
     let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height))
         .expect("terminal");
-    terminal.draw(|frame| picogent::tui::ui::draw(frame, app)).expect("draw");
+    terminal.draw(|frame| picogent_tui::tui::ui::draw(frame, app)).expect("draw");
     let buffer = terminal.backend().buffer().clone();
     (0..buffer.area.height)
         .map(|y| (0..buffer.area.width).map(|x| buffer.get(x, y).symbol()).collect::<String>())
@@ -375,7 +375,7 @@ fn the_tab_strip_is_legible_in_both_themes() {
         app.session_id = Some("ses_1".into());
 
         let mut terminal = Terminal::new(TestBackend::new(110, 24)).expect("terminal");
-        terminal.draw(|frame| picogent::tui::ui::draw(frame, &mut app)).expect("draw");
+        terminal.draw(|frame| picogent_tui::tui::ui::draw(frame, &mut app)).expect("draw");
         let buffer = terminal.backend().buffer().clone();
         let palette = Palette::of(theme);
 

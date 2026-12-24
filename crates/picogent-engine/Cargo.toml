@@ -1,6 +1,6 @@
 [package]
 name = "picogent-engine"
-description = "Picogent daemon, configuration, and runtime engine"
+description = "Picogent daemon-side runtime and execution engine"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -21,8 +21,8 @@ neurust-tools.workspace = true
 picogent-sandbox.workspace = true
 picogent-browser.workspace = true
 picogent-protocol.workspace = true
+picogent-config.workspace = true
 base64.workspace = true
-clap.workspace = true
 chrono.workspace = true
 chrono-tz.workspace = true
 futures-util.workspace = true

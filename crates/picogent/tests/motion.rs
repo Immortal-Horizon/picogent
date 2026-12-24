@@ -16,8 +16,8 @@ mod support {
     include!("support/mod.rs");
 }
 
-use picogent::tui::motion;
-use picogent::tui::state::{App, Row, Theme};
+use picogent_tui::tui::motion;
+use picogent_tui::tui::state::{App, Row, Theme};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use serde_json::json;
@@ -42,7 +42,7 @@ fn moving() -> support::Harness {
 fn render(app: &mut App, width: u16, height: u16) -> ratatui::buffer::Buffer {
     let backend = TestBackend::new(width, height);
     let mut terminal = Terminal::new(backend).expect("terminal");
-    terminal.draw(|frame| picogent::tui::ui::draw(frame, app)).expect("draw");
+    terminal.draw(|frame| picogent_tui::tui::ui::draw(frame, app)).expect("draw");
     terminal.backend().buffer().clone()
 }
 
@@ -209,7 +209,7 @@ fn the_loop_does_not_redraw_a_clean_idle_screen() {
     let app = harness.app();
     settled();
     let due = std::time::Duration::from_millis(1000);
-    assert!(!picogent::tui::loop_::should_draw(&app, false, due));
+    assert!(!picogent_tui::tui::loop_::should_draw(&app, false, due));
 }
 
 /// …and does redraw one with a fresh row on it, with nothing else having changed.
@@ -221,7 +221,10 @@ fn the_loop_redraws_for_a_fresh_row_with_nothing_else_dirty() {
     let mut app = harness.app();
     app.push_row(Row::Notice { text: "fresh".into() });
     let due = std::time::Duration::from_millis(1000);
-    assert!(picogent::tui::loop_::should_draw(&app, false, due), "the mark would never be drawn");
+    assert!(
+        picogent_tui::tui::loop_::should_draw(&app, false, due),
+        "the mark would never be drawn"
+    );
 }
 
 /// …and one with a turn in flight, for the same reason.
@@ -232,7 +235,7 @@ fn the_loop_redraws_for_a_running_turn() {
     app.session_id = Some("ses_test".into());
     started(&harness, &mut app, "ses_test");
     let due = std::time::Duration::from_millis(1000);
-    assert!(picogent::tui::loop_::should_draw(&app, false, due), "the spinner would not turn");
+    assert!(picogent_tui::tui::loop_::should_draw(&app, false, due), "the spinner would not turn");
 }
 
 /// With motion off, only a real change redraws.
@@ -247,8 +250,11 @@ fn with_motion_off_only_a_real_change_redraws() {
     app.push_row(Row::Notice { text: "fresh".into() });
     let due = std::time::Duration::from_millis(1000);
 
-    assert!(!picogent::tui::loop_::should_draw(&app, false, due), "motion off must cost nothing");
-    assert!(picogent::tui::loop_::should_draw(&app, true, due), "a real change still redraws");
+    assert!(
+        !picogent_tui::tui::loop_::should_draw(&app, false, due),
+        "motion off must cost nothing"
+    );
+    assert!(picogent_tui::tui::loop_::should_draw(&app, true, due), "a real change still redraws");
 }
 
 /// The tick gate applies to motion too.
@@ -263,7 +269,7 @@ fn motion_still_obeys_the_frame_rate_limit() {
     app.session_id = Some("ses_test".into());
     started(&harness, &mut app, "ses_test");
     assert!(
-        !picogent::tui::loop_::should_draw(&app, false, std::time::Duration::ZERO),
+        !picogent_tui::tui::loop_::should_draw(&app, false, std::time::Duration::ZERO),
         "a turn must not redraw faster than the tick"
     );
 }
@@ -399,7 +405,7 @@ fn the_arrival_mark_does_not_repaint_a_failure_as_new() {
         true,
         Some(&json!({"error": "boom"})),
     );
-    let palette = picogent::tui::palette::Palette::of(Theme::Dark);
+    let palette = picogent_tui::tui::palette::Palette::of(Theme::Dark);
     assert!(
         all_colours(&render(&mut app, 100, 24)).contains(&palette.danger),
         "a tool that just failed lost its failure colour to the arrival mark"

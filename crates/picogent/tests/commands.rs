@@ -14,7 +14,7 @@ mod support {
     include!("support/mod.rs");
 }
 
-use picogent::tui::state::{App, ModeKind, Row};
+use picogent_tui::tui::state::{App, ModeKind, Row};
 use serde_json::json;
 
 use support::{harness, harness_with_config};
@@ -46,7 +46,7 @@ fn mcp_status_comes_from_the_daemon_workspace() {
     let harness = harness();
     let status = harness
         .tokio
-        .block_on(picogent::daemon::workspace_mcp_status(&harness.runtime.cwd))
+        .block_on(harness.runtime.workspace_client().mcp_status(None))
         .expect("daemon workspace MCP status");
 
     assert!(status["servers"].is_array());
@@ -65,7 +65,7 @@ fn mcp_status_comes_from_the_daemon_workspace() {
 #[test]
 fn every_palette_command_is_a_command_the_app_handles() {
     let harness = harness();
-    for (name, help) in picogent::tui::ui::palette_entries() {
+    for (name, help) in picogent_tui::tui::ui::palette_entries() {
         let mut app = harness.app();
         run(&harness, &mut app, name);
         let text = last_notice(&app);
@@ -83,7 +83,7 @@ fn every_palette_command_is_a_command_the_app_handles() {
 #[test]
 fn every_handled_command_is_reachable_from_the_palette() {
     let palette: Vec<&str> =
-        picogent::tui::ui::palette_entries().into_iter().map(|(name, _)| name).collect();
+        picogent_tui::tui::ui::palette_entries().into_iter().map(|(name, _)| name).collect();
     // Read from the source rather than duplicated here, so adding a command
     // without listing it is what this test is about.
     let source = include_str!("../../picogent-tui/src/tui/state.rs");

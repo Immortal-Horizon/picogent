@@ -167,13 +167,13 @@ fn read_host_id(path: &Path) -> Result<String, String> {
 /// back to the config file, matching the selected backend's fail-closed rule.
 pub fn load(
     config_dir: &Path,
-    backend: crate::credential_store::Backend,
+    backend: picogent_config::credential_store::Backend,
 ) -> Result<Option<ChatGptPlanProfile>, String> {
     match backend {
-        crate::credential_store::Backend::Config => load_config(config_dir),
-        crate::credential_store::Backend::Keyring => {
-            crate::credential_store::Keyring::probe()?;
-            let Some(serialized) = crate::credential_store::Keyring::get(
+        picogent_config::credential_store::Backend::Config => load_config(config_dir),
+        picogent_config::credential_store::Backend::Keyring => {
+            picogent_config::credential_store::Keyring::probe()?;
+            let Some(serialized) = picogent_config::credential_store::Keyring::get(
                 PROFILE_PROVIDER,
                 Path::new(PROFILE_SCOPE),
                 &profile_field(),
@@ -194,21 +194,21 @@ pub fn load(
 /// Saves the active profile using only the selected credential backend.
 pub fn save(
     config_dir: &Path,
-    backend: crate::credential_store::Backend,
+    backend: picogent_config::credential_store::Backend,
     profile: &ChatGptPlanProfile,
 ) -> Result<(), String> {
     profile.validate()?;
     verify_host_binding(config_dir, profile)?;
     match backend {
-        crate::credential_store::Backend::Config => save_config(config_dir, profile),
-        crate::credential_store::Backend::Keyring => {
-            crate::credential_store::Keyring::probe()?;
+        picogent_config::credential_store::Backend::Config => save_config(config_dir, profile),
+        picogent_config::credential_store::Backend::Keyring => {
+            picogent_config::credential_store::Keyring::probe()?;
             let serialized = toml::to_string(profile)
                 .map_err(|error| format!("cannot encode ChatGPT Plan profile: {error}"))?;
             if serialized.len() as u64 > MAX_PROFILE_BYTES {
                 return Err("ChatGPT Plan profile exceeds the 64 KiB limit".into());
             }
-            crate::credential_store::Keyring::set(
+            picogent_config::credential_store::Keyring::set(
                 PROFILE_PROVIDER,
                 Path::new(PROFILE_SCOPE),
                 &profile_field(),
@@ -219,9 +219,12 @@ pub fn save(
 }
 
 /// Removes the active profile from the selected backend.
-pub fn delete(config_dir: &Path, backend: crate::credential_store::Backend) -> Result<(), String> {
+pub fn delete(
+    config_dir: &Path,
+    backend: picogent_config::credential_store::Backend,
+) -> Result<(), String> {
     match backend {
-        crate::credential_store::Backend::Config => {
+        picogent_config::credential_store::Backend::Config => {
             let path = config_dir.join(PROFILE_FILE);
             match fs::remove_file(&path) {
                 Ok(()) => Ok(()),
@@ -229,9 +232,9 @@ pub fn delete(config_dir: &Path, backend: crate::credential_store::Backend) -> R
                 Err(error) => Err(format!("cannot remove ChatGPT Plan profile: {error}")),
             }
         }
-        crate::credential_store::Backend::Keyring => {
-            crate::credential_store::Keyring::probe()?;
-            crate::credential_store::Keyring::delete(
+        picogent_config::credential_store::Backend::Keyring => {
+            picogent_config::credential_store::Keyring::probe()?;
+            picogent_config::credential_store::Keyring::delete(
                 PROFILE_PROVIDER,
                 Path::new(PROFILE_SCOPE),
                 &profile_field(),
@@ -240,8 +243,8 @@ pub fn delete(config_dir: &Path, backend: crate::credential_store::Backend) -> R
     }
 }
 
-fn profile_field() -> crate::credential_store::SecretField {
-    crate::credential_store::SecretField::Header(PROFILE_FIELD.into())
+fn profile_field() -> picogent_config::credential_store::SecretField {
+    picogent_config::credential_store::SecretField::Header(PROFILE_FIELD.into())
 }
 
 fn load_config(config_dir: &Path) -> Result<Option<ChatGptPlanProfile>, String> {
@@ -351,8 +354,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut profile = sample_profile();
         profile.ext_agent_host_id = host_id(dir.path()).unwrap();
-        save(dir.path(), crate::credential_store::Backend::Config, &profile).unwrap();
-        let loaded = load(dir.path(), crate::credential_store::Backend::Config).unwrap().unwrap();
+        save(dir.path(), picogent_config::credential_store::Backend::Config, &profile).unwrap();
+        let loaded =
+            load(dir.path(), picogent_config::credential_store::Backend::Config).unwrap().unwrap();
         assert_eq!(loaded.subject, "account-subject");
         assert_eq!(loaded.access_token, "access-secret-value");
         #[cfg(unix)]
@@ -363,8 +367,10 @@ mod tests {
                 0o600
             );
         }
-        delete(dir.path(), crate::credential_store::Backend::Config).unwrap();
-        assert!(load(dir.path(), crate::credential_store::Backend::Config).unwrap().is_none());
+        delete(dir.path(), picogent_config::credential_store::Backend::Config).unwrap();
+        assert!(
+            load(dir.path(), picogent_config::credential_store::Backend::Config).unwrap().is_none()
+        );
     }
 
     #[test]
@@ -412,7 +418,7 @@ mod tests {
         let _ = host_id(dir.path()).unwrap();
         let profile = sample_profile();
         assert!(
-            save(dir.path(), crate::credential_store::Backend::Config, &profile)
+            save(dir.path(), picogent_config::credential_store::Backend::Config, &profile)
                 .unwrap_err()
                 .contains("different host identity")
         );
@@ -422,7 +428,7 @@ mod tests {
     fn config_profile_rejects_symlinks_and_invalid_required_fields() {
         let dir = tempfile::tempdir().unwrap();
         fs::write(dir.path().join(PROFILE_FILE), "client_id = ''\n").unwrap();
-        assert!(load(dir.path(), crate::credential_store::Backend::Config).is_err());
+        assert!(load(dir.path(), picogent_config::credential_store::Backend::Config).is_err());
 
         #[cfg(unix)]
         {
@@ -432,7 +438,7 @@ mod tests {
             fs::remove_file(&link).unwrap();
             std::os::unix::fs::symlink(target, &link).unwrap();
             assert!(
-                load(dir.path(), crate::credential_store::Backend::Config)
+                load(dir.path(), picogent_config::credential_store::Backend::Config)
                     .unwrap_err()
                     .contains("regular file")
             );

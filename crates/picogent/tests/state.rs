@@ -30,7 +30,7 @@ fn text_deltas_accumulate_into_one_row() {
         .rows
         .iter()
         .filter_map(|row| match row {
-            picogent::tui::state::Row::Assistant { text, .. } => Some(text.clone()),
+            picogent_tui::tui::state::Row::Assistant { text, .. } => Some(text.clone()),
             _ => None,
         })
         .collect();
@@ -66,11 +66,11 @@ fn tool_rows_transition_instead_of_duplicating() {
     let tools: Vec<_> = app
         .rows
         .iter()
-        .filter(|row| matches!(row, picogent::tui::state::Row::Tool { .. }))
+        .filter(|row| matches!(row, picogent_tui::tui::state::Row::Tool { .. }))
         .collect();
     assert_eq!(tools.len(), 1, "one tool call must produce one row");
     match tools[0] {
-        picogent::tui::state::Row::Tool { status, detail, failed, .. } => {
+        picogent_tui::tui::state::Row::Tool { status, detail, failed, .. } => {
             assert_eq!(status, "error");
             assert_eq!(detail, "boom");
             assert!(failed, "a failure must be marked");
@@ -128,7 +128,7 @@ fn other_sessions_events_are_ignored() {
         .rows
         .iter()
         .filter_map(|row| match row {
-            picogent::tui::state::Row::Assistant { text, .. } => Some(text.clone()),
+            picogent_tui::tui::state::Row::Assistant { text, .. } => Some(text.clone()),
             _ => None,
         })
         .collect();
@@ -149,7 +149,7 @@ fn terminal_events_finish_the_turn() {
     assert!(!app.running(), "a terminal event must clear running");
     assert!(app.rows.iter().any(|row| matches!(
         row,
-        picogent::tui::state::Row::Notice { text } if text == "nope"
+        picogent_tui::tui::state::Row::Notice { text } if text == "nope"
     )));
 }
 
@@ -199,7 +199,7 @@ fn every_palette_command_is_implemented() {
     let handle = harness.tokio.handle().clone();
     let mut app = harness.app();
 
-    for (command, _) in picogent::tui::ui::palette_entries() {
+    for (command, _) in picogent_tui::tui::ui::palette_entries() {
         // Clear first rather than slicing: `/new` and `/revert` *remove* rows,
         // so "the rows this command appended" is not a range.
         app.rows.clear();
@@ -208,7 +208,7 @@ fn every_palette_command_is_implemented() {
             .rows
             .iter()
             .filter_map(|row| match row {
-                picogent::tui::state::Row::Notice { text } => Some(text.clone()),
+                picogent_tui::tui::state::Row::Notice { text } => Some(text.clone()),
                 _ => None,
             })
             .collect();
@@ -250,7 +250,7 @@ fn palette_commands_survive_an_empty_app() {
     app.session_id = None;
     app.rows.clear();
 
-    for (command, _) in picogent::tui::ui::palette_entries() {
+    for (command, _) in picogent_tui::tui::ui::palette_entries() {
         app.command(&harness.runtime, &handle, command);
     }
     assert!(app.should_quit, "/quit should still work with no session open");
@@ -295,7 +295,7 @@ fn a_step_reports_tokens_time_and_cost() {
     );
 
     let row = app.rows.last().expect("a step row");
-    let picogent::tui::state::Row::Step { text, tokens, cost, duration_ms } = row else {
+    let picogent_tui::tui::state::Row::Step { text, tokens, cost, duration_ms } = row else {
         panic!("expected a Step row, got {row:?}");
     };
     assert_eq!(*tokens, 1550);
@@ -367,13 +367,9 @@ fn the_view_total_matches_the_session_row() {
     let store = &harness.engine.store;
     let session = harness
         .tokio
-        .block_on(picogent::daemon::create_session(
-            &harness.runtime.cwd,
-            "terminal",
-            picogent::daemon::CreateSessionRequest::default(),
-        ))
+        .block_on(harness.runtime.workspace_client().create_session(Default::default()))
         .expect("create session through daemon");
-    let session_id = session.id;
+    let session_id = session.id().to_owned();
     let message_id = format!("msg_{session_id}");
 
     let message = neurust_store::Message {
@@ -407,7 +403,7 @@ fn the_view_total_matches_the_session_row() {
 
     let mut app = harness.app();
     app.session_id = Some(session_id.clone());
-    app.spent = picogent::tui::state::Spent::default();
+    app.spent = picogent_tui::tui::state::Spent::default();
     app.on_event(
         &harness.runtime,
         &event_with_session(
@@ -446,22 +442,22 @@ fn reopening_a_session_restores_its_totals() {
         .map(|title| {
             harness
                 .tokio
-                .block_on(picogent::daemon::create_session(
-                    &harness.runtime.cwd,
-                    "terminal",
-                    picogent::daemon::CreateSessionRequest {
+                .block_on(harness.runtime.workspace_client().create_session(
+                    picogent_client::protocol::CreateSessionRequest {
                         title: Some(title.to_string()),
                         ..Default::default()
                     },
                 ))
                 .expect("create session through daemon")
+                .id()
+                .to_owned()
         })
         .collect::<Vec<_>>();
 
     for (session, cost) in sessions.iter().zip([0.10, 0.40]) {
         let message = neurust_store::Message {
-            id: format!("msg_{}", session.id),
-            session_id: session.id.clone(),
+            id: format!("msg_{session}"),
+            session_id: session.clone(),
             role: neurust_store::Role::Assistant,
             created_at: 1,
             completed_at: Some(1),
@@ -481,11 +477,11 @@ fn reopening_a_session_restores_its_totals() {
         store.insert_message(&message).expect("message");
     }
     let mut app = harness.app();
-    app.session_id = Some(sessions[0].id.clone());
+    app.session_id = Some(sessions[0].clone());
     app.load_current(&harness.runtime);
     assert!((app.spent.cost - 0.10).abs() < 1e-9, "{:?}", app.spent);
 
-    app.session_id = Some(sessions[1].id.clone());
+    app.session_id = Some(sessions[1].clone());
     app.load_current(&harness.runtime);
     assert!(
         (app.spent.cost - 0.40).abs() < 1e-9,

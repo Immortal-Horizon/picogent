@@ -232,7 +232,7 @@ impl BrokerRequest {
             return Err("credential broker scope is empty or too long".into());
         }
         if let BrokerField::Header(name) = &self.field {
-            crate::config_model::validate_provider_secret_header(name)?;
+            picogent_config::config_model::validate_provider_secret_header(name)?;
         }
         match (self.operation, self.secret.as_ref()) {
             (BrokerOperation::Set, Some(secret)) if secret.len() <= MAX_BROKER_SECRET_BYTES => {}
@@ -281,7 +281,7 @@ pub async fn serve_user_helper() -> Result<(), String> {
         let connected = tokio::select! {
             _ = tokio::signal::ctrl_c() => return Ok(()),
             _ = terminate.recv() => return Ok(()),
-            result = UnixStream::connect(crate::paths::system_socket_path()) => result,
+            result = UnixStream::connect(picogent_config::paths::system_socket_path()) => result,
         };
         match connected {
             Ok(stream) => {
@@ -369,7 +369,7 @@ fn execute_credential_broker_request(
     request: crate::credential_broker::BrokerRequest,
 ) -> Result<Option<String>, String> {
     use crate::credential_broker::{BrokerField, BrokerOperation};
-    use crate::credential_store::{Keyring, SecretField};
+    use picogent_config::credential_store::{Keyring, SecretField};
 
     let field = match request.field {
         BrokerField::ApiKey => SecretField::ApiKey,

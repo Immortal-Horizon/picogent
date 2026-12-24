@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use sha2::{Digest, Sha256};
 
 fn directory() -> PathBuf {
-    crate::paths::state_dir().join("tui").join("pending-prompts")
+    picogent_config::paths::state_dir().join("tui").join("pending-prompts")
 }
 
 fn key_path(directory: &Path, session_id: &str, fingerprint: &str) -> PathBuf {

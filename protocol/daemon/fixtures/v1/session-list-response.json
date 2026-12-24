@@ -6,15 +6,19 @@
   "data": [
     {
       "id": "ses_123",
+      "parent_id": null,
+      "forked_from": null,
+      "project_id": "project-1",
       "title": "Architecture review",
       "agent_id": "build",
       "model_ref": "provider/model",
       "permission_mode": "ask",
+      "policy_generation": 1,
       "pinned": false,
       "created_at": 1735689600000,
       "updated_at": 1735689660000,
-      "project_id": "project-1",
-      "tokens": {"input": 120, "output": 240},
+      "archived_at": null,
+      "tokens": {"input": 120, "output": 240, "reasoning": 0, "cache_read": 0, "cache_write": 0},
       "cost": 0.0024
     }
   ]

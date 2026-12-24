@@ -98,6 +98,13 @@ pub fn system_socket_path() -> PathBuf {
     }
 }
 
+/// Per-user daemon socket under the user's private runtime directory.
+#[cfg(unix)]
+#[must_use]
+pub fn user_socket_path() -> PathBuf {
+    state_dir().join("runtime").join("daemon.sock")
+}
+
 /// Storage namespace for one authenticated OS user of the system daemon.
 /// The numeric OS identity is the key; callers must never supply it over RPC.
 #[must_use]

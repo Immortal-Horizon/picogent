@@ -1,8 +1,9 @@
 //! CLI command tree.
 
-use crate::runtime::FrontEnd;
 use clap::{Parser, Subcommand, ValueEnum};
 use neurust::permission::Mode;
+use picogent_config::extensions::ExtensionResourceKind;
+use picogent_engine::runtime::FrontEnd;
 use std::path::PathBuf;
 
 #[derive(Parser, Debug, Clone)]
@@ -698,13 +699,13 @@ pub enum ExtensionResourceKindArg {
 
 impl ExtensionResourceKindArg {
     #[must_use]
-    pub const fn engine_kind(self) -> crate::extensions::ExtensionResourceKind {
+    pub const fn engine_kind(self) -> ExtensionResourceKind {
         match self {
-            Self::Agents => crate::extensions::ExtensionResourceKind::Agents,
-            Self::Skills => crate::extensions::ExtensionResourceKind::Skills,
-            Self::Commands => crate::extensions::ExtensionResourceKind::Commands,
-            Self::CommandTools => crate::extensions::ExtensionResourceKind::CommandTools,
-            Self::Hooks => crate::extensions::ExtensionResourceKind::Hooks,
+            Self::Agents => ExtensionResourceKind::Agents,
+            Self::Skills => ExtensionResourceKind::Skills,
+            Self::Commands => ExtensionResourceKind::Commands,
+            Self::CommandTools => ExtensionResourceKind::CommandTools,
+            Self::Hooks => ExtensionResourceKind::Hooks,
         }
     }
 }
@@ -773,7 +774,7 @@ impl Cli {
     /// ```
     /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
     /// use clap::Parser;
-    /// use picogent_engine::cli::Cli;
+    /// use picogent::cli::Cli;
     /// use picogent_engine::runtime::FrontEnd;
     /// use neurust::permission::Mode;
     ///

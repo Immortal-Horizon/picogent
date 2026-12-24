@@ -1958,7 +1958,7 @@ mod tests {
             "picogent",
             env!("CARGO_PKG_VERSION"),
             temporary.path().join("state"),
-            crate::paths::home(),
+            picogent_config::paths::home(),
         ));
         let tool = neurust_tools::tool::sandbox::SandboxTool::new(neurust::config::SandboxConfig {
             image,

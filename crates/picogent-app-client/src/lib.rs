@@ -1,13 +1,16 @@
 //! Typed convenience API for daemon-backed workspace and session operations.
 
-use crate::ipc::{IpcClient, IpcError};
-use crate::protocol::DaemonEndpointPolicy;
+use neurust::session::PromptInput;
+use picogent_client::DaemonEndpointPolicy;
+use picogent_client::{IpcClient, WorkspaceRpcClient};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+pub mod session_artifacts;
+
 fn client_config_snapshot(workspace: &Path) -> Result<serde_json::Value, String> {
-    let identity = picogent_engine::identity::identity();
-    serde_json::to_value(picogent_engine::config_model::ConfigWalk::client_snapshot(
+    let identity = picogent_config::identity::identity();
+    serde_json::to_value(picogent_config::config_model::ConfigWalk::client_snapshot(
         &identity, workspace,
     )?)
     .map_err(|error| error.to_string())
@@ -28,18 +31,15 @@ async fn rpc(
         (None, _) => None,
     };
     if let Some(workspace) = workspace {
-        return crate::WorkspaceRpcClient::new(
-            workspace.to_string_lossy().into_owned(),
-            Arc::clone(ipc),
-        )
-        .call(operation, mode, session, limit, data, client_config)
-        .await
-        .map_err(|error| error.to_string());
+        return WorkspaceRpcClient::new(workspace.to_string_lossy().into_owned(), Arc::clone(ipc))
+            .call(operation, mode, session, limit, data, client_config)
+            .await
+            .map_err(|error| error.to_string());
     }
 
     let response = ipc
-        .request(&crate::protocol::Request {
-            protocol: crate::protocol::PROTOCOL_VERSION,
+        .request(&picogent_client::protocol::Request {
+            protocol: picogent_client::protocol::PROTOCOL_VERSION,
             operation: operation.to_owned(),
             workspace: None,
             mode: mode.map(str::to_owned),
@@ -52,9 +52,6 @@ async fn rpc(
         })
         .await
         .map_err(|error| error.to_string())?;
-    if response.protocol != crate::protocol::PROTOCOL_VERSION {
-        return Err(format!("daemon protocol mismatch (server protocol {})", response.protocol));
-    }
     if response.status != "ok" {
         return Err(response
             .data
@@ -70,13 +67,13 @@ fn session_mutation_data(action: &str, value: serde_json::Value) -> serde_json::
     serde_json::json!({"action": action, "value": value})
 }
 
-fn current_ipc_client() -> Arc<IpcClient> {
+fn current_ipc_client(policy: DaemonEndpointPolicy) -> Arc<IpcClient> {
     #[cfg(unix)]
     {
         Arc::new(IpcClient::new(
-            picogent_engine::paths::state_dir().join("runtime").join("daemon.sock"),
-            Some(picogent_engine::paths::system_socket_path()),
-            DaemonEndpointPolicy::Automatic,
+            picogent_config::paths::state_dir().join("runtime").join("daemon.sock"),
+            Some(picogent_config::paths::system_socket_path()),
+            policy,
         ))
     }
     #[cfg(windows)]
@@ -84,13 +81,13 @@ fn current_ipc_client() -> Arc<IpcClient> {
         use std::hash::{Hash, Hasher};
 
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        picogent_engine::paths::state_dir().hash(&mut hasher);
+        picogent_config::paths::state_dir().hash(&mut hasher);
         let pipe = format!(r"\\.\pipe\picogent-{:016x}", hasher.finish());
-        Arc::new(IpcClient::new(pipe, None, DaemonEndpointPolicy::Automatic))
+        Arc::new(IpcClient::new(pipe, None, policy))
     }
     #[cfg(not(any(unix, windows)))]
     {
-        Arc::new(IpcClient::new(PathBuf::from("daemon.sock"), None, DaemonEndpointPolicy::PerUser))
+        Arc::new(IpcClient::new(PathBuf::from("daemon.sock"), None, policy))
     }
 }
 
@@ -106,63 +103,6 @@ pub enum ClientMode {
     Auto,
     /// Bypass permission prompts.
     Bypass,
-}
-
-/// Serialization format for a local session sharing artifact.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub enum ShareFormat {
-    /// A self-contained static page with no scripts or external resources.
-    #[default]
-    Html,
-    /// A deterministic JSON payload.
-    Json,
-}
-
-/// Inputs for one headless daemon run.
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
-pub struct HeadlessRunRequest {
-    pub text: String,
-    #[serde(default)]
-    pub session: Option<String>,
-    #[serde(default)]
-    pub continue_last: bool,
-    #[serde(default)]
-    pub model: Option<String>,
-    #[serde(default)]
-    pub agent: Option<String>,
-    #[serde(default)]
-    pub new_session_id: Option<String>,
-    #[serde(default)]
-    pub submission_id: Option<String>,
-}
-
-/// A run request prepared once so every retry uses the same session and
-/// submission identities and the same client configuration snapshot.
-#[derive(Clone, Debug)]
-pub struct PreparedRun {
-    request: crate::protocol::Request,
-    session_id: Option<String>,
-}
-
-impl PreparedRun {
-    /// Returns the selected or newly assigned session ID, if one is known.
-    pub fn session_id(&self) -> Option<&str> {
-        self.session_id.as_deref()
-    }
-
-    /// Returns the durable submission ID used to deduplicate retries.
-    pub fn submission_id(&self) -> Option<&str> {
-        self.request.data.get("submission_id").and_then(serde_json::Value::as_str)
-    }
-}
-
-impl ShareFormat {
-    const fn as_str(self) -> &'static str {
-        match self {
-            Self::Html => "html",
-            Self::Json => "json",
-        }
-    }
 }
 
 impl ClientMode {
@@ -190,7 +130,16 @@ pub struct WorkspaceClient {
 impl WorkspaceClient {
     /// Creates a client for `workspace` using interactive permission handling.
     pub fn new(workspace: impl Into<PathBuf>) -> Self {
-        Self { workspace: workspace.into(), mode: ClientMode::default(), ipc: current_ipc_client() }
+        Self::new_with_policy(workspace, DaemonEndpointPolicy::Automatic)
+    }
+
+    /// Creates a workspace client with endpoint selection fixed before discovery.
+    pub fn new_with_policy(workspace: impl Into<PathBuf>, policy: DaemonEndpointPolicy) -> Self {
+        Self {
+            workspace: workspace.into(),
+            mode: ClientMode::default(),
+            ipc: current_ipc_client(policy),
+        }
     }
 
     /// Creates a workspace client using an IPC connection selected by its host.
@@ -209,13 +158,6 @@ impl WorkspaceClient {
         self
     }
 
-    /// Selects the daemon endpoint policy used by this workspace and its sessions.
-    #[must_use]
-    pub fn with_endpoint_policy(mut self, policy: DaemonEndpointPolicy) -> Self {
-        self.ipc = Arc::new(self.ipc.with_policy(policy));
-        self
-    }
-
     /// Returns the workspace path associated with this client.
     pub fn workspace(&self) -> &Path {
         &self.workspace
@@ -227,7 +169,7 @@ impl WorkspaceClient {
     }
 
     /// Reads health information from the daemon selected for this client.
-    pub async fn health(&self) -> Result<crate::protocol::Response, String> {
+    pub async fn health(&self) -> Result<picogent_client::protocol::Response, String> {
         self.ipc.health().await
     }
 
@@ -243,6 +185,20 @@ impl WorkspaceClient {
             .get("system_service")
             .and_then(serde_json::Value::as_bool)
             .ok_or_else(|| "daemon health response omitted system_service".to_owned())
+    }
+
+    /// Opens the workspace runtime and returns its canonical daemon identity.
+    pub async fn open(&self) -> Result<serde_json::Value, String> {
+        rpc(
+            &self.ipc,
+            "workspace.open",
+            Some(&self.workspace),
+            Some(self.mode.as_str()),
+            None,
+            None,
+            serde_json::Value::Null,
+        )
+        .await
     }
 
     /// Reloads this workspace's validated client configuration in the daemon.
@@ -292,9 +248,9 @@ impl WorkspaceClient {
         .await
     }
 
-    fn config_walk(&self) -> Result<picogent_engine::config_model::ConfigWalk, String> {
-        picogent_engine::config_model::ConfigWalk::load_client(
-            &picogent_engine::identity::identity(),
+    fn config_walk(&self) -> Result<picogent_config::config_model::ConfigWalk, String> {
+        picogent_config::config_model::ConfigWalk::load_client(
+            &picogent_config::identity::identity(),
             &self.workspace,
         )
     }
@@ -315,7 +271,7 @@ impl WorkspaceClient {
     /// Writes one validated setting to client-owned TOML and activates its snapshot.
     pub async fn set_config(
         &self,
-        area: crate::config_model::ConfigArea,
+        area: picogent_config::config_model::ConfigArea,
         key: &str,
         value: serde_json::Value,
     ) -> Result<serde_json::Value, String> {
@@ -334,7 +290,7 @@ impl WorkspaceClient {
     /// Restores or removes a setting in client-owned TOML and activates its snapshot.
     pub async fn restore_config(
         &self,
-        area: crate::config_model::ConfigArea,
+        area: picogent_config::config_model::ConfigArea,
         key: &str,
         value: Option<serde_json::Value>,
     ) -> Result<serde_json::Value, String> {
@@ -350,7 +306,7 @@ impl WorkspaceClient {
     /// Applies validated settings together, then activates one resulting snapshot.
     pub async fn set_config_many(
         &self,
-        area: crate::config_model::ConfigArea,
+        area: picogent_config::config_model::ConfigArea,
         updates: Vec<(String, serde_json::Value)>,
     ) -> Result<serde_json::Value, String> {
         let mut walk = self.config_walk()?;
@@ -361,7 +317,7 @@ impl WorkspaceClient {
     /// Removes one setting, reporting `removed: false` when it was already absent.
     pub async fn remove_config(
         &self,
-        area: crate::config_model::ConfigArea,
+        area: picogent_config::config_model::ConfigArea,
         key: &str,
     ) -> Result<serde_json::Value, String> {
         let mut walk = self.config_walk()?;
@@ -380,12 +336,12 @@ impl WorkspaceClient {
     /// markers and activate the new snapshot.
     pub async fn set_provider_secrets(
         &self,
-        area: crate::config_model::ConfigArea,
+        area: picogent_config::config_model::ConfigArea,
         provider: &str,
         secrets: &[(String, String)],
     ) -> Result<serde_json::Value, String> {
         let mut walk = self.config_walk()?;
-        if walk.credential_backend == picogent_engine::credential_store::Backend::Config {
+        if walk.credential_backend == picogent_config::credential_store::Backend::Config {
             for (field, value) in secrets {
                 walk.set_provider_secret(area, provider, field, value)
                     .map_err(|error| error.to_string())?;
@@ -420,8 +376,8 @@ impl WorkspaceClient {
 
     /// Checks the configured credential backend through the authenticated daemon.
     pub async fn credential_backend_status(&self) -> Result<serde_json::Value, String> {
-        let backend = picogent_engine::credential_store::backend(
-            &picogent_engine::identity::identity().paths().config_dir,
+        let backend = picogent_config::credential_store::backend(
+            &picogent_config::identity::identity().paths().config_dir,
         )?;
         self.validate_credential_backend(backend).await
     }
@@ -430,20 +386,20 @@ impl WorkspaceClient {
     /// if the selected daemon cannot validate it.
     pub async fn set_credential_backend(
         &self,
-        backend: picogent_engine::credential_store::Backend,
+        backend: picogent_config::credential_store::Backend,
     ) -> Result<serde_json::Value, String> {
-        let config_dir = picogent_engine::identity::identity().paths().config_dir.clone();
-        let previous = picogent_engine::credential_store::backend(&config_dir)?;
+        let config_dir = picogent_config::identity::identity().paths().config_dir.clone();
+        let previous = picogent_config::credential_store::backend(&config_dir)?;
         if previous == backend {
             return self.validate_credential_backend(backend).await;
         }
 
-        picogent_engine::credential_store::set_backend(&config_dir, backend)?;
+        picogent_config::credential_store::set_backend(&config_dir, backend)?;
         match self.validate_credential_backend(backend).await {
             Ok(result) => Ok(result),
             Err(error) => {
                 if let Err(rollback_error) =
-                    picogent_engine::credential_store::set_backend(&config_dir, previous)
+                    picogent_config::credential_store::set_backend(&config_dir, previous)
                 {
                     return Err(format!(
                         "credential backend validation failed ({error}) and selection rollback failed: {rollback_error}"
@@ -457,9 +413,9 @@ impl WorkspaceClient {
     /// Copies configured provider secrets to the daemon's credential broker,
     /// switches to keyring storage, then removes source copies and activates.
     pub async fn migrate_credentials(&self) -> Result<usize, String> {
-        let identity = picogent_engine::identity::identity();
+        let identity = picogent_config::identity::identity();
         let mut walk =
-            picogent_engine::config_model::ConfigWalk::load_client(&identity, &self.workspace)?;
+            picogent_config::config_model::ConfigWalk::load_client(&identity, &self.workspace)?;
         let secrets = walk.provider_secrets();
         for (source, provider, field, value) in &secrets {
             rpc(
@@ -479,7 +435,7 @@ impl WorkspaceClient {
             .await?;
         }
 
-        self.set_credential_backend(picogent_engine::credential_store::Backend::Keyring).await?;
+        self.set_credential_backend(picogent_config::credential_store::Backend::Keyring).await?;
         for (source, provider, field, _) in &secrets {
             walk.remove_provider_secret_at(source, provider, field)
                 .map_err(|error| error.to_string())?;
@@ -490,7 +446,7 @@ impl WorkspaceClient {
 
     async fn validate_credential_backend(
         &self,
-        backend: picogent_engine::credential_store::Backend,
+        backend: picogent_config::credential_store::Backend,
     ) -> Result<serde_json::Value, String> {
         rpc(
             &self.ipc,
@@ -549,7 +505,7 @@ impl WorkspaceClient {
     }
 
     /// Lists the agents exposed by the active workspace runtime.
-    pub async fn agents(&self) -> Result<Vec<crate::protocol::AgentSummary>, String> {
+    pub async fn agents(&self) -> Result<Vec<picogent_client::protocol::AgentSummary>, String> {
         let value = rpc(
             &self.ipc,
             "workspace.agents",
@@ -701,17 +657,18 @@ impl WorkspaceClient {
         server: &str,
         command: &[String],
         cwd: Option<&str>,
-        area: crate::config_model::ConfigArea,
+        area: picogent_config::config_model::ConfigArea,
     ) -> Result<serde_json::Value, String> {
-        crate::config_model::mcp_server_enabled_updates(server, false)?;
+        picogent_config::config_model::mcp_server_enabled_updates(server, false)?;
         let config = self.config_walk()?;
         if config.structured.mcp.contains_key(server) {
             return Err(format!("MCP server `{server}` is already configured"));
         }
         let cwd = cwd
-            .map(|cwd| crate::config_model::validate_mcp_cwd(&self.workspace, cwd))
+            .map(|cwd| picogent_config::config_model::validate_mcp_cwd(&self.workspace, cwd))
             .transpose()?;
-        let value = crate::config_model::mcp_stdio_server_config(command, cwd.as_deref())?;
+        let value =
+            picogent_config::config_model::mcp_stdio_server_config(command, cwd.as_deref())?;
         self.set_config(area, &format!("mcp.{server}"), value).await
     }
 
@@ -721,14 +678,14 @@ impl WorkspaceClient {
         server: &str,
         endpoint: &str,
         client_metadata_url: Option<&str>,
-        area: crate::config_model::ConfigArea,
+        area: picogent_config::config_model::ConfigArea,
     ) -> Result<serde_json::Value, String> {
-        crate::config_model::mcp_server_enabled_updates(server, false)?;
+        picogent_config::config_model::mcp_server_enabled_updates(server, false)?;
         let config = self.config_walk()?;
         if config.structured.mcp.contains_key(server) {
             return Err(format!("MCP server `{server}` is already configured"));
         }
-        let value = crate::config_model::mcp_http_server_config_with_client_metadata(
+        let value = picogent_config::config_model::mcp_http_server_config_with_client_metadata(
             endpoint,
             client_metadata_url,
         )?;
@@ -739,7 +696,7 @@ impl WorkspaceClient {
     pub async fn set_mcp_enabled(
         &self,
         server: &str,
-        area: crate::config_model::ConfigArea,
+        area: picogent_config::config_model::ConfigArea,
         enabled: bool,
     ) -> Result<serde_json::Value, String> {
         let status = self.mcp_status(None).await?;
@@ -749,7 +706,7 @@ impl WorkspaceClient {
         if !configured.iter().any(|entry| entry["name"].as_str() == Some(server)) {
             return Err(format!("MCP server `{server}` is not present in the active config"));
         }
-        let updates = crate::config_model::mcp_server_enabled_updates(server, enabled)?;
+        let updates = picogent_config::config_model::mcp_server_enabled_updates(server, enabled)?;
         let activation = self.set_config_many(area, updates).await?;
         Ok(serde_json::json!({"server": server, "enabled": enabled, "activation": activation}))
     }
@@ -758,9 +715,9 @@ impl WorkspaceClient {
     pub async fn remove_mcp(
         &self,
         server: &str,
-        area: crate::config_model::ConfigArea,
+        area: picogent_config::config_model::ConfigArea,
     ) -> Result<serde_json::Value, String> {
-        crate::config_model::mcp_server_enabled_updates(server, false)?;
+        picogent_config::config_model::mcp_server_enabled_updates(server, false)?;
         let status = self.mcp_status(None).await?;
         let configured = status["configured_servers"]
             .as_array()
@@ -777,7 +734,7 @@ impl WorkspaceClient {
         server: &str,
         tool: &str,
         destinations: Option<&[neurust::tool::NetworkDestination]>,
-        area: crate::config_model::ConfigArea,
+        area: picogent_config::config_model::ConfigArea,
     ) -> Result<serde_json::Value, String> {
         let config = self.config_walk()?;
         let server_config = config
@@ -801,7 +758,7 @@ impl WorkspaceClient {
             .transpose()
             .map_err(|error| format!("invalid MCP egress config: {error}"))?
             .unwrap_or_default();
-        let (key, value) = crate::config_model::mcp_tool_egress_update(
+        let (key, value) = picogent_config::config_model::mcp_tool_egress_update(
             server_config,
             &current_egress,
             server,
@@ -816,7 +773,7 @@ impl WorkspaceClient {
         &self,
         query: &str,
         limit: usize,
-    ) -> Result<Vec<crate::protocol::SessionSearchHit>, String> {
+    ) -> Result<Vec<picogent_client::protocol::SessionSearchHit>, String> {
         let value = rpc(
             &self.ipc,
             "sessions.search",
@@ -833,7 +790,7 @@ impl WorkspaceClient {
     /// Lists account-specific ChatGPT models available to this user.
     pub async fn chatgpt_models(
         &self,
-    ) -> Result<Vec<picogent_engine::chatgpt_oauth::ChatGptModel>, String> {
+    ) -> Result<Vec<picogent_protocol::chatgpt::ChatGptModel>, String> {
         let value = rpc(
             &self.ipc,
             "workspace.chatgpt_models",
@@ -920,8 +877,8 @@ impl WorkspaceClient {
     /// Lists checkpoints available in this workspace.
     pub async fn checkpoints(
         &self,
-        approvals: &crate::checkpoints::WriteApprovals,
-    ) -> Result<Vec<crate::checkpoints::Checkpoint>, String> {
+        approvals: &picogent_client::protocol::checkpoints::WriteApprovals,
+    ) -> Result<Vec<picogent_client::protocol::checkpoints::Checkpoint>, String> {
         let value = rpc(
             &self.ipc,
             "checkpoint.list",
@@ -939,8 +896,8 @@ impl WorkspaceClient {
     pub async fn create_checkpoint(
         &self,
         name: &str,
-        approvals: &crate::checkpoints::WriteApprovals,
-    ) -> Result<crate::checkpoints::Checkpoint, String> {
+        approvals: &picogent_client::protocol::checkpoints::WriteApprovals,
+    ) -> Result<picogent_client::protocol::checkpoints::Checkpoint, String> {
         let value = rpc(
             &self.ipc,
             "checkpoint.create",
@@ -957,8 +914,8 @@ impl WorkspaceClient {
     /// Applies a checkpoint after the UI has confirmed the operation.
     pub async fn apply_checkpoint(
         &self,
-        checkpoint: &crate::checkpoints::Checkpoint,
-        approvals: &crate::checkpoints::WriteApprovals,
+        checkpoint: &picogent_client::protocol::checkpoints::Checkpoint,
+        approvals: &picogent_client::protocol::checkpoints::WriteApprovals,
     ) -> Result<(), String> {
         rpc(
             &self.ipc,
@@ -973,72 +930,11 @@ impl WorkspaceClient {
         .map(|_| ())
     }
 
-    /// Resolves continuation and assigns durable IDs before any run attempt.
-    /// The resulting request and workspace configuration are reused verbatim
-    /// across retries.
-    pub async fn prepare_run(&self, mut input: HeadlessRunRequest) -> Result<PreparedRun, String> {
-        if !input.text.trim().is_empty() {
-            if input.session.is_none() && input.continue_last {
-                input.session = self.sessions_page(1, 0).await?.into_iter().next().map(|s| s.id);
-                input.continue_last = false;
-            }
-            if input.session.is_none() {
-                input.new_session_id.get_or_insert_with(neurust::id::session);
-            }
-            input.submission_id.get_or_insert_with(neurust::id::inbox);
-        }
-        let session_id = input.session.clone().or_else(|| input.new_session_id.clone());
-        let request = crate::protocol::Request {
-            protocol: crate::protocol::PROTOCOL_VERSION,
-            operation: "session.run".to_owned(),
-            workspace: Some(self.workspace.to_string_lossy().into_owned()),
-            mode: Some(self.mode.as_str().to_owned()),
-            limit: None,
-            session: None,
-            after: None,
-            data: serde_json::to_value(input).map_err(|error| error.to_string())?,
-            client_config: Some(client_config_snapshot(&self.workspace)?),
-            client_configs: Vec::new(),
-        };
-        Ok(PreparedRun { request, session_id })
-    }
-
-    /// Sends a prepared run and streams daemon frames to the frontend.
-    ///
-    /// Only unavailable endpoints and transport errors are retried. The
-    /// prepared submission ID and configuration snapshot stay fixed, allowing
-    /// the daemon's durable inbox to deduplicate a retry after a lost reply.
-    pub async fn run_stream<F>(
-        &self,
-        prepared: &PreparedRun,
-        mut on_response: F,
-    ) -> Result<(), IpcError>
-    where
-        F: FnMut(&crate::protocol::Response) -> bool,
-    {
-        let mut last_error = None;
-        for attempt in 0..3 {
-            match self.ipc.stream_request(&prepared.request, &mut on_response).await {
-                Ok(()) => return Ok(()),
-                Err(error)
-                    if matches!(&error, IpcError::Unavailable(_) | IpcError::Transport(_)) =>
-                {
-                    last_error = Some(error);
-                }
-                Err(error) => return Err(error),
-            }
-            if attempt < 2 {
-                tokio::time::sleep(std::time::Duration::from_millis(100 * (attempt + 1))).await;
-            }
-        }
-        Err(last_error.expect("every failed run attempt records its error"))
-    }
-
     /// Lists sessions belonging to this workspace.
     pub async fn sessions(
         &self,
         limit: usize,
-    ) -> Result<Vec<crate::protocol::SessionSummary>, String> {
+    ) -> Result<Vec<picogent_client::protocol::SessionSummary>, String> {
         self.sessions_page(limit, 0).await
     }
 
@@ -1047,7 +943,7 @@ impl WorkspaceClient {
         &self,
         limit: usize,
         offset: usize,
-    ) -> Result<Vec<crate::protocol::SessionSummary>, String> {
+    ) -> Result<Vec<picogent_client::protocol::SessionSummary>, String> {
         let value = rpc(
             &self.ipc,
             "sessions.list",
@@ -1064,7 +960,7 @@ impl WorkspaceClient {
     /// Creates a daemon-owned session in this workspace.
     pub async fn create_session(
         &self,
-        options: crate::protocol::CreateSessionRequest,
+        options: picogent_client::protocol::CreateSessionRequest,
     ) -> Result<SessionClient, String> {
         let value = rpc(
             &self.ipc,
@@ -1076,7 +972,7 @@ impl WorkspaceClient {
             serde_json::to_value(options).map_err(|error| error.to_string())?,
         )
         .await?;
-        let session: crate::protocol::SessionSummary = serde_json::from_value(value)
+        let session: picogent_client::protocol::SessionSummary = serde_json::from_value(value)
             .map_err(|error| format!("invalid created session: {error}"))?;
         Ok(self.attach_session(session.id))
     }
@@ -1139,6 +1035,14 @@ pub struct SessionClient {
 }
 
 impl SessionClient {
+    fn rpc_session(&self) -> picogent_client::SessionRpcClient {
+        WorkspaceRpcClient::new(
+            self.workspace.to_string_lossy().into_owned(),
+            Arc::clone(&self.ipc),
+        )
+        .attach_session(self.mode.as_str(), self.session_id.clone())
+    }
+
     /// Returns the daemon session identifier.
     pub fn id(&self) -> &str {
         &self.session_id
@@ -1209,9 +1113,9 @@ impl SessionClient {
 
     /// Submits a prompt to this session.
     ///
-    /// Set [`crate::PromptInput::id`] to a stable caller-generated
+    /// Set [`PromptInput::id`] to a stable caller-generated
     /// value when a lost connection may lead to retrying the same submission.
-    pub async fn prompt(&self, input: crate::PromptInput, queue: bool) -> Result<(), String> {
+    pub async fn prompt(&self, input: PromptInput, queue: bool) -> Result<(), String> {
         let input = serde_json::to_value(input).map_err(|error| error.to_string())?;
         rpc(
             &self.ipc,
@@ -1220,7 +1124,7 @@ impl SessionClient {
             Some(self.mode.as_str()),
             Some(&self.session_id),
             None,
-            serde_json::to_value(crate::protocol::SessionPromptRequest { input, queue })
+            serde_json::to_value(picogent_client::protocol::SessionPromptRequest { input, queue })
                 .map_err(|error| error.to_string())?,
         )
         .await
@@ -1295,53 +1199,12 @@ impl SessionClient {
 
     /// Reads durable session events after `after` for replay or recovery.
     pub async fn replay(&self, after: i64) -> Result<serde_json::Value, String> {
-        let request = crate::protocol::Request {
-            protocol: crate::protocol::PROTOCOL_VERSION,
-            operation: "session.replay".to_owned(),
-            workspace: Some(self.workspace.to_string_lossy().into_owned()),
-            mode: Some(self.mode.as_str().to_owned()),
-            limit: None,
-            session: Some(self.session_id.clone()),
-            after: Some(after),
-            data: serde_json::Value::Null,
-            client_config: None,
-            client_configs: Vec::new(),
-        };
-        let response = self.ipc.request(&request).await.map_err(|error| error.to_string())?;
-        if response.protocol != crate::protocol::PROTOCOL_VERSION {
-            return Err(format!(
-                "daemon protocol mismatch (server protocol {})",
-                response.protocol
-            ));
-        }
-        match response.status.as_str() {
-            "ok" => Ok(response.data),
-            "incompatible" | "error" => Err(response
-                .data
-                .get("error")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or("daemon rejected session replay")
-                .to_owned()),
-            status => Err(format!("unexpected session replay status `{status}`")),
-        }
+        self.rpc_session().replay(after).await.map_err(|error| error.to_string())
     }
 
     /// Reads the latest durable event cursor for this session.
     pub async fn cursor(&self) -> Result<i64, String> {
-        let value = rpc(
-            &self.ipc,
-            "session.cursor",
-            Some(&self.workspace),
-            Some(self.mode.as_str()),
-            Some(&self.session_id),
-            None,
-            serde_json::Value::Null,
-        )
-        .await?;
-        value
-            .get("cursor")
-            .and_then(serde_json::Value::as_i64)
-            .ok_or_else(|| "daemon returned an invalid session cursor".to_owned())
+        self.rpc_session().cursor().await.map_err(|error| error.to_string())
     }
 
     /// Reads pending permission and question prompts for this session.
@@ -1391,7 +1254,9 @@ impl SessionClient {
     }
 
     /// Lists durable child delegation records for this session.
-    pub async fn delegations(&self) -> Result<Vec<crate::protocol::DelegationSummary>, String> {
+    pub async fn delegations(
+        &self,
+    ) -> Result<Vec<picogent_client::protocol::DelegationSummary>, String> {
         let value = rpc(
             &self.ipc,
             "session.delegations",
@@ -1427,7 +1292,7 @@ impl SessionClient {
         job_id: &str,
         cursor: u64,
         limit: usize,
-    ) -> Result<crate::protocol::ShellChunk, String> {
+    ) -> Result<picogent_client::protocol::ShellChunk, String> {
         let value = rpc(
             &self.ipc,
             "session.shell_output",
@@ -1459,26 +1324,11 @@ impl SessionClient {
             .ok_or_else(|| "daemon returned an invalid shell job result".to_owned())
     }
 
-    /// Exports the complete transcript in `markdown` or `json` format.
-    pub async fn export(&self, format: &str) -> Result<String, String> {
-        let value = rpc(
-            &self.ipc,
-            "session.export",
-            Some(&self.workspace),
-            Some(self.mode.as_str()),
-            Some(&self.session_id),
-            None,
-            serde_json::json!({"format": format}),
-        )
-        .await?;
-        value
-            .as_str()
-            .map(str::to_owned)
-            .ok_or_else(|| "daemon returned an invalid session export".to_owned())
-    }
-
     /// Runs an interactive check command through the session shell policy.
-    pub async fn check(&self, command: &str) -> Result<crate::protocol::CheckOutput, String> {
+    pub async fn check(
+        &self,
+        command: &str,
+    ) -> Result<picogent_client::protocol::CheckOutput, String> {
         let value = rpc(
             &self.ipc,
             "session.check",
@@ -1531,41 +1381,11 @@ impl SessionClient {
         serde_json::from_value(value).map_err(|error| format!("invalid command expansion: {error}"))
     }
 
-    /// Builds a local HTML or JSON sharing artifact from this session.
-    ///
-    /// Redaction is best effort; callers should show the returned warning and
-    /// ask people to inspect an artifact before sending it to others.
-    pub async fn share(&self, format: ShareFormat, redact: bool) -> Result<String, String> {
-        let value = rpc(
-            &self.ipc,
-            "session.share",
-            Some(&self.workspace),
-            Some(self.mode.as_str()),
-            Some(&self.session_id),
-            None,
-            serde_json::json!({"format": format.as_str(), "redact": redact}),
-        )
-        .await?;
-        value
-            .as_str()
-            .map(str::to_owned)
-            .ok_or_else(|| "daemon returned an invalid session share artifact".to_owned())
-    }
-
-    /// Renames this session and returns the legacy engine-backed session record.
-    ///
-    /// New clients that do not need Neurust's storage model should use
-    /// [`Self::rename_summary`].
-    pub async fn rename(&self, title: &str) -> Result<neurust_store::Session, String> {
-        let value = self.mutate("rename", serde_json::json!({"title": title})).await?;
-        serde_json::from_value(value).map_err(|error| format!("invalid renamed session: {error}"))
-    }
-
-    /// Renames this session and returns the engine-independent protocol summary.
-    pub async fn rename_summary(
+    /// Renames this session and returns its protocol summary.
+    pub async fn rename(
         &self,
         title: &str,
-    ) -> Result<crate::protocol::SessionSummary, String> {
+    ) -> Result<picogent_client::protocol::SessionSummary, String> {
         let value = self.mutate("rename", serde_json::json!({"title": title})).await?;
         serde_json::from_value(value).map_err(|error| format!("invalid renamed session: {error}"))
     }
@@ -1582,7 +1402,7 @@ impl SessionClient {
     /// Forks this session, optionally through a specific transcript message.
     pub async fn fork(&self, at: Option<&str>) -> Result<SessionClient, String> {
         let value = self.mutate("fork", serde_json::json!({"at": at})).await?;
-        let fork: crate::protocol::SessionSummary = serde_json::from_value(value)
+        let fork: picogent_client::protocol::SessionSummary = serde_json::from_value(value)
             .map_err(|error| format!("invalid forked session: {error}"))?;
         Ok(SessionClient {
             workspace: self.workspace.clone(),
@@ -1603,7 +1423,9 @@ impl SessionClient {
     }
 
     /// Reads the durable coding plan attached to this session.
-    pub async fn plan(&self) -> Result<Option<crate::coding_plan::Plan>, String> {
+    pub async fn plan(
+        &self,
+    ) -> Result<Option<picogent_client::protocol::coding_plan::Plan>, String> {
         let value = rpc(
             &self.ipc,
             "session.plan.get",
@@ -1617,14 +1439,17 @@ impl SessionClient {
         if value.is_null() {
             return Ok(None);
         }
-        let plan: crate::coding_plan::Plan = serde_json::from_value(value)
+        let plan: picogent_client::protocol::coding_plan::Plan = serde_json::from_value(value)
             .map_err(|error| format!("invalid session plan: {error}"))?;
         plan.validate()?;
         Ok(Some(plan))
     }
 
     /// Saves or replaces this session's durable coding plan.
-    pub async fn set_plan(&self, plan: &crate::coding_plan::Plan) -> Result<(), String> {
+    pub async fn set_plan(
+        &self,
+        plan: &picogent_client::protocol::coding_plan::Plan,
+    ) -> Result<(), String> {
         plan.validate()?;
         rpc(
             &self.ipc,
@@ -1694,8 +1519,8 @@ impl SessionClient {
         &self,
     ) -> Result<
         std::collections::BTreeMap<
-            crate::security_policy::SandboxCapability,
-            crate::security_policy::SandboxSelection,
+            picogent_config::security_policy::SandboxCapability,
+            picogent_config::security_policy::SandboxSelection,
         >,
         String,
     > {
@@ -1716,8 +1541,8 @@ impl SessionClient {
     pub async fn set_sandbox_modes(
         &self,
         modes: std::collections::BTreeMap<
-            crate::security_policy::SandboxCapability,
-            crate::security_policy::SandboxSelection,
+            picogent_config::security_policy::SandboxCapability,
+            picogent_config::security_policy::SandboxSelection,
         >,
     ) -> Result<(), String> {
         rpc(
@@ -1767,7 +1592,7 @@ impl SessionClient {
     }
 
     /// Reads this session's durable coding task list.
-    pub async fn tasks(&self) -> Result<crate::coding_tasks::TaskList, String> {
+    pub async fn tasks(&self) -> Result<picogent_client::protocol::coding_tasks::TaskList, String> {
         let value = rpc(
             &self.ipc,
             "session.tasks.get",
@@ -1782,7 +1607,10 @@ impl SessionClient {
     }
 
     /// Replaces this session's durable coding task list.
-    pub async fn set_tasks(&self, tasks: &crate::coding_tasks::TaskList) -> Result<(), String> {
+    pub async fn set_tasks(
+        &self,
+        tasks: &picogent_client::protocol::coding_tasks::TaskList,
+    ) -> Result<(), String> {
         rpc(
             &self.ipc,
             "session.tasks.set",
@@ -1820,37 +1648,9 @@ impl SessionClient {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        ClientMode, PreparedRun, ShareFormat, WorkspaceClient, session_mutation_data,
-        validate_resume_transcript,
-    };
+    use super::{ClientMode, WorkspaceClient, session_mutation_data, validate_resume_transcript};
     use serde_json::json;
     use std::path::Path;
-
-    #[test]
-    fn prepared_run_exposes_stable_retry_identities() {
-        let prepared = PreparedRun {
-            request: crate::protocol::Request {
-                protocol: crate::protocol::PROTOCOL_VERSION,
-                operation: "session.run".into(),
-                workspace: Some("project".into()),
-                mode: Some("deny".into()),
-                limit: None,
-                session: None,
-                after: None,
-                data: json!({
-                    "session": "ses_existing",
-                    "submission_id": "sub_stable"
-                }),
-                client_config: None,
-                client_configs: Vec::new(),
-            },
-            session_id: Some("ses_existing".into()),
-        };
-
-        assert_eq!(prepared.session_id(), Some("ses_existing"));
-        assert_eq!(prepared.submission_id(), Some("sub_stable"));
-    }
 
     #[test]
     fn workspace_client_keeps_workspace_and_mode() {
@@ -1863,10 +1663,10 @@ mod tests {
 
     #[test]
     fn host_supplied_ipc_is_shared_by_workspace_and_session_handles() {
-        let ipc = std::sync::Arc::new(crate::ipc::IpcClient::new(
+        let ipc = std::sync::Arc::new(picogent_client::IpcClient::new(
             "host-selected.sock",
             None,
-            crate::protocol::DaemonEndpointPolicy::PerUser,
+            picogent_client::protocol::DaemonEndpointPolicy::PerUser,
         ));
         let client = WorkspaceClient::with_ipc("project", std::sync::Arc::clone(&ipc));
         let session = client.attach_session("session-1");
@@ -1895,13 +1695,6 @@ mod tests {
     }
 
     #[test]
-    fn share_format_defaults_to_static_html() {
-        assert_eq!(ShareFormat::default(), ShareFormat::Html);
-        assert_eq!(ShareFormat::Html.as_str(), "html");
-        assert_eq!(ShareFormat::Json.as_str(), "json");
-    }
-
-    #[test]
     fn resume_rejects_missing_or_mismatched_session_identity() {
         assert!(validate_resume_transcript(&json!({"session": {"id": "ses_1"}}), "ses_1").is_ok());
         assert!(
@@ -1919,7 +1712,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn daemon_classification_uses_the_automatically_selected_system_endpoint() {
-        use crate::protocol::{PROTOCOL_VERSION, Response};
+        use picogent_client::protocol::{PROTOCOL_VERSION, Response};
         use std::time::{SystemTime, UNIX_EPOCH};
         use tokio::net::UnixListener;
 
@@ -1932,9 +1725,9 @@ mod tests {
         let system_listener = UnixListener::bind(&system_endpoint).unwrap();
         let system_server = tokio::spawn(async move {
             let (mut stream, _) = system_listener.accept().await.unwrap();
-            let request = crate::protocol::read_request(&mut stream).await.unwrap();
+            let request = picogent_client::protocol::read_request(&mut stream).await.unwrap();
             assert_eq!(request.operation, "health");
-            crate::protocol::write_response(
+            picogent_client::protocol::write_response(
                 &mut stream,
                 &Response {
                     protocol: PROTOCOL_VERSION,
@@ -1957,10 +1750,10 @@ mod tests {
         let client = WorkspaceClient {
             workspace: directory.clone(),
             mode: ClientMode::Interactive,
-            ipc: std::sync::Arc::new(crate::ipc::IpcClient::new(
+            ipc: std::sync::Arc::new(picogent_client::IpcClient::new(
                 user_endpoint,
                 Some(system_endpoint),
-                crate::protocol::DaemonEndpointPolicy::Automatic,
+                picogent_client::protocol::DaemonEndpointPolicy::Automatic,
             )),
         };
 

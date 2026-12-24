@@ -1,11 +1,7 @@
 //! User-facing Picogent facade and command dispatcher.
 
-pub use picogent_engine::*;
-pub mod runtime {
-    pub use picogent_engine::runtime::*;
-    pub use picogent_tui::runtime::UiRuntime;
-}
-pub use picogent_tui::tui;
+use picogent_config::{config_model, credential_store, extensions, identity, paths};
+use picogent_engine::*;
 
 #[cfg(any(target_os = "linux", windows))]
 pub mod browser_worker;
@@ -14,7 +10,10 @@ mod run_client;
 mod voice_models;
 
 use clap::CommandFactory;
-use picogent_engine::cli::Cli;
+pub mod cli;
+pub mod commands;
+
+use crate::cli::Cli;
 use picogent_engine::runtime::FrontEnd;
 
 fn print_revert_report(report: &neurust::session::RevertReport) {
@@ -63,7 +62,7 @@ fn print_revert_report(report: &neurust::session::RevertReport) {
 ///
 /// // No arguments opens the terminal interface.
 /// let args = Cli::parse_from(["picogent"]);
-/// assert!(matches!(args.front_end(), picogent::runtime::FrontEnd::Terminal));
+/// assert!(matches!(args.front_end(), picogent_engine::runtime::FrontEnd::Terminal));
 /// # Ok(())
 /// # }
 /// ```
@@ -133,8 +132,8 @@ pub fn dispatch(args: Cli) -> Result<(), String> {
             let policy = tokio.block_on(daemon_control::ensure_running_endpoint_policy())?;
             let snapshots: picogent_acp::ConfigSnapshotProvider =
                 std::sync::Arc::new(|workspace| {
-                    let identity = picogent_engine::identity::identity();
-                    let snapshot = picogent_engine::config_model::ConfigWalk::client_snapshot(
+                    let identity = picogent_config::identity::identity();
+                    let snapshot = picogent_config::config_model::ConfigWalk::client_snapshot(
                         &identity, workspace,
                     )?;
                     serde_json::to_value(snapshot).map(Some).map_err(|error| error.to_string())
@@ -796,13 +795,43 @@ pub fn dispatch(args: Cli) -> Result<(), String> {
         let session = tokio.block_on(client.read())?;
         return commands::sessions::show_data(&session, *format);
     }
+    if let Some(cli::Commands::Export { id, format, output }) = &args.command {
+        let client = workspace_client(&cwd, endpoint_policy).attach_session(id.clone());
+        let transcript = tokio.block_on(client.read())?;
+        let format = match format {
+            cli::ExportFormat::Json => picogent_app_client::session_artifacts::ExportFormat::Json,
+            cli::ExportFormat::Markdown => {
+                picogent_app_client::session_artifacts::ExportFormat::Markdown
+            }
+        };
+        let content = picogent_app_client::session_artifacts::render_export(&transcript, format)?;
+        if let Some(path) = output {
+            let path = if path.is_absolute() { path.clone() } else { cwd.join(path) };
+            std::fs::write(&path, content).map_err(|error| {
+                format!("could not write session export to {}: {error}", path.display())
+            })?;
+            println!("session export written to {}", path.display());
+        } else {
+            print!("{content}");
+        }
+        return Ok(());
+    }
     if let Some(cli::Commands::Share { id, format, output, no_redact }) = &args.command {
         let (format_name, client_format) = match format {
-            cli::ShareFormat::Html => ("html", picogent_client::ShareFormat::Html),
-            cli::ShareFormat::Json => ("json", picogent_client::ShareFormat::Json),
+            cli::ShareFormat::Html => {
+                ("html", picogent_app_client::session_artifacts::ShareFormat::Html)
+            }
+            cli::ShareFormat::Json => {
+                ("json", picogent_app_client::session_artifacts::ShareFormat::Json)
+            }
         };
         let client = workspace_client(&cwd, endpoint_policy).attach_session(id.clone());
-        let content = tokio.block_on(client.share(client_format, !no_redact))?;
+        let transcript = tokio.block_on(client.read())?;
+        let content = picogent_app_client::session_artifacts::render_share(
+            &transcript,
+            client_format,
+            !no_redact,
+        )?;
         let output =
             output.clone().unwrap_or_else(|| cwd.join(format!("session-{id}-share.{format_name}")));
         let output = if output.is_absolute() { output } else { cwd.join(output) };
@@ -1097,12 +1126,12 @@ pub fn dispatch(args: Cli) -> Result<(), String> {
                 .block_on(daemon_control::ensure_running_endpoint_policy())
                 .map_err(|error| format!("cannot start or select the Picogent daemon: {error}"))?;
             let runtime = tokio
-                .block_on(runtime::UiRuntime::with_ipc(
+                .block_on(picogent_tui::runtime::UiRuntime::with_ipc(
                     cwd,
                     std::sync::Arc::new(daemon_ipc(endpoint_policy)),
                 ))
                 .map_err(|err| err.to_string())?;
-            tui::run(&runtime, tokio.handle()).map_err(|err| err.to_string())
+            picogent_tui::tui::run(&runtime, tokio.handle()).map_err(|err| err.to_string())
         }
         FrontEnd::Headless(_) => Err("headless command was not routed through the daemon".into()),
     }
@@ -1110,7 +1139,7 @@ pub fn dispatch(args: Cli) -> Result<(), String> {
 
 async fn doctor_report(
     workspace: &std::path::Path,
-    client: &picogent_client::WorkspaceClient,
+    client: &picogent_app_client::WorkspaceClient,
 ) -> serde_json::Value {
     let mut checks = Vec::new();
     let canonical_workspace = match std::fs::canonicalize(workspace) {
@@ -1199,7 +1228,7 @@ async fn doctor_report(
 
 fn run_model_discovery(
     tokio: &tokio::runtime::Runtime,
-    client: &picogent_client::WorkspaceClient,
+    client: &picogent_app_client::WorkspaceClient,
     query: &str,
     refresh: bool,
     source: cli::ModelSource,
@@ -1217,7 +1246,7 @@ fn run_model_discovery(
                 serde_json::from_value::<neurust::catalog::Catalog>(response["catalog"].clone())
                     .map_err(|error| format!("daemon returned an invalid model catalog: {error}"))?
             } else {
-                let cache_dir = picogent_engine::identity::identity().paths().cache_dir.clone();
+                let cache_dir = picogent_config::identity::identity().paths().cache_dir.clone();
                 neurust::catalog::Catalog::load_cached(&cache_dir, 86_400)
             };
             let records = catalog
@@ -1371,8 +1400,8 @@ fn scheduler_client(policy: picogent_client::DaemonEndpointPolicy) -> picogent_c
 fn daemon_ipc(policy: picogent_client::DaemonEndpointPolicy) -> picogent_client::IpcClient {
     #[cfg(unix)]
     let ipc = picogent_client::IpcClient::new(
-        picogent_engine::paths::state_dir().join("runtime").join("daemon.sock"),
-        Some(picogent_engine::paths::system_socket_path()),
+        picogent_config::paths::state_dir().join("runtime").join("daemon.sock"),
+        Some(picogent_config::paths::system_socket_path()),
         policy,
     );
     #[cfg(windows)]
@@ -1380,7 +1409,7 @@ fn daemon_ipc(policy: picogent_client::DaemonEndpointPolicy) -> picogent_client:
         use std::hash::{Hash, Hasher};
 
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        picogent_engine::paths::state_dir().hash(&mut hasher);
+        picogent_config::paths::state_dir().hash(&mut hasher);
         let pipe = format!(r"\\.\pipe\picogent-{:016x}", hasher.finish());
         picogent_client::IpcClient::new(pipe, None, policy)
     };
@@ -1421,15 +1450,18 @@ fn daemon_endpoint_policy(value: &str) -> Result<picogent_client::DaemonEndpoint
 fn workspace_client(
     workspace: impl Into<std::path::PathBuf>,
     policy: picogent_client::DaemonEndpointPolicy,
-) -> picogent_client::WorkspaceClient {
-    picogent_client::WorkspaceClient::with_ipc(workspace, std::sync::Arc::new(daemon_ipc(policy)))
+) -> picogent_app_client::WorkspaceClient {
+    picogent_app_client::WorkspaceClient::with_ipc(
+        workspace,
+        std::sync::Arc::new(daemon_ipc(policy)),
+    )
 }
 
 fn read_task_source() -> Result<String, String> {
     use std::io::Read;
 
     const MAX_TASK_SOURCE_BYTES: u64 = 1024 * 1024;
-    let path = picogent_engine::identity::identity().paths().config_dir.join("tasks.toml");
+    let path = picogent_config::identity::identity().paths().config_dir.join("tasks.toml");
     let entry = match std::fs::symlink_metadata(&path) {
         Ok(entry) => entry,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(String::new()),
@@ -1720,7 +1752,7 @@ fn run_provider_command(
             disabled,
         } => {
             validate_provider_id(id)?;
-            let base_url = picogent_engine::config_model::mcp_http_server_config(base_url)?
+            let base_url = picogent_config::config_model::mcp_http_server_config(base_url)?
                 .get("server_url")
                 .and_then(serde_json::Value::as_str)
                 .ok_or_else(|| "provider URL validation returned no normalized URL".to_string())?

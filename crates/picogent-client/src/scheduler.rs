@@ -61,12 +61,6 @@ impl UserClient {
             })
             .await
             .map_err(|error| error.to_string())?;
-        if response.protocol != protocol::PROTOCOL_VERSION {
-            return Err(format!(
-                "daemon protocol mismatch (server protocol {})",
-                response.protocol
-            ));
-        }
         if response.status != "ok" {
             return Err(response
                 .data
@@ -210,6 +204,21 @@ mod tests {
         assert_eq!(reload.generation, 5);
         assert_eq!(reload.enabled_tasks, 2);
         assert_eq!(reload.hardlink_override_tasks, ["nightly"]);
+    }
+
+    #[tokio::test]
+    async fn oversized_task_source_is_rejected_before_connecting() {
+        let endpoint = std::env::temp_dir().join("picogent-scheduler-client-not-created.sock");
+        let client = UserClient::new(IpcClient::new(
+            endpoint,
+            None,
+            protocol::DaemonEndpointPolicy::PerUser,
+        ));
+
+        let error =
+            client.reload_schedules(&" ".repeat(MAX_TASK_SOURCE_BYTES + 1)).await.unwrap_err();
+
+        assert!(error.contains("1 MiB limit"));
     }
 
     #[cfg(unix)]

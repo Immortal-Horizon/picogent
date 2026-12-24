@@ -7,7 +7,7 @@
 
 use neurust::tool::Tool;
 use neurust_store::Store;
-use picogent::runtime::{FrontEnd, Runtime};
+use picogent_engine::runtime::{FrontEnd, Runtime};
 use std::sync::Arc;
 
 /// A runtime over a temporary workspace, with exactly this configuration.

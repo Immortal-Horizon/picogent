@@ -21,7 +21,7 @@ fn job() -> Job {
 /// about line buffering — `ingest` holds the last partial line until a break
 /// or a `flush`.
 fn rendered(text: &str) -> Vec<String> {
-    let mut view = picogent::tui::jobs::OutputView::open(&job());
+    let mut view = picogent_tui::tui::jobs::OutputView::open(&job());
     view.ingest(text, 0);
     view.flush();
     view.lines().to_vec()

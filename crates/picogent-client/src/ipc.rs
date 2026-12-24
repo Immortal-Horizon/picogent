@@ -99,10 +99,6 @@ impl IpcClient {
         }
     }
 
-    pub fn policy(&self) -> DaemonEndpointPolicy {
-        self.policy
-    }
-
     /// Reads health information from the daemon selected for this client.
     pub async fn health(&self) -> Result<Response, String> {
         let response = self
@@ -120,12 +116,6 @@ impl IpcClient {
             })
             .await
             .map_err(|error| error.to_string())?;
-        if response.protocol != protocol::PROTOCOL_VERSION {
-            return Err(format!(
-                "daemon protocol mismatch (server protocol {})",
-                response.protocol
-            ));
-        }
         if response.status != "ok" {
             return Err(format!("daemon health check failed: {}", response.status));
         }
@@ -149,39 +139,10 @@ impl IpcClient {
             })
             .await
             .map_err(|error| error.to_string())?;
-        if response.protocol != protocol::PROTOCOL_VERSION {
-            return Err(format!(
-                "daemon protocol mismatch (server protocol {})",
-                response.protocol
-            ));
-        }
         if response.status != "stopping" {
             return Err(format!("daemon refused shutdown (status {})", response.status));
         }
         Ok(response)
-    }
-
-    #[must_use]
-    /// Applies endpoint policy before discovery. Once this client has selected
-    /// a daemon, the returned client remains pinned to that endpoint so a
-    /// derived handle cannot silently switch storage. Create a new `IpcClient`
-    /// to begin a new logical client session with another policy.
-    pub fn with_policy(&self, policy: DaemonEndpointPolicy) -> Self {
-        if let Some(selected) = self.selected.get().copied() {
-            let selected_policy = match selected {
-                EndpointKind::PerUser => DaemonEndpointPolicy::PerUser,
-                EndpointKind::System => DaemonEndpointPolicy::System,
-            };
-            let client = Self::new(
-                self.user_endpoint.clone(),
-                self.system_endpoint.clone(),
-                selected_policy,
-            );
-            let _ = client.selected.set(selected);
-            client
-        } else {
-            Self::new(self.user_endpoint.clone(), self.system_endpoint.clone(), policy)
-        }
     }
 
     /// Sends one request while preserving endpoint and protocol failure kinds.
@@ -245,44 +206,65 @@ impl IpcClient {
             client_configs: Vec::new(),
         };
         let mut cursor = after;
-        let mut stream_error = None;
-        self.stream_request(&request, |response| match response.status.as_str() {
-            "error" => {
-                stream_error = Some(
-                    response
-                        .data
-                        .get("error")
-                        .and_then(serde_json::Value::as_str)
-                        .unwrap_or("daemon rejected session.follow")
-                        .to_owned(),
-                );
-                false
+        let mut attached_seen = false;
+        let mut retry_delay = std::time::Duration::from_millis(100);
+        loop {
+            let mut request = request.clone();
+            request.after = Some(cursor);
+            let mut stream_error = None;
+            let result = self
+                .stream_request(&request, |response| match response.status.as_str() {
+                    "error" => {
+                        stream_error = Some(
+                            response
+                                .data
+                                .get("error")
+                                .and_then(serde_json::Value::as_str)
+                                .unwrap_or("daemon rejected session.follow")
+                                .to_owned(),
+                        );
+                        false
+                    }
+                    "attached" => {
+                        if attached_seen {
+                            true
+                        } else {
+                            attached_seen = true;
+                            on_update(&response.status, &response.data)
+                        }
+                    }
+                    "replay_event" | "live_event" => {
+                        if let Some(sequence) =
+                            response.data.get("seq").and_then(serde_json::Value::as_i64)
+                        {
+                            cursor = cursor.max(sequence);
+                        }
+                        on_update(&response.status, &response.data)
+                    }
+                    "gap" => {
+                        let _ = on_update(&response.status, &response.data);
+                        stream_error =
+                            Some(format!("session event stream has a gap after sequence {cursor}"));
+                        false
+                    }
+                    status => {
+                        stream_error = Some(format!("unexpected daemon follow status: {status}"));
+                        false
+                    }
+                })
+                .await;
+            if let Some(error) = stream_error {
+                return Err(error);
             }
-            "attached" => on_update(&response.status, &response.data),
-            "replay_event" | "live_event" => {
-                if let Some(sequence) = response.data.get("seq").and_then(serde_json::Value::as_i64)
-                {
-                    cursor = cursor.max(sequence);
+            match result {
+                Ok(()) => return Ok(cursor),
+                Err(IpcError::Unavailable(_) | IpcError::Transport(_)) => {
+                    tokio::time::sleep(retry_delay).await;
+                    retry_delay = (retry_delay * 2).min(std::time::Duration::from_secs(2));
                 }
-                on_update(&response.status, &response.data)
+                Err(error) => return Err(error.to_string()),
             }
-            "gap" => {
-                let _ = on_update(&response.status, &response.data);
-                stream_error =
-                    Some(format!("session event stream has a gap after sequence {cursor}"));
-                false
-            }
-            status => {
-                stream_error = Some(format!("unexpected daemon follow status: {status}"));
-                false
-            }
-        })
-        .await
-        .map_err(|error| error.to_string())?;
-        if let Some(error) = stream_error {
-            return Err(error);
         }
-        Ok(cursor)
     }
 
     async fn connect_classified(&self) -> Result<BoxedIpcStream, EndpointConnectError> {
@@ -461,21 +443,6 @@ mod stream_tests {
         }
     }
 
-    #[test]
-    fn derived_client_preserves_an_already_selected_endpoint() {
-        let client = IpcClient::new(
-            "/tmp/picogent-user.sock",
-            Some("/tmp/picogent-system.sock".into()),
-            DaemonEndpointPolicy::Automatic,
-        );
-        client.selected.set(EndpointKind::System).expect("select system endpoint");
-
-        let derived = client.with_policy(DaemonEndpointPolicy::PerUser);
-
-        assert_eq!(derived.policy(), DaemonEndpointPolicy::System);
-        assert_eq!(derived.selected.get(), Some(&EndpointKind::System));
-    }
-
     #[tokio::test]
     async fn stream_request_reads_responses_until_the_client_stops() {
         let (client, mut server) = tokio::io::duplex(4096);
@@ -631,10 +598,9 @@ mod tests {
         let response = client.request(&request()).await.unwrap();
         assert_eq!(response.status, "system");
         let mut statuses = Vec::new();
-        let derived = client.with_policy(DaemonEndpointPolicy::PerUser);
         tokio::time::timeout(
             std::time::Duration::from_secs(1),
-            derived.stream_request(
+            client.stream_request(
                 &Request { operation: "session.follow".into(), ..request() },
                 |response| {
                     statuses.push(response.status.clone());
@@ -653,6 +619,164 @@ mod tests {
                 .is_err()
         );
         std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[tokio::test]
+    async fn follow_returns_the_last_durable_replay_or_live_cursor() {
+        let unique = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let endpoint = std::env::temp_dir().join(format!("picogent-follow-{unique}.sock"));
+        let listener = UnixListener::bind(&endpoint).unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let request = protocol::read_request(&mut stream).await.unwrap();
+            assert_eq!(request.operation, "session.follow");
+            assert_eq!(request.after, Some(5));
+
+            for (status, data) in [
+                ("attached", serde_json::json!({"cursor": 5})),
+                ("replay_event", serde_json::json!({"seq": 7, "type": "first"})),
+                ("live_event", serde_json::json!({"seq": 8, "type": "second"})),
+            ] {
+                protocol::write_response(
+                    &mut stream,
+                    &Response {
+                        protocol: protocol::PROTOCOL_VERSION,
+                        status: status.into(),
+                        version: "test".into(),
+                        pid: 1,
+                        data,
+                    },
+                )
+                .await
+                .unwrap();
+            }
+        });
+
+        let client = IpcClient::new(endpoint.clone(), None, DaemonEndpointPolicy::PerUser);
+        let mut seen = Vec::new();
+        let cursor = client
+            .follow("/workspace", "terminal", "ses_test", 5, |status, data| {
+                seen.push((status.to_owned(), data.clone()));
+                status != "live_event"
+            })
+            .await
+            .unwrap();
+        server.await.unwrap();
+        std::fs::remove_file(endpoint).unwrap();
+
+        assert_eq!(cursor, 8);
+        assert_eq!(seen.len(), 3);
+        assert_eq!(seen[1].1["seq"], 7);
+        assert_eq!(seen[2].1["seq"], 8);
+    }
+
+    #[tokio::test]
+    async fn follow_reconnects_from_its_last_durable_cursor_after_transport_loss() {
+        let unique = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let endpoint =
+            std::env::temp_dir().join(format!("picogent-follow-reconnect-{unique}.sock"));
+        let listener = UnixListener::bind(&endpoint).unwrap();
+        let server = tokio::spawn(async move {
+            let (mut first, _) = listener.accept().await.unwrap();
+            let first_request = protocol::read_request(&mut first).await.unwrap();
+            assert_eq!(first_request.after, Some(5));
+            for (status, data) in [
+                ("attached", serde_json::json!({"cursor": 5})),
+                ("replay_event", serde_json::json!({"seq": 6, "type": "replayed"})),
+            ] {
+                protocol::write_response(
+                    &mut first,
+                    &Response {
+                        protocol: protocol::PROTOCOL_VERSION,
+                        status: status.into(),
+                        version: "test".into(),
+                        pid: 1,
+                        data,
+                    },
+                )
+                .await
+                .unwrap();
+            }
+            drop(first);
+
+            let (mut second, _) = listener.accept().await.unwrap();
+            let second_request = protocol::read_request(&mut second).await.unwrap();
+            assert_eq!(second_request.after, Some(6));
+            for (status, data) in [
+                ("attached", serde_json::json!({"cursor": 6})),
+                ("live_event", serde_json::json!({"seq": 7, "type": "finished"})),
+            ] {
+                protocol::write_response(
+                    &mut second,
+                    &Response {
+                        protocol: protocol::PROTOCOL_VERSION,
+                        status: status.into(),
+                        version: "test".into(),
+                        pid: 1,
+                        data,
+                    },
+                )
+                .await
+                .unwrap();
+            }
+        });
+
+        let client = IpcClient::new(endpoint.clone(), None, DaemonEndpointPolicy::PerUser);
+        let mut seen = Vec::new();
+        let cursor = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            client.follow("/workspace", "terminal", "ses_test", 5, |status, data| {
+                seen.push((status.to_owned(), data.clone()));
+                status != "live_event"
+            }),
+        )
+        .await
+        .expect("follow reconnects within the test deadline")
+        .unwrap();
+        server.await.unwrap();
+        std::fs::remove_file(endpoint).unwrap();
+
+        assert_eq!(cursor, 7);
+        assert_eq!(seen.len(), 3, "reconnect must not repeat attachment notifications");
+        assert_eq!(seen[0].0, "attached");
+        assert_eq!(seen[1].1["seq"], 6);
+        assert_eq!(seen[2].1["seq"], 7);
+    }
+
+    #[tokio::test]
+    async fn follow_does_not_retry_a_daemon_rejection() {
+        let unique = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let endpoint = std::env::temp_dir().join(format!("picogent-follow-rejected-{unique}.sock"));
+        let listener = UnixListener::bind(&endpoint).unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let request = protocol::read_request(&mut stream).await.unwrap();
+            assert_eq!(request.operation, "session.follow");
+            protocol::write_response(
+                &mut stream,
+                &Response {
+                    protocol: protocol::PROTOCOL_VERSION,
+                    status: "error".into(),
+                    version: "test".into(),
+                    pid: 1,
+                    data: serde_json::json!({"error": "session not found"}),
+                },
+            )
+            .await
+            .unwrap();
+        });
+
+        let client = IpcClient::new(endpoint.clone(), None, DaemonEndpointPolicy::PerUser);
+        let error = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            client.follow("/workspace", "terminal", "missing", 0, |_, _| true),
+        )
+        .await
+        .expect("application rejections return without a retry")
+        .unwrap_err();
+        server.await.unwrap();
+        assert!(error.contains("session not found"));
+        std::fs::remove_file(endpoint).unwrap();
     }
 
     #[tokio::test]

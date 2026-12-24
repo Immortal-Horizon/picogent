@@ -22,13 +22,13 @@ async fn handle_unix_connection(
     stream: tokio::net::UnixStream,
     socket_owner: u32,
     shutdown: watch::Sender<bool>,
-    state: Arc<super::UserHost>,
+    state: Arc<super::user_host::UserHost>,
 ) -> Result<(), String> {
     let peer = stream
         .peer_cred()
         .map_err(|err| format!("cannot verify daemon peer credentials: {err}"))?;
     verify_unix_peer_uid(peer.uid(), socket_owner)?;
-    super::handle_connection(stream, shutdown, state, true, Some(peer.uid())).await
+    super::rpc::handle_connection(stream, shutdown, state, true, Some(peer.uid())).await
 }
 
 #[cfg(unix)]
@@ -332,7 +332,7 @@ pub(super) async fn serve_owned(exit_on_stdin_close: bool) -> Result<(), String>
     use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
     use tokio::net::UnixListener;
 
-    let path = super::socket_path();
+    let path = picogent_config::paths::user_socket_path();
     let parent =
         path.parent().ok_or_else(|| "daemon socket has no parent directory".to_string())?;
     std::fs::create_dir_all(parent)
@@ -350,9 +350,10 @@ pub(super) async fn serve_owned(exit_on_stdin_close: bool) -> Result<(), String>
     let _daemon_lock = acquire_daemon_lock(parent)?;
     #[cfg(target_os = "linux")]
     {
-        let recovered =
-            crate::worker_sandbox::recover_orphaned_worker_cgroups(&crate::paths::state_dir())
-                .await?;
+        let recovered = crate::worker_sandbox::recover_orphaned_worker_cgroups(
+            &picogent_config::paths::state_dir(),
+        )
+        .await?;
         if recovered > 0 {
             tracing::warn!(
                 target: "picogent::sandbox",
@@ -361,7 +362,8 @@ pub(super) async fn serve_owned(exit_on_stdin_close: bool) -> Result<(), String>
             );
         }
         let recovered =
-            crate::container_sandbox::recover_orphaned_containers(&crate::paths::home()).await?;
+            crate::container_sandbox::recover_orphaned_containers(&picogent_config::paths::home())
+                .await?;
         if recovered > 0 {
             tracing::warn!(
                 target: "picogent::sandbox",
@@ -370,7 +372,7 @@ pub(super) async fn serve_owned(exit_on_stdin_close: bool) -> Result<(), String>
             );
         }
     }
-    let state = Arc::new(super::UserHost::new()?);
+    let state = Arc::new(super::user_host::UserHost::new()?);
 
     match std::fs::symlink_metadata(&path) {
         Ok(metadata) if metadata.file_type().is_socket() => {
@@ -481,10 +483,11 @@ pub(super) async fn serve_system() -> Result<(), String> {
     use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
     use tokio::net::UnixListener;
 
-    let policy =
-        crate::system_daemon::SystemDaemonConfig::load(&crate::paths::system_config_dir())?;
+    let policy = crate::system_daemon::SystemDaemonConfig::load(
+        &picogent_config::paths::system_config_dir(),
+    )?;
     let (allowed_gid, members) = crate::system_daemon::group_members(&policy.allowed_group)?;
-    let path = crate::paths::system_socket_path();
+    let path = picogent_config::paths::system_socket_path();
     let parent =
         path.parent().ok_or_else(|| "system daemon socket has no parent directory".to_string())?;
     prepare_system_socket_directory(parent, allowed_gid)?;
@@ -544,13 +547,14 @@ pub(super) async fn serve_system() -> Result<(), String> {
     let socket_identity = (metadata.dev(), metadata.ino());
     tracing::info!(socket = %path.display(), group = %policy.allowed_group, "multi-user daemon listening");
 
-    let state_root = crate::paths::system_data_dir();
-    let registry = Arc::new(super::UserHostRegistry::new(state_root));
+    let state_root = picogent_config::paths::system_data_dir();
+    let registry = Arc::new(super::user_host::UserHostRegistry::new(state_root));
     #[cfg(target_os = "linux")]
     {
-        let recovered =
-            crate::worker_sandbox::recover_orphaned_worker_cgroups(&crate::paths::state_dir())
-                .await?;
+        let recovered = crate::worker_sandbox::recover_orphaned_worker_cgroups(
+            &picogent_config::paths::state_dir(),
+        )
+        .await?;
         if recovered > 0 {
             tracing::warn!(target: "picogent::sandbox", count = recovered, "stopped worker cgroups left by a previous daemon run");
         }
@@ -559,7 +563,9 @@ pub(super) async fn serve_system() -> Result<(), String> {
     let global_slots = Arc::new(tokio::sync::Semaphore::new(policy.max_scheduled_runs));
     // Restore every listed group member so schedules run without attached TUIs.
     for (uid, home) in members {
-        let (state, created) = match registry.state_for(super::PrincipalId(uid), home.clone()).await
+        let (state, created) = match registry
+            .state_for(super::user_host::PrincipalId(uid), home.clone())
+            .await
         {
             Ok(value) => value,
             Err(error) => {
@@ -622,7 +628,7 @@ pub(super) async fn serve_system() -> Result<(), String> {
                         continue;
                     }
                 };
-                let (state, created) = match registry.state_for(super::PrincipalId(uid), home.clone()).await {
+                let (state, created) = match registry.state_for(super::user_host::PrincipalId(uid), home.clone()).await {
                     Ok(value) => value,
                     Err(error) => {
                         tracing::error!(uid, %error, "cannot initialize per-user daemon state");
@@ -646,7 +652,7 @@ pub(super) async fn serve_system() -> Result<(), String> {
                 let shutdown_for_client = supervisor.shutdown_sender();
                 let can_shutdown = uid == service_uid || uid == 0;
                 supervisor.spawn_connection(async move {
-                    if let Err(error) = super::handle_connection(stream, shutdown_for_client, state, can_shutdown, Some(uid)).await {
+                if let Err(error) = super::rpc::handle_connection(stream, shutdown_for_client, state, can_shutdown, Some(uid)).await {
                         tracing::debug!(uid, %error, "system daemon client disconnected with an error");
                     }
                 });
@@ -675,7 +681,7 @@ pub(super) async fn serve_system() -> Result<(), String> {
 #[cfg(windows)]
 pub(super) async fn serve_owned(exit_on_stdin_close: bool) -> Result<(), String> {
     let name = super::pipe_name();
-    let state = Arc::new(super::UserHost::new()?);
+    let state = Arc::new(super::user_host::UserHost::new()?);
     let mut server = create_user_pipe(&name, true)?;
     tracing::info!(pipe = %name, "daemon listening");
     let (mut supervisor, mut stopped) = DaemonSupervisor::new();
@@ -707,7 +713,7 @@ pub(super) async fn serve_owned(exit_on_stdin_close: bool) -> Result<(), String>
                 let state = Arc::clone(&state);
                 let connected = server;
                 supervisor.spawn_connection(async move {
-                    if let Err(err) = super::handle_connection(connected, shutdown, state, true, None).await {
+                    if let Err(err) = super::rpc::handle_connection(connected, shutdown, state, true, None).await {
                         tracing::debug!(error = %err, "daemon client disconnected with an error");
                     }
                 });

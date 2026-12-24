@@ -3,7 +3,7 @@
 
 #![allow(unsafe_code)]
 
-use picogent::runtime::UiRuntime;
+use picogent_tui::runtime::UiRuntime;
 
 mod test_daemon {
     include!("support/daemon_process.rs");
@@ -58,8 +58,9 @@ command = ["picogent-command-that-must-not-start"]"#,
     )
     .expect("spawn daemon");
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    let workspace_client = picogent_app_client::WorkspaceClient::new(workspace.clone());
     let snapshot = loop {
-        match picogent::daemon::workspace_config_snapshot(&workspace).await {
+        match workspace_client.config_snapshot().await {
             Ok(snapshot) => break snapshot,
             Err(_) if tokio::time::Instant::now() < deadline => {
                 tokio::time::sleep(std::time::Duration::from_millis(50)).await;
@@ -96,18 +97,20 @@ command = ["picogent-command-that-must-not-start"]"#,
     );
     let provider_config =
         serde_json::to_value(&ui_config.document).expect("convert TOML config for provider form");
-    let provider = picogent::tui::providers::ProviderDraft::from_config("new", &provider_config);
+    let provider =
+        picogent_tui::tui::providers::ProviderDraft::from_config("new", &provider_config);
     assert!(provider.api_key_configured, "redacted UI should know a key exists");
     assert!(provider.api_key.is_empty(), "redacted UI config must not contain the key");
 
-    let edit = picogent::daemon::workspace_config_set(
-        &runtime.cwd,
-        picogent::config_model::ConfigArea::Project,
-        "extensions.picogent.tui.theme_mode",
-        serde_json::json!("light"),
-    )
-    .await
-    .expect("persist config through daemon");
+    let edit = runtime
+        .workspace_client()
+        .set_config(
+            picogent_config::config_model::ConfigArea::Project,
+            "extensions.picogent.tui.theme_mode",
+            serde_json::json!("light"),
+        )
+        .await
+        .expect("persist config through daemon");
     assert_eq!(edit["snapshot"]["tree"]["extensions"]["picogent"]["tui"]["theme_mode"], "light");
     let source = std::fs::read_to_string(workspace.join("picogent.toml"))
         .expect("source config should remain available");

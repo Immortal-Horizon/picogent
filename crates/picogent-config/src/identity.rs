@@ -1,8 +1,7 @@
 //! Picogent's identity.
 //!
-//! The engine does not know its own name. This is where the name, the version
-//! and the file layout are put together, and it is the one place in the
-//! project that says "picogent" on purpose.
+//! Product hosts share one identity and one file layout, defined here rather
+//! than duplicated in the daemon and client frontends.
 //!
 //! Two Picogents in one process would get two identities and share nothing:
 //! two user agents, two sets of paths, two temporary directories. Picogent
@@ -12,14 +11,13 @@ use neurust::identity::{Identity, Paths};
 
 /// The identity every part of Picogent runs under.
 ///
-/// The one place in the project that says "picogent" on purpose. The engine
-/// asks the host who it is, and this is the answer.
+/// The identity every Picogent process uses.
 ///
 /// # Examples
 ///
 /// ```
 /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
-/// let identity = picogent_engine::identity::identity();
+/// let identity = picogent_config::identity::identity();
 ///
 /// assert_eq!(identity.name(), "picogent");
 /// assert_eq!(identity.project_dir(), ".picogent");

@@ -9,7 +9,7 @@ mod support {
     include!("support/mod.rs");
 }
 
-use picogent::tui::state::{App, Row};
+use picogent_tui::tui::state::{App, Row};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use serde_json::json;
@@ -18,7 +18,7 @@ use serde_json::json;
 fn render(app: &mut App, width: u16, height: u16) -> Vec<String> {
     let backend = TestBackend::new(width, height);
     let mut terminal = Terminal::new(backend).expect("terminal");
-    terminal.draw(|frame| picogent::tui::ui::draw(frame, app)).expect("draw");
+    terminal.draw(|frame| picogent_tui::tui::ui::draw(frame, app)).expect("draw");
     let buffer = terminal.backend().buffer().clone();
     let area = *buffer.area();
     (0..area.height)

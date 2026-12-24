@@ -16,7 +16,7 @@ mod contrast {
 }
 
 use neurust::bus::{Event, kind};
-use picogent::tui::state::{App, Theme};
+use picogent_tui::tui::state::{App, Theme};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use serde_json::json;
@@ -26,7 +26,7 @@ static QUESTION_ID: AtomicU64 = AtomicU64::new(1);
 
 fn render(app: &mut App, width: u16, height: u16) -> Vec<String> {
     let mut terminal = Terminal::new(TestBackend::new(width, height)).expect("terminal");
-    terminal.draw(|frame| picogent::tui::ui::draw(frame, app)).expect("draw");
+    terminal.draw(|frame| picogent_tui::tui::ui::draw(frame, app)).expect("draw");
     let buffer = terminal.backend().buffer().clone();
     (0..buffer.area.height)
         .map(|y| (0..buffer.area.width).map(|x| buffer.get(x, y).symbol()).collect::<String>())

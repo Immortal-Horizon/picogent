@@ -1,4 +1,4 @@
-pub(crate) const PICOGENT_PROMPT_INSTRUCTIONS: &str = r#"
+pub const PICOGENT_PROMPT_INSTRUCTIONS: &str = r#"
 Responses are rendered as GitHub-flavored Markdown in a terminal. Treat `<system-reminder>` blocks as harness instructions and follow them. Prefer parallelizing independent tool calls.
 
 Use clear file paths when referring to files. Keep responses clear and concise, avoid unnecessary jargon, and do not use emojis.
