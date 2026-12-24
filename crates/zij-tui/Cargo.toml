@@ -1,0 +1,60 @@
+[package]
+name = "zij-tui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Zij Agent terminal user interface"
+
+[dependencies]
+arboard.workspace = true
+base64.workspace = true
+crossterm = "0.27"
+flate2.workspace = true
+ignore.workspace = true
+lopdf.workspace = true
+neurust.workspace = true
+neurust-store.workspace = true
+zij-app-client.workspace = true
+zij-client.workspace = true
+zij-config.workspace = true
+zij-audio = { path = "../zij-audio" }
+zij-stt.workspace = true
+zij-tts.workspace = true
+zij-voice = { path = "../zij-voice" }
+zij-stt-sherpa = { workspace = true, optional = true, default-features = false }
+zij-tts-sherpa = { workspace = true, optional = true, default-features = false }
+zij-vad = { workspace = true }
+zij-vad-sherpa = { workspace = true, optional = true, default-features = false }
+png.workspace = true
+quick-xml.workspace = true
+ratatui = { version = "0.26", features = ["all-widgets"] }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+shlex = "1.3"
+tar.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+toml.workspace = true
+unicode-width = "0.2"
+unicode-segmentation = "1"
+zip.workspace = true
+
+[dev-dependencies]
+tempfile = "3"
+
+[features]
+default = []
+voice-sherpa = [
+    "dep:zij-stt-sherpa",
+    "dep:zij-tts-sherpa",
+    "dep:zij-vad-sherpa",
+    "zij-stt-sherpa/sherpa",
+    "zij-tts-sherpa/sherpa",
+    "zij-vad-sherpa/sherpa",
+]
+
+[lints]
+workspace = true

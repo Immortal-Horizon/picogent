@@ -1,0 +1,20 @@
+[package]
+name = "zij-sandbox"
+description = "Zij Agent sandbox runtime and workspace isolation primitives"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+neurust.workspace = true
+serde_json.workspace = true
+tempfile = "3"
+
+[dev-dependencies]
+futures-util.workspace = true
+zij-tools.workspace = true
+
+[lints]
+workspace = true

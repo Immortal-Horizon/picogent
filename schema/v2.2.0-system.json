@@ -1,8 +1,8 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://picogent.dev/schema/v2.2.0-system.json",
-  "title": "Picogent system configuration 2.2.0",
-  "description": "System-owned Picogent TOML configuration. It accepts the common settings and administrator-only security ceilings.",
+  "title": "Zij Agent system configuration 2.2.0",
+  "description": "System-owned Zij Agent TOML configuration. It accepts the common settings and administrator-only security ceilings.",
   "allOf": [
     {
       "$ref": "https://picogent.dev/schema/v2.2.0.json#/$defs/config_properties"

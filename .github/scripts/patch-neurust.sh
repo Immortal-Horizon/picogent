@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 
-# Keep Picogent CI on the committed SDK snapshot used by this development
+# Keep Zij Agent CI on the committed SDK snapshot used by this development
 # branch until the matching Neurust release is published.
 NEURUST_REVISION=9ff83b3a74c6176f7ea4364016f89821c31ba770
 NEURUST_REPOSITORY=https://github.com/Immortal-Horizon/neurust.git
@@ -10,7 +10,7 @@ temp_root=${TMPDIR:-${RUNNER_TEMP:-/tmp}}
 if command -v cygpath >/dev/null 2>&1; then
     temp_root=$(cygpath -u "$temp_root")
 fi
-neurust_checkout="$temp_root/picogent-neurust-$NEURUST_REVISION"
+neurust_checkout="$temp_root/zij-neurust-$NEURUST_REVISION"
 
 if [ ! -d "$neurust_checkout/.git" ]; then
     git clone --no-checkout "$NEURUST_REPOSITORY" "$neurust_checkout"

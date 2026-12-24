@@ -14,7 +14,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: picogent-release-${{ github.event.release.tag_name || inputs.tag }}
+  group: zij-release-${{ github.event.release.tag_name || inputs.tag }}
   cancel-in-progress: false
 
 env:
@@ -133,16 +133,16 @@ jobs:
         include:
           - target: x86_64-pc-windows-msvc
             os: windows-latest
-            archive: picogent-windows-x86_64.zip
-            binary: picogent.exe
+            archive: zij-windows-x86_64.zip
+            binary: zij.exe
           - target: x86_64-unknown-linux-gnu
             os: ubuntu-latest
-            archive: picogent-linux-x86_64.tar.gz
-            binary: picogent
+            archive: zij-linux-x86_64.tar.gz
+            binary: zij
           - target: aarch64-apple-darwin
             os: macos-latest
-            archive: picogent-macos-aarch64.tar.gz
-            binary: picogent
+            archive: zij-macos-aarch64.tar.gz
+            binary: zij
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -172,7 +172,7 @@ jobs:
           echo "built: $binary"
           output=$("$binary" --version)
           echo "$output"
-          expected="picogent ${{ needs.verify.outputs.version }}"
+          expected="zij ${{ needs.verify.outputs.version }}"
           if [ "$output" != "$expected" ]; then
             echo "expected '$expected' from the release executable"
             exit 1
@@ -184,8 +184,8 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y musl-tools
-          cargo build --release --locked --bin picogent-sandbox-proxy --target x86_64-unknown-linux-musl
-          proxy="target/x86_64-unknown-linux-musl/release/picogent-sandbox-proxy"
+          cargo build --release --locked --bin zij-sandbox-proxy --target x86_64-unknown-linux-musl
+          proxy="target/x86_64-unknown-linux-musl/release/zij-sandbox-proxy"
           if readelf -l "$proxy" | grep -q 'INTERP'; then
             echo "the sandbox proxy helper must not depend on an image-provided dynamic loader"
             exit 1
@@ -197,8 +197,8 @@ jobs:
           mkdir -p staging
           cp "target/${{ matrix.target }}/release/${{ matrix.binary }}" staging/
           if [[ "${{ matrix.target }}" == "x86_64-unknown-linux-gnu" ]]; then
-            cp "target/x86_64-unknown-linux-musl/release/picogent-sandbox-proxy" staging/
-            chmod 755 staging/picogent-sandbox-proxy
+            cp "target/x86_64-unknown-linux-musl/release/zij-sandbox-proxy" staging/
+            chmod 755 staging/zij-sandbox-proxy
           fi
           cp README.md LICENSE staging/
 
@@ -254,16 +254,16 @@ jobs:
         id: auth
         uses: rust-lang/crates-io-auth-action@v1
 
-      - name: Publish picogent
+      - name: Publish zij
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
           RELEASE_VERSION: ${{ needs.verify.outputs.version }}
         run: |
           set -euo pipefail
           status=$(curl --silent --show-error --output /dev/null --write-out '%{http_code}' \
-            --retry 3 "https://crates.io/api/v1/crates/picogent/${RELEASE_VERSION}")
+            --retry 3 "https://crates.io/api/v1/crates/zij/${RELEASE_VERSION}")
           case "$status" in
-            200) echo "picogent ${RELEASE_VERSION} is already published; skipping." ;;
-            404) cargo publish --locked -p picogent ;;
-            *) echo "Could not check picogent: crates.io returned HTTP $status." >&2; exit 1 ;;
+            200) echo "zij ${RELEASE_VERSION} is already published; skipping." ;;
+            404) cargo publish --locked -p zij ;;
+            *) echo "Could not check zij: crates.io returned HTTP $status." >&2; exit 1 ;;
           esac

@@ -5151,375 +5151,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5be167a7af36ee22fe3115051bc51f6e6c7054c9348e28deb4f49bd6f705a315"
 
 [[package]]
-name = "picogent"
-version = "2.0.0"
-dependencies = [
- "arboard",
- "base64 0.22.1",
- "bzip2 0.6.1",
- "chrono",
- "chrono-tz",
- "clap",
- "clap_complete",
- "crossterm",
- "futures-util",
- "ignore",
- "libc",
- "neurust",
- "neurust-store",
- "picogent-acp",
- "picogent-app-client",
- "picogent-audio",
- "picogent-browser",
- "picogent-client",
- "picogent-config",
- "picogent-engine",
- "picogent-protocol",
- "picogent-tools",
- "picogent-tui",
- "png 0.17.16",
- "ratatui",
- "reqwest",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "tar",
- "tempfile",
- "tokio",
- "toml 0.9.12+spec-1.1.0",
- "tracing-subscriber",
- "unicode-segmentation",
- "unicode-width 0.2.3",
- "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "picogent-acp"
-version = "2.0.0"
-dependencies = [
- "agent-client-protocol",
- "base64 0.22.1",
- "picogent-client",
- "serde_json",
- "tempfile",
- "tokio",
-]
-
-[[package]]
-name = "picogent-app-client"
-version = "2.0.0"
-dependencies = [
- "neurust",
- "picogent-client",
- "picogent-config",
- "picogent-protocol",
- "regex",
- "serde",
- "serde_json",
- "tempfile",
- "tokio",
- "toml 0.9.12+spec-1.1.0",
-]
-
-[[package]]
-name = "picogent-audio"
-version = "2.0.0"
-dependencies = [
- "cpal",
-]
-
-[[package]]
-name = "picogent-browser"
-version = "2.0.0"
-dependencies = [
- "dpi",
- "http",
- "reqwest",
- "rustls",
- "serde",
- "serde_json",
- "servo",
- "url",
-]
-
-[[package]]
-name = "picogent-client"
-version = "2.0.0"
-dependencies = [
- "picogent-protocol",
- "serde",
- "serde_json",
- "tempfile",
- "tokio",
-]
-
-[[package]]
-name = "picogent-config"
-version = "2.0.0"
-dependencies = [
- "base64 0.22.1",
- "flate2",
- "keyring",
- "neurust",
- "ring",
- "serde",
- "serde-saphyr",
- "serde_json",
- "sha2 0.10.9",
- "tar",
- "tempfile",
- "toml 0.9.12+spec-1.1.0",
- "url",
- "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "picogent-engine"
-version = "2.0.0"
-dependencies = [
- "base64 0.22.1",
- "chrono",
- "chrono-tz",
- "flate2",
- "fs2",
- "futures-util",
- "ignore",
- "jsonschema",
- "jsonwebtoken",
- "keyring",
- "libc",
- "neurust",
- "neurust-core",
- "neurust-providers",
- "neurust-store",
- "picogent-browser",
- "picogent-config",
- "picogent-protocol",
- "picogent-sandbox",
- "picogent-sandbox-bsd",
- "picogent-sandbox-linux",
- "picogent-sandbox-windows",
- "picogent-tools",
- "regex",
- "reqwest",
- "ring",
- "serde",
- "serde-saphyr",
- "serde_json",
- "sha2 0.10.9",
- "tar",
- "tempfile",
- "tokio",
- "toml 0.9.12+spec-1.1.0",
- "tpt-cron-parse",
- "tracing",
- "url",
- "uuid",
- "webbrowser",
- "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "picogent-protocol"
-version = "2.0.0"
-dependencies = [
- "serde",
- "serde_json",
- "tokio",
-]
-
-[[package]]
-name = "picogent-sandbox"
-version = "2.0.0"
-dependencies = [
- "futures-util",
- "neurust",
- "picogent-tools",
- "serde_json",
- "tempfile",
-]
-
-[[package]]
-name = "picogent-sandbox-bsd"
-version = "2.0.0"
-dependencies = [
- "capsicum",
- "futures-util",
- "libc",
- "neurust",
- "picogent-sandbox",
- "picogent-tools",
- "rustix",
- "serde_json",
- "tempfile",
- "tokio",
- "tracing",
-]
-
-[[package]]
-name = "picogent-sandbox-linux"
-version = "2.0.0"
-dependencies = [
- "futures-util",
- "libc",
- "neurust",
- "picogent-sandbox",
- "picogent-tools",
- "serde_json",
- "sha2 0.10.9",
- "tempfile",
- "tokio",
- "tracing",
-]
-
-[[package]]
-name = "picogent-sandbox-windows"
-version = "2.0.0"
-dependencies = [
- "neurust",
- "picogent-tools",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "tempfile",
- "tokio",
- "tracing",
- "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "picogent-stt"
-version = "2.0.0"
-dependencies = [
- "picogent-audio",
-]
-
-[[package]]
-name = "picogent-stt-sherpa"
-version = "2.0.0"
-dependencies = [
- "picogent-audio",
- "picogent-stt",
- "sherpa-onnx",
-]
-
-[[package]]
-name = "picogent-tools"
-version = "2.0.0"
-dependencies = [
- "bytes",
- "futures-util",
- "globset",
- "http-body-util",
- "hyper",
- "hyper-util",
- "ignore",
- "jsonschema",
- "libc",
- "neurust-core",
- "neurust-providers",
- "neurust-store",
- "picogent-protocol",
- "regex",
- "reqwest",
- "rustix",
- "rustls",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "tempfile",
- "tokio",
- "tokio-rustls",
- "toml 0.9.12+spec-1.1.0",
- "tracing",
- "url",
- "webpki-roots 1.0.12",
- "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "picogent-tts"
-version = "2.0.0"
-dependencies = [
- "picogent-audio",
-]
-
-[[package]]
-name = "picogent-tts-sherpa"
-version = "2.0.0"
-dependencies = [
- "picogent-audio",
- "picogent-tts",
- "sherpa-onnx",
-]
-
-[[package]]
-name = "picogent-tui"
-version = "2.0.0"
-dependencies = [
- "arboard",
- "base64 0.22.1",
- "crossterm",
- "flate2",
- "ignore",
- "lopdf",
- "neurust",
- "neurust-store",
- "picogent-app-client",
- "picogent-audio",
- "picogent-client",
- "picogent-config",
- "picogent-stt",
- "picogent-stt-sherpa",
- "picogent-tts",
- "picogent-tts-sherpa",
- "picogent-vad",
- "picogent-vad-sherpa",
- "picogent-voice",
- "png 0.17.16",
- "quick-xml",
- "ratatui",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "shlex 1.3.0",
- "tar",
- "tempfile",
- "tokio",
- "toml 0.9.12+spec-1.1.0",
- "tracing",
- "unicode-segmentation",
- "unicode-width 0.2.3",
- "zip",
-]
-
-[[package]]
-name = "picogent-vad"
-version = "2.0.0"
-dependencies = [
- "picogent-audio",
-]
-
-[[package]]
-name = "picogent-vad-sherpa"
-version = "2.0.0"
-dependencies = [
- "picogent-audio",
- "picogent-vad",
- "sherpa-onnx",
-]
-
-[[package]]
-name = "picogent-voice"
-version = "2.0.0"
-dependencies = [
- "picogent-audio",
- "picogent-stt",
- "picogent-tts",
- "picogent-vad",
-]
-
-[[package]]
 name = "pin-project"
 version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -10726,6 +10357,375 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
+]
+
+[[package]]
+name = "zij"
+version = "2.0.0"
+dependencies = [
+ "arboard",
+ "base64 0.22.1",
+ "bzip2 0.6.1",
+ "chrono",
+ "chrono-tz",
+ "clap",
+ "clap_complete",
+ "crossterm",
+ "futures-util",
+ "ignore",
+ "libc",
+ "neurust",
+ "neurust-store",
+ "png 0.17.16",
+ "ratatui",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tar",
+ "tempfile",
+ "tokio",
+ "toml 0.9.12+spec-1.1.0",
+ "tracing-subscriber",
+ "unicode-segmentation",
+ "unicode-width 0.2.3",
+ "windows-sys 0.61.2",
+ "zij-acp",
+ "zij-app-client",
+ "zij-audio",
+ "zij-browser",
+ "zij-client",
+ "zij-config",
+ "zij-engine",
+ "zij-protocol",
+ "zij-tools",
+ "zij-tui",
+]
+
+[[package]]
+name = "zij-acp"
+version = "2.0.0"
+dependencies = [
+ "agent-client-protocol",
+ "base64 0.22.1",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "zij-client",
+]
+
+[[package]]
+name = "zij-app-client"
+version = "2.0.0"
+dependencies = [
+ "neurust",
+ "regex",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "toml 0.9.12+spec-1.1.0",
+ "zij-client",
+ "zij-config",
+ "zij-protocol",
+]
+
+[[package]]
+name = "zij-audio"
+version = "2.0.0"
+dependencies = [
+ "cpal",
+]
+
+[[package]]
+name = "zij-browser"
+version = "2.0.0"
+dependencies = [
+ "dpi",
+ "http",
+ "reqwest",
+ "rustls",
+ "serde",
+ "serde_json",
+ "servo",
+ "url",
+]
+
+[[package]]
+name = "zij-client"
+version = "2.0.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "zij-protocol",
+]
+
+[[package]]
+name = "zij-config"
+version = "2.0.0"
+dependencies = [
+ "base64 0.22.1",
+ "flate2",
+ "keyring",
+ "neurust",
+ "ring",
+ "serde",
+ "serde-saphyr",
+ "serde_json",
+ "sha2 0.10.9",
+ "tar",
+ "tempfile",
+ "toml 0.9.12+spec-1.1.0",
+ "url",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "zij-engine"
+version = "2.0.0"
+dependencies = [
+ "base64 0.22.1",
+ "chrono",
+ "chrono-tz",
+ "flate2",
+ "fs2",
+ "futures-util",
+ "ignore",
+ "jsonschema",
+ "jsonwebtoken",
+ "keyring",
+ "libc",
+ "neurust",
+ "neurust-core",
+ "neurust-providers",
+ "neurust-store",
+ "regex",
+ "reqwest",
+ "ring",
+ "serde",
+ "serde-saphyr",
+ "serde_json",
+ "sha2 0.10.9",
+ "tar",
+ "tempfile",
+ "tokio",
+ "toml 0.9.12+spec-1.1.0",
+ "tpt-cron-parse",
+ "tracing",
+ "url",
+ "uuid",
+ "webbrowser",
+ "windows-sys 0.61.2",
+ "zij-browser",
+ "zij-config",
+ "zij-protocol",
+ "zij-sandbox",
+ "zij-sandbox-bsd",
+ "zij-sandbox-linux",
+ "zij-sandbox-windows",
+ "zij-tools",
+]
+
+[[package]]
+name = "zij-protocol"
+version = "2.0.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "zij-sandbox"
+version = "2.0.0"
+dependencies = [
+ "futures-util",
+ "neurust",
+ "serde_json",
+ "tempfile",
+ "zij-tools",
+]
+
+[[package]]
+name = "zij-sandbox-bsd"
+version = "2.0.0"
+dependencies = [
+ "capsicum",
+ "futures-util",
+ "libc",
+ "neurust",
+ "rustix",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "zij-sandbox",
+ "zij-tools",
+]
+
+[[package]]
+name = "zij-sandbox-linux"
+version = "2.0.0"
+dependencies = [
+ "futures-util",
+ "libc",
+ "neurust",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "zij-sandbox",
+ "zij-tools",
+]
+
+[[package]]
+name = "zij-sandbox-windows"
+version = "2.0.0"
+dependencies = [
+ "neurust",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "windows-sys 0.61.2",
+ "zij-tools",
+]
+
+[[package]]
+name = "zij-stt"
+version = "2.0.0"
+dependencies = [
+ "zij-audio",
+]
+
+[[package]]
+name = "zij-stt-sherpa"
+version = "2.0.0"
+dependencies = [
+ "sherpa-onnx",
+ "zij-audio",
+ "zij-stt",
+]
+
+[[package]]
+name = "zij-tools"
+version = "2.0.0"
+dependencies = [
+ "bytes",
+ "futures-util",
+ "globset",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "ignore",
+ "jsonschema",
+ "libc",
+ "neurust-core",
+ "neurust-providers",
+ "neurust-store",
+ "regex",
+ "reqwest",
+ "rustix",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "tokio",
+ "tokio-rustls",
+ "toml 0.9.12+spec-1.1.0",
+ "tracing",
+ "url",
+ "webpki-roots 1.0.12",
+ "windows-sys 0.61.2",
+ "zij-protocol",
+]
+
+[[package]]
+name = "zij-tts"
+version = "2.0.0"
+dependencies = [
+ "zij-audio",
+]
+
+[[package]]
+name = "zij-tts-sherpa"
+version = "2.0.0"
+dependencies = [
+ "sherpa-onnx",
+ "zij-audio",
+ "zij-tts",
+]
+
+[[package]]
+name = "zij-tui"
+version = "2.0.0"
+dependencies = [
+ "arboard",
+ "base64 0.22.1",
+ "crossterm",
+ "flate2",
+ "ignore",
+ "lopdf",
+ "neurust",
+ "neurust-store",
+ "png 0.17.16",
+ "quick-xml",
+ "ratatui",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "shlex 1.3.0",
+ "tar",
+ "tempfile",
+ "tokio",
+ "toml 0.9.12+spec-1.1.0",
+ "tracing",
+ "unicode-segmentation",
+ "unicode-width 0.2.3",
+ "zij-app-client",
+ "zij-audio",
+ "zij-client",
+ "zij-config",
+ "zij-stt",
+ "zij-stt-sherpa",
+ "zij-tts",
+ "zij-tts-sherpa",
+ "zij-vad",
+ "zij-vad-sherpa",
+ "zij-voice",
+ "zip",
+]
+
+[[package]]
+name = "zij-vad"
+version = "2.0.0"
+dependencies = [
+ "zij-audio",
+]
+
+[[package]]
+name = "zij-vad-sherpa"
+version = "2.0.0"
+dependencies = [
+ "sherpa-onnx",
+ "zij-audio",
+ "zij-vad",
+]
+
+[[package]]
+name = "zij-voice"
+version = "2.0.0"
+dependencies = [
+ "zij-audio",
+ "zij-stt",
+ "zij-tts",
+ "zij-vad",
 ]
 
 [[package]]

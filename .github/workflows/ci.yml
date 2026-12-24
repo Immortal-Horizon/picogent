@@ -49,13 +49,13 @@ jobs:
 
       - name: Build standalone IPC client without the engine
         shell: bash
-        run: cargo check -p picogent-client --no-default-features --locked
+        run: cargo check -p zij-client --no-default-features --locked
 
       - name: Verify standalone IPC client dependency boundary
         shell: bash
         run: |
-          if cargo tree -p picogent-client --no-default-features -e normal,build,dev | grep -q 'picogent-engine'; then
-            echo "standalone IPC client unexpectedly depends on picogent-engine"
+          if cargo tree -p zij-client --no-default-features -e normal,build,dev | grep -q 'zij-engine'; then
+            echo "standalone IPC client unexpectedly depends on zij-engine"
             exit 1
           fi
 
@@ -95,7 +95,7 @@ jobs:
             --working-directory="$GITHUB_WORKSPACE" \
             --setenv=HOME="$HOME" \
             --setenv=PATH="$PATH" \
-            "$(command -v cargo)" test -p picogent --lib \
+            "$(command -v cargo)" test -p zij --lib \
             worker_sandbox::tests::bubblewrap_worker_ \
             -- --ignored --test-threads=1
 
@@ -108,7 +108,7 @@ jobs:
             --working-directory="$GITHUB_WORKSPACE" \
             --setenv=HOME="$HOME" \
             --setenv=PATH="$PATH" \
-            "$(command -v cargo)" test -p picogent --lib \
+            "$(command -v cargo)" test -p zij --lib \
             worker_sandbox::tests::orphaned_worker_cgroup_is_killed_after_owner_death \
             -- --ignored --exact
 
@@ -148,7 +148,7 @@ jobs:
             --working-directory="$GITHUB_WORKSPACE" \
             --setenv=HOME="$HOME" \
             --setenv=PATH="$PATH" \
-            "$(command -v cargo)" test -p picogent --lib \
+            "$(command -v cargo)" test -p zij --lib \
             worker_executor::tests::sandboxed_repo_context_cannot_read_external_worktree_gitdir \
             -- --ignored --exact
 
@@ -168,7 +168,7 @@ jobs:
             sh .github/scripts/patch-neurust.sh
             cargo check --workspace --all-targets --locked
             cargo test --workspace --locked --no-fail-fast
-            cargo test -p picogent --test bsd_sandbox_boundary \
+            cargo test -p zij --test bsd_sandbox_boundary \
               freebsd_mount_root_workspace_cannot_escape_capsicum_boundary \
               -- --ignored --exact
 
@@ -223,7 +223,7 @@ jobs:
       - name: Keep unsafe code inside the audited OS boundary
         run: |
           found=$(git grep -nE '\bunsafe[[:space:]]+(fn|impl|trait|extern)\b|\bunsafe[[:space:]]*\{' -- '*.rs' || true)
-          unexpected=$(printf '%s\n' "$found" | grep -vE '^crates/picogent/src/(config_model|container_sandbox|daemon|freebsd_worker|openbsd_worker|system_daemon|windows_worker|worker_broker|worker_sandbox|workspace_broker)\.rs:|^crates/picogent/tests/(bsd_sandbox_boundary|support/(daemon_process|mod)|ui_runtime|windows_worker_transaction)\.rs:' || true)
+          unexpected=$(printf '%s\n' "$found" | grep -vE '^crates/zij/src/(config_model|container_sandbox|daemon|freebsd_worker|openbsd_worker|system_daemon|windows_worker|worker_broker|worker_sandbox|workspace_broker)\.rs:|^crates/zij/tests/(bsd_sandbox_boundary|support/(daemon_process|mod)|ui_runtime|windows_worker_transaction)\.rs:' || true)
           if [ -n "$unexpected" ]; then
             echo "unsafe code outside the audited exceptions:"
             echo "$unexpected"
@@ -249,7 +249,7 @@ jobs:
           rustup default stable
       - uses: Swatinem/rust-cache@v2
       - name: One version, one source
-        run: cargo test -p picogent --test versioning
+        run: cargo test -p zij --test versioning
 
   msrv:
     # `rust-version = "1.98"` is declared in Cargo.toml and nothing tested it, so

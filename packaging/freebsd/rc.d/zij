@@ -1,0 +1,30 @@
+#!/bin/sh
+
+# PROVIDE: zij
+# REQUIRE: LOGIN
+# KEYWORD: shutdown
+
+. /etc/rc.subr
+
+name="zij"
+rcvar="zij_enable"
+
+load_rc_config "$name"
+: ${zij_enable:="NO"}
+: ${zij_user:="zij"}
+: ${zij_group:="zij"}
+# Must match `allowed_group` in /usr/local/etc/zij/daemon.toml.
+: ${zij_clients_group:="zij-clients"}
+
+pidfile="/var/run/zij/zij.pid"
+command="/usr/sbin/daemon"
+command_args="-P ${pidfile} -u ${zij_user} /usr/local/bin/zij system-serve"
+start_precmd="zij_prestart"
+
+zij_prestart()
+{
+	/usr/bin/install -d -o "${zij_user}" -g "${zij_clients_group}" -m 2710 /var/run/zij || return 1
+	/usr/bin/install -d -o "${zij_user}" -g "${zij_group}" -m 0750 /var/db/zij || return 1
+}
+
+run_rc_command "$1"

@@ -20,13 +20,13 @@ the schema URLs in their `$id` fields.
 
 ### Fixed
 
-**System security policy survives config projection.** Picogent now retains the
+**System security policy survives config projection.** Zij Agent now retains the
 administrator's `[security]` section for policy enforcement while excluding it
 from Neurust's typed config. Client snapshots are rejected if they try to supply
 that administrator-only section.
 
 **Moved to Neurust as an external core.** The engine, the built-in toolbox and
-the SQLite store were re-architectured into an AI SDK, and now picogent itself
+the SQLite store were re-architectured into an AI SDK, and now Zij Agent itself
 uses that same infrastructure.
 
 The entries below were written while the core still lived here, so they name
@@ -35,19 +35,19 @@ crates and paths as they were then. The core's half of them moved with the code.
 ### Changed
 
 **Host settings now use a generic extension namespace.** Neurust no longer
-defines Picogent's terminal theme and layout preferences. Picogent stores them
-under `[extensions.picogent.tui]`; Neurust preserves namespaced host tables and
+defines Zij Agent's terminal theme and layout preferences. Zij Agent stores them
+under `[extensions.zij.tui]`; Neurust preserves namespaced host tables and
 validates only its own engine and tool settings. The former top-level `theme`
 and `[tui]` keys are rejected with a migration hint.
 
 **Configuration keys now follow TOML naming.** User, workspace, and
-administrator configuration use snake_case consistently across Picogent and
+administrator configuration use snake_case consistently across Zij Agent and
 Neurust. The previous camelCase spellings and legacy provider aliases are
 rejected; IPC and persisted event payloads remain JSON.
 
-**The Unix administrator config root is `/usr/local/etc/picogent`.** Linux
-installations upgrading from `/etc/picogent` must move `daemon.toml` and system
-`picogent.toml` before starting the daemon so administrator policy remains
+**The Unix administrator config root is `/usr/local/etc/zij`.** Linux
+installations upgrading from `/etc/zij` must move `daemon.toml` and system
+`zij.toml` before starting the daemon so administrator policy remains
 active.
 
 **Platform sandbox limits are documented.** The README now describes Linux's
@@ -66,10 +66,10 @@ running the conformance suite against it. The toolbox's shows building the
 built-in set. The product's shows the identity, the runtime and the dispatch.
 The ports each have one, and the log has a working implementation of it.
 
-The engine's crate doc also said "Picogent core" and named a CLI and a TUI that
+The engine's crate doc also said "Zij Agent core" and named a CLI and a TUI that
 are now one binary. It says what the crate is now.
 
-**The built-in tools moved to their own crate.** `picogent-tools` holds
+**The built-in tools moved to their own crate.** `zij-tools` holds
 `read`, `write`, `edit`, `patch`, `glob`, `grep`, `shell`, `webfetch`,
 `browser`, `sandbox`, `websearch`, `skill`, `question` and `task` — and the
 search machinery `websearch` needs. The engine knows the *protocol* — the
@@ -84,10 +84,10 @@ sandbox's limits, a search provider's configuration, and the shell's helpers
 all moved into the engine's own `config` and `shell` modules. The toolbox reads
 them; it does not define them.
 
-**The engine depends on no storage.** It used to name `picogent_store::Store`
+**The engine depends on no storage.** It used to name `zij_store::Store`
 in its public API, call two dozen methods on it, and read the projected rows
 out of it directly. A product that wanted its own persistence could not have
-it: it got Picogent's schema, Picogent's SQL and Picogent's database file,
+it: it got Zij Agent's schema, Zij Agent's SQL and Zij Agent's database file,
 whether it wanted them or not.
 
 The seam is now four traits, and the engine names none of the
@@ -110,7 +110,7 @@ fails the build if it starts to.
 **The engine carries the vocabulary.** `Message`, `Part`, `MessageWithParts`,
 `Session`, `TokenUsage`, `Role`, `PartKind`, `ToolStatus`, `Project`,
 `SavedPermission` and `Stats` were the store's types, and
-`SessionManager::create` returned a `picogent_store::Session`. They are the
+`SessionManager::create` returned a `zij_store::Session`. They are the
 engine's now, and the store re-exports them.
 
 **The projection is typed.** The store used to match on an event's kind and
@@ -148,7 +148,7 @@ an `Arc<Identity>`, so two hosts in one process get two user agents, two sets
 of paths, and two temporary directories. A `static` would have passed the same
 tests and broken the promise.
 
-`picogent-engine`'s public surface changes accordingly: `SessionManager::new`,
+`zij-engine`'s public surface changes accordingly: `SessionManager::new`,
 `Config::load`, `Config::load_with_global`, `ToolRegistry::from_config`,
 `ToolRegistry::from_config_with_consent`, `provider::Registry::build`,
 `search::from_config`, `McpRegistry::connect_all`, `McpClient::connect`,
@@ -157,12 +157,12 @@ tests and broken the promise.
 `instructions::discover_in`, `tool::resolve_path`, `tool::expand_home`, and
 the `tool::spill` functions all take the identity or the host's paths.
 
-`picogent_engine::USER_AGENT` is gone: the user agent is the host's, and a
+`zij_engine::USER_AGENT` is gone: the user agent is the host's, and a
 constant in the engine is a name in the engine.
 
 **One binary.** The terminal interface and the command-line interface were two
-programs with two wirings. They are now one program with one wiring: `picogent`
-with no arguments opens the terminal interface, and `picogent run "..."` is
+programs with two wirings. They are now one program with one wiring: `zij`
+with no arguments opens the terminal interface, and `zij run "..."` is
 headless. The released binary grows by about a megabyte, because the terminal
 interface's dependencies are linked into it rather than into a second
 executable nobody downloaded.
@@ -187,20 +187,20 @@ was always empty. An `AGENTS.md`-style agent definition and a relative
 dependencies with no version, which `cargo publish` refuses, and the release
 workflow ran `cargo publish` at a virtual workspace root, which it also
 refuses. The dependencies now carry a version, and `tests/versioning.rs` fails
-if the two ever disagree. Only `picogent` is published from this repository;
+if the two ever disagree. Only `zij` is published from this repository;
 the core publishes from its own.
 
 ### Removed
 
-**`picogent-tui` and `picogent-cli` are no longer published crates.** Both are
-gone as crates: the terminal interface is `picogent/src/tui/`, and the
-headless commands are `picogent/src/commands/`. Anyone depending on
-`picogent_tui` or `picogent_cli` as a library has to move to `picogent`.
+**`zij-tui` and `zij-cli` are no longer published crates.** Both are
+gone as crates: the terminal interface is `zij/src/tui/`, and the
+headless commands are `zij/src/commands/`. Anyone depending on
+`zij_tui` or `zij_cli` as a library has to move to `zij`.
 
-**`picogent-core` is now `picogent-engine`.** The crate is not a domain core;
+**`zij-core` is now `zij-engine`.** The crate is not a domain core;
 it is the part of the system that knows how to run a turn.
 
-**`picogent_engine::paths` is gone.** The engine has no file layout of its
+**`zij_engine::paths` is gone.** The engine has no file layout of its
 own. The layout moved to the product, where it belongs.
 
 ---
@@ -233,7 +233,7 @@ project further up the tree cannot claim a file in this one. Off by default;
 fail the write that preceded it.
 
 **User-defined commands.** A markdown file under `commands/`, `command/` or
-`.picogent/commands/` becomes `/name`, with `$1..$9` and `$ARGUMENTS`
+`.zij/commands/` becomes `/name`, with `$1..$9` and `$ARGUMENTS`
 substitution and `` !`command` `` shell interpolation. `agent:` and `model:` in
 the frontmatter switch the session.
 
@@ -325,7 +325,7 @@ change forcing a major release.
 Semantic Versioning says 1.0.0 promises a stable interface. This release makes
 that promise for three surfaces, and backs two of them with tests:
 
-- **The SQLite schema.** `picogent_store::VERSION` counts migrations, is
+- **The SQLite schema.** `zij_store::VERSION` counts migrations, is
   append-only, and is unrelated to the crate version — `tests/versioning.rs`
   fails if the two ever coincide. Migrations from any released version upgrade
   cleanly, and that is a test (`fresh_database_reaches_the_current_version`,

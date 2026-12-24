@@ -1,15 +1,18 @@
-```
- ____ ____   __   ___    ____    ___  ____   ______ 
-|    \    | /  ] /   \  /    |  /  _]|    \ |      |
-|  o  )  | /  / |     ||   __| /  [_ |  _  ||      |
-|   _/|  |/  /  |  O  ||  |  ||    _]|  |  ||_|  |_|
-|  |  |  /   \_ |     ||  |_ ||   [_ |  |  |  |  |  
-|  |  |  \     ||     ||     ||     ||  |  |  |  |  
-|__| |____\____| \___/ |___,_||_____||__|__|  |__|  
-                                                                                                                         
+```text
+      ___                     ___
+     /  /\        ___        /  /\
+    /  /::|      /  /\      /  /:/
+   /  /:/:|     /  /:/     /__/::\
+  /  /:/|:|__  /__/::\     \__\/\:\
+ /__/:/ |:| /\ \__\/\:\__     \  \:\
+ \__\/  |:|/:/    \  \:\/\     \__\:\
+     |  |:/:/      \__\::/     /  /:/
+     |  |::/       /__/:/     /__/:/
+     |  |:/        \__\/      \__\/
+     |__|/
 ```
 
-A small, fast, local coding agent written in Rust. Picogent runs in your
+A small, fast, local coding agent written in Rust. Zij Agent runs in your
 terminal, talks to the model provider you choose, edits files in the workspace
 you point it at, and keeps a durable record of every session.
 
@@ -20,16 +23,16 @@ On Unix, an administrator can instead install the system daemon for users in
 an allowed OS group. The service keeps separate state for each authenticated
 UID and runs scheduled tasks without an attached terminal.
 
-Picogent is also the first consumer of **neurust**, a set of Rust crates that
+Zij Agent is also the first consumer of **neurust**, a set of Rust crates that
 carry the agent engine, the built-in toolbox and the SQLite store.
 
-The neurust SDK was split from picogent. You can use it to develop your own
+The neurust SDK was split from Zij Agent. You can use it to develop your own
 agentic software today! See more at: neurust
 
 
 ## Contents
 
-- [What Picogent is](#what-picogent-is)
+- [What Zij Agent is](#what-zij-agent-is)
 - [Quick start](#quick-start)
 - [The two front ends](#the-two-front-ends)
 - [Command reference](#command-reference)
@@ -55,16 +58,16 @@ agentic software today! See more at: neurust
 - [Documents](#documents)
 - [Licence](#licence)
 
-## What Picogent is
+## What Zij Agent is
 
-Picogent is a local agent harness. In the default per-user mode, you run it as
+Zij Agent is a local agent harness. In the default per-user mode, you run it as
 your OS account and work in the workspace you select. An optional Unix system
 daemon can serve multiple approved OS accounts over a local socket.
 
 The product surface is deliberately small:
 
-- **One binary.** `picogent` with no arguments opens the terminal interface.
-  `picogent run "..."` is headless. There is no second program to install.
+- **One binary.** `zij` with no arguments opens the terminal interface.
+  `zij run "..."` is headless. There is no second program to install.
 - **A workspace per session.** The `--directory` flag chooses the workspace.
   Sessions are grouped by project, and the project is derived from the
   workspace path.
@@ -83,14 +86,14 @@ The product surface is deliberately small:
 From a checkout of this repository:
 
 ```sh
-cargo install --path crates/picogent
+cargo install --path crates/zij
 ```
 
 Or build a release binary and run it from `target/release`:
 
 ```sh
 cargo build --workspace --release
-./target/release/picogent --version
+./target/release/zij --version
 ```
 
 The release build is a single self-contained executable. TLS is `rustls`, so
@@ -98,7 +101,7 @@ there is no OpenSSL to install and no system TLS stack to agree with.
 
 ### 2. Set a provider key
 
-Picogent reads the usual provider environment variables:
+Zij Agent reads the usual provider environment variables:
 
 ```sh
 export ANTHROPIC_API_KEY="..."
@@ -110,14 +113,14 @@ You only need the key for the provider you intend to use.
 
 ### 3. Choose a model
 
-The simplest path is to set a model in `picogent.toml`:
+The simplest path is to set a model in `zij.toml`:
 
 ```toml
 model = "anthropic/claude-sonnet-4-6"
 ```
 
 A model reference has the shape `provider/model` and may carry a variant after
-`#`, for example `openai/gpt-5#high`. If no model is configured, Picogent
+`#`, for example `openai/gpt-5#high`. If no model is configured, Zij Agent
 falls back to a provider that has a key available; if none does, it says so
 plainly instead of guessing.
 
@@ -126,25 +129,25 @@ plainly instead of guessing.
 Interactive:
 
 ```sh
-picogent
+zij
 ```
 
 Headless:
 
 ```sh
-picogent run "add a healthcheck endpoint and test it"
+zij run "add a healthcheck endpoint and test it"
 ```
 
 Continue the most recent session:
 
 ```sh
-picogent run --continue "now update the README"
+zij run --continue "now update the README"
 ```
 
 Machine-readable output:
 
 ```sh
-picogent run --format json "summarise the last commit"
+zij run --format json "summarise the last commit"
 ```
 
 ## The two front ends
@@ -156,39 +159,39 @@ automatically; `--yolo` skips permission handling entirely.
 
 ## Command reference
 
-Run `picogent --help` for the full list, or `picogent <command> --help` for one
+Run `zij --help` for the full list, or `zij <command> --help` for one
 command's flags. The global `--directory` option chooses the workspace and is
 accepted by every command.
 
 | Command | What it does |
 |---|---|
-| `picogent` | Open the terminal interface. |
-| `picogent tui` | Open the terminal interface explicitly. |
-| `picogent acp` | Serve the Agent Client Protocol over stdio for editor integrations. |
-| `picogent run [PROMPT]` | Run one session headlessly. |
-| `picogent sessions` | List recent sessions for this project. |
-| `picogent search <TEXT>` | Search message text and tool output across this project's sessions. |
-| `picogent session <ID>` | Print one session's transcript. |
-| `picogent export <ID>` | Export a session transcript as Markdown or JSON to stdout; use `--output <PATH>` to save it. |
-| `picogent share <ID>` | Write a local HTML sharing artifact; use `--format json`, `--output <PATH>`, or `--no-redact` to change the output. |
-| `picogent voice models` | Review curated local speech models, their sizes, and license notes. |
-| `picogent voice setup` | Download curated models or register manually installed speech model paths. |
-| `picogent voice status` | Check local inference build support and configured model files; add `--format json` for structured output. |
-| `picogent replay <ID>` | Print the durable event log. |
-| `picogent fork <ID>` | Copy a session at a message boundary. |
-| `picogent revert <ID>` | Truncate a transcript from a message. |
-| `picogent undo <ID>` | Take back the last revert. |
-| `picogent rename <ID> <TITLE>` | Rename a session. |
-| `picogent stats` | Show token and cost usage. |
-| `picogent tasks <ID>` | List the subagent sessions a session delegated to. |
-| `picogent agent` | List agents, or show one as JSON. |
-| `picogent config` | Show or update configuration. |
-| `picogent version` | Print the version. |
+| `zij` | Open the terminal interface. |
+| `zij tui` | Open the terminal interface explicitly. |
+| `zij acp` | Serve the Agent Client Protocol over stdio for editor integrations. |
+| `zij run [PROMPT]` | Run one session headlessly. |
+| `zij sessions` | List recent sessions for this project. |
+| `zij search <TEXT>` | Search message text and tool output across this project's sessions. |
+| `zij session <ID>` | Print one session's transcript. |
+| `zij export <ID>` | Export a session transcript as Markdown or JSON to stdout; use `--output <PATH>` to save it. |
+| `zij share <ID>` | Write a local HTML sharing artifact; use `--format json`, `--output <PATH>`, or `--no-redact` to change the output. |
+| `zij voice models` | Review curated local speech models, their sizes, and license notes. |
+| `zij voice setup` | Download curated models or register manually installed speech model paths. |
+| `zij voice status` | Check local inference build support and configured model files; add `--format json` for structured output. |
+| `zij replay <ID>` | Print the durable event log. |
+| `zij fork <ID>` | Copy a session at a message boundary. |
+| `zij revert <ID>` | Truncate a transcript from a message. |
+| `zij undo <ID>` | Take back the last revert. |
+| `zij rename <ID> <TITLE>` | Rename a session. |
+| `zij stats` | Show token and cost usage. |
+| `zij tasks <ID>` | List the subagent sessions a session delegated to. |
+| `zij agent` | List agents, or show one as JSON. |
+| `zij config` | Show or update configuration. |
+| `zij version` | Print the version. |
 
-### `picogent acp`
+### `zij acp`
 
-Configure an ACP-compatible editor to start `picogent acp` as its agent process.
-Picogent creates and runs sessions through the per-user daemon, streams assistant
+Configure an ACP-compatible editor to start `zij acp` as its agent process.
+Zij Agent creates and runs sessions through the per-user daemon, streams assistant
 text back to the editor, forwards cancellation, and sends daemon permission
 prompts to the editor for a response. The daemon remains the owner of session
 state and tool execution.
@@ -204,12 +207,12 @@ larger transcripts are rejected instead of silently truncated. Tool starts,
 results, and bounded output are also streamed during prompts. Additional
 workspace roots, client-provided MCP servers, and custom system prompts are not
 supported yet; configure workspace policy and MCP through
-Picogent before connecting an editor.
+Zij Agent before connecting an editor.
 
-### `picogent run`
+### `zij run`
 
 ```
-picogent run [OPTIONS] [MESSAGE]...
+zij run [OPTIONS] [MESSAGE]...
 
   -s, --session <ID>       Resume a session by id
   -c, --continue           Continue from the latest session
@@ -245,9 +248,9 @@ delegation you cannot inspect is a delegation you have to trust.
 ## Scheduled tasks
 
 The daemon can run prompts on a cron schedule after the terminal closes. Each
-OS user has a separate `~/.config/picogent/tasks.toml` file (on Windows, under
-`%APPDATA%\picogent`). Editing the file does not change the active schedule;
-run `picogent schedule reload` to validate and activate a new generation.
+OS user has a separate `~/.config/zij/tasks.toml` file (on Windows, under
+`%APPDATA%\zij`). Editing the file does not change the active schedule;
+run `zij schedule reload` to validate and activate a new generation.
 `enabled = true` approves the task and its current tool grants for that reload.
 Removing or disabling a task cancels its queued runs.
 
@@ -312,7 +315,7 @@ burst after downtime. `policy = "run_once"` coalesces missed times into one
 run at the latest occurrence still inside the grace window. The grace limit is
 seven days.
 
-Check the active generation and any reload errors with `picogent schedule
+Check the active generation and any reload errors with `zij schedule
 status`. Schedules and runs remain owned by the daemon, so they continue when
 all attached terminals close. If provider credentials use the OS keyring, its
 per-user credential service must be available and the keyring unlocked;
@@ -320,16 +323,16 @@ scheduled runs fail closed when credentials cannot be retrieved.
 
 ## Unix service installation
 
-The normal per-user daemon starts on the first Picogent command and stays up
-until `picogent daemon-stop`. No service installation is needed for that mode.
+The normal per-user daemon starts on the first Zij Agent command and stays up
+until `zij daemon-stop`. No service installation is needed for that mode.
 
-On Unix, Picogent clients use automatic endpoint discovery by default. They
+On Unix, Zij Agent clients use automatic endpoint discovery by default. They
 prefer the system daemon when its socket accepts a connection, then use the
 per-user daemon only when the system endpoint is absent or refuses connection.
 The chosen endpoint remains fixed for a workspace client and its attached
 session handles, including streams, reconnects and transcript reads. Protocol,
 authorization and daemon failures
-are reported without switching storage. Set `PICOGENT_DAEMON_ENDPOINT=user`
+are reported without switching storage. Set `ZIJ_DAEMON_ENDPOINT=user`
 or `system` to select one explicitly; `auto` restores discovery. A system
 selection never starts a private daemon when the system service is unavailable.
 If automatic discovery finds no daemon, the per-user daemon started by the
@@ -368,17 +371,17 @@ shared deadline; if cleanup fails, access remains revoked and the host is retain
 so an explicit restore can retry cleanup before replacing it. A runtime that has
 entered shutdown rejects later reloads.
 
-The crate boundary is a clean dependency split. `picogent-protocol` owns the
+The crate boundary is a clean dependency split. `zij-protocol` owns the
 versioned JSON envelopes, shared session, coding-task, and checkpoint payloads,
 frame codec, and size checks.
-`picogent-client` owns endpoint-pinned IPC, typed request construction, stream
+`zij-client` owns endpoint-pinned IPC, typed request construction, stream
 reconnection, and RPC operations; it depends on the protocol crate but not the
-engine, store, or sandbox crates. `picogent-engine` imports those wire types
+engine, store, or sandbox crates. `zij-engine` imports those wire types
 directly and owns server dispatch and execution. There is no engine re-export
-facade for client types. `picogent-app-client` holds typed application
+facade for client types. `zij-app-client` holds typed application
 operations and session artifact helpers, while the executable owns CLI parsing,
 presentation, and daemon command selection.
-`picogent-config` owns identity and path construction, layered configuration,
+`zij-config` owns identity and path construction, layered configuration,
 extension bundles, prompt layers, credential-backend settings, and sandbox
 policy definitions. The daemon imports these product-level values and enforces
 them; clients use the same crate without depending on runtime or storage code.
@@ -452,15 +455,15 @@ reports use that client. Export and share render local artifacts from a
 client-fetched transcript; they are not daemon RPC operations. Configuration
 edits remain on the client side and are activated by sending the resulting
 validated snapshot over the selected IPC connection. `UiRuntime` is owned by
-`picogent-tui`, where frontend configuration,
+`zij-tui`, where frontend configuration,
 settings, skills, commands, and model-catalog presentation state belong; the SDK
 owns transport and client operations.
 ACP retains a client per protocol session and routes prompt, follow, mode,
 permission, question, and basic session lifecycle operations through the typed
-API. `picogent-client` contains only IPC/protocol and serialization dependencies.
-The `picogent-acp` crate uses the engine-independent `WorkspaceRpcClient`; the
+API. `zij-client` contains only IPC/protocol and serialization dependencies.
+The `zij-acp` crate uses the engine-independent `WorkspaceRpcClient`; the
 executable supplies the validated configuration snapshot provider and pinned
-daemon endpoint. Its dependency graph does not include `picogent-engine`. The
+daemon endpoint. Its dependency graph does not include `zij-engine`. The
 CLI's configuration read, edit, and reload commands also use the typed workspace
 client while keeping output rendering in the executable. MCP
 status, reconnect, and configuration commands use that same pinned client;
@@ -504,13 +507,13 @@ control, and credential operations live in `daemon/rpc/control.rs`. Listener
 startup, endpoint and lock ownership, peer admission, and coordinated process
 shutdown live in `daemon/supervisor.rs`; connection-level peer verification
 remains in `daemon.rs`. The per-user keyring helper service and its wire client
-live in `credential_broker.rs`. `picogent-client` has no dependency on the
+live in `credential_broker.rs`. `zij-client` has no dependency on the
 engine, database, or sandbox backends. The ACP and headless CLI use its
 engine-independent RPC layer with stable submission IDs and replay filtering
-across reconnects. Picogent-specific typed workspace and session operations
-shared by the CLI and TUI live in `picogent-app-client`, which builds local
+across reconnects. Zij Agent-specific typed workspace and session operations
+shared by the CLI and TUI live in `zij-app-client`, which builds local
 config snapshots on top of the injected IPC client. Frontend rendering remains
-in `picogent-tui` and the executable. Session listings and delegation results
+in `zij-tui` and the executable. Session listings and delegation results
 use protocol-owned DTOs. `WorkspaceRpcClient` and `SessionRpcClient` return
 protocol summaries directly; embedders supply endpoint discovery and validated
 configuration snapshots.
@@ -533,68 +536,68 @@ per-user credential broker channel. The process boundary also adds private IPC,
 worker cleanup, restart recovery, and memory overhead; the existing per-UID
 database can remain in place. A process per workspace would further limit
 workspace failures, but would duplicate provider, MCP, and runtime state and is
-not justified by the current failure model. Picogent therefore keeps execution
+not justified by the current failure model. Zij Agent therefore keeps execution
 in-process for now and should first stabilize the `UserHost`/`WorkspaceHost`
 ownership seams and recovery contracts.
 
 ### Linux multi-user daemon
 
-The supplied system unit runs as the unprivileged `picogent` account. Create
-that account and its `picogent` group once, then install the administrator
+The supplied system unit runs as the unprivileged `zij` account. Create
+that account and its `zij` group once, then install the administrator
 config and unit from the repository. On systems with the standard shadow
 utilities:
 
 ```sh
-sudo groupadd --system picogent
-sudo useradd --system --gid picogent --home-dir /var/lib/picogent \
-  --shell /usr/sbin/nologin picogent
-sudo install -d -o root -g root -m 0755 /usr/local/etc/picogent
+sudo groupadd --system zij
+sudo useradd --system --gid zij --home-dir /var/lib/zij \
+  --shell /usr/sbin/nologin zij
+sudo install -d -o root -g root -m 0755 /usr/local/etc/zij
 sudo install -o root -g root -m 0644 packaging/linux/daemon.toml \
-  /usr/local/etc/picogent/daemon.toml
-sudo install -o root -g root -m 0644 packaging/linux/picogent.service \
-  /etc/systemd/system/picogent.service
+  /usr/local/etc/zij/daemon.toml
+sudo install -o root -g root -m 0644 packaging/linux/zij.service \
+  /etc/systemd/system/zij.service
 sudo systemctl daemon-reload
-sudo systemctl enable --now picogent.service
+sudo systemctl enable --now zij.service
 ```
 
-The sample `daemon.toml` allows the `picogent` group, which must match the
+The sample `daemon.toml` allows the `zij` group, which must match the
 unit's `Group=`. Add client accounts to that group and have them start a new
 login session so the supplementary group applies. Change both files together
-if you choose a different group. The unit creates `/run/picogent` and
-`/var/lib/picogent`; the daemon keeps each user's database and scheduled tasks
+if you choose a different group. The unit creates `/run/zij` and
+`/var/lib/zij`; the daemon keeps each user's database and scheduled tasks
 in a separate UID directory.
 
 The system daemon is not root and has no automatic access to private workspaces.
 Grant its service account ACL access only to workspaces it must serve, including
 the required access to existing files and newly created files. Before removing
-that access, run `picogent workspace revoke` from an attached client; the daemon
+that access, run `zij workspace revoke` from an attached client; the daemon
 stops that workspace's workers and fences it until access is restored. The
 FreeBSD RC script and matching `daemon.toml` are under `packaging/freebsd/`.
 
 ### FreeBSD multi-user daemon
 
-The RC service runs Picogent as the unprivileged `picogent` account. Create the
+The RC service runs Zij Agent as the unprivileged `zij` account. Create the
 service and client groups and account once, install the root-owned config and
 RC script, then enable the service:
 
 ```sh
-sudo pw groupadd picogent
-sudo pw groupadd picogent-clients
-sudo pw useradd picogent -g picogent -d /var/db/picogent \
+sudo pw groupadd zij
+sudo pw groupadd zij-clients
+sudo pw useradd zij -g zij -d /var/db/zij \
   -s /usr/sbin/nologin -m
-sudo install -d -o root -g wheel -m 0755 /usr/local/etc/picogent
+sudo install -d -o root -g wheel -m 0755 /usr/local/etc/zij
 sudo install -o root -g wheel -m 0644 packaging/freebsd/daemon.toml \
-  /usr/local/etc/picogent/daemon.toml
-sudo install -o root -g wheel -m 0555 packaging/freebsd/rc.d/picogent \
-  /usr/local/etc/rc.d/picogent
-sudo sysrc picogent_enable=YES picogent_clients_group=picogent-clients
-sudo service picogent start
+  /usr/local/etc/zij/daemon.toml
+sudo install -o root -g wheel -m 0555 packaging/freebsd/rc.d/zij \
+  /usr/local/etc/rc.d/zij
+sudo sysrc zij_enable=YES zij_clients_group=zij-clients
+sudo service zij start
 ```
 
-Add each client with `pw groupmod picogent-clients -m <user>`. The configured
-`allowed_group` in `daemon.toml` must match `picogent_clients_group` in RC
+Add each client with `pw groupmod zij-clients -m <user>`. The configured
+`allowed_group` in `daemon.toml` must match `zij_clients_group` in RC
 configuration. Grant the service account ACL access only to workspaces it must
-serve, and use `picogent workspace revoke` before removing that access. The
+serve, and use `zij workspace revoke` before removing that access. The
 daemon does not need jail-management privilege; its worker filesystem boundary
 uses Capsicum, with the platform limits described above.
 
@@ -604,32 +607,32 @@ account's logged-in systemd user session:
 
 ```sh
 mkdir -p ~/.config/systemd/user
-install -m 0644 packaging/linux/picogent-credential-broker.service \
-  ~/.config/systemd/user/picogent-credential-broker.service
+install -m 0644 packaging/linux/zij-credential-broker.service \
+  ~/.config/systemd/user/zij-credential-broker.service
 systemctl --user daemon-reload
-systemctl --user enable --now picogent-credential-broker.service
+systemctl --user enable --now zij-credential-broker.service
 ```
 
-The unit expects Picogent at `/usr/bin/picogent`; update `ExecStart` if it is
+The unit expects Zij Agent at `/usr/bin/zij`; update `ExecStart` if it is
 installed elsewhere. The broker needs the user's keyring service and an
 unlocked keyring. Scheduled runs fail closed while the broker is unavailable
 or the keyring is locked.
 
 ## Configuration
 
-Picogent reads TOML configuration. Files are merged from lowest to
+Zij Agent reads TOML configuration. Files are merged from lowest to
 highest precedence:
 
 1. The global configuration directory.
 2. Each ancestor of the workspace, from the root down.
 3. The workspace itself.
 
-The global directory is `~/.config/picogent` on Unix and
-`%APPDATA%\picogent` on Windows. The project's own dot-directory,
-`.picogent/`, is searched before the project root.
+The global directory is `~/.config/zij` on Unix and
+`%APPDATA%\zij` on Windows. The project's own dot-directory,
+`.zij/`, is searched before the project root.
 
-The file name is `picogent.toml`. The repository's
-[`picogent.toml`](./picogent.toml) contains its safe project defaults; a smaller
+The file name is `zij.toml`. The repository's
+[`zij.toml`](./zij.toml) contains its safe project defaults; a smaller
 file is usually enough:
 
 ```toml
@@ -653,12 +656,12 @@ max_steps = 100
 compaction_threshold = 0.8
 ```
 
-`picogent config` prints the global configuration file and can update it:
+`zij config` prints the global configuration file and can update it:
 
 ```sh
-picogent config
-picogent config --model anthropic/claude-sonnet-4-6
-picogent config --agent plan
+zij config
+zij config --model anthropic/claude-sonnet-4-6
+zij config --agent plan
 ```
 
 Unknown keys are reported rather than ignored. A key that was removed before
@@ -671,13 +674,13 @@ preserved.
 
 | Variable | Meaning |
 |---|---|
-| `PICOGENT_HOME` | Home directory used for path resolution. |
-| `PICOGENT_CONFIG` | Configuration directory. |
-| `PICOGENT_DATA` | Data directory, including the database. |
-| `PICOGENT_STATE` | State directory. |
-| `PICOGENT_CACHE` | Cache directory. |
-| `PICOGENT_DB` | Explicit database file path. |
-| `PICOGENT_LOG` | `tracing` filter for diagnostics on stderr. |
+| `ZIJ_HOME` | Home directory used for path resolution. |
+| `ZIJ_CONFIG` | Configuration directory. |
+| `ZIJ_DATA` | Data directory, including the database. |
+| `ZIJ_STATE` | State directory. |
+| `ZIJ_CACHE` | Cache directory. |
+| `ZIJ_DB` | Explicit database file path. |
+| `ZIJ_LOG` | `tracing` filter for diagnostics on stderr. |
 
 Diagnostics never go to stdout. Stdout is reserved for command output, which is
 what makes `--format json` safe to pipe.
@@ -692,26 +695,26 @@ The top-level keys are:
 `extensions`, `experimental`.
 
 The nested sections with stable keys are `shell`, `sandbox`, `limits` and
-`retry`. Host-specific settings live under `[extensions.<host>]`; Picogent's
-terminal preferences use `[extensions.picogent.tui]`. Neurust preserves host
+`retry`. Host-specific settings live under `[extensions.<host>]`; Zij Agent's
+terminal preferences use `[extensions.zij.tui]`. Neurust preserves host
 tables without assigning product-specific meaning to their contents.
 `default_subagent` selects the configured subagent used when a task call omits
-`subagent_type`; Picogent defaults it to `general`.
+`subagent_type`; Zij Agent defaults it to `general`.
 
 Move any former top-level `theme` and `[tui]` values into
-`[extensions.picogent.tui]` when updating an existing configuration.
+`[extensions.zij.tui]` when updating an existing configuration.
 
-Choose a TUI palette with `extensions.picogent.tui.theme`:
+Choose a TUI palette with `extensions.zij.tui.theme`:
 `dark`, `light`, `ayu-dark`, `ayu-mirage`, `ayu-light`, `gruvbox-dark`,
 `gruvbox-light`, `nord`, `solarized-dark`, or `solarized-light`. Short family
 names such as `ayu` and `gruvbox` select their dark variants. A non-`auto`
-`extensions.picogent.tui.theme_mode` takes precedence; the interactive settings
+`extensions.zij.tui.theme_mode` takes precedence; the interactive settings
 editor writes the selected palette there. Set
-`extensions.picogent.tui.thinking_expanded` to start reasoning blocks open. For
+`extensions.zij.tui.thinking_expanded` to start reasoning blocks open. For
 example:
 
 ```toml
-[extensions.picogent.tui]
+[extensions.zij.tui]
 theme_mode = "gruvbox-dark"
 thinking_expanded = true
 ```
@@ -719,18 +722,18 @@ thinking_expanded = true
 ### Security ceilings
 
 On Unix, an administrator can set global ceilings in
-`/usr/local/etc/picogent/picogent.toml` under `[security]`. The per-user global
+`/usr/local/etc/zij/zij.toml` under `[security]`. The per-user global
 config can only make those ceilings tighter, using
-`[extensions.picogent.security]`:
+`[extensions.zij.security]`:
 
 ```toml
-[extensions.picogent.security]
+[extensions.zij.security]
 allowed_tools = ["read", "glob", "grep"]
 max_memory_bytes = 536870912
 max_process_count = 4
 minimum_sandbox = "strong"
 
-[[extensions.picogent.security.egress.webfetch]]
+[[extensions.zij.security.egress.webfetch]]
 host = "docs.example.com"
 ports = [443]
 ```
@@ -744,7 +747,7 @@ from client-supplied config.
 
 ## Providers and models
 
-Picogent speaks several provider dialects:
+Zij Agent speaks several provider dialects:
 
 - Anthropic Messages.
 - OpenAI Chat Completions and the OpenAI Responses API.
@@ -820,7 +823,7 @@ can do after it.
 
 ### Process isolation and platform limits
 
-Out-of-process tools require a verified operating-system sandbox. Picogent
+Out-of-process tools require a verified operating-system sandbox. Zij Agent
 does not fall back to an unsandboxed worker when the selected backend is
 unavailable.
 
@@ -831,7 +834,7 @@ unavailable.
 | OpenBSD | `pledge()` and `unveil()` confine built-in filesystem workers and deny network and process creation. Memory limits apply per process. Scheduled tasks require `process_count = 1`. |
 | Windows | Built-in file tools use brokered `WorkspaceFs`; `webfetch` and `websearch` use brokered egress. Interactive shell uses a degraded AppContainer profile. |
 
-The Windows shell profile requires registering Picogent's AppContainer identity
+The Windows shell profile requires registering Zij Agent's AppContainer identity
 and granting its SID access only to the intended workspace. The shell uses
 direct workspace ACL access, so it can read or change workspace secrets and
 does not enforce workspace path limits through `WorkspaceFs`. It may also
@@ -843,9 +846,9 @@ that require OS sandboxing fail closed.
 
 ## Tools
 
-Picogent's built-in toolbox and sandbox worker runtime live in the separate
-`picogent-tools` crate. Neurust remains tool-protocol-only; its small
-`neurust-tools` crate is an SDK example and is not a Picogent dependency.
+Zij Agent's built-in toolbox and sandbox worker runtime live in the separate
+`zij-tools` crate. Neurust remains tool-protocol-only; its small
+`neurust-tools` crate is an SDK example and is not a Zij Agent dependency.
 
 | Tool | What it does |
 |---|---|
@@ -916,7 +919,7 @@ What this buys you:
 - **Crash recovery.** A session interrupted mid-turn is reopened at startup.
   The interrupted model call is not replayed, because that request was never
   recorded, and the recovery text says so.
-- **Replay.** `picogent replay <id>` prints the log itself, not the projected
+- **Replay.** `zij replay <id>` prints the log itself, not the projected
   transcript. What the log holds is what a restart would reconstruct.
 - **Fork and revert.** Both operate on message boundaries in the log, so the
   result is a real session, not a copied text file.
@@ -939,10 +942,10 @@ A skill is a directory containing `SKILL.md` (or `skill.md` or `index.md`).
 Skills are discovered in:
 
 - `skills/` in the workspace.
-- `.picogent/skills/` in the workspace.
+- `.zij/skills/` in the workspace.
 - The same paths in ancestors of the workspace.
 
-Picogent presents a skill catalog and loads a skill's instructions only when
+Zij Agent presents a skill catalog and loads a skill's instructions only when
 the model requests it or the user names it with `@name`. Keeping unrelated
 skill text out of each request is the point.
 
@@ -969,11 +972,11 @@ Custom agents are Markdown files under `agent/`, `agents/`, `mode/` or
 of the configuration. An agent can set its model, prompt, step budget,
 temperature, reasoning effort, tool allow-list and permission rules.
 
-`picogent agent` lists them; `picogent agent build` prints one as JSON.
+`zij agent` lists them; `zij agent build` prints one as JSON.
 
 ### Instruction files
 
-`AGENTS.md`, `PICOGENT.md`, and `CLAUDE.md` are discovered at the workspace
+`AGENTS.md`, `ZIJ.md`, and `CLAUDE.md` are discovered at the workspace
 root, in that order, plus configured instruction references allowed by the
 active policy. Their contents are part of the system prompt.
 
@@ -1006,7 +1009,7 @@ A server that fails to start is reported before any turn begins, and again by
 `/mcp`. It is not fatal, but it is never silent: a capability the model can see
 must not be one that quietly does nothing. `/reload` reconnects servers and
 applies the result as registry edits, so an MCP server that failed at startup
-can be fixed without restarting Picogent.
+can be fixed without restarting Zij Agent.
 
 Servers that advertise MCP resources or prompts also expose `resources_list`,
 `resource_read`, `prompts_list`, and `prompt_get` as separate model-callable
@@ -1022,7 +1025,7 @@ and—when the server is remote—the configured endpoint under that tool's
 
 ```
    +--------------------------------------------------------------+
-   | picogent   ses_01H...   build   anthropic/claude-sonnet-4-6  |
+   | zij   ses_01H...   build   anthropic/claude-sonnet-4-6  |
    +--------------------------------------------------------------+
    |                                                              |
    |  you                                                         |
@@ -1061,7 +1064,7 @@ text field, arrows move, and `Enter` submits.
 Attach workspace context by typing `@{path}` in a prompt. Select a bounded
 text range with `@{path#L10-L20}`; ranges are one-based, inclusive, and limited
 to 200 lines. Attach a directory with `@{path/}` to include an ignore-aware file
-listing (up to 500 files and 64 KiB). Git ignore rules and `.picogentignore`
+listing (up to 500 files and 64 KiB). Git ignore rules and `.zijignore`
 patterns control which paths appear in file selection and directory listings;
 `/context preview` labels a directory listing with its visible file count and
 the applied ignore rules. Ignore patterns do not restrict what tools can
@@ -1113,7 +1116,7 @@ image input.
 | `/mcp` | Show which MCP servers are connected. |
 | `/reload` | Re-read config and reconnect MCP servers. |
 | `/theme` | Cycle through color themes for this run. |
-| `/quit` | Leave Picogent. |
+| `/quit` | Leave Zij Agent. |
 
 Planning steps may mark prerequisites with `(depends on: 1, 2)`. The plan panel
 shows these links and blocks completion until the referenced steps are marked
@@ -1143,26 +1146,26 @@ send typed local RPC requests and can disconnect without taking admitted work
 with them.
 
 ```
-   crates/picogent/src/
+   crates/zij/src/
      cli.rs          command tree and front-end selection
      daemon_control  executable-specific daemon startup
      commands.rs     formatting for daemon responses
      tui/            terminal interface
 ```
 
-`picogent-engine` owns the supervisor, user and workspace hosts, runtime
+`zij-engine` owns the supervisor, user and workspace hosts, runtime
 initialization, scheduling, and shared run lifecycle. The CLI, TUI, and ACP
 connect through client APIs; none dispatches directly into engine command
-handlers. `picogent-app-client` assembles product configuration snapshots and
+handlers. `zij-app-client` assembles product configuration snapshots and
 provides application-level client behavior and renders exported transcript
 artifacts. It does not own daemon state.
 
 The engine and store are the published `neurust` and `neurust-store` crates.
-Picogent's tools are maintained in this workspace as `picogent-tools`, and
+Zij Agent's tools are maintained in this workspace as `zij-tools`, and
 they depend on Neurust's SDK and storage crates. Resolved dependency versions
 are recorded in `Cargo.lock`.
 
-The local daemon wire contract is isolated in `picogent-protocol`, which has
+The local daemon wire contract is isolated in `zij-protocol`, which has
 no engine, database, or sandbox dependency. It owns the v1 JSON envelopes,
 length-prefixed framing, protocol mismatch response, frame limits, and shared
 engine-independent response DTOs for agent discovery, transcript search,
@@ -1170,18 +1173,18 @@ check results, shell output, and interaction answers, plus session-creation,
 prompt-submission, and headless-run envelopes. Permission names remain strings
 at the protocol edge; prompt bodies remain opaque until the daemon validates
 them against Neurust's runtime model. The
-`picogent-client` SDK exposes this protocol contract and depends only on the
+`zij-client` SDK exposes this protocol contract and depends only on the
 protocol and transport layers. Applications that need only IPC build without
 the engine, database, or platform sandbox crates. The SDK includes injected
 `WorkspaceRpcClient` and `SessionRpcClient`
 handles for health, session creation/listing, prompt submission, transcript
 reads, permission-mode changes, rename, interruption, close, delete, and
 durable event following; they accept host-provided config snapshots and do not
-launch the daemon. The TUI owns Picogent-specific config assembly and typed
-operations through `picogent-app-client`; transcript formatting and share
+launch the daemon. The TUI owns Zij Agent-specific config assembly and typed
+operations through `zij-app-client`; transcript formatting and share
 artifact generation happen on the client side. Headless `run` and
 `review` prepare and stream submissions with a snapshot built by the executable.
-ACP uses `picogent-client` directly; the executable owns daemon startup and
+ACP uses `zij-client` directly; the executable owns daemon startup and
 presentation. The daemon handles the
 same request through `RunService`, which also serves interactive and scheduled
 execution.
@@ -1209,7 +1212,7 @@ no `rusqlite` in its dependency tree and no tool that can touch the disk.
 
 ### Audited operating-system boundary
 
-Neurust forbids unsafe code. Picogent's platform launchers use small unsafe
+Neurust forbids unsafe code. Zij Agent's platform launchers use small unsafe
 blocks for operating-system APIs; workspace lints deny unsafe code elsewhere,
 and CI checks that these blocks stay inside the audited platform modules.
 
@@ -1267,7 +1270,7 @@ lands is conforming to the project style.
 stable half and a volatile one, with cache markers on the breakpoints worth
 reusing. Most of a long session is stable.
 
-**Skills loaded when needed.** Picogent presents a catalog and loads a skill's
+**Skills loaded when needed.** Zij Agent presents a catalog and loads a skill's
 instructions only when the model requests it or the user names it. Unrelated
 skill text stays out of each request.
 
@@ -1292,10 +1295,10 @@ that will be decided and announced strictly as needed.
 
 ## What this release is not
 
-Picogent lacks a few features some users may expect:
+Zij Agent lacks a few features some users may expect:
 
 - **No general plugin system.** Hosts can provide Neurust tool and sandbox
-  implementations, but Picogent does not load third-party plugins.
+  implementations, but Zij Agent does not load third-party plugins.
 - **No LSP.** Diagnostics would be the single largest quality win available
   and they are not here.
 - **No remote API or cross-device service.** The optional system daemon uses
@@ -1365,9 +1368,9 @@ quote a different version in a status line.
 
 | Change | Repository |
 |---|---|
-| Terminal interface, CLI, product paths, product config | `crates/picogent/` |
+| Terminal interface, CLI, product paths, product config | `crates/zij/` |
 | Agent loop, providers, permissions, MCP, skills, ports | Neurust repository: `crates/neurust/` |
-| Picogent built-in tools and workers | `crates/picogent-tools/` |
+| Zij Agent built-in tools and workers | `crates/zij-tools/` |
 | Neurust sample tools | Neurust repository: `crates/neurust-tools/` |
 | SQLite schema, queries, conformance suite | Neurust repository: `crates/neurust-store/` |
 
@@ -1379,7 +1382,7 @@ there, with its own tests and its own changelog entry.
 **"none configured (set `model` or export a provider API key)"**
 
 No model was chosen and no provider key was found. Set `model` in
-`picogent.toml`, pass `--model`, or export the key for a provider you want to
+`zij.toml`, pass `--model`, or export the key for a provider you want to
 use.
 
 **A headless run refuses to use a tool.**
@@ -1389,7 +1392,7 @@ or add an explicit `allow` rule to the configuration.
 
 **"cannot put the terminal into raw mode"**
 
-The terminal interface needs a real terminal. Use `picogent run "..."` for a
+The terminal interface needs a real terminal. Use `zij run "..."` for a
 non-interactive environment.
 
 **An MCP server is reported as unavailable.**
@@ -1405,19 +1408,19 @@ no sandbox.
 
 **A configuration key is reported as unknown.**
 
-The key is not one Picogent reads. Check the spelling against the configuration
+The key is not one Zij Agent reads. Check the spelling against the configuration
 section, or check [`CHANGELOG.md`](./CHANGELOG.md) if it was removed. Set
-`PICOGENT_LOG=info` to see configuration warnings on stderr.
+`ZIJ_LOG=info` to see configuration warnings on stderr.
 
 **A session was interrupted by a crash.**
 
-Start Picogent again. Recovery reopens the session and says what it did. The
+Start Zij Agent again. Recovery reopens the session and says what it did. The
 interrupted model call is not replayed, because that request was never
 recorded.
 
 ## Documents
 
-- [`crates/picogent/README.md`](./crates/picogent/README.md) -- package-specific installation and usage.
+- [`crates/zij/README.md`](./crates/zij/README.md) -- package-specific installation and usage.
 - [`CHANGELOG.md`](./CHANGELOG.md) -- what changed in each release.
 
 ## Licence

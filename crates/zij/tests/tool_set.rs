@@ -1,0 +1,220 @@
+//! Verify that the runtime builds one configured tool set for every front end.
+//!
+//! The container-backed `sandbox` settings remain in the loaded config, but the
+//! tool is removed from the model-visible registry until its host has a
+//! verified executor route. The remaining tests check that supported tools
+//! receive their configured values.
+
+use neurust::tool::Tool;
+use neurust_store::Store;
+use std::sync::Arc;
+use zij_engine::runtime::{FrontEnd, Runtime};
+
+/// A runtime over a temporary workspace, with exactly this configuration.
+async fn runtime_for(front_end: FrontEnd, config: &str) -> Runtime {
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::write(dir.path().join("zij.toml"), config).expect("config");
+    let store = Store::memory().expect("store");
+    // The directory has to outlive the runtime, so it is leaked rather than
+    // dropped: the runtime holds paths under it.
+    let root = dir.path().to_path_buf();
+    std::mem::forget(dir);
+    Runtime::with_store(root, store, front_end).await.expect("runtime")
+}
+
+/// The names of the tools a runtime offers, sorted.
+fn tool_names(runtime: &Runtime) -> Vec<String> {
+    let mut names: Vec<String> =
+        runtime.tools.scope().names().into_iter().map(str::to_string).collect();
+    names.sort();
+    names
+}
+
+/// Reads a tool of a given name, downcast to the type that has to be checked.
+///
+/// `Any` rather than a trait method, because what is being checked is the
+/// concrete configuration a tool was built with, and no two tools agree on
+/// what to call it. The scope is held for the duration of the call, because the
+/// tool is borrowed out of it.
+fn with_tool<T: 'static, R>(
+    runtime: &Runtime,
+    name: &str,
+    read: impl FnOnce(&T) -> R,
+) -> Option<R> {
+    let scope = runtime.tools.scope();
+    let tool = scope.get(name)?;
+    let any: &dyn std::any::Any = tool.as_ref();
+    let typed = any.downcast_ref::<T>()?;
+    Some(read(typed))
+}
+
+/// The same configuration must give the same tools to both front ends.
+///
+/// This is the whole of the guard, and the rest of the file is its detail.
+#[tokio::test]
+async fn both_front_ends_are_offered_the_same_tools() {
+    let config = r#"model = "anthropic/claude-sonnet-4-6"
+formatter = true
+
+[sandbox]
+image = "python:3.12-slim"
+
+[shell]
+path = "bash"
+args = ["-c"]
+
+[tools]
+webfetch_timeout_ms = 5000"#;
+
+    let terminal = runtime_for(FrontEnd::Terminal, config).await;
+    let headless =
+        runtime_for(FrontEnd::Headless(neurust::permission::Mode::DenyAll), config).await;
+
+    assert_eq!(
+        tool_names(&terminal),
+        tool_names(&headless),
+        "the two front ends were offered different tools"
+    );
+}
+
+/// Keep the user's image setting, but do not advertise an unrouted tool.
+#[tokio::test]
+async fn the_container_sandbox_is_not_offered_without_a_verified_route() {
+    let runtime = runtime_for(
+        FrontEnd::Terminal,
+        r#"[sandbox]
+image = "python:3.12-slim""#,
+    )
+    .await;
+
+    assert!(
+        with_tool::<zij_tools::tool::sandbox::SandboxTool, _>(&runtime, "sandbox", |_| ())
+            .is_none(),
+        "an unrouted host container launcher must not be advertised to the model"
+    );
+    assert_eq!(runtime.config.sandbox.image, "python:3.12-slim");
+}
+
+/// Only hosts with a Zij Agent-owned browser worker route advertise the tool.
+#[tokio::test]
+async fn browser_is_offered_only_on_supported_worker_hosts() {
+    let runtime = runtime_for(FrontEnd::Terminal, "").await;
+
+    assert_eq!(
+        tool_names(&runtime).contains(&"browser".to_string()),
+        cfg!(any(target_os = "linux", windows)),
+        "browser availability must match the host-owned worker routes"
+    );
+}
+
+/// The shell tool is built from the configuration.
+///
+/// `shell.path` and `shell.args` were parsed and never read: the tool took no
+/// arguments and returned platform constants.
+#[tokio::test]
+async fn the_shell_tool_is_built_from_the_configuration() {
+    let runtime = runtime_for(FrontEnd::Terminal, "[shell]\npath = 'bash'\nargs = ['-c']").await;
+
+    let read = with_tool::<zij_tools::tool::shell::ShellTool, _>(&runtime, "shell", |shell| {
+        (shell.config().path.clone(), shell.config().args.clone())
+    })
+    .expect("the shell tool is always offered");
+    assert_eq!(read.0.as_deref(), Some("bash"));
+    assert_eq!(read.1, vec!["-c".to_string()]);
+}
+
+/// The `tools` section reaches the tools it names.
+#[tokio::test]
+async fn the_tools_section_reaches_the_tools_it_names() {
+    let runtime = runtime_for(FrontEnd::Terminal, "[tools]\nwebfetch_timeout_ms = 5000").await;
+
+    let webfetch =
+        with_tool::<zij_tools::tool::webfetch::WebFetchTool, _>(&runtime, "webfetch", |tool| {
+            tool.timeout_ms()
+        })
+        .expect("the webfetch tool is always offered");
+    assert_eq!(webfetch, 5000);
+}
+
+/// The formatter section reaches the tools that format.
+///
+/// `formatter = true` used to do nothing at all in the terminal interface,
+/// because the tool was built with the default — which is off.
+#[tokio::test]
+async fn the_formatter_section_reaches_the_tools_that_format() {
+    let runtime = runtime_for(FrontEnd::Terminal, "formatter = true").await;
+
+    let write = with_tool::<zij_tools::tool::write::WriteTool, _>(&runtime, "write", |tool| {
+        tool.formatter().is_off()
+    })
+    .expect("the write tool is always offered");
+    assert!(!write, "the formatter was configured on and the tool was built with it off");
+}
+
+/// `websearch` decides whether the search tool is offered at all.
+///
+/// A tool that can only fail is a tool that costs a turn to discover, so the
+/// tool is offered only when there is somewhere to search.
+#[tokio::test]
+async fn websearch_is_offered_when_there_is_an_instance_to_search() {
+    let without = runtime_for(FrontEnd::Terminal, "").await;
+    assert!(
+        !tool_names(&without).contains(&"websearch".to_string()),
+        "search was offered with nowhere to search"
+    );
+
+    let with = runtime_for(
+        FrontEnd::Terminal,
+        r#"[websearch.providers.local]
+url = "http://127.0.0.1:8080""#,
+    )
+    .await;
+    assert!(
+        tool_names(&with).contains(&"websearch".to_string()),
+        "search was configured and the tool was not offered"
+    );
+}
+
+/// The two front ends agree about the search tool too.
+///
+/// The same five sections, checked as one list rather than five, so a future
+/// section cannot be added to the configuration and quietly ignored by one
+/// front end.
+#[tokio::test]
+async fn the_configured_sections_are_offered_to_both_front_ends() {
+    let config = r#"[websearch.providers.local]
+url = "http://127.0.0.1:8080""#;
+
+    let terminal = runtime_for(FrontEnd::Terminal, config).await;
+    let headless =
+        runtime_for(FrontEnd::Headless(neurust::permission::Mode::DenyAll), config).await;
+
+    assert_eq!(tool_names(&terminal), tool_names(&headless));
+    assert!(tool_names(&terminal).contains(&"websearch".to_string()));
+}
+
+/// The tool a step sees is the tool the registry holds.
+///
+/// The registry is append-only and a step takes a snapshot of it, so this is
+/// about the snapshot agreeing with the registry rather than about the config.
+#[tokio::test]
+async fn a_scope_agrees_with_the_registry() {
+    let runtime = runtime_for(FrontEnd::Terminal, "").await;
+    let scope = runtime.tools.scope();
+    assert!(scope.get("read").is_some());
+    assert!(scope.get("no-such-tool").is_none());
+    assert_eq!(scope.names().len(), tool_names(&runtime).len());
+}
+
+/// The tool trait is object-safe and the registry hands out trait objects.
+///
+/// A compile-time fact that a runtime test cannot check, and the reason the
+/// registry's base is a `Vec<Arc<dyn Tool>>` rather than a generic.
+#[test]
+fn the_registry_holds_tool_objects() {
+    fn takes_a_tool(tool: Arc<dyn Tool>) -> &'static str {
+        tool.name()
+    }
+    let tool: Arc<dyn Tool> = Arc::new(zij_tools::tool::read::ReadTool);
+    assert_eq!(takes_a_tool(tool), "read");
+}

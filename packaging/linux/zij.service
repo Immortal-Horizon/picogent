@@ -1,0 +1,24 @@
+[Unit]
+Description=Zij Agent multi-user agent daemon
+After=local-fs.target
+RequiresMountsFor=/var/lib/zij
+
+[Service]
+Type=simple
+User=zij
+Group=zij
+UMask=0077
+ExecStart=/usr/bin/zij system-serve
+Restart=on-failure
+RestartSec=2s
+
+RuntimeDirectory=zij
+RuntimeDirectoryMode=2710
+StateDirectory=zij
+StateDirectoryMode=0750
+
+# Bubblewrap workers need a delegated cgroup v2 subtree for enforced limits.
+Delegate=yes
+
+[Install]
+WantedBy=multi-user.target

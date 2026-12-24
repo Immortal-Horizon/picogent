@@ -1,0 +1,102 @@
+"$schema" = "https://picogent.dev/schema/v2.3.0.json"
+model = "anthropic/claude-sonnet-4-6"
+small_model = "openai/gpt-3.5-turbo"
+default_agent = "build"
+username = "zij-agent"
+instructions = [
+  "You are a coding agent that writes code in the workspace.",
+  "Record every session to SQLite so it survives process restarts.",
+  "Run the project's formatter after write/edit operations.",
+  "Respect disabled providers and sandbox limits.",
+  "Keep tool calls within the configured budgets."
+]
+disabled_providers = []
+formatter = true
+
+[websearch]
+provider = "searxng"
+consent = false
+
+[websearch.providers.searxng]
+url = "https://searxng.example.com"
+
+[sandbox]
+image = "alpine:3.20"
+language = "sh"
+timeout_ms = 60000
+memory_mb = 512
+cpus = 1.0
+pids = 128
+
+[provider.anthropic]
+name = "anthropic"
+api_key = "${ANTHROPIC_API_KEY}"
+timeout_ms = 60000
+disabled = false
+
+[provider.openai]
+name = "openai"
+api_key = "${OPENAI_API_KEY}"
+timeout_ms = 60000
+disabled = false
+
+[provider.gemini]
+name = "gemini"
+api_key = "${GEMINI_API_KEY}"
+timeout_ms = 60000
+disabled = false
+
+[agent.build]
+model = "anthropic/claude-sonnet-4-6"
+description = "Primary coding agent for the zij workspace."
+mode = "primary"
+hidden = false
+color = "#1a73e8"
+steps = 100
+temperature = 0.7
+top_p = 0.9
+reasoning_effort = "medium"
+disabled = false
+system = "You are a coding assistant. Write clean, well-tested code."
+source = "/workspace"
+
+[agent.build.tools]
+read = true
+write = true
+edit = true
+patch = true
+glob = true
+grep = true
+shell = true
+webfetch = true
+sandbox = true
+task = true
+question = true
+
+[limits]
+max_steps = 100
+compaction_threshold = 0.8
+compaction_output_allowance = 4096
+default_max_output_tokens = 16384
+max_output_tokens = 32768
+history_page_size = 400
+cache_breakpoints = 4
+
+[retry]
+max_attempts = 3
+base_backoff_ms = 1000
+max_backoff_ms = 30000
+
+[extensions.zij.tui]
+theme = "dark"
+theme_mode = "auto"
+mouse = true
+sidebar = "auto"
+diff_view = "auto"
+show_thinking = true
+animations = true
+sessions = 20
+thinking_expanded = false
+
+[experimental]
+cache_control = "max-age=3600"

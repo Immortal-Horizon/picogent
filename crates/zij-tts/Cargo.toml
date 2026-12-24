@@ -1,0 +1,14 @@
+[package]
+name = "zij-tts"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Text-to-speech backend contract for Zij Agent"
+
+[dependencies]
+zij-audio.workspace = true
+
+[lints]
+workspace = true

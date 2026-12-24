@@ -1,8 +1,8 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://picogent.dev/schema/v2.1.0.json",
-  "title": "Picogent configuration 2.0.0",
-  "description": "Schema for Picogent user and workspace TOML configuration after TOML values are represented as JSON data. All fields are optional and use runtime defaults when omitted. Administrator-owned security policy uses the separate system schema.",
+  "title": "Zij Agent configuration 2.0.0",
+  "description": "Schema for Zij Agent user and workspace TOML configuration after TOML values are represented as JSON data. All fields are optional and use runtime defaults when omitted. Administrator-owned security policy uses the separate system schema.",
   "type": "object",
   "$defs": {
     "string_array": {

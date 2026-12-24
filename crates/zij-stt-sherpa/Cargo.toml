@@ -1,0 +1,20 @@
+[package]
+name = "zij-stt-sherpa"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Sherpa-ONNX speech-to-text integration for Zij Agent"
+
+[features]
+default = []
+sherpa = ["dep:zij-audio", "dep:zij-stt", "dep:sherpa-onnx"]
+
+[dependencies]
+zij-audio = { workspace = true, optional = true }
+zij-stt = { workspace = true, optional = true }
+sherpa-onnx = { workspace = true, optional = true }
+
+[lints]
+workspace = true

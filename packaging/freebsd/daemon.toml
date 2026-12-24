@@ -1,6 +1,6 @@
-# Install as root at /usr/local/etc/picogent/daemon.toml.
-# The group must exist and must match picogent_clients_group in rc.conf.
-allowed_group = "picogent-clients"
+# Install as root at /usr/local/etc/zij/daemon.toml.
+# The group must exist and must match zij_clients_group in rc.conf.
+allowed_group = "zij-clients"
 
 # Maximum active scheduled AI runs across all users served by this daemon.
 # Valid range: 1 through 256. Defaults to 4 when omitted.

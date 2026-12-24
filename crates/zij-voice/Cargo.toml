@@ -1,0 +1,17 @@
+[package]
+name = "zij-voice"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Voice interaction state and orchestration for Zij Agent"
+
+[dependencies]
+zij-audio.workspace = true
+zij-stt.workspace = true
+zij-tts.workspace = true
+zij-vad.workspace = true
+
+[lints]
+workspace = true

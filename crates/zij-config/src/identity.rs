@@ -1,0 +1,88 @@
+//! Zij Agent's identity.
+//!
+//! Product hosts share one identity and one file layout, defined here rather
+//! than duplicated in the daemon and client frontends.
+//!
+//! Multiple Zij Agent instances in one process would get two identities and share nothing:
+//! two user agents, two sets of paths, two temporary directories. Zij Agent
+//! itself is one product, so it builds one.
+
+use neurust::identity::{Identity, Paths};
+
+/// The identity every part of Zij Agent runs under.
+///
+/// The identity every Zij Agent process uses.
+///
+/// # Examples
+///
+/// ```
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// let identity = zij_config::identity::identity();
+///
+/// assert_eq!(identity.name(), "zij");
+/// assert_eq!(identity.project_dir(), ".zij");
+/// assert!(identity.user_agent().starts_with("zij/"));
+/// # Ok(())
+/// # }
+/// ```
+#[must_use]
+pub fn identity() -> Identity {
+    identity_with_paths(Paths {
+        home: crate::paths::home(),
+        config_dir: crate::paths::config_dir(),
+        data_dir: crate::paths::data_dir(),
+        state_dir: crate::paths::state_dir(),
+        cache_dir: crate::paths::cache_dir(),
+        database: crate::paths::database(),
+    })
+}
+
+/// Build an identity for a peer authenticated by the system daemon.
+///
+/// `home` must come from the operating system account database after IPC peer
+/// authentication; it must never come from an RPC request.
+#[must_use]
+pub fn system_user_identity(uid: u32, home: std::path::PathBuf) -> Identity {
+    system_user_identity_at(home, crate::paths::system_user_data_dir(uid))
+}
+
+/// Build a system-user identity with an injected storage root.
+///
+/// This seam is used by isolated tests and by service managers that provide a
+/// non-default state directory.
+#[must_use]
+pub fn system_user_identity_at(home: std::path::PathBuf, data_dir: std::path::PathBuf) -> Identity {
+    let config_dir = crate::paths::config_dir_for_home(&home);
+    identity_with_paths(Paths {
+        home,
+        config_dir,
+        data_dir: data_dir.clone(),
+        state_dir: data_dir.join("state"),
+        cache_dir: data_dir.join("cache"),
+        database: data_dir.join("zij.db"),
+    })
+}
+
+fn identity_with_paths(paths: Paths) -> Identity {
+    Identity::new("zij", env!("CARGO_PKG_VERSION"), paths)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn system_user_identity_separates_storage_and_uses_peer_home_config() {
+        let home = std::path::PathBuf::from("/home/alice");
+        let identity = system_user_identity(1001, home.clone());
+        assert_eq!(identity.paths().home, home);
+        assert_eq!(
+            identity.paths().config_dir,
+            std::path::PathBuf::from("/home/alice/.config/zij")
+        );
+        assert_eq!(
+            identity.paths().database,
+            crate::paths::system_user_data_dir(1001).join("zij.db")
+        );
+    }
+}

@@ -1,0 +1,25 @@
+[package]
+name = "zij-sandbox-linux"
+description = "Linux runtime support for the Zij Agent sandbox service"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+neurust.workspace = true
+zij-tools.workspace = true
+zij-sandbox.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+futures-util.workspace = true
+tempfile = "3"
+
+[lints]
+workspace = true

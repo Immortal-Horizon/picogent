@@ -12,7 +12,7 @@ edition = "2024"
 rust-version = "1.98"
 license = "MIT"
 repository = "https://github.com/SurenaSKQ/picogent"
-description = "Picogent: a tiny, fast, agentic coding harness"
+description = "Zij Agent: a tiny, fast, agentic coding harness"
 
 [workspace.dependencies]
 # The core crates are published together at the same version.
@@ -20,26 +20,26 @@ neurust = "1.0.0"
 neurust-core = "1.0.0"
 neurust-providers = "1.0.0"
 neurust-store = "1.0.0"
-picogent-tools = { path = "crates/picogent-tools", version = "2.0.0" }
-picogent-engine = { path = "crates/picogent-engine", version = "2.0.0" }
-picogent-client = { path = "crates/picogent-client", version = "2.0.0" }
-picogent-app-client = { path = "crates/picogent-app-client", version = "2.0.0" }
-picogent-config = { path = "crates/picogent-config", version = "2.0.0" }
-picogent-protocol = { path = "crates/picogent-protocol", version = "2.0.0" }
-picogent-tui = { path = "crates/picogent-tui", version = "2.0.0" }
-picogent-sandbox-windows = { path = "crates/picogent-sandbox-windows", version = "2.0.0" }
-picogent-sandbox = { path = "crates/picogent-sandbox", version = "2.0.0" }
-picogent-sandbox-bsd = { path = "crates/picogent-sandbox-bsd", version = "2.0.0" }
-picogent-sandbox-linux = { path = "crates/picogent-sandbox-linux", version = "2.0.0" }
-picogent-browser = { path = "crates/picogent-browser", version = "2.0.0" }
-picogent-acp = { path = "crates/picogent-acp", version = "2.0.0" }
-picogent-audio = { path = "crates/picogent-audio", version = "2.0.0" }
-picogent-stt = { path = "crates/picogent-stt", version = "2.0.0" }
-picogent-tts = { path = "crates/picogent-tts", version = "2.0.0" }
-picogent-stt-sherpa = { path = "crates/picogent-stt-sherpa", version = "2.0.0" }
-picogent-tts-sherpa = { path = "crates/picogent-tts-sherpa", version = "2.0.0" }
-picogent-vad = { path = "crates/picogent-vad", version = "2.0.0" }
-picogent-vad-sherpa = { path = "crates/picogent-vad-sherpa", version = "2.0.0" }
+zij-tools = { path = "crates/zij-tools", version = "2.0.0" }
+zij-engine = { path = "crates/zij-engine", version = "2.0.0" }
+zij-client = { path = "crates/zij-client", version = "2.0.0" }
+zij-app-client = { path = "crates/zij-app-client", version = "2.0.0" }
+zij-config = { path = "crates/zij-config", version = "2.0.0" }
+zij-protocol = { path = "crates/zij-protocol", version = "2.0.0" }
+zij-tui = { path = "crates/zij-tui", version = "2.0.0" }
+zij-sandbox-windows = { path = "crates/zij-sandbox-windows", version = "2.0.0" }
+zij-sandbox = { path = "crates/zij-sandbox", version = "2.0.0" }
+zij-sandbox-bsd = { path = "crates/zij-sandbox-bsd", version = "2.0.0" }
+zij-sandbox-linux = { path = "crates/zij-sandbox-linux", version = "2.0.0" }
+zij-browser = { path = "crates/zij-browser", version = "2.0.0" }
+zij-acp = { path = "crates/zij-acp", version = "2.0.0" }
+zij-audio = { path = "crates/zij-audio", version = "2.0.0" }
+zij-stt = { path = "crates/zij-stt", version = "2.0.0" }
+zij-tts = { path = "crates/zij-tts", version = "2.0.0" }
+zij-stt-sherpa = { path = "crates/zij-stt-sherpa", version = "2.0.0" }
+zij-tts-sherpa = { path = "crates/zij-tts-sherpa", version = "2.0.0" }
+zij-vad = { path = "crates/zij-vad", version = "2.0.0" }
+zij-vad-sherpa = { path = "crates/zij-vad-sherpa", version = "2.0.0" }
 
 fs2 = "0.4"
 clap = { version = "4", features = ["derive", "wrap_help"] }
