@@ -26,6 +26,7 @@ mod unix {
     use std::fs::File;
     use std::io::{Read, Write};
     use std::os::unix::ffi::{OsStrExt, OsStringExt};
+    use std::os::unix::fs::MetadataExt;
     use std::path::Component;
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -590,7 +591,9 @@ mod unix {
         }
 
         fn create_directory(parent: &File, name: &CString) -> io::Result<()> {
-            match fs::mkdirat(parent, name, Mode::from_raw_mode(0o700)) {
+            // Match ordinary directory creation so the caller's umask and
+            // the parent directory's default ACL determine the final access.
+            match fs::mkdirat(parent, name, Mode::from_raw_mode(0o777)) {
                 Ok(()) => Ok(()),
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
                 Err(error) => Err(error.into()),
@@ -878,14 +881,45 @@ mod unix {
                 file.write_all(bytes)?;
                 return file.sync_all();
             }
-            if let Ok(existing) = Self::metadata_at(&parent, &name)
-                && existing.kind != WorkspaceEntryKind::File
-            {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "workspace target is not a regular file",
-                ));
-            }
+            let existing = match fs::openat(
+                &parent,
+                &name,
+                // Metadata and ACL reads need no write access. Opening read-only
+                // also lets us atomically replace a mode-0444 file when its
+                // parent directory grants replacement rights.
+                OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK,
+                Mode::empty(),
+            ) {
+                Ok(file) => {
+                    let file = File::from(file);
+                    let metadata = file.metadata()?;
+                    if !metadata.is_file() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "workspace target is not a regular file",
+                        ));
+                    }
+                    self.check_hardlink_write(&file)?;
+                    #[cfg(target_os = "linux")]
+                    let access_acl = read_posix_access_acl(&file)?;
+                    #[cfg(any(target_os = "freebsd", target_os = "macos"))]
+                    let access_acls = native_acl::snapshot(&file)?;
+                    Some(ExistingFileMetadata {
+                        dev: metadata.dev(),
+                        ino: metadata.ino(),
+                        uid: metadata.uid(),
+                        gid: metadata.gid(),
+                        mode: metadata.mode() & 0o777,
+                        #[cfg(target_os = "linux")]
+                        access_acl,
+                        #[cfg(any(target_os = "freebsd", target_os = "macos"))]
+                        access_acls,
+                    })
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+                Err(error) => return Err(error.into()),
+            };
+
             let sequence = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
             let temporary = CString::new(format!(".neurust-tmp-{}-{sequence}", std::process::id()))
                 .expect("generated temporary name contains no nul byte");
@@ -893,13 +927,64 @@ mod unix {
                 &parent,
                 &temporary,
                 OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+                // Keep the temporary private from the instant it becomes
+                // visible in the workspace. Existing targets receive their
+                // validated mode and ACL below; new files remain owner-only.
                 Mode::from_raw_mode(0o600),
             )?);
-            let write_result = file.write_all(bytes).and_then(|()| file.sync_all());
-            drop(file);
+            let write_result = (|| {
+                file.write_all(bytes)?;
+                file.sync_all()?;
+                if let Some(existing) = &existing {
+                    let current = file.metadata()?;
+                    if current.uid() != existing.uid || current.gid() != existing.gid {
+                        rustix::fs::fchown(
+                            &file,
+                            Some(rustix::fs::Uid::from_raw(existing.uid)),
+                            Some(rustix::fs::Gid::from_raw(existing.gid)),
+                        )?;
+                    }
+                    rustix::fs::fchmod(&file, permission_mode(existing.mode))?;
+                    #[cfg(target_os = "linux")]
+                    write_posix_access_acl(&file, existing.access_acl.as_deref())?;
+                    #[cfg(any(target_os = "freebsd", target_os = "macos"))]
+                    native_acl::apply(&file, &existing.access_acls)?;
+                }
+                file.sync_all()
+            })();
             if let Err(error) = write_result {
+                drop(file);
                 let _ = fs::unlinkat(&parent, &temporary, AtFlags::empty());
                 return Err(error);
+            }
+            drop(file);
+
+            // Refuse to publish metadata captured from a target that changed
+            // while the replacement was being prepared. `renameat` cannot do
+            // a compare-and-swap, but this narrows the race and avoids silently
+            // applying one file's ACL and mode to a different inode.
+            match fs::statat(&parent, &name, AtFlags::SYMLINK_NOFOLLOW) {
+                Ok(current) => {
+                    let Some(existing) = &existing else {
+                        let _ = fs::unlinkat(&parent, &temporary, AtFlags::empty());
+                        return Err(io::Error::new(
+                            io::ErrorKind::AlreadyExists,
+                            "workspace target appeared while preparing replacement",
+                        ));
+                    };
+                    if current.st_dev != existing.dev || current.st_ino != existing.ino {
+                        let _ = fs::unlinkat(&parent, &temporary, AtFlags::empty());
+                        return Err(io::Error::new(
+                            io::ErrorKind::WouldBlock,
+                            "workspace target changed while preparing replacement",
+                        ));
+                    }
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound && existing.is_none() => {}
+                Err(error) => {
+                    let _ = fs::unlinkat(&parent, &temporary, AtFlags::empty());
+                    return Err(error.into());
+                }
             }
             if let Err(error) = fs::renameat(&parent, &temporary, &parent, &name) {
                 let _ = fs::unlinkat(&parent, &temporary, AtFlags::empty());
@@ -937,6 +1022,142 @@ mod unix {
             let (source_parent, source_name) = self.parent_and_name(from)?;
             let (target_parent, target_name) = self.parent_and_name(to)?;
             Ok(fs::renameat(&source_parent, &source_name, &target_parent, &target_name)?)
+        }
+    }
+
+    struct ExistingFileMetadata {
+        dev: u64,
+        ino: u64,
+        uid: u32,
+        gid: u32,
+        mode: u32,
+        #[cfg(target_os = "linux")]
+        access_acl: Option<Vec<u8>>,
+        #[cfg(any(target_os = "freebsd", target_os = "macos"))]
+        access_acls: native_acl::Snapshot,
+    }
+
+    fn permission_mode(mode: u32) -> Mode {
+        // `mode` is masked to ordinary permission bits before reaching here,
+        // which fits every Unix `mode_t` representation used by rustix.
+        Mode::from_raw_mode((mode & 0o777) as _)
+    }
+
+    #[cfg(any(target_os = "freebsd", target_os = "macos"))]
+    #[allow(unsafe_code)]
+    mod native_acl {
+        use std::ffi::c_void;
+        use std::fs::File;
+        use std::io;
+        use std::os::fd::AsRawFd;
+        use std::ptr::NonNull;
+
+        #[cfg(target_os = "freebsd")]
+        // ACL_TYPE_ACCESS and ACL_TYPE_NFS4 from FreeBSD's sys/acl.h.
+        const ACL_TYPES: [i32; 2] = [0, 4];
+        #[cfg(target_os = "macos")]
+        // ACL_TYPE_EXTENDED from macOS's sys/acl.h.
+        const ACL_TYPES: [i32; 1] = [0x0000_0100];
+
+        unsafe extern "C" {
+            fn acl_get_fd_np(fd: libc::c_int, acl_type: libc::c_int) -> *mut c_void;
+            fn acl_set_fd_np(
+                fd: libc::c_int,
+                acl: *mut c_void,
+                acl_type: libc::c_int,
+            ) -> libc::c_int;
+            fn acl_free(obj: *mut c_void) -> libc::c_int;
+        }
+
+        struct NativeAcl {
+            acl_type: i32,
+            value: NonNull<c_void>,
+        }
+
+        impl Drop for NativeAcl {
+            fn drop(&mut self) {
+                // SAFETY: `value` is an ACL object returned by acl_get_fd_np
+                // and this wrapper owns it until drop.
+                let _ = unsafe { acl_free(self.value.as_ptr()) };
+            }
+        }
+
+        pub(super) struct Snapshot(Vec<NativeAcl>);
+
+        pub(super) fn snapshot(file: &File) -> io::Result<Snapshot> {
+            let mut values = Vec::with_capacity(ACL_TYPES.len());
+            for acl_type in ACL_TYPES {
+                // SAFETY: `file` owns a live descriptor and `acl_type` is one
+                // of this platform's ACL_TYPE_* constants.
+                let value = unsafe { acl_get_fd_np(file.as_raw_fd(), acl_type) };
+                if let Some(value) = NonNull::new(value) {
+                    values.push(NativeAcl { acl_type, value });
+                    continue;
+                }
+                let error = io::Error::last_os_error();
+                if matches!(error.raw_os_error(), Some(libc::EINVAL) | Some(libc::EOPNOTSUPP))
+                    || cfg!(target_os = "macos") && error.raw_os_error() == Some(libc::ENOENT)
+                {
+                    continue;
+                }
+                return Err(error);
+            }
+            Ok(Snapshot(values))
+        }
+
+        pub(super) fn apply(file: &File, snapshot: &Snapshot) -> io::Result<()> {
+            for acl in &snapshot.0 {
+                // SAFETY: `file` owns a live descriptor and `acl.value` is a
+                // valid ACL object retained by the snapshot.
+                if unsafe { acl_set_fd_np(file.as_raw_fd(), acl.value.as_ptr(), acl.acl_type) } != 0
+                {
+                    return Err(io::Error::last_os_error());
+                }
+            }
+            Ok(())
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn read_posix_access_acl(file: &File) -> io::Result<Option<Vec<u8>>> {
+        let name = "system.posix_acl_access";
+        let size = match fs::fgetxattr_query(file, name) {
+            Ok(size) => size,
+            Err(error) => {
+                if matches!(error.raw_os_error(), libc::ENODATA | libc::EOPNOTSUPP) {
+                    return Ok(None);
+                }
+                return Err(error.into());
+            }
+        };
+        if size > 64 * 1024 {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "workspace ACL is too large"));
+        }
+        let mut value = vec![0_u8; size];
+        let read = fs::fgetxattr(file, name, value.as_mut_slice())?;
+        value.truncate(read);
+        Ok(Some(value))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn write_posix_access_acl(file: &File, value: Option<&[u8]>) -> io::Result<()> {
+        match value {
+            Some(value) => {
+                fs::fsetxattr(
+                    file,
+                    "system.posix_acl_access",
+                    value,
+                    rustix::fs::XattrFlags::empty(),
+                )?;
+                Ok(())
+            }
+            None => match fs::fremovexattr(file, "system.posix_acl_access") {
+                Ok(()) => Ok(()),
+                Err(error) if matches!(error.raw_os_error(), libc::ENODATA | libc::EOPNOTSUPP) => {
+                    Ok(())
+                }
+                Err(error) => Err(error.into()),
+            },
         }
     }
 
@@ -1058,6 +1279,7 @@ pub(crate) use unix::open;
 mod tests {
     use super::*;
     use std::fs::File;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
     fn path(path: &str) -> WorkspacePath {
         WorkspacePath::new(path).expect("normalized workspace path")
@@ -1140,6 +1362,168 @@ mod tests {
             .expect("outside symlink");
         assert!(fs.read_file(&path("escape/secret.txt")).is_err());
         assert_eq!(fs.metadata(&path("escape")).unwrap().kind, WorkspaceEntryKind::Symlink);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn moving_a_file_preserves_its_owner_and_permissions() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let source = workspace.path().join("build.sh");
+        std::fs::write(&source, b"#!/bin/sh\n").expect("initial file");
+        std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o751))
+            .expect("executable mode");
+        let before = std::fs::metadata(&source).expect("initial metadata");
+        let fs = open(workspace.path(), workspace.path(), Rights::ReadWrite, Vec::new())
+            .expect("workspace capability");
+        fs.create_dir_all(&path("moved")).expect("destination directory");
+
+        fs.rename(&path("build.sh"), &path("moved/build.sh")).expect("move file");
+
+        let after =
+            std::fs::metadata(workspace.path().join("moved/build.sh")).expect("moved metadata");
+        assert_eq!(after.uid(), before.uid());
+        assert_eq!(after.gid(), before.gid());
+        assert_eq!(after.mode() & 0o777, 0o751);
+    }
+
+    #[test]
+    fn replacing_a_file_preserves_owner_and_non_privileged_mode_bits() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let target = workspace.path().join("build.sh");
+        std::fs::write(&target, b"#!/bin/sh\necho before\n").expect("initial file");
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755))
+            .expect("executable mode");
+        let before = std::fs::metadata(&target).expect("initial metadata");
+        let fs = open(workspace.path(), workspace.path(), Rights::ReadWrite, Vec::new())
+            .expect("workspace capability");
+
+        fs.write_atomic(&path("build.sh"), b"#!/bin/sh\necho after\n").expect("replace file");
+
+        let after = std::fs::metadata(&target).expect("replacement metadata");
+        assert_eq!(after.uid(), before.uid());
+        assert_eq!(after.gid(), before.gid());
+        assert_eq!(after.mode() & 0o777, 0o755);
+        assert_eq!(
+            std::fs::read(&target).expect("replacement content"),
+            b"#!/bin/sh\necho after\n"
+        );
+
+        // Review rollback writes recorded contents through this same
+        // capability and must keep the original executable mode.
+        fs.write_atomic(&path("build.sh"), b"#!/bin/sh\necho restored\n")
+            .expect("restore file contents");
+        let restored = std::fs::metadata(&target).expect("restored metadata");
+        assert_eq!(restored.uid(), before.uid());
+        assert_eq!(restored.gid(), before.gid());
+        assert_eq!(restored.mode() & 0o777, 0o755);
+
+        let privileged = workspace.path().join("privileged.sh");
+        std::fs::write(&privileged, b"#!/bin/sh\n").expect("privileged fixture");
+        std::fs::set_permissions(&privileged, std::fs::Permissions::from_mode(0o4755))
+            .expect("set privileged mode");
+        fs.write_atomic(&path("privileged.sh"), b"#!/bin/sh\necho safe\n")
+            .expect("replace privileged file");
+        let privileged_mode = std::fs::metadata(&privileged).expect("privileged metadata").mode();
+        assert_eq!(privileged_mode & 0o6000, 0, "replacement must not retain setuid/setgid bits");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn newly_created_files_are_owner_only() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let fs = open(workspace.path(), workspace.path(), Rights::ReadWrite, Vec::new())
+            .expect("workspace capability");
+
+        fs.write_atomic(&path("new.txt"), b"private by default").expect("create file");
+
+        let metadata =
+            std::fs::metadata(workspace.path().join("new.txt")).expect("created file metadata");
+        assert_eq!(metadata.mode() & 0o777, 0o600);
+        assert_eq!(metadata.uid(), std::fs::metadata(workspace.path()).unwrap().uid());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn replacing_a_file_preserves_its_posix_access_acl() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let target = workspace.path().join("shared.txt");
+        std::fs::write(&target, b"before").expect("initial file");
+        let file = File::open(&target).expect("open initial file");
+        let acl = posix_acl(&[
+            (0x01, 7, u32::MAX),
+            (0x02, 4, 65_534),
+            (0x04, 5, u32::MAX),
+            (0x10, 5, u32::MAX),
+            (0x20, 0, u32::MAX),
+        ]);
+        if let Err(error) = rustix::fs::fsetxattr(
+            &file,
+            "system.posix_acl_access",
+            &acl,
+            rustix::fs::XattrFlags::empty(),
+        ) {
+            if matches!(error.raw_os_error(), libc::EOPNOTSUPP | libc::EPERM) {
+                return;
+            }
+            panic!("install POSIX ACL: {error}");
+        }
+        drop(file);
+        let fs = open(workspace.path(), workspace.path(), Rights::ReadWrite, Vec::new())
+            .expect("workspace capability");
+
+        fs.write_atomic(&path("shared.txt"), b"after").expect("replace file");
+
+        let file = File::open(&target).expect("open replacement");
+        let actual = super::unix::read_posix_access_acl(&file)
+            .expect("read replacement ACL")
+            .expect("replacement has ACL");
+        assert_eq!(actual, acl);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn created_directories_inherit_the_parent_default_acl() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let root = File::open(workspace.path()).expect("open workspace root");
+        let acl = posix_acl(&[
+            (0x01, 7, u32::MAX),
+            (0x02, 4, 65_534),
+            (0x04, 5, u32::MAX),
+            (0x10, 5, u32::MAX),
+            (0x20, 0, u32::MAX),
+        ]);
+        if let Err(error) = rustix::fs::fsetxattr(
+            &root,
+            "system.posix_acl_default",
+            &acl,
+            rustix::fs::XattrFlags::empty(),
+        ) {
+            if matches!(error.raw_os_error(), libc::EOPNOTSUPP | libc::EPERM) {
+                return;
+            }
+            panic!("install default POSIX ACL: {error}");
+        }
+        let fs = open(workspace.path(), workspace.path(), Rights::ReadWrite, Vec::new())
+            .expect("workspace capability");
+
+        fs.create_dir_all(&path("nested")).expect("create directory");
+
+        let nested = File::open(workspace.path().join("nested")).expect("open created directory");
+        let actual = super::unix::read_posix_access_acl(&nested)
+            .expect("read inherited ACL")
+            .expect("created directory has inherited ACL");
+        assert_eq!(actual, acl);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn posix_acl(entries: &[(u16, u16, u32)]) -> Vec<u8> {
+        let mut acl = 2_u32.to_le_bytes().to_vec();
+        for (tag, permission, id) in entries {
+            acl.extend_from_slice(&tag.to_le_bytes());
+            acl.extend_from_slice(&permission.to_le_bytes());
+            acl.extend_from_slice(&id.to_le_bytes());
+        }
+        acl
     }
 
     #[test]
@@ -1229,6 +1613,24 @@ mod tests {
             fs.rename(&alias, &path("moved.txt")).unwrap_err().kind(),
             io::ErrorKind::PermissionDenied
         );
+    }
+
+    #[test]
+    fn atomic_replace_does_not_require_target_write_permission() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let target = workspace.path().join("readonly.txt");
+        std::fs::write(&target, b"before").expect("initial file");
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o444))
+            .expect("read-only mode");
+        let fs = open(workspace.path(), workspace.path(), Rights::ReadWrite, Vec::new())
+            .expect("workspace capability");
+
+        fs.write_atomic(&path("readonly.txt"), b"after")
+            .expect("parent-directory write permission permits replacement");
+
+        let metadata = std::fs::metadata(&target).expect("replacement metadata");
+        assert_eq!(metadata.mode() & 0o777, 0o444);
+        assert_eq!(std::fs::read(&target).expect("replacement contents"), b"after");
     }
 
     #[cfg(unix)]
