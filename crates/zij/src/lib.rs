@@ -125,8 +125,8 @@ pub fn dispatch(args: Cli) -> Result<(), String> {
         }
         Some(cli::Commands::Serve {}) => return tokio.block_on(daemon::serve()),
         Some(cli::Commands::SystemServe {}) => return tokio.block_on(daemon::serve_system()),
-        Some(cli::Commands::CredentialBroker {}) => {
-            return tokio.block_on(daemon::serve_credential_broker());
+        Some(cli::Commands::UserHelper {}) => {
+            return tokio.block_on(daemon::serve_user_helper());
         }
         Some(cli::Commands::Acp {}) => {
             let policy = tokio.block_on(daemon_control::ensure_running_endpoint_policy())?;

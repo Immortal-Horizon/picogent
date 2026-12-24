@@ -74,7 +74,9 @@ fn is_secret_header(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::credential_broker::{BrokerRequest, BrokerResponse};
+    use crate::credential_broker::{
+        BrokerRequest, BrokerRequestKind, BrokerResponse, BrokerResult, CredentialRequest,
+    };
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use zij_config::config_model::{ConfigArea, ConfigSnapshot, ConfigSnapshotLayer};
 
@@ -139,15 +141,21 @@ mod tests {
                     break;
                 }
                 let request: BrokerRequest = serde_json::from_slice(&bytes).unwrap();
-                let value = match request.operation {
+                let BrokerRequestKind::Credential(CredentialRequest { operation, field, .. }) =
+                    request.kind
+                else {
+                    panic!("expected credential request");
+                };
+                let value = match operation {
                     BrokerOperation::Probe => None,
-                    BrokerOperation::Get => match request.field {
+                    BrokerOperation::Get => match field {
                         BrokerField::ApiKey => Some("broker-api-key".to_owned()),
                         BrokerField::Header(_) => Some("broker-header".to_owned()),
                     },
                     BrokerOperation::Set | BrokerOperation::Delete => None,
                 };
-                let response = BrokerResponse { id: request.id, result: Ok(value) };
+                let response =
+                    BrokerResponse { id: request.id, result: Ok(BrokerResult::Credential(value)) };
                 let bytes = serde_json::to_vec(&response).unwrap();
                 helper_stream.write_all(&(bytes.len() as u32).to_be_bytes()).await.unwrap();
                 helper_stream.write_all(&bytes).await.unwrap();

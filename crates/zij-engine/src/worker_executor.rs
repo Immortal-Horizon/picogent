@@ -218,6 +218,121 @@ impl LinuxSandboxExecutor {
         self.bubblewrap.get_or_try_init(VerifiedBubblewrap::discover_and_verify).await
     }
 
+    pub(crate) async fn execute_user_worker_request(
+        &self,
+        tool: &str,
+        mut request: WorkerRequest,
+    ) -> Result<neurust::tool::worker::WorkerResponse, String> {
+        if tool.is_empty() || request.tool.id.is_empty() {
+            return Err("user worker request has no tool identity".into());
+        }
+        if request.tool.id == zij_tools::worker::SHELL
+            && request.input.get("background").and_then(Value::as_bool).unwrap_or(false)
+        {
+            return Err(
+                "background shell jobs are unavailable through the system daemon until job supervision is user-owned".into(),
+            );
+        }
+        let admitted_workspace = request
+            .capabilities
+            .workspace_origin
+            .as_deref()
+            .ok_or_else(|| "user worker request has no workspace root".to_owned())?;
+        let workspace_root = Self::validate_user_workspace(admitted_workspace)?;
+        if admitted_workspace != workspace_root {
+            return Err("user worker workspace changed after daemon admission".into());
+        }
+        if matches!(
+            request.capabilities.workspace,
+            WorkspaceAccess::ReadWrite | WorkspaceAccess::TargetWrite
+        ) && !request.capabilities.allow_hardlink_writes
+            && let Some(path) = crate::worker_sandbox::first_workspace_hardlink(&workspace_root)?
+        {
+            return Err(format!(
+                "user-owned worker write is blocked because `{}` has multiple hard links",
+                path.display()
+            ));
+        }
+        request.capabilities.workspace_origin = Some(workspace_root);
+        let pinned_executables = pin_shell_executables(&mut request)?;
+        WorkerLimits {
+            memory_bytes: request.capabilities.memory_bytes,
+            process_count: request.capabilities.process_count,
+            timeout: Duration::from_millis(request.capabilities.timeout_ms),
+            output_bytes: request.capabilities.output_bytes as usize,
+        }
+        .validate()?;
+        let spec = SandboxLaunchSpec {
+            kind: SandboxWorkerKind::Tool {
+                session_id: request.session_id.clone(),
+                worker: request.tool.clone(),
+            },
+            capabilities: request.capabilities.clone(),
+            executable: std::env::current_exe()
+                .map_err(|error| format!("cannot resolve Zij Agent executable: {error}"))?,
+            arguments: vec![worker_entrypoint(&request.tool.id).to_owned()],
+            environment: Vec::new(),
+            executable_paths: pinned_executables,
+            working_directory: None,
+            allowed_unavailable_controls: linux_browser_unavailable_controls(&request)?,
+        };
+        let backend = LinuxSandboxBackend { executor: self, tool: tool.to_owned() };
+        let mut lease = backend.launch(spec).await?;
+        let verified_attestation = lease.attestation().clone();
+        let backend_id = backend.backend_id();
+        let call_requirements =
+            SandboxCallRequirements::for_worker(&request, request.capabilities.egress.clone());
+        let verify_call = move |attestation: &SandboxCallAttestation| {
+            if attestation.backend_id == backend_id {
+                Ok(())
+            } else {
+                Err("user worker call attests an unexpected backend".to_owned())
+            }
+        };
+        let outcome = lease.execute(&request, &call_requirements, &verify_call).await;
+        let cleanup = lease.stop().await;
+        let mut response = match outcome {
+            Ok(response) => {
+                cleanup?;
+                response
+            }
+            Err(error) => {
+                return Err(append_cleanup_failure(error, cleanup, "user worker cleanup failed"));
+            }
+        };
+        if let WorkerOutcome::Completed { output } = &mut response.outcome {
+            attach_verified_controls(output, &verified_attestation);
+        }
+        Ok(response)
+    }
+
+    #[cfg(unix)]
+    #[allow(unsafe_code)]
+    fn current_effective_uid() -> u32 {
+        // SAFETY: geteuid takes no pointers and returns the caller's effective UID.
+        unsafe { libc::geteuid() }
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn validate_user_workspace(path: &Path) -> Result<PathBuf, String> {
+        Self::validate_user_workspace_owner(path, Self::current_effective_uid())
+    }
+
+    #[cfg(unix)]
+    fn validate_user_workspace_owner(path: &Path, owner_uid: u32) -> Result<PathBuf, String> {
+        use std::os::unix::fs::MetadataExt;
+
+        let canonical = path
+            .canonicalize()
+            .map_err(|error| format!("cannot resolve user worker workspace: {error}"))?;
+        let metadata = std::fs::metadata(&canonical)
+            .map_err(|error| format!("cannot inspect user worker workspace: {error}"))?;
+        if !metadata.is_dir() || metadata.uid() != owner_uid {
+            return Err("user worker workspace must be a directory owned by the helper user".into());
+        }
+        Ok(canonical)
+    }
+
     pub(crate) async fn run_checkpoint(
         &self,
         workspace_root: &Path,
@@ -1449,7 +1564,7 @@ fn linux_browser_unavailable_controls_for(
         return Ok(BTreeSet::new());
     }
     if !matches!(kind, SandboxWorkerKind::Tool { worker, .. }
-        if worker.id == crate::browser_tool::WORKER_ID)
+        if worker.id == zij_tools::tool::browser::WORKER_ID)
     {
         return Err("direct network scopes are supported only by the browser worker".into());
     }
@@ -1958,7 +2073,7 @@ fn pin_shell_executables(
 
 fn worker_entrypoint(worker_id: &str) -> &'static str {
     match worker_id {
-        crate::browser_tool::WORKER_ID => "__browser_worker",
+        zij_tools::tool::browser::WORKER_ID => "__browser_worker",
         zij_tools::tool::lsp::WORKER_ID => "__lsp_worker",
         _ => "__worker",
     }
@@ -2172,7 +2287,7 @@ impl LinuxSandboxBackend<'_> {
             let bwrap = self.executor.bubblewrap().await?;
             match &spec.kind {
                 SandboxWorkerKind::Tool { worker: worker_spec, .. }
-                    if worker_spec.id == crate::browser_tool::WORKER_ID =>
+                    if worker_spec.id == zij_tools::tool::browser::WORKER_ID =>
                 {
                     match spec.capabilities.network_scope.unwrap_or_default() {
                         neurust::permission::NetworkScope::BrokeredDestinations => {
@@ -2814,6 +2929,34 @@ fn log_worker_cleanup(result: Result<(), String>, operation: &str) {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
+    #[test]
+    fn user_worker_accepts_only_a_directory_owned_by_its_effective_user() {
+        use std::os::unix::fs::MetadataExt;
+
+        let directory = tempfile::tempdir().expect("workspace fixture");
+        let metadata = std::fs::metadata(directory.path()).expect("workspace metadata");
+        let owner = metadata.uid();
+
+        assert_eq!(
+            LinuxSandboxExecutor::validate_user_workspace_owner(directory.path(), owner)
+                .expect("owned workspace"),
+            directory.path().canonicalize().expect("canonical workspace")
+        );
+        assert!(
+            LinuxSandboxExecutor::validate_user_workspace_owner(
+                directory.path(),
+                owner.wrapping_add(1)
+            )
+            .unwrap_err()
+            .contains("owned by the helper user")
+        );
+
+        let file = directory.path().join("file");
+        std::fs::write(&file, "file").expect("workspace file");
+        assert!(LinuxSandboxExecutor::validate_user_workspace_owner(&file, owner).is_err());
+    }
+
     #[cfg(target_os = "linux")]
     fn assert_git_command_succeeds(mut command: std::process::Command) {
         let output = command.output().expect("start Git fixture command");
@@ -2941,7 +3084,7 @@ mod tests {
     #[test]
     fn direct_browser_scope_requires_minimal_and_is_the_only_scope_with_missing_filter() {
         let mut request = shell_request(Value::Null, None);
-        request.tool.id = crate::browser_tool::WORKER_ID.to_owned();
+        request.tool.id = zij_tools::tool::browser::WORKER_ID.to_owned();
         request.capabilities.network_scope = Some(neurust::permission::NetworkScope::DirectPublic);
         request.capabilities.sandbox_mode = neurust::permission::SandboxMode::Minimal;
         assert_eq!(
@@ -2956,7 +3099,7 @@ mod tests {
         request.tool.id = zij_tools::worker::SHELL.to_owned();
         assert!(linux_browser_unavailable_controls(&request).is_err());
 
-        request.tool.id = crate::browser_tool::WORKER_ID.to_owned();
+        request.tool.id = zij_tools::tool::browser::WORKER_ID.to_owned();
         request.capabilities.network_scope = Some(neurust::permission::NetworkScope::Unrestricted);
         request.capabilities.sandbox_mode = neurust::permission::SandboxMode::Secure;
         assert!(linux_browser_unavailable_controls(&request).unwrap().is_empty());

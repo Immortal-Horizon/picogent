@@ -12,24 +12,12 @@
     not(windows)
 ))]
 use crate::worker_sandbox::{ToolExecutionRoute, execution_route};
-#[cfg(all(
-    not(target_os = "linux"),
-    not(target_os = "freebsd"),
-    not(target_os = "openbsd"),
-    not(windows)
-))]
 use futures_util::future::BoxFuture;
 use neurust::bus::Bus;
 use neurust::bus::Event as BusEvent;
 use neurust::catalog::Catalog;
 use neurust::command::Command;
 use neurust::config::Config;
-#[cfg(all(
-    not(target_os = "linux"),
-    not(target_os = "freebsd"),
-    not(target_os = "openbsd"),
-    not(windows)
-))]
 use neurust::error::Error;
 use neurust::mcp::McpRegistry;
 use neurust::permission::{Mode, Permissions};
@@ -38,22 +26,11 @@ use neurust::session::{
     Recovery, SessionManager, discover_commands_with_roots, discover_skills_with_roots,
 };
 use neurust::skill::Skill;
-use neurust::tool::{ToolContext, ToolRegistry};
-#[cfg(all(
-    not(target_os = "linux"),
-    not(target_os = "freebsd"),
-    not(target_os = "openbsd"),
-    not(windows)
-))]
-use neurust::tool::{ToolExecutionCapabilities, ToolExecutor, ToolOutput};
+use neurust::tool::{
+    Tool, ToolContext, ToolExecutionCapabilities, ToolExecutor, ToolOutput, ToolRegistry,
+};
 use neurust_providers::provider::registry::Registry;
 use neurust_store::Store;
-#[cfg(all(
-    not(target_os = "linux"),
-    not(target_os = "freebsd"),
-    not(target_os = "openbsd"),
-    not(windows)
-))]
 use serde_json::Value;
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -142,8 +119,11 @@ pub struct Runtime {
     pub config_walk: std::sync::Mutex<ConfigWalk>,
     /// Authenticated user-session helper used by system mode for OS keyring
     /// access. Per-user daemons leave this unset and use the local keyring.
-    credential_broker: std::sync::RwLock<Option<Arc<crate::credential_broker::BrokerClient>>>,
+    credential_broker: Arc<std::sync::RwLock<Option<Arc<crate::credential_broker::BrokerClient>>>>,
     credential_broker_required: bool,
+    /// Whether this runtime belongs to the shared system service. Mutating
+    /// worker calls go through the authenticated user-session executor.
+    system_daemon: bool,
     /// The database handle.
     ///
     /// One handle for the process. Two would mean two databases, and anything
@@ -325,6 +305,7 @@ impl Runtime {
             true,
             credential_broker,
             true,
+            true,
         )
         .await
     }
@@ -376,6 +357,7 @@ impl Runtime {
             connect_mcp,
             None,
             false,
+            false,
         )
         .await
     }
@@ -394,8 +376,10 @@ impl Runtime {
         connect_mcp: bool,
         credential_broker: Option<Arc<crate::credential_broker::BrokerClient>>,
         credential_broker_required: bool,
+        system_daemon: bool,
     ) -> Result<Self, String> {
         crate::agent_profiles::install_defaults(&mut config, &identity);
+        let broker_state = Arc::new(std::sync::RwLock::new(credential_broker.clone()));
         let discovery_roots = config.dirs.clone();
         for server in config.mcp.values_mut() {
             if let Some(maximum) = config_walk.effective_security_policy.max_memory_bytes {
@@ -472,7 +456,7 @@ impl Runtime {
         #[cfg(windows)]
         let sandbox_executor = Arc::new(crate::windows_executor::WindowsSandboxExecutor::new());
 
-        let mcp_registry = if connect_mcp {
+        let mcp_registry = if connect_mcp && !system_daemon {
             #[cfg(target_os = "linux")]
             {
                 let executor = Arc::clone(&sandbox_executor);
@@ -511,6 +495,12 @@ impl Runtime {
             )
             .await
         } else {
+            if connect_mcp && system_daemon && config.mcp.values().any(|s| s.is_enabled()) {
+                tracing::warn!(
+                    target: "zij::daemon",
+                    "enabled MCP servers are unavailable in system-daemon mode until persistent user-owned MCP workers are supported"
+                );
+            }
             McpRegistry::new()
         };
         let mcp = Arc::new(Mutex::new(Arc::new(mcp_registry)));
@@ -583,21 +573,30 @@ impl Runtime {
                 })?;
             manager.with_instruction_workspace_fs(workspace_fs)
         };
+        #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd", windows))]
+        let workspace_executor: Arc<dyn ToolExecutor> = if system_daemon {
+            Arc::new(SystemDaemonToolExecutor {
+                inner: sandbox_executor.clone(),
+                broker: Arc::clone(&broker_state),
+            })
+        } else {
+            sandbox_executor.clone()
+        };
         #[cfg(target_os = "linux")]
         let manager = manager
-            .with_tool_executor(sandbox_executor.clone())
+            .with_tool_executor(Arc::clone(&workspace_executor))
             .with_repo_state_provider(sandbox_executor.clone());
         #[cfg(target_os = "freebsd")]
         let manager = manager
-            .with_tool_executor(sandbox_executor)
+            .with_tool_executor(Arc::clone(&workspace_executor))
             .with_repo_state_provider(Arc::new(neurust::vcs::UnavailableRepoStateProvider));
         #[cfg(target_os = "openbsd")]
         let manager = manager
-            .with_tool_executor(sandbox_executor)
+            .with_tool_executor(Arc::clone(&workspace_executor))
             .with_repo_state_provider(Arc::new(neurust::vcs::UnavailableRepoStateProvider));
         #[cfg(windows)]
         let manager = manager
-            .with_tool_executor(sandbox_executor)
+            .with_tool_executor(Arc::clone(&workspace_executor))
             .with_repo_state_provider(Arc::new(neurust::vcs::UnavailableRepoStateProvider));
         #[cfg(all(
             not(target_os = "linux"),
@@ -606,7 +605,14 @@ impl Runtime {
             not(windows)
         ))]
         let manager = manager
-            .with_tool_executor(Arc::new(UnsupportedSandboxExecutor))
+            .with_tool_executor(if system_daemon {
+                Arc::new(SystemDaemonToolExecutor {
+                    inner: Arc::new(UnsupportedSandboxExecutor),
+                    broker: Arc::clone(&broker_state),
+                })
+            } else {
+                Arc::new(UnsupportedSandboxExecutor)
+            })
             .with_repo_state_provider(Arc::new(neurust::vcs::UnavailableRepoStateProvider));
         // The channel starts unanswerable and every front end has to say it can
         // take questions, because the failure for forgetting is a headless run
@@ -620,8 +626,9 @@ impl Runtime {
             identity,
             config,
             config_walk: std::sync::Mutex::new(config_walk),
-            credential_broker: std::sync::RwLock::new(credential_broker),
+            credential_broker: broker_state,
             credential_broker_required,
+            system_daemon,
             store,
             bus,
             project,
@@ -877,6 +884,22 @@ impl Runtime {
         &self,
         operation: zij_protocol::checkpoints::Operation,
     ) -> Result<serde_json::Value, String> {
+        if self.system_daemon {
+            let broker = self
+                .credential_broker
+                .read()
+                .map_err(|_| "user execution broker state is unavailable".to_owned())?
+                .clone()
+                .ok_or_else(|| {
+                    "the per-user execution helper is unavailable; checkpoint operations fail closed"
+                        .to_owned()
+                })?;
+            let workspace = self
+                .cwd
+                .canonicalize()
+                .map_err(|error| format!("cannot resolve checkpoint workspace: {error}"))?;
+            return broker.checkpoint(&workspace, operation).await;
+        }
         #[cfg(target_os = "linux")]
         {
             self.mcp_executor.run_checkpoint(&self.cwd, operation).await
@@ -1042,7 +1065,7 @@ impl Runtime {
         let before = neurust::registry::tool_names(&self.tools.scope());
 
         #[cfg(target_os = "linux")]
-        let reconnected = {
+        let reconnected = if !self.system_daemon {
             let executor = Arc::clone(&self.mcp_executor);
             let workspace = self.cwd.clone();
             let system_ceiling = config_walk.effective_security_policy.clone();
@@ -1070,23 +1093,41 @@ impl Runtime {
                 },
             )
             .await
+        } else {
+            McpRegistry::new()
         };
         #[cfg(not(target_os = "linux"))]
-        let reconnected = McpRegistry::connect_all_with_transport_factory(
-            &config.mcp,
-            &self.identity,
-            unavailable_mcp_transport_factory,
-        )
-        .await;
-        let mut report = ReloadReport {
-            reconnected: reconnected.server_names(),
-            failed: reconnected
-                .failures()
-                .iter()
-                .map(|failure| (failure.server.clone(), failure.reason.clone()))
-                .collect(),
-            ..Default::default()
+        let reconnected = if !self.system_daemon {
+            McpRegistry::connect_all_with_transport_factory(
+                &config.mcp,
+                &self.identity,
+                unavailable_mcp_transport_factory,
+            )
+            .await
+        } else {
+            McpRegistry::new()
         };
+        let mut failed = reconnected
+            .failures()
+            .iter()
+            .map(|failure| (failure.server.clone(), failure.reason.clone()))
+            .collect::<Vec<_>>();
+        if self.system_daemon {
+            failed.extend(
+                config
+                    .mcp
+                    .iter()
+                    .filter(|(_, server)| server.is_enabled())
+                    .map(|(name, _)| {
+                        (
+                            name.clone(),
+                            "system daemon cannot launch workspace-capable MCP servers until persistent user-owned MCP workers are supported".into(),
+                        )
+                    }),
+            );
+        }
+        let mut report =
+            ReloadReport { reconnected: reconnected.server_names(), failed, ..Default::default() };
         let replacement_tools = reconnected.tools().to_vec();
         #[cfg(target_os = "linux")]
         self.mcp_executor.reset_lsp_workers().await?;
@@ -1162,6 +1203,11 @@ impl Runtime {
         &self,
         server_name: &str,
     ) -> Result<serde_json::Value, String> {
+        if self.system_daemon {
+            return Err(
+                "system daemon cannot launch workspace-capable MCP servers until persistent user-owned MCP workers are supported".into(),
+            );
+        }
         let config_walk = self
             .config_walk
             .lock()
@@ -1590,6 +1636,127 @@ impl neurust::mcp::transport::HttpEgressAuthorizer for ZijAgentMcpEgressAuthoriz
     }
 }
 
+struct SystemDaemonToolExecutor {
+    inner: Arc<dyn ToolExecutor>,
+    broker: Arc<std::sync::RwLock<Option<Arc<crate::credential_broker::BrokerClient>>>>,
+}
+
+impl ToolExecutor for SystemDaemonToolExecutor {
+    fn execute<'a>(
+        &'a self,
+        tool: Arc<dyn Tool>,
+        context: &'a ToolContext,
+        input: Value,
+        capabilities: ToolExecutionCapabilities,
+    ) -> BoxFuture<'a, neurust::Result<ToolOutput>> {
+        Box::pin(async move {
+            if !workspace_mutation_requested(tool.as_ref(), &input) {
+                return self.inner.execute(tool, context, input, capabilities).await;
+            }
+            if tool.name() == "lsp" && input.get("apply").and_then(Value::as_bool) == Some(true) {
+                return Err(Error::tool(
+                    tool.name(),
+                    "system-daemon LSP edits are unavailable until checkpoint creation and guarded edit application run together under the user's OS identity",
+                ));
+            }
+            if tool.worker_spec().is_none() {
+                return Err(Error::tool(
+                    tool.name(),
+                    "system-daemon workspace mutation requires a verified user-owned worker; this tool has no worker contract",
+                ));
+            }
+            let execution_id = format!("exec_{}", neurust::id::ascending());
+            let mut request = capabilities
+                .worker_request(
+                    tool.as_ref(),
+                    input,
+                    neurust::tool::WorkerCallIdentity {
+                        execution_id: execution_id.clone(),
+                        fence_generation: 1,
+                        session_id: context.session_id.clone(),
+                        policy_generation: capabilities.policy_generation,
+                        call_id: context.call_id.clone(),
+                    },
+                )
+                .map_err(|error| Error::tool(tool.name(), error))?;
+            if request.capabilities.workspace != neurust::tool::worker::WorkspaceAccess::None {
+                request.capabilities.workspace_origin =
+                    Some(context.workspace_root.canonicalize().map_err(|error| {
+                        Error::tool(tool.name(), format!("cannot resolve workspace: {error}"))
+                    })?);
+            }
+            let broker = self
+                .broker
+                .read()
+                .map_err(|_| Error::tool(tool.name(), "user execution broker state is unavailable"))?
+                .clone()
+                .ok_or_else(|| {
+                    Error::tool(
+                        tool.name(),
+                        "the per-user execution helper is unavailable; start the user's systemd service or select the per-user daemon",
+                    )
+                })?;
+            let expected_execution_id = request.execution_id.clone();
+            let expected_fence_generation = request.fence_generation;
+            let expected_call_id = request.call_id.clone();
+            let response = broker
+                .execute_worker(tool.name(), request)
+                .await
+                .map_err(|error| Error::tool(tool.name(), error))?;
+            if response.execution_id != expected_execution_id
+                || response.fence_generation != expected_fence_generation
+                || response.call_id != expected_call_id
+            {
+                return Err(Error::tool(
+                    tool.name(),
+                    "user execution helper returned a mismatched worker response",
+                ));
+            }
+            match response.outcome {
+                neurust::tool::worker::WorkerOutcome::Completed { output } => Ok(output),
+                neurust::tool::worker::WorkerOutcome::Failed { kind, message } => {
+                    Err(Error::tool(tool.name(), format!("{kind:?}: {message}")))
+                }
+            }
+        })
+    }
+
+    fn close_session<'a>(&'a self, session_id: &'a str) -> BoxFuture<'a, neurust::Result<()>> {
+        self.inner.close_session(session_id)
+    }
+
+    fn shutdown<'a>(&'a self) -> BoxFuture<'a, neurust::Result<()>> {
+        self.inner.shutdown()
+    }
+}
+
+fn workspace_mutation_requested(tool: &dyn Tool, input: &Value) -> bool {
+    // Reading a completed background shell job is daemon-owned bookkeeping.
+    // The command that created it must already have gone through the user
+    // executor, and this read does not touch the workspace.
+    if tool.name() == "shell"
+        && input.get("id").and_then(Value::as_str).is_some_and(|id| !id.trim().is_empty())
+        && input.get("command").and_then(Value::as_str).is_none()
+        && input.get("executable").is_none()
+    {
+        return false;
+    }
+    if tool.may_write_workspace(input) {
+        return true;
+    }
+    if tool.worker_spec().is_some_and(|spec| {
+        matches!(
+            spec.workspace,
+            neurust::tool::worker::WorkspaceAccess::ReadWrite
+                | neurust::tool::worker::WorkspaceAccess::TargetWrite
+        )
+    }) {
+        return true;
+    }
+    tool.container_run_request(input)
+        .is_some_and(|request| request.is_ok_and(|request| request.read_write_workspace))
+}
+
 #[cfg(all(
     not(target_os = "linux"),
     not(target_os = "freebsd"),
@@ -1937,7 +2104,10 @@ mod lifecycle_hook_tests {
 
 #[cfg(test)]
 mod system_tool_filter_tests {
-    use super::{apply_system_tool_filter, replace_mcp_server_tools, replace_mcp_tools};
+    use super::{
+        apply_system_tool_filter, replace_mcp_server_tools, replace_mcp_tools,
+        workspace_mutation_requested,
+    };
     use futures_util::future::BoxFuture;
     use neurust::tool::{Tool, ToolContext, ToolOutput};
     use serde_json::{Value, json};
@@ -2021,6 +2191,78 @@ mod system_tool_filter_tests {
         apply_system_tool_filter(&mut tools, None);
 
         assert_eq!(tools.names(), before);
+    }
+
+    struct WorkerContractTool {
+        access: neurust::tool::worker::WorkspaceAccess,
+        name: &'static str,
+    }
+
+    impl Tool for WorkerContractTool {
+        fn name(&self) -> &'static str {
+            self.name
+        }
+
+        fn description(&self) -> &'static str {
+            "worker contract fixture"
+        }
+
+        fn schema(&self) -> Value {
+            json!({"type": "object"})
+        }
+
+        fn worker_spec(&self) -> Option<neurust::tool::worker::WorkerSpec> {
+            Some(neurust::tool::worker::WorkerSpec::new(
+                "test.worker",
+                Value::Null,
+                self.access,
+                neurust::tool::worker::DefaultResourceLimits {
+                    memory_bytes: 1,
+                    process_count: 1,
+                    output_bytes: 1,
+                },
+                1,
+                1,
+            ))
+        }
+
+        fn execute<'a>(
+            &'a self,
+            _context: &'a ToolContext,
+            _input: Value,
+        ) -> BoxFuture<'a, neurust::error::Result<ToolOutput>> {
+            Box::pin(async { Ok(ToolOutput::default()) })
+        }
+    }
+
+    #[test]
+    fn system_daemon_routes_write_worker_contracts_through_the_user_executor() {
+        use neurust::tool::worker::WorkspaceAccess;
+
+        assert!(workspace_mutation_requested(
+            &WorkerContractTool { access: WorkspaceAccess::ReadWrite, name: "worker_contract" },
+            &Value::Null,
+        ));
+        assert!(workspace_mutation_requested(
+            &WorkerContractTool { access: WorkspaceAccess::TargetWrite, name: "worker_contract" },
+            &Value::Null,
+        ));
+        assert!(!workspace_mutation_requested(
+            &WorkerContractTool { access: WorkspaceAccess::ReadOnly, name: "worker_contract" },
+            &Value::Null,
+        ));
+    }
+
+    #[test]
+    fn daemon_local_shell_job_reads_are_not_workspace_mutations() {
+        let input = json!({"id": "job_123", "limit": 1024});
+        assert!(!workspace_mutation_requested(
+            &WorkerContractTool {
+                access: neurust::tool::worker::WorkspaceAccess::ReadWrite,
+                name: "shell",
+            },
+            &input,
+        ));
     }
 }
 

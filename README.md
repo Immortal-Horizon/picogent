@@ -74,7 +74,8 @@ The product surface is deliberately small:
 - **Local identity boundaries.** The system daemon authenticates peers with
   OS credentials and separates databases, schedules and runtimes by UID.
   Provider credentials can use the user's config files or OS keyring; keyring
-  access in system mode goes through a per-user credential broker.
+  access and Linux workspace-mutating workers in system mode go through the
+  authenticated per-user helper.
 - **One durable record.** Every session is an append-only event log projected
   into SQLite. The transcript, token usage and replay views are all derived
   from that log.
@@ -532,13 +533,16 @@ user's engine without losing other hosts. A child running as the service account
 would improve crash containment but would not provide OS-identity separation or
 make another user's credentials inaccessible by itself. Stronger credential
 separation would need a user-owned process identity or a strictly scoped
-per-user credential broker channel. The process boundary also adds private IPC,
-worker cleanup, restart recovery, and memory overhead; the existing per-UID
-database can remain in place. A process per workspace would further limit
-workspace failures, but would duplicate provider, MCP, and runtime state and is
-not justified by the current failure model. Zij Agent therefore keeps execution
-in-process for now and should first stabilize the `UserHost`/`WorkspaceHost`
-ownership seams and recovery contracts.
+per-user credential broker channel. Linux workspace-mutating workers now also
+run under the authenticated user's identity through that helper. This does not
+isolate the in-process engine from crashes in another user host. A dedicated
+engine process would add private IPC, worker cleanup, restart recovery, and
+memory overhead; the existing per-UID database can remain in place. A process
+per workspace would further limit workspace failures, but would duplicate
+provider, MCP, and runtime state and is not justified by the current failure
+model. Zij Agent therefore keeps engine execution in-process for now and
+should first stabilize the `UserHost`/`WorkspaceHost` ownership seams and
+recovery contracts.
 
 ### Linux multi-user daemon
 
@@ -568,11 +572,20 @@ if you choose a different group. The unit creates `/run/zij` and
 in a separate UID directory.
 
 The system daemon is not root and has no automatic access to private workspaces.
-Grant its service account ACL access only to workspaces it must serve, including
-the required access to existing files and newly created files. Before removing
-that access, run `zij workspace revoke` from an attached client; the daemon
-stops that workspace's workers and fences it until access is restored. The
-FreeBSD RC script and matching `daemon.toml` are under `packaging/freebsd/`.
+Grant its service account read and traversal ACLs only for workspaces it must
+serve. On Linux, workspace-mutating one-shot worker calls are forwarded through
+the authenticated user's systemd helper and run under that user's OS identity;
+they fail closed while the helper is unavailable. The Linux helper setup and
+the remaining system-daemon limitations are documented in
+`packaging/linux/README.md`. FreeBSD and OpenBSD system daemons still deny
+workspace mutations until a user-owned execution helper is available for those
+platforms. Use the per-user daemon for those operations
+(`ZIJ_DAEMON_ENDPOINT=user`); this selects that daemon's separate state and does
+not migrate system-daemon sessions or scheduled tasks. Before removing the
+system daemon's ACL access, run `zij workspace revoke` from an attached client;
+the daemon stops that workspace's workers and fences it until access is
+restored. The FreeBSD RC script and matching `daemon.toml` are under
+`packaging/freebsd/`.
 
 ### FreeBSD multi-user daemon
 
@@ -601,22 +614,24 @@ serve, and use `zij workspace revoke` before removing that access. The
 daemon does not need jail-management privilege; its worker filesystem boundary
 uses Capsicum, with the platform limits described above.
 
-The Linux keyring broker is a separate systemd **user** service. Install the
-unit for each account that uses keyring credentials, then enable it from that
-account's logged-in systemd user session:
+The Linux credential and execution helper is a separate systemd **user**
+service. Install the unit for each account that needs system-daemon workspace
+writes or uses keyring credentials, then enable it from that account's
+systemd user session:
 
 ```sh
 mkdir -p ~/.config/systemd/user
-install -m 0644 packaging/linux/zij-credential-broker.service \
-  ~/.config/systemd/user/zij-credential-broker.service
+install -m 0644 packaging/linux/zij-user-helper.service \
+  ~/.config/systemd/user/zij-user-helper.service
 systemctl --user daemon-reload
-systemctl --user enable --now zij-credential-broker.service
+systemctl --user enable --now zij-user-helper.service
 ```
 
 The unit expects Zij Agent at `/usr/bin/zij`; update `ExecStart` if it is
-installed elsewhere. The broker needs the user's keyring service and an
-unlocked keyring. Scheduled runs fail closed while the broker is unavailable
-or the keyring is locked.
+installed elsewhere. It delegates the cgroup limits used by user-owned Linux
+workers. Keyring-backed operations still need the user's keyring service and
+an unlocked keyring. Workspace writes and keyring operations both fail closed
+while the helper is unavailable.
 
 ## Configuration
 

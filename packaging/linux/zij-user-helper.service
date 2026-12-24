@@ -1,15 +1,16 @@
 [Unit]
-Description=Zij Agent per-user keyring broker
+Description=Zij Agent per-user credential and execution helper
 After=default.target
 
 [Service]
 Type=simple
-ExecStart=/usr/bin/zij credential-broker
+ExecStart=/usr/bin/zij user-helper
 Restart=always
 RestartSec=3s
 NoNewPrivileges=true
 PrivateTmp=true
-RestrictAddressFamilies=AF_UNIX
+Delegate=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 UMask=0077
 
 [Install]

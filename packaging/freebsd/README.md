@@ -2,8 +2,13 @@
 
 The system service runs as the dedicated, unprivileged `zij` account. It
 does not create jails or change workspace ACLs. Administrators choose which
-users can connect and grant the service account access only to workspaces it
-must operate on.
+users can connect and grant the service account read and traversal access only
+to workspaces it must serve. The service account is not the authenticated
+user's OS identity. FreeBSD system-daemon mode therefore denies workspace
+mutations, shell execution, and workspace-capable MCP servers until a
+user-owned Capsicum execution helper is available. Users who need workspace
+writes can select their per-user daemon with `ZIJ_DAEMON_ENDPOINT=user`; its
+sessions and scheduled tasks use separate state.
 
 ## Install and start
 
@@ -68,17 +73,15 @@ POSIX.1e ACLs; use the equivalent NFSv4 ACL entries for filesystems configured
 with NFSv4 ACLs.
 
 For a POSIX ACL filesystem, grant the service account traversal on any private
-parent directory without granting directory listing, then grant access to
-existing workspace files and directories and default access for new contents:
+parent directory without granting directory listing, then grant read access to
+existing workspace files and directories:
 
 ```sh
 setfacl -m u:zij:--x /home/alice
 find /home/alice/project -x -type d \
-  -exec setfacl -m u:zij:rwx {} +
+  -exec setfacl -m u:zij:r-x {} +
 find /home/alice/project -x -type f \
-  -exec setfacl -m u:zij:rw- {} +
-find /home/alice/project -x -type d \
-  -exec setfacl -d -m u:zij:rwx {} +
+  -exec setfacl -m u:zij:r-- {} +
 ```
 
 Review the resulting ACLs and verify the service account can access the
@@ -86,7 +89,7 @@ workspace before using Zij Agent:
 
 ```sh
 getfacl /home/alice /home/alice/project
-su -m zij -c 'test -r /home/alice/project && test -w /home/alice/project'
+su -m zij -c 'test -r /home/alice/project'
 ```
 
 Repeat the workspace ACL grant when the workspace is on another filesystem,
@@ -119,11 +122,11 @@ with egress, shell, MCP, or other unsupported grants are unavailable under
 this profile, and an administrator's stronger minimum-sandbox policy can deny
 the reduced profile entirely.
 
-No FreeBSD per-user credential-broker service is packaged yet. If OS keyring
-storage is selected without a running per-user broker, keyring operations fail
-closed; Zij Agent does not fall back to config-file secrets. Use the config-file
-credential backend for unattended runs until a per-user broker service is
-installed and enabled.
+No FreeBSD per-user credential and execution helper is packaged yet. If OS
+keyring storage is selected without a running per-user helper, keyring
+operations fail closed; Zij Agent does not fall back to config-file secrets.
+Use the config-file credential backend for unattended runs until a per-user
+helper service is installed and enabled.
 
 For details on the OS service and ACL commands, see `daemon(8)`, `rc.subr(8)`,
 `getfacl(1)`, and `setfacl(1)` on the installed FreeBSD release.

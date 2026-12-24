@@ -41,8 +41,8 @@ pub async fn serve_system() -> Result<(), String> {
     supervisor::serve_system().await
 }
 
-/// Runs the per-user login-session credential helper.
-pub async fn serve_credential_broker() -> Result<(), String> {
+/// Runs the per-user login-session credential and execution helper.
+pub async fn serve_user_helper() -> Result<(), String> {
     crate::credential_broker::serve_user_helper().await
 }
 

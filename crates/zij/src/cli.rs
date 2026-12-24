@@ -263,9 +263,9 @@ pub enum Commands {
     Serve {},
     /// Run the multi-user system daemon in the foreground (service manager use)
     SystemServe {},
-    /// Run the per-user OS-keyring broker service
-    #[command(name = "credential-broker", hide = true)]
-    CredentialBroker {},
+    /// Run the per-user credential and execution helper service
+    #[command(name = "user-helper", hide = true)]
+    UserHelper {},
     /// Start the per-user daemon in the background if it is not running
     DaemonStart {},
     /// Stop the per-user daemon
