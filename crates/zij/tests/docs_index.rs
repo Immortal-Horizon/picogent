@@ -126,6 +126,40 @@ fn every_guide_and_schema_reference_is_in_the_search_index() {
     ] {
         assert!(index.contains(page), "{page} is missing from the site search index");
     }
+    let guide_names = [
+        "index.html",
+        "terminal.html",
+        "configuration.html",
+        "sessions.html",
+        "tasks.html",
+        "tools.html",
+        "context.html",
+        "integrations.html",
+        "security.html",
+        "linux-service.html",
+        "freebsd-service.html",
+        "architecture.html",
+        "troubleshooting.html",
+    ];
+    for source in guide_names
+        .iter()
+        .map(|name| root.join("docs/guide").join(name))
+        .chain([root.join("docs/schema/index.html"), root.join("docs/schema/system.html")])
+    {
+        let html = std::fs::read_to_string(&source).expect("read navigation source");
+        let prefix = if source.parent().is_some_and(|parent| parent.ends_with("schema")) {
+            "../guide/"
+        } else {
+            ""
+        };
+        for name in guide_names {
+            assert!(
+                html.contains(&format!("href=\"{prefix}{name}\"")),
+                "{} does not link to guide page {name}",
+                source.display()
+            );
+        }
+    }
     let site = root.join("docs");
     for line in index.lines().filter(|line| line.trim_start().starts_with("['")) {
         let target =

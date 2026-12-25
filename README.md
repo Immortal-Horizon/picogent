@@ -12,11 +12,11 @@ zij
 ```
 
 Set a provider credential and model using the
-[getting started guide](https://immortal-horizon.github.io/zij/guide/).
+[Zij Agent website](https://immortal-horizon.github.io/zij/).
 Run `zij run "Explain this project"` for a headless run, and `zij --help` for
 the command list.
 
-The website contains the complete guides for configuration, project context,
-tools, sessions, scheduled tasks, integrations, security, and development. The
-Rust engine and storage interfaces are also available separately in
-[Neurust](https://github.com/Immortal-Horizon/neurust).
+The website contains the terminal, configuration, project context, tools,
+sessions, scheduled tasks, integrations, security, daemon deployment,
+development, and schema guides. The Rust engine and storage interfaces are also
+available separately in [Neurust](https://github.com/Immortal-Horizon/neurust).
