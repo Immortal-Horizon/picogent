@@ -82,7 +82,7 @@ fn every_local_website_link_and_asset_resolves() {
                 broken.push(format!("{} -> {target}", page.strip_prefix(&root).unwrap().display()));
                 continue;
             };
-            if !canonical.starts_with(&site_root) && !canonical.starts_with(&root) {
+            if !canonical.starts_with(&site_root) {
                 broken.push(format!("{} -> escapes repository: {target}", page.display()));
                 continue;
             }
@@ -117,6 +117,8 @@ fn every_guide_and_schema_reference_is_in_the_search_index() {
         "guide/context.html",
         "guide/integrations.html",
         "guide/security.html",
+        "guide/linux-service.html",
+        "guide/freebsd-service.html",
         "guide/architecture.html",
         "guide/troubleshooting.html",
         "schema/index.html",

@@ -19,8 +19,8 @@ GitHub Pages is configured to publish the `docs/` directory from `dev`.
 
 - `index.html` is the overview and fixed terminal preview.
 - `guide/` contains getting started, terminal, configuration, sessions,
-  scheduled tasks, tools, project context, integrations, security, architecture,
-  and troubleshooting guides.
+  scheduled tasks, tools, project context, integrations, security, Linux and
+  FreeBSD service installation, architecture, and troubleshooting guides.
 - `schema/` contains user/workspace and system-policy references plus versioned
   JSON Schema downloads. The `picogent.dev` schema identifiers are retained
   because they are part of the existing schema contract.

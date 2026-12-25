@@ -26,7 +26,7 @@
   </header>
   <main id="main">
     <div class="wrap docs">
-                  <nav class="side" aria-label="Documentation and schemas">
+                        <nav class="side" aria-label="Documentation and schemas">
         <details open>
           <summary>Browse documentation</summary>
           <div>
@@ -40,6 +40,8 @@
             <a href="context.html">Project context</a>
             <a href="integrations.html">Integrations</a>
             <a href="security.html" aria-current="page">Security</a>
+            <a href="linux-service.html">Linux system service</a>
+            <a href="freebsd-service.html">FreeBSD system service</a>
             <a href="architecture.html">Architecture and development</a>
             <a href="troubleshooting.html">Troubleshooting</a>
             <h2>JSON schemas</h2>
@@ -58,7 +60,7 @@ sudo install -d -o root -g root -m 0755 /usr/local/etc/zij
 sudo install -o root -g root -m 0644 packaging/linux/daemon.toml /usr/local/etc/zij/daemon.toml
 sudo install -o root -g root -m 0644 packaging/linux/zij.service /etc/systemd/system/zij.service
 sudo systemctl daemon-reload
-sudo systemctl enable --now zij.service</code></pre></div><p>Add client users to the configured allowed group and start a new login session. Grant the system account read and traversal ACLs only where it needs to inspect workspaces. Workspace writes run as their owner through the user helper, not as <code>zij</code>.</p><p>For each user who needs system-mode writes or keyring access, install and enable <code>packaging/linux/zij-user-helper.service</code> under that user's systemd manager. It delegates cgroup controls and can be enabled before an interactive TUI. Enable lingering if scheduled work must reach the helper after logout or reboot. The helper does not unlock the user's keyring. Details and limitations are in the <a href="../../packaging/linux/README.md">Linux service notes</a>.</p></section><section id="freebsd"><h2>FreeBSD system service</h2><p>The FreeBSD RC service runs as the unprivileged <code>zij</code> account and uses Capsicum. Create the service account and client group, install <code>packaging/freebsd/daemon.toml</code> and <code>packaging/freebsd/rc.d/zij</code>, then enable the service. See the <a href="../../packaging/freebsd/README.md">FreeBSD service instructions</a> for exact commands and ACL examples.</p><p>Grant the service read and traversal access for workspace inspection. System-daemon workspace mutations fail closed until a user-owned execution helper is available. The service does not need jail-management privilege.</p></section><a class="next" href="architecture.html">Next: Architecture and development</a></article>
+sudo systemctl enable --now zij.service</code></pre></div><p>Add client users to the configured allowed group and start a new login session. Grant the system account read and traversal ACLs only where it needs to inspect workspaces. Workspace writes run as their owner through the user helper, not as <code>zij</code>.</p><p>For each user who needs system-mode writes or keyring access, install and enable <code>packaging/linux/zij-user-helper.service</code> under that user's systemd manager. It delegates cgroup controls and can be enabled before an interactive TUI. Enable lingering if scheduled work must reach the helper after logout or reboot. The helper does not unlock the user's keyring. Details and limitations are in the <a href="linux-service.html">complete Linux service guide</a>.</p></section><section id="freebsd"><h2>FreeBSD system service</h2><p>The FreeBSD RC service runs as the unprivileged <code>zij</code> account and uses Capsicum. Create the service account and client group, install <code>packaging/freebsd/daemon.toml</code> and <code>packaging/freebsd/rc.d/zij</code>, then enable the service. See the <a href="freebsd-service.html">complete FreeBSD service guide</a> for exact commands and ACL examples.</p><p>Grant the service read and traversal access for workspace inspection. System-daemon workspace mutations fail closed until a user-owned execution helper is available. The service does not need jail-management privilege.</p></section><a class="next" href="architecture.html">Next: Architecture and development</a></article>
       <nav class="toc" aria-label="On this page"><h2>On this page</h2><a href="#permissions">Permission rules</a><a href="#sandbox">Sandbox modes and capability scope</a><a href="#platforms">Platform profiles</a><a href="#daemon">Daemon modes and user identity</a><a href="#linux">Linux system service</a><a href="#freebsd">FreeBSD system service</a></nav>
     </div>
   </main>

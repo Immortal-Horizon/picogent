@@ -26,7 +26,7 @@
   </header>
   <main id="main">
     <div class="wrap docs">
-                  <nav class="side" aria-label="Documentation and schemas">
+                        <nav class="side" aria-label="Documentation and schemas">
         <details open>
           <summary>Browse documentation</summary>
           <div>
@@ -40,6 +40,8 @@
             <a href="context.html">Project context</a>
             <a href="integrations.html">Integrations</a>
             <a href="security.html">Security</a>
+            <a href="linux-service.html">Linux system service</a>
+            <a href="freebsd-service.html">FreeBSD system service</a>
             <a href="architecture.html" aria-current="page">Architecture and development</a>
             <a href="troubleshooting.html">Troubleshooting</a>
             <h2>JSON schemas</h2>
@@ -53,7 +55,7 @@
 cargo test --workspace
 cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
-cargo doc --workspace --no-deps</code></pre></div><p>Run focused tests while iterating, then the workspace checks. Platform sandbox paths need native platform validation; do not infer that a Linux test verifies BSD or Windows behavior.</p></section><section id="contribute"><h2>Contributing</h2><p>Keep each change focused. Match the surrounding naming and error style, explain why in comments, and add tests that drive the actual dispatch or event loop when wiring is involved. Keep operating-system unsafe code inside the audited platform modules. Do not commit <code>todo!</code>, <code>unimplemented!</code>, or <code>dbg!</code>.</p><p>Read the <a href="../../CHANGELOG.md">changelog</a> before changing a public setting or contract. Keep configuration schema versions separate from crate release versions. Changes to published Neurust behavior belong in the Neurust repository; Zij-specific tools and workers belong in <code>crates/zij-tools</code>.</p><p>The project is MIT licensed. See the repository <a href="../../LICENSE">license</a> and the website <a href="../assets/credits.txt">asset credits</a>.</p></section><a class="next" href="troubleshooting.html">Next: Troubleshooting</a></article>
+cargo doc --workspace --no-deps</code></pre></div><p>Run focused tests while iterating, then the workspace checks. Platform sandbox paths need native platform validation; do not infer that a Linux test verifies BSD or Windows behavior.</p></section><section id="contribute"><h2>Contributing</h2><p>Keep each change focused. Match the surrounding naming and error style, explain why in comments, and add tests that drive the actual dispatch or event loop when wiring is involved. Keep operating-system unsafe code inside the audited platform modules. Do not commit <code>todo!</code>, <code>unimplemented!</code>, or <code>dbg!</code>.</p><p>Read the <a href="https://github.com/Immortal-Horizon/zij/blob/dev/CHANGELOG.md">changelog</a> before changing a public setting or contract. Keep configuration schema versions separate from crate release versions. Changes to published Neurust behavior belong in the Neurust repository; Zij-specific tools and workers belong in <code>crates/zij-tools</code>.</p><p>The project is MIT licensed. See the repository <a href="../schema/LICENSE.txt">license</a> and the website <a href="../assets/credits.txt">asset credits</a>.</p></section><a class="next" href="troubleshooting.html">Next: Troubleshooting</a></article>
       <nav class="toc" aria-label="On this page"><h2>On this page</h2><a href="#shape">Application architecture</a><a href="#crates">Crate boundaries</a><a href="#storage">Persistence and the four engine ports</a><a href="#isolation">Process isolation decision</a><a href="#build">Build and test</a><a href="#contribute">Contributing</a></nav>
     </div>
   </main>

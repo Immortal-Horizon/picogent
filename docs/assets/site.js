@@ -29,6 +29,8 @@ const pages = [
   ['Voice input and voice mode', 'Integrations', 'guide/integrations.html#voice', 'dictation STT TTS VAD local model setup'],
   ['Permission and sandbox modes', 'Security', 'guide/security.html#sandbox', 'secure minimal capability per session task egress'],
   ['Linux system service', 'Security', 'guide/security.html#linux', 'multi-user helper systemd cgroup ACL'],
+  ['Linux service installation', 'Linux system service', 'guide/linux-service.html#install', 'systemd group helper cgroup scheduled'],
+  ['FreeBSD service and ACLs', 'FreeBSD system service', 'guide/freebsd-service.html#install', 'rc.d Capsicum workspace getfacl setfacl'],
   ['Daemon and crate architecture', 'Architecture', 'guide/architecture.html#shape', 'supervisor user host workspace host run service'],
   ['Build and test', 'Architecture', 'guide/architecture.html#build', 'cargo test fmt clippy Rust'],
   ['Troubleshoot daemon and sandbox', 'Troubleshooting', 'guide/troubleshooting.html#daemon', 'endpoint helper unavailable authorization worker'],
