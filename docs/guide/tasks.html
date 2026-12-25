@@ -1,0 +1,107 @@
+<!doctype html>
+<html lang="en" data-root="../">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Scheduled tasks · Documentation · zij</title>
+  <meta name="description" content="Define, authorize, reload, and inspect unattended scheduled agent runs.">
+  <link rel="icon" type="image/svg+xml" href="../assets/crest.svg">
+  <script src="../assets/theme.js"></script>
+  <link rel="stylesheet" href="../assets/partow.css">
+  <link rel="stylesheet" href="../assets/site.css">
+  <script defer src="../assets/site.js"></script>
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+  <header class="top">
+    <div class="wrap bar">
+      <a class="brand" href="../index.html" aria-label="zij home"><img src="../assets/crest.svg" width="36" height="32" alt="">zij</a>
+      <nav aria-label="Main" class="nav"><a href="../index.html">Overview</a><a href="index.html">Documentation</a><a href="../schema/index.html">Schemas</a></nav>
+      <div class="utilities">
+        <button class="search-open" aria-label="Search docs" aria-keyshortcuts="/" aria-haspopup="dialog"><svg class="icon search" width="18" height="18" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="10.75" cy="10.75" r="6.25"/>
+  <path d="m15.35 15.35 4.65 4.65"/></svg><span>Search docs</span><kbd aria-hidden="true">/</kbd></button>
+        <button class="theme square" aria-label="Toggle theme"><svg class="icon moon" width="21" height="21" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M20.9 14.1A9 9 0 0 1 9.9 3.1a9 9 0 1 0 11 11Z"/></svg><svg class="icon sun" width="21" height="21" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.4 1.4m11.2 11.2L19 19M5 19l1.4-1.4M17.6 6.4 19 5"/></svg></button>
+      </div>
+    </div>
+  </header>
+  <main id="main">
+    <div class="wrap docs">
+                  <nav class="side" aria-label="Documentation and schemas">
+        <details open>
+          <summary>Browse documentation</summary>
+          <div>
+            <h2>Guides</h2>
+            <a href="index.html">Getting started</a>
+            <a href="terminal.html">Terminal interface</a>
+            <a href="configuration.html">Configuration</a>
+            <a href="sessions.html">Sessions</a>
+            <a href="tasks.html" aria-current="page">Scheduled tasks</a>
+            <a href="tools.html">Tools</a>
+            <a href="context.html">Project context</a>
+            <a href="integrations.html">Integrations</a>
+            <a href="security.html">Security</a>
+            <a href="architecture.html">Architecture and development</a>
+            <a href="troubleshooting.html">Troubleshooting</a>
+            <h2>JSON schemas</h2>
+            <a href="../schema/index.html">User and workspace</a>
+            <a href="../schema/system.html">System policy</a>
+          </div>
+        </details>
+        <a class="repo" href="https://github.com/Immortal-Horizon/zij/tree/dev">View source on GitHub</a>
+      </nav>
+      <article><p class="crumb">Documentation <span>/</span> Scheduled tasks</p><h1>Scheduled tasks</h1><p class="lead">The daemon owns task schedules and runs after the terminal closes. Every unattended tool grant must be explicit.</p><section id="config"><h2>Task configuration</h2><p>Each OS user supplies <code>tasks.toml</code> under <code>~/.config/zij</code> (or <code>%APPDATA%\zij</code> on Windows). Edits take effect only after <code>zij schedule reload</code> validates and activates a new generation. <code>enabled = true</code> approves that task and its current grants for the reload. Disabling or removing an entry cancels unclaimed queued occurrences.</p><div class="snippet"><div class="codebar"><span>tasks.toml</span></div><pre><code>[[tasks]]
+id = "weekday-review"
+enabled = true
+workspace = "/home/alex/project"
+prompt = "Review changes and summarize actionable findings."
+session = "new_per_run"
+overlap = "skip"
+timeout_seconds = 1800
+sandbox = "strong"
+
+[tasks.schedule]
+cron = "0 9 * * 1-5"
+timezone = "Europe/Berlin"
+
+[tasks.policy]
+default = "deny"
+network_default = "deny"
+
+[[tasks.policy.tools]]
+name = "read"
+resources = ["src/**"]
+memory_bytes = 16777216
+process_count = 1
+
+[[tasks.policy.tools]]
+name = "webfetch"
+resources = ["https://docs.example.com/**"]
+memory_bytes = 268435456
+process_count = 1
+
+[[tasks.policy.tools.egress]]
+host = "docs.example.com"
+ports = [443]
+
+[tasks.misfire]
+policy = "skip"
+grace_seconds = 3600
+overdue = "within_grace"</code></pre></div></section><section id="policy"><h2>Task policy and resource limits</h2><p>Scheduled runs use explicit deny-by-default policies. Each grant names a tool, resource patterns, and memory and process ceilings. Egress destinations are attached to that tool grant. A host grant for one tool does not authorize another tool.</p><p>The system administrator can further restrict allowed tools, network destinations, resource maxima, and minimum sandbox strength. User and project configuration cannot loosen administrator ceilings. Unsupported or unverified controls cause the task to fail closed.</p><p>External instruction files require exact-file task grants. Config reload authorizes the current task policy for future scheduled runs.</p></section><section id="misfires"><h2>Misfires and overlap</h2><p><code>overlap = "skip"</code> avoids starting another occurrence while one is active. Misfire policy controls overdue times when the daemon wakes late. With <code>policy = "skip"</code>, <code>overdue = "all"</code> discards every overdue time; <code>overdue = "within_grace"</code> runs each still within <code>grace_seconds</code> and skips older times. That can create a burst. <code>policy = "run_once"</code> coalesces eligible times into one run identified by the latest time in the grace window. Grace is limited to seven days.</p><p>Each occurrence has a durable identity and a renewable claim lease. Lease loss interrupts execution. A confirmed stop allows recovery; uncertain stop or terminal outcome is recorded as <code>OutcomeUnknown</code> to avoid repeating possible external effects.</p></section><section id="manage"><h2>Reload and status</h2><p>Run <code>zij schedule reload</code> after editing the file. Then run <code>zij schedule status</code> to inspect the active generation, tasks, and reload errors. Per-user and system daemons keep separate user schedules and databases. The system daemon applies one administrator-set concurrency cap across its user hosts.</p><p>Scheduled ChatGPT Plan use also requires the user's explicit global acknowledgement and can be forbidden by administrator policy. Keyring-backed credentials require the user's helper and an unlocked keyring. If a helper or required credential is unavailable, the task fails closed.</p></section><a class="next" href="tools.html">Next: Tools and workers</a></article>
+      <nav class="toc" aria-label="On this page"><h2>On this page</h2><a href="#config">Task configuration</a><a href="#policy">Task policy and resource limits</a><a href="#misfires">Misfires and overlap</a><a href="#manage">Reload and status</a></nav>
+    </div>
+  </main>
+  <footer>
+    <div class="wrap bottom">
+      <span><img src="../assets/crest.svg" alt="" width="26" height="23">© 2026 Immortal Horizon</span>
+      <a href="https://github.com/Immortal-Horizon/zij/tree/dev">GitHub <svg class="icon out" width="15" height="15" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M6 18 18 6M6 6h12v12"/></svg></a>
+      <a href="../assets/credits.txt">Credits &amp; licenses</a>
+    </div>
+  </footer>
+  <dialog class="finder" aria-label="Search documentation">
+    <div class="query"><svg class="icon search" width="21" height="21" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="10.75" cy="10.75" r="6.25"/>
+  <path d="m15.35 15.35 4.65 4.65"/></svg><input type="search" autocomplete="off" aria-label="Search docs and schemas" placeholder="Search docs and schemas…" autofocus><button class="square" aria-label="Close search" data-close><svg class="icon close" width="20" height="20" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="m6 6 12 12M18 6 6 18"/></svg></button></div>
+    <div class="matches"></div>
+    <small role="status"></small>
+  </dialog>
+</body>
+</html>

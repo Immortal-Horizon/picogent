@@ -1,0 +1,125 @@
+<!doctype html>
+<html lang="en" data-root="./">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>A coding agent for your terminal · zij</title>
+  <meta name="description" content="zij is a local coding agent written in Rust. Explore the terminal interface, headless commands, documentation and JSON schemas.">
+  <link rel="icon" type="image/svg+xml" href="./assets/crest.svg">
+  <script src="./assets/theme.js"></script>
+  <link rel="stylesheet" href="./assets/partow.css">
+  <link rel="stylesheet" href="./assets/site.css">
+  <script defer src="./assets/site.js"></script>
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+  <header class="top">
+    <div class="wrap bar">
+      <a class="brand" href="./index.html" aria-label="zij home"><img src="./assets/crest.svg" width="36" height="32" alt="">zij</a>
+      <nav aria-label="Main" class="nav">
+        <a href="./index.html" aria-current="page">Overview</a>
+        <a href="./guide/index.html">Documentation</a>
+        <a href="./schema/index.html">JSON schemas</a>
+      </nav>
+      <div class="utilities">
+        <button class="search-open" aria-label="Search docs" aria-keyshortcuts="/" aria-haspopup="dialog"><svg class="icon search" width="18" height="18" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="10.75" cy="10.75" r="6.25"/>
+  <path d="m15.35 15.35 4.65 4.65"/></svg><span>Search docs</span><kbd aria-hidden="true">/</kbd></button>
+        <button class="theme square" aria-label="Toggle theme"><svg class="icon moon" width="21" height="21" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M20.9 14.1A9 9 0 0 1 9.9 3.1a9 9 0 1 0 11 11Z"/></svg><svg class="icon sun" width="21" height="21" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.4 1.4m11.2 11.2L19 19M5 19l1.4-1.4M17.6 6.4 19 5"/></svg></button>
+      </div>
+    </div>
+  </header>
+  <main id="main">
+    <section class="hero" aria-labelledby="name">
+      <div class="wrap">
+        <div class="intro">
+          <h1 id="name"><span class="sr">zij</span>
+            <svg class="wordmark" viewBox="0 0 30 13" fill="currentColor" aria-hidden="true">
+              <path d="M0 3h8v2H7v1H6v1H5v1H4v1h4v2H0V9h1V8h1V7h1V6h1V5H0zM12 0h3v2h-3zM10 3h5v6h2v2h-7V9h2V5h-2zM21 0h3v2h-3zM19 3h5v9h-1v1h-5v-2h3V5h-2z"/>
+              <path fill="var(--cursor)" d="M26 9h4v2h-4z"/>
+            </svg>
+          </h1>
+          <p class="tagline">A coding agent for your terminal.</p>
+          <p class="summary">Written in Rust, zij runs in your workspace. Choose your model and work in the TUI or run headless in scripts and CI.</p>
+          <div class="actions">
+            <a class="btn primary" href="guide/index.html">Get started <svg class="icon arrow-right" width="19" height="19" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12h15M13.5 6.5 20 12l-6.5 5.5"/></svg></a>
+            <a class="btn" href="https://github.com/Immortal-Horizon/zij/tree/dev"><svg class="icon github" width="19" height="19" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path stroke="none" fill="currentColor" d="M12 .7a11.6 11.6 0 0 0-3.66 22.6c.58.1.8-.25.8-.56v-2.17c-3.23.7-3.92-1.38-3.92-1.38-.53-1.34-1.29-1.7-1.29-1.7-1.05-.72.08-.7.08-.7 1.17.07 1.78 1.2 1.78 1.2 1.03 1.76 2.7 1.25 3.36.94.1-.75.41-1.26.74-1.55-2.57-.29-5.28-1.29-5.28-5.73 0-1.26.45-2.3 1.2-3.11-.12-.3-.52-1.48.12-3.07 0 0 .98-.31 3.2 1.19a11.1 11.1 0 0 1 5.8 0c2.22-1.5 3.2-1.19 3.2-1.19.64 1.59.24 2.77.12 3.07a4.5 4.5 0 0 1 1.2 3.11c0 4.45-2.72 5.43-5.3 5.72.42.36.79 1.07.79 2.16v3.21c0 .31.21.67.8.56A11.6 11.6 0 0 0 12 .7Z"/></svg> View on GitHub</a>
+          </div>
+        </div>
+      </div>
+      <div class="wave" role="img" aria-label="An ASCII wave curls over Mount Fuji beneath a peach sun, after Hokusai."></div>
+    </section>
+    <section class="tour" aria-labelledby="tour-title">
+      <div class="wrap tour-grid">
+        <div class="examples">
+          <h2 id="tour-title">See zij in action</h2>
+          <button class="example" aria-pressed="true" aria-controls="screen">
+            <svg class="icon terminal" width="22" height="22" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="2.75" y="4.25" width="18.5" height="15.5" rx="2.5"/>
+  <path d="m7 10 2.75 2.5L7 15M12.75 15.25h4.5"/></svg><span>Interactive TUI<span class="note">Ask for a change, review tool calls, and steer the next step from your terminal.</span></span><svg class="icon chevron-right" width="18" height="18" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="m9.5 5.5 7 6.5-7 6.5"/></svg>
+          </button>
+          <button class="example" aria-pressed="false" aria-controls="screen">
+            <svg class="icon code" width="22" height="22" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="m8.5 8.5-4 3.5 4 3.5M15.5 8.5l4 3.5-4 3.5M13.5 5.5l-3 13"/></svg><span>Headless mode<span class="note">Pass a prompt to zij run and send JSON output to a script or CI job.</span></span><svg class="icon chevron-right" width="18" height="18" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="m9.5 5.5 7 6.5-7 6.5"/></svg>
+          </button>
+          <button class="example" aria-pressed="false" aria-controls="screen">
+            <svg class="icon clock" width="22" height="22" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="8.5"/>
+  <path d="M12 6.75V12l3.5 2"/></svg><span>Session history<span class="note">Find a past session and continue working from where you left off.</span></span><svg class="icon chevron-right" width="18" height="18" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="m9.5 5.5 7 6.5-7 6.5"/></svg>
+          </button>
+        </div>
+        <div class="terminal-slot">
+          <div class="console">
+            <div class="window-bar">
+              <span class="lights" aria-hidden="true"><i></i><i></i><i></i></span>
+              <span>zij — ~/projects/harbor</span>
+              <button class="square enlarge" aria-label="Expand terminal preview" aria-haspopup="dialog"><svg class="icon expand" width="17" height="17" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M4 9V4h5m6 0h5v5m0 6v5h-5m-6 0H4v-5"/></svg><svg class="icon close" width="20" height="20" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="m6 6 12 12M18 6 6 18"/></svg></button>
+            </div>
+            <div id="screen" role="group" aria-label="Sample session" aria-live="polite" aria-atomic="true">
+              <div class="session">
+                <p><b>❯</b> zij</p>
+                <p><strong>you</strong> Add a /health endpoint and test it.</p>
+                <p><b>zij</b> I’ll check the router and add a test.</p>
+                <ul class="tools">
+                  <li><em>✓</em> read &nbsp; <span>src/main.rs</span></li>
+                  <li><em>✓</em> edit &nbsp; <span>src/main.rs</span></li>
+                  <li><em>✓</em> shell &nbsp;<span>cargo test</span></li>
+                </ul>
+                <p><em>Tests passed.</em> GET /health returns 200 OK.</p>
+              </div>
+              <div class="session" hidden>
+                <p><b>❯</b> zij run <strong>"Summarize the last commit"</strong></p>
+                <p>Added a health check to the router and a test for GET /health.</p>
+                <p><b>❯</b> zij run --format json <strong>"List the new routes"</strong> &gt; routes.jsonl</p>
+                <p><b>❯</b> ls *.jsonl<br><em>routes.jsonl</em></p>
+              </div>
+              <div class="session" hidden>
+                <p><b>❯</b> zij sessions</p>
+                <p><em>ses_01HT</em> &nbsp; Add a health check<br><em>ses_01HS</em> &nbsp; Review router tests</p>
+                <p><b>❯</b> zij run --continue <strong>"Document the endpoint"</strong></p>
+                <ul class="tools"><li><em>✓</em> read &nbsp; <span>README.md</span></li><li><em>✓</em> edit &nbsp; <span>README.md</span></li></ul>
+                <p>Added a curl example to the README.</p>
+              </div>
+            </div>
+            <div class="prompt" aria-hidden="true">❯ <i></i></div>
+          </div>
+        </div>
+      </div>
+      <dialog class="viewer" aria-label="Terminal preview"></dialog>
+    </section>
+    <nav class="wrap resources" aria-label="Resources">
+      <a href="guide/index.html"><svg class="icon book" width="26" height="26" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M12 6C9 4 6 4 2 4v15c4 0 7 0 10 2 3-2 6-2 10-2V4c-4 0-7 0-10 2v15"/></svg><span>Documentation<small>Install zij, choose a model, and start a session.</small></span><svg class="icon arrow-right" width="22" height="22" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12h15M13.5 6.5 20 12l-6.5 5.5"/></svg></a>
+      <a href="schema/index.html"><svg class="icon braces" width="26" height="26" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M9 3H7a2 2 0 0 0-2 2v4q0 3-3 3 3 0 3 3v4a2 2 0 0 0 2 2h2m6-18h2a2 2 0 0 1 2 2v4q0 3 3 3-3 0-3 3v4a2 2 0 0 1-2 2h-2"/></svg><span>JSON schemas<small>Browse versioned configuration and policy schemas.</small></span><svg class="icon arrow-right" width="22" height="22" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12h15M13.5 6.5 20 12l-6.5 5.5"/></svg></a>
+    </nav>
+  </main>
+  <footer>
+    <div class="wrap bottom">
+      <span><img src="./assets/crest.svg" alt="" width="26" height="23">© 2026 Immortal Horizon</span>
+      <a href="https://github.com/Immortal-Horizon/zij/tree/dev">GitHub <svg class="icon out" width="15" height="15" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M6 18 18 6M6 6h12v12"/></svg></a>
+      <a href="./assets/credits.txt">Credits &amp; licenses</a>
+    </div>
+  </footer>
+  <dialog class="finder" aria-label="Search documentation">
+    <div class="query"><svg class="icon search" width="21" height="21" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="10.75" cy="10.75" r="6.25"/>
+  <path d="m15.35 15.35 4.65 4.65"/></svg><input type="search" autocomplete="off" aria-label="Search docs and schemas" placeholder="Search docs and schemas…" autofocus><button class="square" aria-label="Close search" data-close><svg class="icon close" width="20" height="20" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="m6 6 12 12M18 6 6 18"/></svg></button></div>
+    <div class="matches"></div>
+    <small role="status"></small>
+  </dialog>
+</body>
+</html>

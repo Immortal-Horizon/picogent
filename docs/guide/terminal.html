@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="en" data-root="../">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Terminal interface · Documentation · zij</title>
+  <meta name="description" content="Keyboard controls, file context, permission prompts, slash commands, and voice controls in Zij Agent.">
+  <link rel="icon" type="image/svg+xml" href="../assets/crest.svg">
+  <script src="../assets/theme.js"></script>
+  <link rel="stylesheet" href="../assets/partow.css">
+  <link rel="stylesheet" href="../assets/site.css">
+  <script defer src="../assets/site.js"></script>
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+  <header class="top">
+    <div class="wrap bar">
+      <a class="brand" href="../index.html" aria-label="zij home"><img src="../assets/crest.svg" width="36" height="32" alt="">zij</a>
+      <nav aria-label="Main" class="nav"><a href="../index.html">Overview</a><a href="index.html">Documentation</a><a href="../schema/index.html">Schemas</a></nav>
+      <div class="utilities">
+        <button class="search-open" aria-label="Search docs" aria-keyshortcuts="/" aria-haspopup="dialog"><svg class="icon search" width="18" height="18" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="10.75" cy="10.75" r="6.25"/>
+  <path d="m15.35 15.35 4.65 4.65"/></svg><span>Search docs</span><kbd aria-hidden="true">/</kbd></button>
+        <button class="theme square" aria-label="Toggle theme"><svg class="icon moon" width="21" height="21" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M20.9 14.1A9 9 0 0 1 9.9 3.1a9 9 0 1 0 11 11Z"/></svg><svg class="icon sun" width="21" height="21" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.4 1.4m11.2 11.2L19 19M5 19l1.4-1.4M17.6 6.4 19 5"/></svg></button>
+      </div>
+    </div>
+  </header>
+  <main id="main">
+    <div class="wrap docs">
+                  <nav class="side" aria-label="Documentation and schemas">
+        <details open>
+          <summary>Browse documentation</summary>
+          <div>
+            <h2>Guides</h2>
+            <a href="index.html">Getting started</a>
+            <a href="terminal.html" aria-current="page">Terminal interface</a>
+            <a href="configuration.html">Configuration</a>
+            <a href="sessions.html">Sessions</a>
+            <a href="tasks.html">Scheduled tasks</a>
+            <a href="tools.html">Tools</a>
+            <a href="context.html">Project context</a>
+            <a href="integrations.html">Integrations</a>
+            <a href="security.html">Security</a>
+            <a href="architecture.html">Architecture and development</a>
+            <a href="troubleshooting.html">Troubleshooting</a>
+            <h2>JSON schemas</h2>
+            <a href="../schema/index.html">User and workspace</a>
+            <a href="../schema/system.html">System policy</a>
+          </div>
+        </details>
+        <a class="repo" href="https://github.com/Immortal-Horizon/zij/tree/dev">View source on GitHub</a>
+      </nav>
+      <article><p class="crumb">Documentation <span>/</span> Terminal interface</p><h1>Terminal interface</h1><p class="lead">Use the TUI to send prompts, inspect tool activity, manage sessions, and answer permission or question prompts.</p><section id="keys"><h2>Keyboard shortcuts</h2><table><thead><tr><th>Key</th><th>Action</th></tr></thead><tbody><tr><td><kbd>Enter</kbd></td><td>Send a prompt or run a slash command.</td></tr><tr><td><kbd>Esc</kbd></td><td>Interrupt a running turn; otherwise enter message selection.</td></tr><tr><td><kbd>Tab</kbd></td><td>Open the session list.</td></tr><tr><td><kbd>Up</kbd> / <kbd>Down</kbd></td><td>Scroll the transcript.</td></tr><tr><td><kbd>PageUp</kbd> / <kbd>PageDown</kbd></td><td>Scroll by a page.</td></tr><tr><td><kbd>Ctrl+N</kbd></td><td>Start a session.</td></tr><tr><td><kbd>/</kbd> or <kbd>:</kbd></td><td>Open the command palette.</td></tr><tr><td><kbd>Ctrl+C</kbd></td><td>Quit.</td></tr></tbody></table><p>In a permission prompt, <kbd>y</kbd> allows once, <kbd>a</kbd> allows always, and <kbd>n</kbd> or <kbd>Esc</kbd> rejects. In a question, <kbd>Tab</kbd> changes the focused control and arrows move through options.</p></section><section id="context"><h2>Add file context</h2><p>Type <code>@{path}</code> to attach a workspace file. Use <code>@{path#L10-L20}</code> for an inclusive, one-based range of up to 200 lines. A trailing slash, as in <code>@{src/}</code>, attaches an ignore-aware directory listing capped at 500 files and 64 KiB.</p><p>Git ignore rules and <code>.zijignore</code> affect file selection and directory listings. They do not grant or deny tool access. Use <code>/context preview</code> to inspect a directory attachment. Image and clipboard input depends on provider image support.</p></section><section id="approvals"><h2>Review permissions</h2><p>The TUI shows the requested operation and the sandbox controls the backend attests after launch. A permission decision applies to the tool resource shown in the prompt. Network requests also show their destination scope. Read <a href="security.html#permissions">permission rules and sandbox modes</a> before enabling broad grants.</p></section><section id="commands"><h2>Slash commands</h2><p>The command palette filters command names and descriptions. The highlighted entry is the one that runs.</p><table><thead><tr><th>Command</th><th>Action</th></tr></thead><tbody><tr><td><code>/new</code>, <code>/sessions</code>, <code>/tree</code></td><td>Create or select a session, or browse fork history.</td></tr><tr><td><code>/search text</code></td><td>Search messages and tool output.</td></tr><tr><td><code>/export</code>, <code>/share</code>, <code>/copy</code></td><td>Write a local transcript artifact or copy the latest answer.</td></tr><tr><td><code>/review</code>, <code>/diff</code></td><td>Inspect changed files and the latest turn's bounded tool output.</td></tr><tr><td><code>/plan</code>, <code>/implement</code></td><td>Save a plan, then send its incomplete steps to the implementation agent.</td></tr><tr><td><code>/tasks</code>, <code>/delegations</code></td><td>Manage session checklist items and inspect child sessions.</td></tr><tr><td><code>/agents</code>, <code>/model</code></td><td>Inspect or change the active agent or model.</td></tr><tr><td><code>/permissions</code>, <code>/prompts</code></td><td>Review grants or edit prompt layers. <code>/sandbox-mode</code> inspects or changes per-capability isolation; weaker modes require explicit acknowledgement.</td></tr><tr><td><code>/mcp</code>, <code>/lsp</code>, <code>/extensions</code></td><td>Inspect configured integrations and workers.</td></tr><tr><td><code>/voice</code>, <code>/theme</code></td><td>Change voice interaction mode or TUI palette.</td></tr><tr><td><code>/interrupt</code>, <code>/jobs</code>, <code>/reload</code>, <code>/quit</code></td><td>Stop work, inspect background jobs, reload config, or exit.</td></tr></tbody></table><p>Some commands accept arguments or have additional subcommands. The palette's description shows their usage.</p></section><section id="voice"><h2>Voice input and voice mode</h2><p><code>/voice</code> switches between Off, Dictation, and Full voice mode. Dictation transcribes a recorded utterance into the prompt input; you review and send it through the normal prompt flow. Full mode keeps the TUI visible, shows recording and playback state, and asks the model for speech-natural replies that can be spoken with local TTS.</p><p><kbd>Ctrl+G</kbd> starts or stops recording in Full mode. Hands-free input needs configured VAD and TTS models. See <a href="integrations.html#voice">voice setup and model licenses</a>.</p></section><section id="sessions"><h2>Resume a session</h2><p>The daemon owns sessions after a prompt is admitted. Closing the TUI disconnects the view, not the running turn. Reopen <code>zij</code> and use <kbd>Tab</kbd> or <code>/sessions</code> to select a session. The daemon stores events and replays them after reconnects.</p><p>For session operations outside the TUI, see the <a href="sessions.html">session guide</a>.</p></section><a class="next" href="configuration.html">Next: Configuration</a></article>
+      <nav class="toc" aria-label="On this page"><h2>On this page</h2><a href="#keys">Keyboard shortcuts</a><a href="#context">Add file context</a><a href="#approvals">Review permissions</a><a href="#commands">Slash commands</a><a href="#voice">Voice input and voice mode</a><a href="#sessions">Resume a session</a></nav>
+    </div>
+  </main>
+  <footer>
+    <div class="wrap bottom">
+      <span><img src="../assets/crest.svg" alt="" width="26" height="23">© 2026 Immortal Horizon</span>
+      <a href="https://github.com/Immortal-Horizon/zij/tree/dev">GitHub <svg class="icon out" width="15" height="15" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M6 18 18 6M6 6h12v12"/></svg></a>
+      <a href="../assets/credits.txt">Credits &amp; licenses</a>
+    </div>
+  </footer>
+  <dialog class="finder" aria-label="Search documentation">
+    <div class="query"><svg class="icon search" width="21" height="21" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="10.75" cy="10.75" r="6.25"/>
+  <path d="m15.35 15.35 4.65 4.65"/></svg><input type="search" autocomplete="off" aria-label="Search docs and schemas" placeholder="Search docs and schemas…" autofocus><button class="square" aria-label="Close search" data-close><svg class="icon close" width="20" height="20" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="m6 6 12 12M18 6 6 18"/></svg></button></div>
+    <div class="matches"></div>
+    <small role="status"></small>
+  </dialog>
+</body>
+</html>

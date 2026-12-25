@@ -1,36 +1,8 @@
-//! The documents are findable, and every pointer in the index resolves.
-//!
-//! ## Why this needs a test
-//!
-//! A document index maintained by hand is a convention, and conventions drift.
-//! The test checks that every root document appears in the README index and
-//! that every README link resolves.
-//!
-//! Nothing failed. An index is an assertion about the world that nothing
-//! checks, and the fix is to check it.
-//!
-//! ## What it checks
-//!
-//!   * every document in the repository root is linked from the README, so a
-//!     document that exists cannot be invisible;
-//!   * every markdown link in the README resolves, so a renamed or deleted
-//!     document cannot leave a dead pointer;
-//!   * no document is linked on two index rows, so one document is not indexed
-//!     twice and a row cannot be edited in one place and not the other.
-//!
-//! Both directions matter, and each alone is satisfied by the other half being
-//! broken: a check that only counts the index's own links passes on an index
-//! that omits half the documents, and a check that only counts the documents
-//! passes on an index whose links all point at nothing.
-//!
-//! ## It also refuses to pass vacuously
-//!
-//! A README with no links at all is a failure. A guard that checks nothing must
-//! not be able to report success.
+//! The README points readers to the full static guide, and every local site
+//! destination must be present in the published tree.
 
 use std::path::{Path, PathBuf};
 
-/// The repository root: the nearest ancestor with a workspace `Cargo.toml`.
 fn workspace_root() -> PathBuf {
     let manifest_dir = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").expect("set for tests"));
     let mut path: &Path = &manifest_dir;
@@ -47,157 +19,127 @@ fn workspace_root() -> PathBuf {
     }
 }
 
-/// The markdown links in a document, as `(text, target)`.
-fn links(text: &str) -> Vec<(String, String)> {
-    let mut out = Vec::new();
-    let bytes: Vec<char> = text.chars().collect();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] != '[' {
-            i += 1;
-            continue;
+fn local_attributes(html: &str) -> impl Iterator<Item = &str> {
+    ["href=\"", "src=\""].into_iter().flat_map(move |needle| {
+        html.match_indices(needle).filter_map(move |(index, _)| {
+            let value = &html[index + needle.len()..];
+            value.find('"').map(|end| &value[..end])
+        })
+    })
+}
+
+#[test]
+fn readme_is_a_quick_start_that_points_to_the_website() {
+    let root = workspace_root();
+    let readme = std::fs::read_to_string(root.join("README.md")).expect("read README");
+    let words = readme.split_whitespace().count();
+
+    assert!(words < 150, "README should stay a quick introduction, found {words} words");
+    assert!(
+        readme.contains("https://immortal-horizon.github.io/zij/"),
+        "README must point to the deployed documentation website"
+    );
+    assert!(readme.contains("Quick start"), "README should retain install/run steps");
+}
+
+#[test]
+fn every_local_website_link_and_asset_resolves() {
+    let root = workspace_root().canonicalize().expect("canonical workspace root");
+    let site = root.join("docs");
+    let site_root = site.canonicalize().expect("docs directory exists");
+    let mut pages = Vec::new();
+    for directory in [site.clone(), site.join("guide"), site.join("schema")] {
+        for entry in std::fs::read_dir(&directory).expect("read site directory") {
+            let path = entry.expect("read entry").path();
+            if path.extension().is_some_and(|extension| extension == "html") {
+                pages.push(path);
+            }
         }
-        // The link text, up to the closing bracket.
-        let mut label = String::new();
-        let mut j = i + 1;
-        while j < bytes.len() && bytes[j] != ']' {
-            label.push(bytes[j]);
-            j += 1;
-        }
-        if j + 1 >= bytes.len() || bytes[j] != ']' || bytes[j + 1] != '(' {
-            i = j.max(i + 1);
-            continue;
-        }
-        // The target, up to the closing parenthesis.
-        let mut target = String::new();
-        let mut k = j + 2;
-        while k < bytes.len() && bytes[k] != ')' {
-            target.push(bytes[k]);
-            k += 1;
-        }
-        out.push((label, target.trim().to_string()));
-        i = k.max(i + 1);
     }
-    out
-}
-
-/// The links that are **index rows** — a link on a list item.
-///
-/// A document may be linked in prose as well as in the list. Count only list
-/// rows to avoid duplicate entries.
-fn index_row_links(text: &str) -> Vec<String> {
-    text.lines()
-        .filter(|line| {
-            let trimmed = line.trim();
-            trimmed.starts_with("- ") || trimmed.starts_with("* ")
-        })
-        .flat_map(links)
-        .map(|(_, target)| target.split('#').next().unwrap_or("").to_string())
-        .collect()
-}
-
-#[test]
-fn every_document_is_linked_from_the_readme() {
-    let root = workspace_root();
-    let readme_path = root.join("README.md");
-    let readme = std::fs::read_to_string(&readme_path)
-        .unwrap_or_else(|e| panic!("cannot read {}: {e}", readme_path.display()));
-
-    let mut documents: Vec<String> = std::fs::read_dir(&root)
-        .unwrap_or_else(|e| panic!("cannot read {}: {e}", root.display()))
-        .filter_map(|entry| {
-            let name = entry.ok()?.file_name().to_string_lossy().to_string();
-            if name.ends_with(".md") && name != "README.md" { Some(name) } else { None }
-        })
-        .collect();
-    documents.sort();
-
-    assert!(
-        !documents.is_empty(),
-        "no documents found to check — a guard that looks at nothing must not report success",
-    );
-
-    // On an index row, not anywhere in the file. Prose links do not
-    // satisfy the index check.
-    let rows: Vec<&str> = readme
-        .lines()
-        .filter(|line| {
-            let trimmed = line.trim();
-            trimmed.starts_with("- ") || trimmed.starts_with("* ")
-        })
-        .collect();
-
-    let missing: Vec<&str> = documents
-        .iter()
-        .map(String::as_str)
-        .filter(|name| !rows.iter().any(|row| row.contains(name)))
-        .collect();
-    assert!(
-        missing.is_empty(),
-        "these documents exist but the README does not link them: {missing:?} — \
-         a document nobody can find is not documentation",
-    );
-}
-
-#[test]
-fn every_link_in_the_readme_resolves() {
-    let root = workspace_root();
-    let readme_path = root.join("README.md");
-    let readme = std::fs::read_to_string(&readme_path)
-        .unwrap_or_else(|e| panic!("cannot read {}: {e}", readme_path.display()));
-
-    let targets: Vec<String> = links(&readme).into_iter().map(|(_, t)| t).collect();
-    assert!(
-        !targets.is_empty(),
-        "the README has no links at all, so it cannot be pointing at anything",
-    );
+    pages.sort();
+    assert!(!pages.is_empty(), "the website needs HTML pages to validate");
 
     let mut broken = Vec::new();
-    for target in targets {
-        if target.is_empty() || target.starts_with('#') {
-            continue;
-        }
-        // A URL, not a path.
-        if target.contains("://") {
-            continue;
-        }
-        let path = target.split('#').next().unwrap_or("");
-        if path.is_empty() {
-            continue;
-        }
-        let resolved = root.join(path.trim_start_matches("./"));
-        if !resolved.exists() {
-            broken.push(target);
+    for page in pages {
+        let html = std::fs::read_to_string(&page).expect("read HTML page");
+        for target in local_attributes(&html) {
+            if target.is_empty()
+                || target.starts_with("//")
+                || target.contains("://")
+                || target.starts_with("mailto:")
+                || target.starts_with("data:")
+            {
+                continue;
+            }
+            let (path_part, anchor) = target.split_once('#').unwrap_or((target, ""));
+            let path_part = path_part.split('?').next().unwrap_or(path_part);
+            let destination = if path_part.is_empty() {
+                page.clone()
+            } else {
+                page.parent().expect("page has parent").join(path_part)
+            };
+            let Ok(canonical) = destination.canonicalize() else {
+                broken.push(format!("{} -> {target}", page.strip_prefix(&root).unwrap().display()));
+                continue;
+            };
+            if !canonical.starts_with(&site_root) && !canonical.starts_with(&root) {
+                broken.push(format!("{} -> escapes repository: {target}", page.display()));
+                continue;
+            }
+            if !anchor.is_empty()
+                && canonical.extension().is_some_and(|extension| extension == "html")
+            {
+                let destination_html =
+                    std::fs::read_to_string(&canonical).expect("read linked page");
+                if !destination_html.contains(&format!("id=\"{anchor}\""))
+                    && !destination_html.contains(&format!("name=\"{anchor}\""))
+                {
+                    broken.push(format!("{} -> missing anchor #{anchor}", page.display()));
+                }
+            }
         }
     }
-    assert!(
-        broken.is_empty(),
-        "the README links these, which do not exist: {broken:?} — restore the file or drop the link",
-    );
+    assert!(broken.is_empty(), "broken website destinations:\n{}", broken.join("\n"));
 }
 
 #[test]
-fn no_document_is_indexed_twice() {
+fn every_guide_and_schema_reference_is_in_the_search_index() {
     let root = workspace_root();
-    let readme = std::fs::read_to_string(root.join("README.md"))
-        .unwrap_or_else(|e| panic!("cannot read README.md: {e}"));
-
-    let row_links = index_row_links(&readme);
-    let mut documents: Vec<String> = std::fs::read_dir(&root)
-        .unwrap_or_else(|e| panic!("cannot read {}: {e}", root.display()))
-        .filter_map(|entry| {
-            let name = entry.ok()?.file_name().to_string_lossy().to_string();
-            if name.ends_with(".md") && name != "README.md" { Some(name) } else { None }
-        })
-        .collect();
-    documents.sort();
-
-    for document in &documents {
-        let count = row_links.iter().filter(|target| target.ends_with(document.as_str())).count();
-        assert!(
-            count <= 1,
-            "{document} is linked on {count} index rows — one document, one row, or a row \
-             edited in one place and not the other",
-        );
+    let index =
+        std::fs::read_to_string(root.join("docs/assets/site.js")).expect("read search index");
+    for page in [
+        "guide/index.html",
+        "guide/terminal.html",
+        "guide/configuration.html",
+        "guide/sessions.html",
+        "guide/tasks.html",
+        "guide/tools.html",
+        "guide/context.html",
+        "guide/integrations.html",
+        "guide/security.html",
+        "guide/architecture.html",
+        "guide/troubleshooting.html",
+        "schema/index.html",
+        "schema/system.html",
+    ] {
+        assert!(index.contains(page), "{page} is missing from the site search index");
+    }
+    let site = root.join("docs");
+    for line in index.lines().filter(|line| line.trim_start().starts_with("['")) {
+        let target =
+            line.split('\'').nth(5).unwrap_or_else(|| panic!("malformed search index row: {line}"));
+        let (path, anchor) = target.split_once('#').unwrap_or((target, ""));
+        let destination = site
+            .join(path)
+            .canonicalize()
+            .unwrap_or_else(|_| panic!("search index destination does not exist: {target}"));
+        if !anchor.is_empty() {
+            let html = std::fs::read_to_string(&destination).expect("read indexed page");
+            assert!(
+                html.contains(&format!("id=\"{anchor}\""))
+                    || html.contains(&format!("name=\"{anchor}\"")),
+                "search index points to missing anchor: {target}"
+            );
+        }
     }
 }

@@ -1,0 +1,196 @@
+<!doctype html>
+<html lang="en" data-root="../">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>System policy · JSON schemas · zij</title>
+  <meta name="description" content="Inspect the administrator policy for tools, network access, and resource limits.">
+  <link rel="icon" type="image/svg+xml" href="../assets/crest.svg">
+  <script src="../assets/theme.js"></script>
+  <link rel="stylesheet" href="../assets/partow.css">
+  <link rel="stylesheet" href="../assets/site.css">
+  <script defer src="../assets/site.js"></script>
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+  <header class="top">
+    <div class="wrap bar">
+      <a class="brand" href="../index.html" aria-label="zij home"><img src="../assets/crest.svg" width="36" height="32" alt="">zij</a>
+      <nav aria-label="Main" class="nav"><a href="../index.html">Overview</a><a href="../guide/index.html">Documentation</a><a href="index.html">Schemas</a></nav>
+      <div class="utilities">
+        <button class="search-open" aria-label="Search docs" aria-keyshortcuts="/" aria-haspopup="dialog"><svg class="icon search" width="18" height="18" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="10.75" cy="10.75" r="6.25"/>
+  <path d="m15.35 15.35 4.65 4.65"/></svg><span>Search docs</span><kbd aria-hidden="true">/</kbd></button>
+        <button class="theme square" aria-label="Toggle theme"><svg class="icon moon" width="21" height="21" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M20.9 14.1A9 9 0 0 1 9.9 3.1a9 9 0 1 0 11 11Z"/></svg><svg class="icon sun" width="21" height="21" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.4 1.4m11.2 11.2L19 19M5 19l1.4-1.4M17.6 6.4 19 5"/></svg></button>
+      </div>
+    </div>
+  </header>
+  <main id="main">
+    <div class="wrap docs">
+                  <nav class="side" aria-label="Documentation and schemas">
+        <details open>
+          <summary>Browse documentation</summary>
+          <div>
+            <h2>Guides</h2>
+            <a href="../guide/index.html">Getting started</a>
+            <a href="../guide/terminal.html">Terminal interface</a>
+            <a href="../guide/configuration.html">Configuration</a>
+            <a href="../guide/sessions.html">Sessions</a>
+            <a href="../guide/tasks.html">Scheduled tasks</a>
+            <a href="../guide/tools.html">Tools</a>
+            <a href="../guide/context.html">Project context</a>
+            <a href="../guide/integrations.html">Integrations</a>
+            <a href="../guide/security.html">Security</a>
+            <a href="../guide/architecture.html">Architecture and development</a>
+            <a href="../guide/troubleshooting.html">Troubleshooting</a>
+            <h2>JSON schemas</h2>
+            <a href="index.html">User and workspace</a>
+            <a href="system.html" aria-current="page">System policy</a>
+          </div>
+        </details>
+        <a class="repo" href="https://github.com/Immortal-Horizon/zij/tree/dev">View source on GitHub</a>
+      </nav>
+      <article>
+        <p class="crumb">JSON schemas <span>/</span> System policy</p>
+        <h1>System policy</h1>
+        <p class="lead">Inspect the administrator policy for tools, network access, and resource limits.</p>
+        <section id="versions">
+          <h2>Schema files</h2>
+          <p>The system schema extends the matching <a href="index.html">user and workspace schema</a> with a <code>security</code> section. Match the schema version to your configuration, not the binary version.</p><ul class="files"><li>
+              <a href="v2.3.0-system.json"><svg class="icon file-code" width="19" height="19" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M8.5 3.25H14L18.5 7.75V19.25a1.5 1.5 0 0 1-1.5 1.5H8.5a1.5 1.5 0 0 1-1.5-1.5V4.75a1.5 1.5 0 0 1 1.5-1.5Z"/>
+  <path d="M14 3.25V6.25a1.5 1.5 0 0 0 1.5 1.5h3"/>
+  <path d="m10.75 11-2 2 2 2M13.25 11l2 2-2 2"/></svg>v2.3.0-system.json <svg class="icon out" width="15" height="15" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M6 18 18 6M6 6h12v12"/></svg></a>
+              <button type="button" data-url="v2.3.0-system.json" class="copy" aria-label="Copy URL for v2.3.0-system.json"><svg class="icon copy" width="16" height="16" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="3.75" y="3.75" width="12" height="12" rx="2.25"/>
+  <path d="M8.25 20.5h9.25a2.5 2.5 0 0 0 2.5-2.5V8.75"/></svg><span>Copy URL</span></button>
+              <a class="square" href="v2.3.0-system.json" download aria-label="Download v2.3.0-system.json" title="Download v2.3.0-system.json"><svg class="icon download" width="18" height="18" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3.5v11"/>
+  <path d="m7.5 10 4.5 4.5 4.5-4.5"/>
+  <path d="M4.5 16.5v2.25a2 2 0 0 0 2 2h11a2 2 0 0 0 2-2V16.5"/></svg></a>
+            </li><li>
+              <a href="v2.2.0-system.json"><svg class="icon file-code" width="19" height="19" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M8.5 3.25H14L18.5 7.75V19.25a1.5 1.5 0 0 1-1.5 1.5H8.5a1.5 1.5 0 0 1-1.5-1.5V4.75a1.5 1.5 0 0 1 1.5-1.5Z"/>
+  <path d="M14 3.25V6.25a1.5 1.5 0 0 0 1.5 1.5h3"/>
+  <path d="m10.75 11-2 2 2 2M13.25 11l2 2-2 2"/></svg>v2.2.0-system.json <svg class="icon out" width="15" height="15" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M6 18 18 6M6 6h12v12"/></svg></a>
+              <button type="button" data-url="v2.2.0-system.json" class="copy" aria-label="Copy URL for v2.2.0-system.json"><svg class="icon copy" width="16" height="16" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="3.75" y="3.75" width="12" height="12" rx="2.25"/>
+  <path d="M8.25 20.5h9.25a2.5 2.5 0 0 0 2.5-2.5V8.75"/></svg><span>Copy URL</span></button>
+              <a class="square" href="v2.2.0-system.json" download aria-label="Download v2.2.0-system.json" title="Download v2.2.0-system.json"><svg class="icon download" width="18" height="18" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3.5v11"/>
+  <path d="m7.5 10 4.5 4.5 4.5-4.5"/>
+  <path d="M4.5 16.5v2.25a2 2 0 0 0 2 2h11a2 2 0 0 0 2-2V16.5"/></svg></a>
+            </li><li>
+              <a href="v2.1.0-system.json"><svg class="icon file-code" width="19" height="19" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M8.5 3.25H14L18.5 7.75V19.25a1.5 1.5 0 0 1-1.5 1.5H8.5a1.5 1.5 0 0 1-1.5-1.5V4.75a1.5 1.5 0 0 1 1.5-1.5Z"/>
+  <path d="M14 3.25V6.25a1.5 1.5 0 0 0 1.5 1.5h3"/>
+  <path d="m10.75 11-2 2 2 2M13.25 11l2 2-2 2"/></svg>v2.1.0-system.json <svg class="icon out" width="15" height="15" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M6 18 18 6M6 6h12v12"/></svg></a>
+              <button type="button" data-url="v2.1.0-system.json" class="copy" aria-label="Copy URL for v2.1.0-system.json"><svg class="icon copy" width="16" height="16" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="3.75" y="3.75" width="12" height="12" rx="2.25"/>
+  <path d="M8.25 20.5h9.25a2.5 2.5 0 0 0 2.5-2.5V8.75"/></svg><span>Copy URL</span></button>
+              <a class="square" href="v2.1.0-system.json" download aria-label="Download v2.1.0-system.json" title="Download v2.1.0-system.json"><svg class="icon download" width="18" height="18" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3.5v11"/>
+  <path d="m7.5 10 4.5 4.5 4.5-4.5"/>
+  <path d="M4.5 16.5v2.25a2 2 0 0 0 2 2h11a2 2 0 0 0 2-2V16.5"/></svg></a>
+            </li><li>
+              <a href="v2.0.0-system.json"><svg class="icon file-code" width="19" height="19" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M8.5 3.25H14L18.5 7.75V19.25a1.5 1.5 0 0 1-1.5 1.5H8.5a1.5 1.5 0 0 1-1.5-1.5V4.75a1.5 1.5 0 0 1 1.5-1.5Z"/>
+  <path d="M14 3.25V6.25a1.5 1.5 0 0 0 1.5 1.5h3"/>
+  <path d="m10.75 11-2 2 2 2M13.25 11l2 2-2 2"/></svg>v2.0.0-system.json <svg class="icon out" width="15" height="15" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M6 18 18 6M6 6h12v12"/></svg></a>
+              <button type="button" data-url="v2.0.0-system.json" class="copy" aria-label="Copy URL for v2.0.0-system.json"><svg class="icon copy" width="16" height="16" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="3.75" y="3.75" width="12" height="12" rx="2.25"/>
+  <path d="M8.25 20.5h9.25a2.5 2.5 0 0 0 2.5-2.5V8.75"/></svg><span>Copy URL</span></button>
+              <a class="square" href="v2.0.0-system.json" download aria-label="Download v2.0.0-system.json" title="Download v2.0.0-system.json"><svg class="icon download" width="18" height="18" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3.5v11"/>
+  <path d="m7.5 10 4.5 4.5 4.5-4.5"/>
+  <path d="M4.5 16.5v2.25a2 2 0 0 0 2 2h11a2 2 0 0 0 2-2V16.5"/></svg></a>
+            </li></ul>
+        </section>
+        <section id="identity">
+          <h2>Schema identifier</h2>
+          <p>The published files preserve the project’s original <code>$id</code> and references. The URL above opens a copy of the file on this site. Its identifier is distinct from that download URL.</p><div class="snippet">
+          <div class="codebar"><span>TOML</span><button class="copy" aria-label="Copy TOML example"><svg class="icon copy" width="16" height="16" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="3.75" y="3.75" width="12" height="12" rx="2.25"/>
+  <path d="M8.25 20.5h9.25a2.5 2.5 0 0 0 2.5-2.5V8.75"/></svg><span>Copy</span></button></div>
+          <pre><code>&quot;$schema&quot; = &quot;https://picogent.dev/schema/v2.3.0-system.json&quot;</code></pre>
+        </div>
+        </section>
+        <section id="fields">
+          <h2>Field reference</h2>
+          <p>Expand a security field to see its definition in <code>v2.3.0-system.json</code>. References beginning with <code>#/</code> point inside the same file.</p><div class="fields"><details><summary><code>allowed_tools</code><small>array</small><svg class="icon chevron-down" width="16" height="16" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="m5.5 9.5 6.5 7 6.5-7"/></svg></summary><pre><code>{
+  &quot;type&quot;: &quot;array&quot;,
+  &quot;items&quot;: {
+    &quot;type&quot;: &quot;string&quot;
+  },
+  &quot;uniqueItems&quot;: true
+}</code></pre></details>
+            <details><summary><code>deny_chatgpt_plan_<wbr>background_usage</code><small>boolean</small><svg class="icon chevron-down" width="16" height="16" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="m5.5 9.5 6.5 7 6.5-7"/></svg></summary><pre><code>{
+  &quot;type&quot;: &quot;boolean&quot;
+}</code></pre></details>
+            <details><summary><code>egress</code><small>object</small><svg class="icon chevron-down" width="16" height="16" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="m5.5 9.5 6.5 7 6.5-7"/></svg></summary><pre><code>{
+  &quot;type&quot;: &quot;object&quot;,
+  &quot;additionalProperties&quot;: {
+    &quot;type&quot;: &quot;array&quot;,
+    &quot;items&quot;: {
+      &quot;$ref&quot;: &quot;#/$defs/egress_ceiling&quot;
+    }
+  }
+}</code></pre></details>
+            <details><summary><code>max_memory_bytes</code><small>integer</small><svg class="icon chevron-down" width="16" height="16" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="m5.5 9.5 6.5 7 6.5-7"/></svg></summary><pre><code>{
+  &quot;type&quot;: &quot;integer&quot;,
+  &quot;minimum&quot;: 1
+}</code></pre></details>
+            <details><summary><code>max_process_count</code><small>integer</small><svg class="icon chevron-down" width="16" height="16" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="m5.5 9.5 6.5 7 6.5-7"/></svg></summary><pre><code>{
+  &quot;type&quot;: &quot;integer&quot;,
+  &quot;minimum&quot;: 1,
+  &quot;maximum&quot;: 4294967295
+}</code></pre></details>
+            <details><summary><code>minimum_sandbox</code><small>enum</small><svg class="icon chevron-down" width="16" height="16" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="m5.5 9.5 6.5 7 6.5-7"/></svg></summary><pre><code>{
+  &quot;enum&quot;: [
+    &quot;none&quot;,
+    &quot;strong&quot;
+  ]
+}</code></pre></details>
+            <details><summary><code>network_scope_allow</code><small>object | null</small><svg class="icon chevron-down" width="16" height="16" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="m5.5 9.5 6.5 7 6.5-7"/></svg></summary><pre><code>{
+  &quot;type&quot;: [
+    &quot;object&quot;,
+    &quot;null&quot;
+  ],
+  &quot;additionalProperties&quot;: {
+    &quot;type&quot;: &quot;array&quot;,
+    &quot;items&quot;: {
+      &quot;enum&quot;: [
+        &quot;brokered_destinations&quot;,
+        &quot;direct_public&quot;,
+        &quot;private_only&quot;,
+        &quot;unrestricted&quot;
+      ]
+    }
+  }
+}</code></pre></details>
+            <details><summary><code>sandbox_mode_max</code><small>object | null</small><svg class="icon chevron-down" width="16" height="16" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="m5.5 9.5 6.5 7 6.5-7"/></svg></summary><pre><code>{
+  &quot;type&quot;: [
+    &quot;object&quot;,
+    &quot;null&quot;
+  ],
+  &quot;additionalProperties&quot;: {
+    &quot;enum&quot;: [
+      &quot;secure&quot;,
+      &quot;minimal&quot;,
+      &quot;off&quot;
+    ]
+  }
+}</code></pre></details>
+            </div>
+        </section>
+        <a class="next" href="../guide/index.html">Next: Getting started <svg class="icon arrow-right" width="18" height="18" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12h15M13.5 6.5 20 12l-6.5 5.5"/></svg></a>
+      </article>
+      <nav class="toc" aria-label="On this page">
+        <h2>On this page</h2>
+        <a href="#versions">Schema files</a>
+        <a href="#identity">Schema identifier</a>
+        <a href="#fields">Field reference</a>
+      </nav>
+    </div>
+  </main>
+  <footer>
+    <div class="wrap bottom">
+      <span><img src="../assets/crest.svg" alt="" width="26" height="23">© 2026 Immortal Horizon</span>
+      <a href="https://github.com/Immortal-Horizon/zij/tree/dev">GitHub <svg class="icon out" width="15" height="15" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M6 18 18 6M6 6h12v12"/></svg></a>
+      <a href="../assets/credits.txt">Credits &amp; licenses</a>
+    </div>
+  </footer>
+  <dialog class="finder" aria-label="Search documentation">
+    <div class="query"><svg class="icon search" width="21" height="21" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="10.75" cy="10.75" r="6.25"/>
+  <path d="m15.35 15.35 4.65 4.65"/></svg><input type="search" autocomplete="off" aria-label="Search docs and schemas" placeholder="Search docs and schemas…" autofocus><button class="square" aria-label="Close search" data-close><svg class="icon close" width="20" height="20" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="m6 6 12 12M18 6 6 18"/></svg></button></div>
+    <div class="matches"></div>
+    <small role="status"></small>
+  </dialog>
+</body>
+</html>

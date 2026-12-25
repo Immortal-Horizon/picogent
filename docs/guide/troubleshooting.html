@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="en" data-root="../">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Troubleshooting · Documentation · zij</title>
+  <meta name="description" content="Resolve provider setup, permission, daemon, configuration, MCP, keyring, and sandbox errors.">
+  <link rel="icon" type="image/svg+xml" href="../assets/crest.svg">
+  <script src="../assets/theme.js"></script>
+  <link rel="stylesheet" href="../assets/partow.css">
+  <link rel="stylesheet" href="../assets/site.css">
+  <script defer src="../assets/site.js"></script>
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+  <header class="top">
+    <div class="wrap bar">
+      <a class="brand" href="../index.html" aria-label="zij home"><img src="../assets/crest.svg" width="36" height="32" alt="">zij</a>
+      <nav aria-label="Main" class="nav"><a href="../index.html">Overview</a><a href="index.html">Documentation</a><a href="../schema/index.html">Schemas</a></nav>
+      <div class="utilities">
+        <button class="search-open" aria-label="Search docs" aria-keyshortcuts="/" aria-haspopup="dialog"><svg class="icon search" width="18" height="18" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="10.75" cy="10.75" r="6.25"/>
+  <path d="m15.35 15.35 4.65 4.65"/></svg><span>Search docs</span><kbd aria-hidden="true">/</kbd></button>
+        <button class="theme square" aria-label="Toggle theme"><svg class="icon moon" width="21" height="21" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M20.9 14.1A9 9 0 0 1 9.9 3.1a9 9 0 1 0 11 11Z"/></svg><svg class="icon sun" width="21" height="21" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.4 1.4m11.2 11.2L19 19M5 19l1.4-1.4M17.6 6.4 19 5"/></svg></button>
+      </div>
+    </div>
+  </header>
+  <main id="main">
+    <div class="wrap docs">
+                  <nav class="side" aria-label="Documentation and schemas">
+        <details open>
+          <summary>Browse documentation</summary>
+          <div>
+            <h2>Guides</h2>
+            <a href="index.html">Getting started</a>
+            <a href="terminal.html">Terminal interface</a>
+            <a href="configuration.html">Configuration</a>
+            <a href="sessions.html">Sessions</a>
+            <a href="tasks.html">Scheduled tasks</a>
+            <a href="tools.html">Tools</a>
+            <a href="context.html">Project context</a>
+            <a href="integrations.html">Integrations</a>
+            <a href="security.html">Security</a>
+            <a href="architecture.html">Architecture and development</a>
+            <a href="troubleshooting.html" aria-current="page">Troubleshooting</a>
+            <h2>JSON schemas</h2>
+            <a href="../schema/index.html">User and workspace</a>
+            <a href="../schema/system.html">System policy</a>
+          </div>
+        </details>
+        <a class="repo" href="https://github.com/Immortal-Horizon/zij/tree/dev">View source on GitHub</a>
+      </nav>
+      <article><p class="crumb">Documentation <span>/</span> Troubleshooting</p><h1>Troubleshooting</h1><p class="lead">Start with the exact error, inspect daemon and workspace state, then check the policy or dependency named by the message.</p><section id="model"><h2>No model is configured</h2><p>Set <code>model</code> in <code>zij.toml</code>, pass <code>--model provider/model</code>, or configure a provider key and choose a model with <code>zij models</code>. An API key alone does not select a model.</p></section><section id="permissions"><h2>A headless run refuses a tool</h2><p>Headless runs deny permission requests by default. Add a matching permission rule or use <code>--auto</code> for trusted automation. <code>--yolo</code> skips permission checks entirely. Administrator ceilings and sandbox controls still apply where enforced.</p></section><section id="daemon"><h2>Daemon selection or authorization fails</h2><p>Run <code>zij daemon-status</code> and <code>zij doctor</code>. Check <code>ZIJ_DAEMON_ENDPOINT</code>. A system endpoint is not replaced by a per-user daemon after authorization or protocol errors. For system-daemon group changes, start a new login session and restart the system service as documented.</p></section><section id="helper"><h2>System-mode workspace writes are unavailable</h2><p>On Linux, check that the user's <code>zij-user-helper.service</code> is active with <code>systemctl --user status zij-user-helper.service</code>. The helper must run as the workspace owner and provide delegated cgroup controls. Start it independently of the TUI for scheduled work. FreeBSD and OpenBSD system-daemon workspace writes are currently unavailable; select the per-user daemon.</p></section><section id="mcp"><h2>An MCP server is unavailable</h2><p>Run <code>zij mcp status</code> or <code>/mcp</code>. The report names connection failures. Check that <code>enabled = true</code>, the command or URL is valid, and remote tools have per-tool egress grants. Run <code>/reload</code> or <code>zij mcp reconnect SERVER</code> after correcting the configuration.</p></section><section id="credentials"><h2>Keyring or ChatGPT credentials fail</h2><p>Run <code>zij credentials status</code>. A selected OS keyring backend fails closed when its service is unavailable or locked; it does not fall back to config-file secrets. In shared system-daemon mode, remote MCP OAuth and ChatGPT Plan connections are disabled. ChatGPT scheduled use also needs the user's global background-use acknowledgement.</p></section><section id="sandbox"><h2>A sandboxed tool cannot start</h2><p>Use <code>zij doctor</code> to inspect available controls. Linux secure workers need verified Bubblewrap and delegated cgroup v2 memory and process limits. FreeBSD and OpenBSD expose narrower profiles. The daemon rejects requests requiring controls the current backend cannot verify. There is no unsandboxed fallback.</p></section><section id="terminal"><h2>The TUI cannot enter raw mode</h2><p>The TUI needs a real terminal. Use <code>zij run "..."</code> in non-interactive scripts and CI.</p></section><section id="recovery"><h2>A session stopped after a crash</h2><p>Restart Zij Agent and open the session. Recovery uses the durable event log and does not replay an uncertain model request. Check <code>zij replay ID</code> for the event history. Scheduled occurrences with uncertain external effects are not automatically repeated.</p></section><a class="next" href="index.html">Next: Getting started</a></article>
+      <nav class="toc" aria-label="On this page"><h2>On this page</h2><a href="#model">No model is configured</a><a href="#permissions">A headless run refuses a tool</a><a href="#daemon">Daemon selection or authorization fails</a><a href="#helper">System-mode workspace writes are unavailable</a><a href="#mcp">An MCP server is unavailable</a><a href="#credentials">Keyring or ChatGPT credentials fail</a><a href="#sandbox">A sandboxed tool cannot start</a><a href="#terminal">The TUI cannot enter raw mode</a><a href="#recovery">A session stopped after a crash</a></nav>
+    </div>
+  </main>
+  <footer>
+    <div class="wrap bottom">
+      <span><img src="../assets/crest.svg" alt="" width="26" height="23">© 2026 Immortal Horizon</span>
+      <a href="https://github.com/Immortal-Horizon/zij/tree/dev">GitHub <svg class="icon out" width="15" height="15" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M6 18 18 6M6 6h12v12"/></svg></a>
+      <a href="../assets/credits.txt">Credits &amp; licenses</a>
+    </div>
+  </footer>
+  <dialog class="finder" aria-label="Search documentation">
+    <div class="query"><svg class="icon search" width="21" height="21" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="10.75" cy="10.75" r="6.25"/>
+  <path d="m15.35 15.35 4.65 4.65"/></svg><input type="search" autocomplete="off" aria-label="Search docs and schemas" placeholder="Search docs and schemas…" autofocus><button class="square" aria-label="Close search" data-close><svg class="icon close" width="20" height="20" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="m6 6 12 12M18 6 6 18"/></svg></button></div>
+    <div class="matches"></div>
+    <small role="status"></small>
+  </dialog>
+</body>
+</html>

@@ -1,0 +1,22 @@
+zij • Website credits and licenses
+
+Project
+https://github.com/Immortal-Horizon/zij/tree/dev
+The guides draw on the project's documentation. The JSON schema files
+and their excerpts are from zij. See ../schema/LICENSE.txt (MIT).
+The terminal examples are illustrative transcripts, not live output.
+
+Partow
+Design tokens and functional interface icons: Partow, Immortal Horizon.
+See NOTICE and Apache-2.0.txt. This site's colors and layout are custom.
+
+Typography
+Inter is distributed under the SIL Open Font License 1.1. See Inter-OFL.txt.
+The monospace text uses the reader's system fonts.
+
+Artwork and marks
+The light and dark ASCII wave illustrations are inspired by Katsushika
+Hokusai's Under the Wave off Kanagawa (The Great Wave), from Thirty-six
+Views of Mount Fuji, and the project team's supplied ASCII reference.
+The software and font licenses do not grant rights to names, logos,
+or project marks. GitHub and its logo are trademarks of GitHub, Inc.

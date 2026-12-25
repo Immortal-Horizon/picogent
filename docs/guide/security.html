@@ -1,0 +1,79 @@
+<!doctype html>
+<html lang="en" data-root="../">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Permissions and security · Documentation · zij</title>
+  <meta name="description" content="Understand permission modes, sandbox profiles, daemon identity, and platform-specific guarantees.">
+  <link rel="icon" type="image/svg+xml" href="../assets/crest.svg">
+  <script src="../assets/theme.js"></script>
+  <link rel="stylesheet" href="../assets/partow.css">
+  <link rel="stylesheet" href="../assets/site.css">
+  <script defer src="../assets/site.js"></script>
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+  <header class="top">
+    <div class="wrap bar">
+      <a class="brand" href="../index.html" aria-label="zij home"><img src="../assets/crest.svg" width="36" height="32" alt="">zij</a>
+      <nav aria-label="Main" class="nav"><a href="../index.html">Overview</a><a href="index.html">Documentation</a><a href="../schema/index.html">Schemas</a></nav>
+      <div class="utilities">
+        <button class="search-open" aria-label="Search docs" aria-keyshortcuts="/" aria-haspopup="dialog"><svg class="icon search" width="18" height="18" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="10.75" cy="10.75" r="6.25"/>
+  <path d="m15.35 15.35 4.65 4.65"/></svg><span>Search docs</span><kbd aria-hidden="true">/</kbd></button>
+        <button class="theme square" aria-label="Toggle theme"><svg class="icon moon" width="21" height="21" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M20.9 14.1A9 9 0 0 1 9.9 3.1a9 9 0 1 0 11 11Z"/></svg><svg class="icon sun" width="21" height="21" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.4 1.4m11.2 11.2L19 19M5 19l1.4-1.4M17.6 6.4 19 5"/></svg></button>
+      </div>
+    </div>
+  </header>
+  <main id="main">
+    <div class="wrap docs">
+                  <nav class="side" aria-label="Documentation and schemas">
+        <details open>
+          <summary>Browse documentation</summary>
+          <div>
+            <h2>Guides</h2>
+            <a href="index.html">Getting started</a>
+            <a href="terminal.html">Terminal interface</a>
+            <a href="configuration.html">Configuration</a>
+            <a href="sessions.html">Sessions</a>
+            <a href="tasks.html">Scheduled tasks</a>
+            <a href="tools.html">Tools</a>
+            <a href="context.html">Project context</a>
+            <a href="integrations.html">Integrations</a>
+            <a href="security.html" aria-current="page">Security</a>
+            <a href="architecture.html">Architecture and development</a>
+            <a href="troubleshooting.html">Troubleshooting</a>
+            <h2>JSON schemas</h2>
+            <a href="../schema/index.html">User and workspace</a>
+            <a href="../schema/system.html">System policy</a>
+          </div>
+        </details>
+        <a class="repo" href="https://github.com/Immortal-Horizon/zij/tree/dev">View source on GitHub</a>
+      </nav>
+      <article><p class="crumb">Documentation <span>/</span> Security</p><h1>Permissions and security</h1><p class="lead">Tool permission and operating-system sandboxing are separate controls. The daemon rejects work when the selected backend cannot provide the required controls.</p><section id="permissions"><h2>Permission rules</h2><p>A rule names an action, resource pattern, and effect. Rules are evaluated in order; later matching rules win.</p><div class="snippet"><div class="codebar"><span>zij.toml</span></div><pre><code>[[permissions.rules]]
+action = "write"
+resource = "src/**"
+effect = "ask"</code></pre></div><p>Actions include <code>read</code>, <code>write</code>, <code>edit</code>, <code>shell</code>, <code>external_directory</code>, or a tool name. Effects are <code>allow</code>, <code>deny</code>, and <code>ask</code>. Per-agent rules add a layer to global policy. An <code>always</code> answer stores a project rule.</p><p>Interactive TUI prompts can be answered by any attached UI; the first accepted reply wins. Headless runs deny prompts by default. <code>--auto</code> accepts each request once. <code>--yolo</code> bypasses permission checks and should be limited to disposable, trusted work.</p><p>Shell command matching treats chaining, redirection, pipes, backticks, and command substitution as higher risk. A broad rule such as <code>git *</code> does not automatically permit arbitrary shell syntax after the command.</p></section><section id="sandbox"><h2>Sandbox modes and capability scope</h2><p>Sandbox mode is selected independently for each capability on a session or scheduled task: <code>secure</code>, <code>minimal</code>, or <code>off</code>. Secure is the default. Choosing <code>minimal</code> or <code>off</code> requires an explicit acknowledgement. Administrator policy can forbid weaker modes or require the secure profile; a user or workspace cannot widen that ceiling. An acknowledgement records the choice but does not add controls the operating system cannot enforce.</p><p>Network scope is a separate per-capability selection: <code>brokered_destinations</code>, <code>direct_public</code>, <code>private_only</code>, or <code>unrestricted</code>. Direct access may bypass daemon destination filtering on some platforms. Use it only when the lower guarantee is acceptable. The browser tool is currently an unavailable stub, so these settings do not make browser calls available.</p><p>In a session, use <code>/sandbox-mode &lt;capability&gt; &lt;secure|minimal|off&gt; [acknowledge]</code> to inspect or change isolation. The setting is durable for later turns in that session. Scheduled tasks can declare selections under <code>[tasks.policy.sandbox_modes.&lt;capability&gt;]</code>; weaker selections must include <code>acknowledged = true</code> and pass administrator policy during reload.</p><p>Workspace writes are bounded to approved roots. Symlinks leaving the workspace need explicit approval. Common secret files are denied by default for built-in filesystem tools, and shell workers keep them masked. Pre-existing hard links can make writes unsafe; the default blocks them, while explicit overrides are visible in task or server configuration.</p></section><section id="platforms"><h2>Platform profiles</h2><table><thead><tr><th>Platform</th><th>Current controls and limits</th></tr></thead><tbody><tr><td>Linux</td><td>Bubblewrap, delegated cgroup v2 memory and process limits, and daemon-brokered egress. Missing required controls fail closed.</td></tr><tr><td>FreeBSD</td><td>Capsicum descriptor confinement for built-in filesystem workers. It does not block worker-created network sockets or provide a per-worker process-count ceiling. Filesystem-only scheduled tasks can run under the supported profile; stronger admin minimums may deny it.</td></tr><tr><td>OpenBSD</td><td><code>pledge()</code> and <code>unveil()</code> for supported filesystem-only workers. Network and process creation are denied; memory limits apply per process.</td></tr><tr><td>Windows</td><td>Per-user daemon only. Built-in file tools use brokered WorkspaceFs; interactive shell uses a degraded AppContainer profile with direct workspace ACL access and weaker secret/path enforcement. Shell networking and background jobs are disabled. Browser is an unavailable stub.</td></tr></tbody></table><p>Do not treat profiles as equivalent. A policy that requires a control the platform cannot verify is rejected.</p></section><section id="daemon"><h2>Daemon modes and user identity</h2><p>The default per-user daemon runs as the current OS user and owns that user's stores and workspaces. On Unix, an administrator can install a multi-user system daemon that authenticates local peers from OS credentials and creates separate per-UID user hosts and databases. The daemon never trusts a UID asserted in a request. Windows currently has only the per-user named-pipe daemon.</p><p>Automatic Unix endpoint selection prefers a reachable system daemon, then the per-user daemon only when the system endpoint is absent or refuses connection. Once selected, a client stays on that endpoint across streams and reconnects. Authorization, protocol, or server errors do not switch storage. Set <code>ZIJ_DAEMON_ENDPOINT=user</code> or <code>system</code> to select directly; <code>auto</code> restores discovery.</p><p>On Linux, eligible one-shot workspace workers and checkpoint Git operations run through a per-user systemd helper under the authenticated user's UID. The helper must be enabled independently of a TUI for scheduled work. When it is absent, those operations fail closed. Background shell jobs, containers, guarded LSP edit application, and persistent workspace services are unavailable in system-daemon mode. FreeBSD and OpenBSD system daemons currently deny workspace mutations; use a per-user daemon for them.</p></section><section id="linux"><h2>Linux system service</h2><p>Create the unprivileged system account and install the packaged administrator config and unit:</p><div class="snippet"><div class="codebar"><span>Shell</span></div><pre><code>sudo groupadd --system zij
+sudo useradd --system --gid zij --home-dir /var/lib/zij --shell /usr/sbin/nologin zij
+sudo install -d -o root -g root -m 0755 /usr/local/etc/zij
+sudo install -o root -g root -m 0644 packaging/linux/daemon.toml /usr/local/etc/zij/daemon.toml
+sudo install -o root -g root -m 0644 packaging/linux/zij.service /etc/systemd/system/zij.service
+sudo systemctl daemon-reload
+sudo systemctl enable --now zij.service</code></pre></div><p>Add client users to the configured allowed group and start a new login session. Grant the system account read and traversal ACLs only where it needs to inspect workspaces. Workspace writes run as their owner through the user helper, not as <code>zij</code>.</p><p>For each user who needs system-mode writes or keyring access, install and enable <code>packaging/linux/zij-user-helper.service</code> under that user's systemd manager. It delegates cgroup controls and can be enabled before an interactive TUI. Enable lingering if scheduled work must reach the helper after logout or reboot. The helper does not unlock the user's keyring. Details and limitations are in the <a href="../../packaging/linux/README.md">Linux service notes</a>.</p></section><section id="freebsd"><h2>FreeBSD system service</h2><p>The FreeBSD RC service runs as the unprivileged <code>zij</code> account and uses Capsicum. Create the service account and client group, install <code>packaging/freebsd/daemon.toml</code> and <code>packaging/freebsd/rc.d/zij</code>, then enable the service. See the <a href="../../packaging/freebsd/README.md">FreeBSD service instructions</a> for exact commands and ACL examples.</p><p>Grant the service read and traversal access for workspace inspection. System-daemon workspace mutations fail closed until a user-owned execution helper is available. The service does not need jail-management privilege.</p></section><a class="next" href="architecture.html">Next: Architecture and development</a></article>
+      <nav class="toc" aria-label="On this page"><h2>On this page</h2><a href="#permissions">Permission rules</a><a href="#sandbox">Sandbox modes and capability scope</a><a href="#platforms">Platform profiles</a><a href="#daemon">Daemon modes and user identity</a><a href="#linux">Linux system service</a><a href="#freebsd">FreeBSD system service</a></nav>
+    </div>
+  </main>
+  <footer>
+    <div class="wrap bottom">
+      <span><img src="../assets/crest.svg" alt="" width="26" height="23">© 2026 Immortal Horizon</span>
+      <a href="https://github.com/Immortal-Horizon/zij/tree/dev">GitHub <svg class="icon out" width="15" height="15" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M6 18 18 6M6 6h12v12"/></svg></a>
+      <a href="../assets/credits.txt">Credits &amp; licenses</a>
+    </div>
+  </footer>
+  <dialog class="finder" aria-label="Search documentation">
+    <div class="query"><svg class="icon search" width="21" height="21" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="10.75" cy="10.75" r="6.25"/>
+  <path d="m15.35 15.35 4.65 4.65"/></svg><input type="search" autocomplete="off" aria-label="Search docs and schemas" placeholder="Search docs and schemas…" autofocus><button class="square" aria-label="Close search" data-close><svg class="icon close" width="20" height="20" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="m6 6 12 12M18 6 6 18"/></svg></button></div>
+    <div class="matches"></div>
+    <small role="status"></small>
+  </dialog>
+</body>
+</html>

@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="en" data-root="../">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Tools · Documentation · zij</title>
+  <meta name="description" content="Built-in workspace, shell, network, sandbox, language-server, and delegation tools.">
+  <link rel="icon" type="image/svg+xml" href="../assets/crest.svg">
+  <script src="../assets/theme.js"></script>
+  <link rel="stylesheet" href="../assets/partow.css">
+  <link rel="stylesheet" href="../assets/site.css">
+  <script defer src="../assets/site.js"></script>
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+  <header class="top">
+    <div class="wrap bar">
+      <a class="brand" href="../index.html" aria-label="zij home"><img src="../assets/crest.svg" width="36" height="32" alt="">zij</a>
+      <nav aria-label="Main" class="nav"><a href="../index.html">Overview</a><a href="index.html">Documentation</a><a href="../schema/index.html">Schemas</a></nav>
+      <div class="utilities">
+        <button class="search-open" aria-label="Search docs" aria-keyshortcuts="/" aria-haspopup="dialog"><svg class="icon search" width="18" height="18" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="10.75" cy="10.75" r="6.25"/>
+  <path d="m15.35 15.35 4.65 4.65"/></svg><span>Search docs</span><kbd aria-hidden="true">/</kbd></button>
+        <button class="theme square" aria-label="Toggle theme"><svg class="icon moon" width="21" height="21" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M20.9 14.1A9 9 0 0 1 9.9 3.1a9 9 0 1 0 11 11Z"/></svg><svg class="icon sun" width="21" height="21" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.4 1.4m11.2 11.2L19 19M5 19l1.4-1.4M17.6 6.4 19 5"/></svg></button>
+      </div>
+    </div>
+  </header>
+  <main id="main">
+    <div class="wrap docs">
+                  <nav class="side" aria-label="Documentation and schemas">
+        <details open>
+          <summary>Browse documentation</summary>
+          <div>
+            <h2>Guides</h2>
+            <a href="index.html">Getting started</a>
+            <a href="terminal.html">Terminal interface</a>
+            <a href="configuration.html">Configuration</a>
+            <a href="sessions.html">Sessions</a>
+            <a href="tasks.html">Scheduled tasks</a>
+            <a href="tools.html" aria-current="page">Tools</a>
+            <a href="context.html">Project context</a>
+            <a href="integrations.html">Integrations</a>
+            <a href="security.html">Security</a>
+            <a href="architecture.html">Architecture and development</a>
+            <a href="troubleshooting.html">Troubleshooting</a>
+            <h2>JSON schemas</h2>
+            <a href="../schema/index.html">User and workspace</a>
+            <a href="../schema/system.html">System policy</a>
+          </div>
+        </details>
+        <a class="repo" href="https://github.com/Immortal-Horizon/zij/tree/dev">View source on GitHub</a>
+      </nav>
+      <article><p class="crumb">Documentation <span>/</span> Tools</p><h1>Tools and workers</h1><p class="lead">Zij Agent owns its product toolbox. Worker tools run through platform sandboxes, and unsupported routes fail closed.</p><section id="catalog"><h2>Tool catalog</h2><table><thead><tr><th>Tool</th><th>Purpose</th></tr></thead><tbody><tr><td><code>read</code>, <code>write</code>, <code>edit</code>, <code>patch</code></td><td>Read and update workspace files through a bounded filesystem capability.</td></tr><tr><td><code>glob</code>, <code>grep</code></td><td>Find paths and search file contents.</td></tr><tr><td><code>shell</code></td><td>Run an interactive or structured command under shell policy and sandbox controls.</td></tr><tr><td><code>webfetch</code>, <code>websearch</code></td><td>Retrieve pages or query the configured SearXNG service.</td></tr><tr><td><code>sandbox</code></td><td>Run code in a rootless Podman container with declared mounts and limits.</td></tr><tr><td><code>lsp_*</code></td><td>Use configured language servers for diagnostics, symbols, references, rename, and code actions.</td></tr><tr><td><code>skill</code>, <code>question</code>, <code>task</code></td><td>Load instructions, ask the user, or delegate work to a child agent.</td></tr><tr><td>MCP tools</td><td>Use tools exposed by enabled and connected MCP servers.</td></tr></tbody></table></section><section id="filesystem"><h2>Workspace file behavior</h2><p>Filesystem tools resolve paths relative to the selected workspace and apply secret-file masks. Symlinks that resolve outside the workspace need a separate approved root capability. Exact external-file grants allow in-place writes only; rename and unlink remain unavailable for that file.</p><p>Atomic replacement keeps new temporary files private while writing. For an existing file, Zij Agent preserves owner, group, ordinary permission bits, and supported access ACLs; setuid and setgid bits are not copied. Newly created regular files default to owner-only permissions. New directories use the caller's normal umask and inherited default ACL.</p><p>Hard-linked workspace files block unsafe writes by default. Interactive users see a warning and can grant the explicit override where supported. Scheduled task and MCP overrides are per configuration.</p></section><section id="shell"><h2>Shell and background work</h2><p>Permission rules match the requested command resource. A broad shell allow does not cover command chaining or redirection unless a rule names the complete command. Scheduled shell grants use an absolute executable and structured arguments, not a shell command string.</p><p>Interactive background shell jobs are supervised by the daemon and their output can be read with <code>/jobs</code>. In system-daemon mode, one-shot Linux workspace mutations run under the user's helper. Background jobs, containers, guarded LSP edits, and persistent workspace services remain unavailable in that mode. Unsupported platform execution returns an error instead of running unsandboxed.</p></section><section id="lsp"><h2>Language servers</h2><p>The persistent per-workspace LSP manager discovers configured or installed servers and reports their health through <code>/lsp</code>. Rename and code-action edits go through the guarded checkpoint path, which checks that files have not changed since the edit was computed. The system daemon currently disables edit application until checkpoint creation and edit application can run together under the user's OS identity.</p></section><section id="formatting"><h2>Formatter and large output</h2><p>Set <code>formatter = true</code> to run a detected or configured project formatter after <code>write</code>, <code>edit</code>, and <code>patch</code>. The tool re-reads the result so the model sees what landed. A per-language map can select a formatter; use an explicit command for an unusual toolchain. Formatting is off by default.</p><p>Oversized tool output is written beneath the user's data directory and the model receives the file path. Spilled output is kept for seven days.</p></section><section id="browser"><h2>Browser status</h2><p>The browser tool is currently an unavailable stub. Use <code>webfetch</code> for retrieval supported by the configured network and sandbox policy. A sandboxed browser implementation is planned separately.</p></section><a class="next" href="context.html">Next: Project context and instructions</a></article>
+      <nav class="toc" aria-label="On this page"><h2>On this page</h2><a href="#catalog">Tool catalog</a><a href="#filesystem">Workspace file behavior</a><a href="#shell">Shell and background work</a><a href="#lsp">Language servers</a><a href="#formatting">Formatter and large output</a><a href="#browser">Browser status</a></nav>
+    </div>
+  </main>
+  <footer>
+    <div class="wrap bottom">
+      <span><img src="../assets/crest.svg" alt="" width="26" height="23">© 2026 Immortal Horizon</span>
+      <a href="https://github.com/Immortal-Horizon/zij/tree/dev">GitHub <svg class="icon out" width="15" height="15" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M6 18 18 6M6 6h12v12"/></svg></a>
+      <a href="../assets/credits.txt">Credits &amp; licenses</a>
+    </div>
+  </footer>
+  <dialog class="finder" aria-label="Search documentation">
+    <div class="query"><svg class="icon search" width="21" height="21" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="10.75" cy="10.75" r="6.25"/>
+  <path d="m15.35 15.35 4.65 4.65"/></svg><input type="search" autocomplete="off" aria-label="Search docs and schemas" placeholder="Search docs and schemas…" autofocus><button class="square" aria-label="Close search" data-close><svg class="icon close" width="20" height="20" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="m6 6 12 12M18 6 6 18"/></svg></button></div>
+    <div class="matches"></div>
+    <small role="status"></small>
+  </dialog>
+</body>
+</html>
